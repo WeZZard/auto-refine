@@ -1,0 +1,20 @@
+{
+  "name": "auto-refine",
+  "interface": {
+    "displayName": "Auto Refine"
+  },
+  "plugins": [
+    {
+      "name": "auto-refine",
+      "source": {
+        "source": "local",
+        "path": "./plugins/codex"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Developer Tools"
+    }
+  ]
+}

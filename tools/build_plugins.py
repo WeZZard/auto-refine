@@ -1,0 +1,382 @@
+#!/usr/bin/env python3
+"""
+Deterministic single-source-of-truth builder for auto-refine native plugins.
+
+Reads `core/` (`plugin.meta.json`, `assets/`, `scripts/`, `references/`,
+`prompts/`, `adapters/`) and generates:
+  - `plugins/antigravity/`
+  - `plugins/claude-code/`
+  - `plugins/codex/`
+  - `.claude-plugin/marketplace.json`
+  - `.agents/plugins/marketplace.json`
+
+Use `--check` in CI and unit tests to fail if any generated file has drifted
+from `core/`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import stat
+import sys
+import tempfile
+from typing import Any
+
+REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+CORE_DIR = os.path.join(REPO_ROOT, "core")
+
+PLACEHOLDER_RE = re.compile(r"\{\{[A-Z0-9_]+\}\}")
+
+
+def read_text(path: str) -> str:
+    with open(path, "r", encoding="utf-8") as fh:
+        return fh.read()
+
+
+def read_json(path: str) -> dict[str, Any]:
+    return json.loads(read_text(path))
+
+
+def write_text(path: str, content: str, executable: bool = False) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(content)
+    if executable:
+        mode = os.stat(path).st_mode
+        os.chmod(path, mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+
+def write_json(path: str, payload: dict[str, Any]) -> None:
+    write_text(path, json.dumps(payload, indent=2) + "\n")
+
+
+def copy_dir_files(src_dir: str, dst_dir: str, executable: bool = False) -> None:
+    os.makedirs(dst_dir, exist_ok=True)
+    for name in sorted(os.listdir(src_dir)):
+        src = os.path.join(src_dir, name)
+        dst = os.path.join(dst_dir, name)
+        if os.path.isdir(src):
+            copy_dir_files(src, dst, executable=executable)
+        else:
+            shutil.copy2(src, dst)
+            if executable or name.endswith(".py"):
+                mode = os.stat(dst).st_mode
+                os.chmod(dst, mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+
+def render_template(template_text: str, mapping: dict[str, str], label: str) -> str:
+    rendered = template_text
+    for key, val in mapping.items():
+        rendered = rendered.replace(f"{{{{{key}}}}}", val)
+    leftover = PLACEHOLDER_RE.findall(rendered)
+    if leftover:
+        raise ValueError(f"Unreplaced template placeholders in {label}: {sorted(set(leftover))}")
+    return rendered
+
+
+def format_frontmatter(fields: dict[str, Any]) -> str:
+    lines = ["---"]
+    for key, val in fields.items():
+        if isinstance(val, bool):
+            lines.append(f"{key}: {'true' if val else 'false'}")
+        elif isinstance(val, str):
+            if len(val) > 78:
+                lines.append(f"{key}: >-")
+                words = val.split()
+                cur: list[str] = []
+                cur_len = 0
+                for word in words:
+                    if cur and cur_len + 1 + len(word) > 76:
+                        lines.append("  " + " ".join(cur))
+                        cur = [word]
+                        cur_len = len(word)
+                    else:
+                        cur.append(word)
+                        cur_len += (1 if cur_len else 0) + len(word)
+                if cur:
+                    lines.append("  " + " ".join(cur))
+            else:
+                lines.append(f"{key}: {val}")
+        else:
+            lines.append(f"{key}: {json.dumps(val)}")
+    lines.append("---")
+    return "\n".join(lines) + "\n\n"
+
+
+def toml_escape_basic(value: str) -> str:
+    return value.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def toml_escape_multiline(value: str) -> str:
+    escaped = value.replace("\\", "\\\\").replace('"""', '\\"\\"\\"')
+    return f'"""\n{escaped.rstrip()}\n"""'
+
+
+def build_into(target_root: str) -> None:
+    meta = read_json(os.path.join(CORE_DIR, "plugin.meta.json"))
+    skill_tmpl = read_text(os.path.join(CORE_DIR, "prompts", "auto-refine.skill.md"))
+    auditor_tmpl = read_text(os.path.join(CORE_DIR, "prompts", "visual-auditor.body.md"))
+
+    scripts_dir = os.path.join(CORE_DIR, "scripts")
+    refs_dir = os.path.join(CORE_DIR, "references")
+    assets_dir = os.path.join(CORE_DIR, "assets")
+
+    def render_skill(adapter: dict[str, Any]) -> str:
+        return render_template(
+            skill_tmpl,
+            {
+                "SCRIPT_ROOT_NOTE": adapter["script_root_note"],
+                "SCRIPT_PREFIX": adapter["script_prefix"],
+                "ASK_USER_NOTE": adapter["ask_user_note"],
+                "AUDITOR_DISPATCH_BLOCK": adapter["auditor_dispatch_block"],
+            },
+            f"skill ({adapter['platform']})",
+        )
+
+    def render_auditor_body(adapter: dict[str, Any]) -> str:
+        return render_template(
+            auditor_tmpl,
+            {"READ_IMAGE_TOOL": adapter["read_image_tool"]},
+            f"auditor ({adapter['platform']})",
+        )
+
+    # 1. Antigravity plugin
+    agy_adapter = read_json(os.path.join(CORE_DIR, "adapters", "antigravity.json"))
+    agy_root = os.path.join(target_root, "plugins", "antigravity")
+    write_json(
+        os.path.join(agy_root, ".antigravity-plugin", "plugin.json"),
+        {
+            "name": meta["name"],
+            "displayName": meta["displayName"],
+            "version": meta["version"],
+            "description": meta["description"],
+            "logo": "assets/logo.svg",
+            "author": meta["author"],
+            "homepage": meta["homepage"],
+            "repository": meta["repository"],
+            "license": meta["license"],
+            "keywords": meta["keywords"],
+            "suggestedPrompts": meta["suggestedPrompts"],
+        },
+    )
+    os.makedirs(os.path.join(agy_root, "assets"), exist_ok=True)
+    shutil.copy2(os.path.join(assets_dir, "logo.svg"), os.path.join(agy_root, "assets", "logo.svg"))
+    write_text(
+        os.path.join(agy_root, "agents", "visual-auditor.md"),
+        format_frontmatter(agy_adapter["auditor_frontmatter"]) + render_auditor_body(agy_adapter),
+    )
+    agy_skill = os.path.join(agy_root, "skills", "auto-refine")
+    write_text(os.path.join(agy_skill, "SKILL.md"), render_skill(agy_adapter))
+    copy_dir_files(refs_dir, os.path.join(agy_skill, "references"))
+    copy_dir_files(scripts_dir, os.path.join(agy_skill, "scripts"), executable=True)
+
+    # 2. Claude Code plugin
+    cc_adapter = read_json(os.path.join(CORE_DIR, "adapters", "claude-code.json"))
+    cc_root = os.path.join(target_root, "plugins", "claude-code")
+    write_json(
+        os.path.join(cc_root, ".claude-plugin", "plugin.json"),
+        {
+            "name": meta["name"],
+            "version": meta["version"],
+            "description": meta["description"],
+            "author": meta["author"],
+            "homepage": meta["homepage"],
+            "repository": meta["repository"],
+            "license": meta["license"],
+            "keywords": meta["keywords"],
+        },
+    )
+    shutil.copy2(
+        os.path.join(assets_dir, "icon.png"),
+        os.path.join(cc_root, ".claude-plugin", "icon.png"),
+    )
+    write_text(
+        os.path.join(cc_root, "agents", "visual-auditor.md"),
+        format_frontmatter(cc_adapter["auditor_frontmatter"]) + render_auditor_body(cc_adapter),
+    )
+    cc_skill = os.path.join(cc_root, "skills", "auto-refine")
+    write_text(os.path.join(cc_skill, "SKILL.md"), render_skill(cc_adapter))
+    copy_dir_files(refs_dir, os.path.join(cc_skill, "references"))
+    copy_dir_files(scripts_dir, os.path.join(cc_skill, "scripts"), executable=True)
+
+    # 3. OpenAI Codex plugin
+    codex_adapter = read_json(os.path.join(CORE_DIR, "adapters", "codex.json"))
+    codex_root = os.path.join(target_root, "plugins", "codex")
+    write_json(
+        os.path.join(codex_root, ".codex-plugin", "plugin.json"),
+        {
+            "name": meta["name"],
+            "version": meta["version"],
+            "description": meta["description"],
+            "author": meta["author"],
+            "homepage": meta["homepage"],
+            "repository": meta["repository"],
+            "license": meta["license"],
+            "keywords": meta["keywords"],
+            "skills": "./skills/",
+            "interface": {
+                "displayName": meta["displayName"],
+                "shortDescription": meta["shortDescription"],
+                "longDescription": meta["longDescription"],
+                "developerName": meta["author"]["name"],
+                "category": meta["category"],
+                "capabilities": ["Interactive", "Read", "Write"],
+                "websiteURL": meta["homepage"],
+                "defaultPrompt": meta["suggestedPrompts"],
+                "brandColor": meta["brandColor"],
+                "composerIcon": "./assets/logo.svg",
+                "logo": "./assets/icon.png",
+            },
+        },
+    )
+    os.makedirs(os.path.join(codex_root, "assets"), exist_ok=True)
+    shutil.copy2(os.path.join(assets_dir, "icon.png"), os.path.join(codex_root, "assets", "icon.png"))
+    shutil.copy2(os.path.join(assets_dir, "logo.svg"), os.path.join(codex_root, "assets", "logo.svg"))
+
+    codex_auditor_body = render_auditor_body(codex_adapter)
+    toml_meta = codex_adapter["auditor_toml"]
+    toml_content = "\n".join(
+        [
+            f'name = "{toml_escape_basic(toml_meta["name"])}"',
+            f'description = "{toml_escape_basic(toml_meta["description"])}"',
+            f'model_reasoning_effort = "{toml_escape_basic(toml_meta["model_reasoning_effort"])}"',
+            f'sandbox_mode = "{toml_escape_basic(toml_meta["sandbox_mode"])}"',
+            f"developer_instructions = {toml_escape_multiline(codex_auditor_body)}",
+            "",
+        ]
+    )
+    write_text(os.path.join(codex_root, "codex-agents", "visual-auditor.toml"), toml_content)
+
+    codex_skill = os.path.join(codex_root, "skills", "auto-refine")
+    write_text(os.path.join(codex_skill, "SKILL.md"), render_skill(codex_adapter))
+    write_text(
+        os.path.join(codex_skill, "agents", "openai.yaml"),
+        "\n".join(
+            [
+                "interface:",
+                f'  display_name: "{meta["displayName"]}"',
+                f'  short_description: "{meta["shortDescription"]}"',
+                f'  default_prompt: "{meta["suggestedPrompts"][0]}"',
+                "",
+            ]
+        ),
+    )
+    copy_dir_files(refs_dir, os.path.join(codex_skill, "references"))
+    write_text(
+        os.path.join(codex_skill, "references", "visual-auditor-prompt.md"),
+        "# Visual Auditor Subagent Prompt\n\n" + codex_auditor_body,
+    )
+    copy_dir_files(scripts_dir, os.path.join(codex_skill, "scripts"), executable=True)
+
+    # 4. Root Marketplace manifests
+    write_json(
+        os.path.join(target_root, ".claude-plugin", "marketplace.json"),
+        {
+            "name": meta["name"],
+            "owner": {"name": meta["author"]["name"]},
+            "description": meta["description"],
+            "plugins": [
+                {
+                    "name": meta["name"],
+                    "source": "./plugins/claude-code",
+                    "description": meta["description"],
+                }
+            ],
+        },
+    )
+    write_json(
+        os.path.join(target_root, ".agents", "plugins", "marketplace.json"),
+        {
+            "name": meta["name"],
+            "interface": {"displayName": meta["displayName"]},
+            "plugins": [
+                {
+                    "name": meta["name"],
+                    "source": {"source": "local", "path": "./plugins/codex"},
+                    "policy": {
+                        "installation": "AVAILABLE",
+                        "authentication": "ON_INSTALL",
+                    },
+                    "category": meta["category"],
+                }
+            ],
+        },
+    )
+
+
+def collect_managed_files(root: str) -> dict[str, bytes]:
+    managed_rel_paths = [
+        os.path.join("plugins"),
+        os.path.join(".claude-plugin", "marketplace.json"),
+        os.path.join(".agents", "plugins", "marketplace.json"),
+    ]
+    files: dict[str, bytes] = {}
+    for rel in managed_rel_paths:
+        full = os.path.join(root, rel)
+        if os.path.isfile(full):
+            with open(full, "rb") as fh:
+                files[rel] = fh.read()
+        elif os.path.isdir(full):
+            for dirpath, _, filenames in os.walk(full):
+                for fn in filenames:
+                    if fn == ".DS_Store" or "__pycache__" in dirpath:
+                        continue
+                    fp = os.path.join(dirpath, fn)
+                    rel_fp = os.path.relpath(fp, root)
+                    with open(fp, "rb") as fh:
+                        files[rel_fp] = fh.read()
+    return files
+
+
+def check_drift(repo_root: str) -> list[str]:
+    with tempfile.TemporaryDirectory() as tmp:
+        build_into(tmp)
+        expected = collect_managed_files(tmp)
+        actual = collect_managed_files(repo_root)
+
+    diffs: list[str] = []
+    for path in sorted(set(expected) | set(actual)):
+        if path not in actual:
+            diffs.append(f"MISSING: {path}")
+        elif path not in expected:
+            diffs.append(f"EXTRA:   {path}")
+        elif expected[path] != actual[path]:
+            diffs.append(f"DRIFT:   {path}")
+    return diffs
+
+
+def apply_build(repo_root: str) -> None:
+    plugins_dir = os.path.join(repo_root, "plugins")
+    if os.path.exists(plugins_dir):
+        shutil.rmtree(plugins_dir)
+    build_into(repo_root)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Build or drift-check native auto-refine plugins.")
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="Verify committed plugin outputs match core/ without modifying the repo.",
+    )
+    args = parser.parse_args()
+
+    if args.check:
+        diffs = check_drift(REPO_ROOT)
+        if diffs:
+            print("Plugin build drift detected:\n" + "\n".join(diffs), file=sys.stderr)
+            return 1
+        print("OK: all generated plugins and marketplace manifests match core/.")
+        return 0
+
+    apply_build(REPO_ROOT)
+    print("Generated plugins/antigravity, plugins/claude-code, plugins/codex, and root marketplaces.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

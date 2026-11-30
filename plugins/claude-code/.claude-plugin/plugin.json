@@ -1,0 +1,21 @@
+{
+  "name": "auto-refine",
+  "version": "0.2.0",
+  "description": "Autonomous multi-round visual and interactive UI refinement with explicit project configuration, programmatic round/deadline control, hybrid VFR/CFR frame extraction, and sequential multimodal auditing.",
+  "author": {
+    "name": "WeZZard",
+    "url": "https://github.com/WeZZard"
+  },
+  "homepage": "https://github.com/WeZZard/auto-refine",
+  "repository": "https://github.com/WeZZard/auto-refine",
+  "license": "Apache-2.0",
+  "keywords": [
+    "ui-qa",
+    "visual-testing",
+    "playtesting",
+    "ffmpeg",
+    "multimodal",
+    "animation-audit",
+    "autonomous-refinement"
+  ]
+}

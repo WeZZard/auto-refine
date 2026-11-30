@@ -1,0 +1,43 @@
+{
+  "name": "auto-refine",
+  "version": "0.2.0",
+  "description": "Autonomous multi-round visual and interactive UI refinement with explicit project configuration, programmatic round/deadline control, hybrid VFR/CFR frame extraction, and sequential multimodal auditing.",
+  "author": {
+    "name": "WeZZard",
+    "url": "https://github.com/WeZZard"
+  },
+  "homepage": "https://github.com/WeZZard/auto-refine",
+  "repository": "https://github.com/WeZZard/auto-refine",
+  "license": "Apache-2.0",
+  "keywords": [
+    "ui-qa",
+    "visual-testing",
+    "playtesting",
+    "ffmpeg",
+    "multimodal",
+    "animation-audit",
+    "autonomous-refinement"
+  ],
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "Auto Refine",
+    "shortDescription": "Autonomous frame-by-frame visual QA & UI refinement",
+    "longDescription": "Run bounded multi-round visual QA loops across desktop, mobile, and web apps. Establishes project design principles, records screen video, extracts passthrough frames via sorted PTS and pixel diffs, delegates single-frame sequential audits to a read-only visual-auditor subagent, fixes defects, and checkpoints waves with full regression tests.",
+    "developerName": "WeZZard",
+    "category": "Developer Tools",
+    "capabilities": [
+      "Interactive",
+      "Read",
+      "Write"
+    ],
+    "websiteURL": "https://github.com/WeZZard/auto-refine",
+    "defaultPrompt": [
+      "Run 20 rounds of autonomous visual QA refinement across my app",
+      "Playtest and fix UI regressions continuously until 07:00 CST",
+      "Audit rotation and transition animations using 3-frame motion bursts"
+    ],
+    "brandColor": "#0F172A",
+    "composerIcon": "./assets/logo.svg",
+    "logo": "./assets/icon.png"
+  }
+}
