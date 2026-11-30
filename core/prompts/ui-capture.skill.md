@@ -44,14 +44,18 @@ Every capture run MUST populate `.auto-refine/runs/<session_id>/run-<N>/`:
        --tz "UTC"
      ```
 
-2. **Build Probe Instrumentation (iOS / iPadOS Simulator or Device)**
-   - Build and cache the probe dylib when targeting iOS/iPadOS:
+2. **Build Probe Instrumentation (iOS / iPadOS or macOS)**
+   - For iOS/iPadOS Simulator or device targets:
      ```bash
      python3 {{SCRIPT_PREFIX}}/build_ios_probe.py --sdk iphonesimulator --arch arm64
      ```
+   - For macOS AppKit targets (`mouse`, `keyboard`, `gesture`, `scroll`, `appkit_anim`, `ca_anim`, `window`, `metal_draw`; joystick/gamepad events are TBD):
+     ```bash
+     python3 {{SCRIPT_PREFIX}}/build_macos_probe.py --sdk macosx --arch arm64
+     ```
 
 3. **Run Test Command with Synchronized Recording & Instrumentation**
-   - For iOS/iPadOS Simulator runs, invoke `record_ios_probe.py record-case`, which listens for `simctl recordVideo`'s `"Recording started"`, records `CLOCK_UPTIME_RAW` (`time.clock_gettime(time.CLOCK_UPTIME_RAW)`), injects `SIMCTL_CHILD_DYLD_INSERT_LIBRARIES` + `SIMCTL_CHILD_AUTO_REFINE_PROBE_LOG`, executes the command, and flushes `video.mp4` cleanly via `SIGINT`:
+   - **iOS / iPadOS Simulator runs**: invoke `record_ios_probe.py record-case`, which listens for `simctl recordVideo`'s `"Recording started"`, records `CLOCK_UPTIME_RAW`, injects `SIMCTL_CHILD_DYLD_INSERT_LIBRARIES` + `SIMCTL_CHILD_AUTO_REFINE_PROBE_LOG`, executes the command, and flushes `video.mp4` cleanly via `SIGINT`:
      ```bash
      python3 {{SCRIPT_PREFIX}}/record_ios_probe.py record-case \
        --run-dir "$run_dir" \
@@ -60,7 +64,18 @@ Every capture run MUST populate `.auto-refine/runs/<session_id>/run-<N>/`:
        --auto-build-probe \
        -- <test_command...>
      ```
-   - For non-iOS platforms (such as macOS or Web via Playwright/OBS or `relay-operator`), write the same `cases/<case_id>/` files (`video.mp4`, `recording_meta.json`, `test.log`, and optional `probe.jsonl`) and register them in `run_manifest.json`.
+   - **macOS AppKit runs** (recommended topology: compile target `.app` and probe on host, stage into `pilot-macos27` VM via `relay-operator`, run & record inside VM, and extract `run-<N>/` back to host): invoke `record_macos_probe.py record-case`, which defaults to `--recorder auto` (`cua-driver` `ScreenCaptureKit` via `cua-driver mcp`, with local `/usr/sbin/screencapture -v` fallback), anchors `CLOCK_UPTIME_RAW`, and injects `AutoRefineMacContinuityProbe.dylib`:
+     ```bash
+     python3 {{SCRIPT_PREFIX}}/record_macos_probe.py record-case \
+       --run-dir "$run_dir" \
+       --case-id "<case_id>" \
+       --recorder auto \
+       --probe-mode direct \
+       --auto-build-probe \
+       -- <test_command...>
+     ```
+     Pass `--probe-mode harness` when `<test_command...>` is a Python/`cua-driver` driver script that spawns the `.app` with `DYLD_INSERT_LIBRARIES=$AUTO_REFINE_PROBE_DYLIB` and `AUTO_REFINE_PROBE_LOG`.
+   - **Other platforms** (e.g., Web via Playwright/OBS): write the same `cases/<case_id>/` files (`video.mp4`, `recording_meta.json`, `test.log`, and optional `probe.jsonl`) and register them in `run_manifest.json`.
 
 4. **Return Compact Handoff**
    - Report ONLY `session_id`, `run_index`, `run_dir`, `run_manifest.json` path, recorded `case_id` list, and pass/fail exit codes to the parent agent. Keep noisy build/xcodebuild logs in `test.log`.

@@ -33,20 +33,26 @@ Each `(task-name, product-name, platform)` tuple runs in its own isolated
 ## 2. Synchronized Clock & Probe Events
 
 - **Single monotonic clock (`CLOCK_UPTIME_RAW` / `CACurrentMediaTime()`)**:
-  `record_ios_probe.py` records `record_start_media_time = time.clock_gettime(time.CLOCK_UPTIME_RAW)`
-  the instant `xcrun simctl io <udid> recordVideo` prints `"Recording started"`.
-- Inside the iOS target, `AutoRefineContinuityProbe.m` logs all events with
-  `media_time = CACurrentMediaTime()`, using the exact same kernel monotonic clock:
-  - `probe_init`
-  - `window_start` (`window_id`, `media_time`, `reason`)
-  - `signal_change` (`window_id`, `media_time`, `category`, `active` — tracks
-    per-category handoffs across `touch`, `gesture`, `uiview_anim`, `ca_anim`,
-    `ca_action`, `scroll`)
-  - `window_end` (`window_id`, `start_media_time`, `end_media_time`,
-    `close_media_time`, `duration_sec`, `tick_count`, `reasons`, `max_touches`,
-    `max_gestures`, `max_scrolls`)
+  - **iOS / iPadOS (`record_ios_probe.py`)**: records `record_start_media_time = time.clock_gettime(time.CLOCK_UPTIME_RAW)` the instant `xcrun simctl io <udid> recordVideo` prints `"Recording started"`. Inside the iOS target, `AutoRefineContinuityProbe.m` logs all events with `media_time = CACurrentMediaTime()`, using the exact same kernel monotonic clock:
+    - `probe_init`
+    - `window_start` (`window_id`, `media_time`, `reason`)
+    - `signal_change` (`window_id`, `media_time`, `category`, `active` — tracks per-category handoffs across `touch`, `gesture`, `uiview_anim`, `ca_anim`, `ca_action`, `scroll`)
+    - `window_end` (`window_id`, `start_media_time`, `end_media_time`, `close_media_time`, `duration_sec`, `tick_count`, `reasons`, `max_touches`, `max_gestures`, `max_scrolls`)
+  - **macOS (`record_macos_probe.py` & `AutoRefineMacContinuityProbe.m`)**: supports two recording backends sharing the same `CLOCK_UPTIME_RAW` domain:
+    1. **Primary (`--recorder cua-driver`)**: runs `cua-driver mcp` `start_recording` (`ScreenCaptureKit` / `SCRecordingOutput`) -> `stop_recording`, anchoring `record_start_media_time` to `t_after_start + clock_offset_sec` (empirically verified within `±20 ms` / `< 1` frame at 30 fps with `clock_offset_sec = 0.0`; note `cua-driver`'s `session.json` `started_at_monotonic_ms` is stop-time wall clock and is not used).
+    2. **Fallback (`--recorder screencapture`)**: launches `/usr/sbin/screencapture -v -x` locally when `cua-driver` is unavailable, sending `SIGINT` to finalize the MP4.
+    - Inside the AppKit target, `AutoRefineMacContinuityProbe.m` tracks active intervals on `CACurrentMediaTime()` across `mouse` (clicks/drags), `keyboard` (key down/up, shortcuts, typing bursts, key repeats), `gesture` (trackpad & `NSGestureRecognizer`), `scroll` (`NSEventTypeScrollWheel` / live `NSScrollView` scroll & momentum), `appkit_anim` (`NSAnimation` / `NSViewAnimation`), `ca_anim` (`CALayer`), `ca_action` (`CAAction`), `window` (`NSWindow` resize/sheet/fullscreen & `NSPopover`), and `metal_draw`, while filtering out passive hover/cursor moves, blinking `NSTextInsertionIndicator` carets, and indeterminate spinners. Joystick / game-controller events (`GCController` / HID gamepad) are **TBD**.
 
-## 3. Coded-Frame Rounding (`floor` Start / `ceil` End)
+## 3. macOS Host-Compile -> VM-Stage -> VM-Capture -> Host-Extract Topology
+
+When targeting macOS AppKit apps with an isolated `pilot-macos27` relay VM:
+
+1. **Compile on Host:** Build the target `.app` in the host worktree (`xcodebuild ... build`) and build/cache `AutoRefineMacContinuityProbe.dylib` via `python3 build_macos_probe.py --sdk macosx --arch arm64`.
+2. **Stage into VM:** Copy the built `.app`, `AutoRefineMacContinuityProbe.dylib`, `record_macos_probe.py`, and `record_ios_probe.py` into the acquired `pilot-macos27` guest via `relay-operator`.
+3. **Capture inside VM:** Run `record_macos_probe.py record-case --recorder cua-driver` (direct binary or `--probe-mode harness` for `cua-driver` scripts launching the `.app` with `DYLD_INSERT_LIBRARIES` + `AUTO_REFINE_PROBE_LOG`), producing `run-<N>/run_manifest.json` and `cases/<case_id>/`.
+4. **Extract & Audit on Host:** Pull `run-<N>/` back to the host repository under `.auto-refine/runs/<session_id>/`, run `prepare_audit_jobs.py`, and fan out blind `visual-auditor` jobs locally.
+
+## 4. Coded-Frame Rounding (`floor` Start / `ceil` End)
 
 `prepare_audit_jobs.py` maps each window `[start_media_time, end_media_time]` to
 video time (`target_pts = probe_media_time - record_start_media_time`) and indexes
@@ -61,7 +67,7 @@ the actual decoded I/P/B frame table via `ffprobe` (`best_effort_timestamp_time`
   `close_pts` (`pts[j] > close_pts`), reuse `j - 1`, which is the actual
   displayed frame that held unchanged across `target_end_pts`.
 
-## 4. Workload-Aware Job Packing
+## 5. Workload-Aware Job Packing
 
 `prepare_audit_jobs.py` packs extracted slices into `audit_plan.json`:
 
