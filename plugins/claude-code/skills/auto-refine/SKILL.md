@@ -18,13 +18,19 @@ recorded playtesting and frame-level visual QA.
 
 Resolve `SKILL_SCRIPTS` via Claude Code's plugin root (`SKILL_SCRIPTS="${CLAUDE_PLUGIN_ROOT}/skills/auto-refine/scripts"`), while keeping `.auto-refine/...` paths relative to the target repository root.
 
-Store per-round playtest artifacts under `.auto-refine/runs/<round_id>/` inside
+Store per-session playtest artifacts under `.auto-refine/runs/<session_id>/` inside
 the target repository (and ensure `.auto-refine/` is gitignored) so sandboxed
-read-only auditors can read extracted PNG frames reliably.
+read-only auditors can inspect extracted PNG frames reliably. Each
+`(task-name, product-name, platform)` tuple (e.g., `ios`, `ipados`, and `macos`
+for the same product) MUST run in an isolated `auto-refine` instance with its
+own `<task-name>-<product-name>-<platform>-<YYYYMMDD>T<HHMMSS><tz>/` session
+directory, containing its own `state.json` and sequential `run-1/`, `run-2/`, ...
+subdirectories.
 
-## Step 1: Establish Stop Condition First
+## Step 1: Establish Stop Condition & Session Identity
 
-Before inspecting scenarios or planning Round 1, determine how the run stops.
+Before inspecting scenarios or planning Round 1, determine the session parameters
+(`task-name`, `product-name`, `platform`, `tz`) and how the run stops.
 If the user did **not** specify a clear stop condition, ask immediately
 (using `AskUserQuestion` when available) which boundary to enforce:
 
@@ -54,20 +60,21 @@ If the user did **not** specify a clear stop condition, ask immediately
      python3 ${CLAUDE_PLUGIN_ROOT}/skills/auto-refine/scripts/refine_controller.py init-config --config .auto-refine/config.json ...
      python3 ${CLAUDE_PLUGIN_ROOT}/skills/auto-refine/scripts/refine_controller.py validate-config --config .auto-refine/config.json
      ```
-2. **Initialize the run state controller (`state.json`).**
+2. **Initialize the run state controller (`state.json`) & session directory:**
    ```bash
-   # Example: rounds mode
+   # Allocate <session_dir>/run-1/ first:
+   python3 ${CLAUDE_PLUGIN_ROOT}/skills/auto-refine/scripts/record_ios_probe.py init-session \
+     --runs-root .auto-refine/runs \
+     --task "<task-name>" --product "<product-name>" --platform "<platform>" --tz "UTC"
+
+   # Example: rounds mode inside the isolated session directory
    python3 ${CLAUDE_PLUGIN_ROOT}/skills/auto-refine/scripts/refine_controller.py init \
-     --state .auto-refine/state.json \
+     --state "$session_dir/state.json" \
      --config .auto-refine/config.json \
      --mode rounds --rounds 20
-
-   # Example: wall-clock deadline mode (e.g., 07:00 CST -> 06:40 cutoff)
-   python3 ${CLAUDE_PLUGIN_ROOT}/skills/auto-refine/scripts/refine_controller.py init \
-     --state .auto-refine/state.json \
-     --config .auto-refine/config.json \
-     --mode until --until 07:00 --tz Asia/Shanghai --buffer-minutes 20
    ```
+   Also support `--mode until --until 07:00 --tz Asia/Shanghai --buffer-minutes 20`
+   on `$session_dir/state.json` for wall-clock deadline runs.
 3. **Initialize the playtest ledger (`ledger_path`).**
    - Create or resume `playtest-ledger.md` using
      [./references/ledger-template.md](./references/ledger-template.md), recording
@@ -96,28 +103,40 @@ python3 ${CLAUDE_PLUGIN_ROOT}/skills/auto-refine/scripts/refine_controller.py ch
 - Exit `10` (`action == "wrap_up"`): Stop starting new rounds immediately and
   proceed to **Step 4: Wrap-Up**.
 
-For each round inside a wave (`round_dir=".auto-refine/runs/round_01"`):
+For each round inside a wave (using `<session_dir>/run-<N>`):
 
-1. **Automate & Record**
+1. **Delegate Execution & Capture via Isolated Subagent (`ui-capture` skill)**
    - Follow [./references/recording-pitfalls.md](./references/recording-pitfalls.md)
-     (log stderr to `rec.log`, verify `kill -0 "$REC_PID"` when using a separate
-     recorder, flush via `kill -INT` + `wait`, keep `>= 0.7s` settle holds,
-     `>= 1.5s` for async web/media, and `>= 0.8s` before teardown).
-   - Run `ui_test_command` (paired with `record_command` when configured) from
-     `.auto-refine/config.json`.
-   - Confirm test exit `0` and non-empty video before extracting frames.
+     and [./references/continuity-probe.md](./references/continuity-probe.md).
+   - Delegate test execution, platform instrumentation, and synchronized screen
+     recording to an isolated execution subagent (or `relay-operator` for
+     remote/macOS guests) equipped with the **`ui-capture` skill**, keeping raw
+     build and simulator output out of the main agent's context window.
+   - Confirm the subagent populated `run_manifest.json` and `cases/<case_id>/`
+     (`video.mp4`, `recording_meta.json`, `test.log`, and `probe.jsonl` whenever
+     instrumentation is attached).
 
-2. **Extract Native Frames & Hybrid Timeline Map**
-   - **MUST NOT** resample by wall-clock intervals (`-r fps`). Run:
+2. **Deterministically Slice Native Frames & Plan Audit Jobs**
+   - **MUST NOT** resample by wall-clock intervals (`-r fps`), and **MUST NOT**
+     apply hardcoded pixel-diff anomaly thresholds.
+   - When the run contains `cases/` under `run-<N>` (or `probe.jsonl`), run the
+     deterministic job planner:
      ```bash
-     python3 ${CLAUDE_PLUGIN_ROOT}/skills/auto-refine/scripts/extract_frames.py "$round_dir/video.mp4" "$round_dir/frames" \
-       --test-log "$round_dir/test.log"
+     python3 ${CLAUDE_PLUGIN_ROOT}/skills/auto-refine/scripts/prepare_audit_jobs.py --run-dir "$run_dir"
      ```
-   - Inspect `$round_dir/frames/frame_map.json` for both **Settled Hold
-     Plateaus** (interior frames avoiding transition boundaries) and **3-Frame
-     Consecutive Motion Bursts** (`sample_triple`) across active animations.
+     This maps `CLOCK_UPTIME_RAW` probe intervals onto 1-to-1 decoded I/P/B
+     frames via backward `floor` (start) and forward `ceil` (end), exports PNGs
+     into `slices/`, packs heavy windows onto dedicated jobs and light windows
+     into shared batches, and writes `audit_plan.json`.
+   - For legacy single-video captures without `run_manifest.json` / `cases/`, fall
+     back to `extract_frames.py "$round_dir/video.mp4" "$round_dir/frames" --test-log "$round_dir/test.log"`.
 
-3. **Audit Strictly via Read-Only Visual Auditor (1 PNG Per Turn)**
+3. **Infer Continuity Semantics & Fan Out Blind `visual-auditor` Jobs (1 PNG Per Turn)**
+   - Inspect target UI source code for each job in `audit_plan.json` to infer
+     what visual states and motion continuity properties must hold (e.g., shared
+     bar fade/motion, interactive drag handoff to spring settling).
+   - Dispatch read-only blind `visual-auditor` instances sequentially or in
+     parallel across jobs (never passing target source code to the auditor):
 - Delegate to the `visual-auditor` subagent via the `Agent` tool (configured read-only with `tools: Read`, `disallowedTools: Write, Edit, Bash`, `model: opus`, and `effort: high`, overridable from `auditor_model` in `.auto-refine/config.json`).
 - Up to 2–3 `visual-auditor` instances MAY run in parallel when auditing batch-recorded scenarios or independent focus ranges within a round.
 - Pass explicit **Intentional Design Context** in every auditor prompt so deliberate platform or layout behaviors are never misflagged.

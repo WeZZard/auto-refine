@@ -119,23 +119,40 @@ def toml_escape_multiline(value: str) -> str:
 def build_into(target_root: str) -> None:
     meta = read_json(os.path.join(CORE_DIR, "plugin.meta.json"))
     skill_tmpl = read_text(os.path.join(CORE_DIR, "prompts", "auto-refine.skill.md"))
+    capture_tmpl_path = os.path.join(CORE_DIR, "prompts", "ui-capture.skill.md")
+    capture_tmpl = read_text(capture_tmpl_path) if os.path.isfile(capture_tmpl_path) else None
     auditor_tmpl = read_text(os.path.join(CORE_DIR, "prompts", "visual-auditor.body.md"))
 
     scripts_dir = os.path.join(CORE_DIR, "scripts")
     refs_dir = os.path.join(CORE_DIR, "references")
     assets_dir = os.path.join(CORE_DIR, "assets")
+    probes_dir = os.path.join(CORE_DIR, "probes")
 
-    def render_skill(adapter: dict[str, Any]) -> str:
+    def render_skill_text(tmpl: str, adapter: dict[str, Any], label: str) -> str:
         return render_template(
-            skill_tmpl,
+            tmpl,
             {
                 "SCRIPT_ROOT_NOTE": adapter["script_root_note"],
                 "SCRIPT_PREFIX": adapter["script_prefix"],
                 "ASK_USER_NOTE": adapter["ask_user_note"],
                 "AUDITOR_DISPATCH_BLOCK": adapter["auditor_dispatch_block"],
             },
-            f"skill ({adapter['platform']})",
+            label,
         )
+
+    def populate_skill_dir(skill_dir: str, skill_md: str) -> None:
+        write_text(os.path.join(skill_dir, "SKILL.md"), skill_md)
+        copy_dir_files(refs_dir, os.path.join(skill_dir, "references"))
+        copy_dir_files(scripts_dir, os.path.join(skill_dir, "scripts"), executable=True)
+        if os.path.isdir(probes_dir):
+            copy_dir_files(probes_dir, os.path.join(skill_dir, "probes"))
+
+    def render_skill(adapter: dict[str, Any]) -> str:
+        return render_skill_text(skill_tmpl, adapter, f"skill auto-refine ({adapter['platform']})")
+
+    def render_capture_skill(adapter: dict[str, Any]) -> str:
+        assert capture_tmpl is not None
+        return render_skill_text(capture_tmpl, adapter, f"skill ui-capture ({adapter['platform']})")
 
     def render_auditor_body(adapter: dict[str, Any]) -> str:
         return render_template(
@@ -170,9 +187,9 @@ def build_into(target_root: str) -> None:
         format_frontmatter(agy_adapter["auditor_frontmatter"]) + render_auditor_body(agy_adapter),
     )
     agy_skill = os.path.join(agy_root, "skills", "auto-refine")
-    write_text(os.path.join(agy_skill, "SKILL.md"), render_skill(agy_adapter))
-    copy_dir_files(refs_dir, os.path.join(agy_skill, "references"))
-    copy_dir_files(scripts_dir, os.path.join(agy_skill, "scripts"), executable=True)
+    populate_skill_dir(agy_skill, render_skill(agy_adapter))
+    if capture_tmpl is not None:
+        populate_skill_dir(os.path.join(agy_root, "skills", "ui-capture"), render_capture_skill(agy_adapter))
 
     # 2. Claude Code plugin
     cc_adapter = read_json(os.path.join(CORE_DIR, "adapters", "claude-code.json"))
@@ -199,9 +216,9 @@ def build_into(target_root: str) -> None:
         format_frontmatter(cc_adapter["auditor_frontmatter"]) + render_auditor_body(cc_adapter),
     )
     cc_skill = os.path.join(cc_root, "skills", "auto-refine")
-    write_text(os.path.join(cc_skill, "SKILL.md"), render_skill(cc_adapter))
-    copy_dir_files(refs_dir, os.path.join(cc_skill, "references"))
-    copy_dir_files(scripts_dir, os.path.join(cc_skill, "scripts"), executable=True)
+    populate_skill_dir(cc_skill, render_skill(cc_adapter))
+    if capture_tmpl is not None:
+        populate_skill_dir(os.path.join(cc_root, "skills", "ui-capture"), render_capture_skill(cc_adapter))
 
     # 3. OpenAI Codex plugin
     codex_adapter = read_json(os.path.join(CORE_DIR, "adapters", "codex.json"))
@@ -252,7 +269,7 @@ def build_into(target_root: str) -> None:
     write_text(os.path.join(codex_root, "codex-agents", "visual-auditor.toml"), toml_content)
 
     codex_skill = os.path.join(codex_root, "skills", "auto-refine")
-    write_text(os.path.join(codex_skill, "SKILL.md"), render_skill(codex_adapter))
+    populate_skill_dir(codex_skill, render_skill(codex_adapter))
     write_text(
         os.path.join(codex_skill, "agents", "openai.yaml"),
         "\n".join(
@@ -265,12 +282,25 @@ def build_into(target_root: str) -> None:
             ]
         ),
     )
-    copy_dir_files(refs_dir, os.path.join(codex_skill, "references"))
     write_text(
         os.path.join(codex_skill, "references", "visual-auditor-prompt.md"),
         "# Visual Auditor Subagent Prompt\n\n" + codex_auditor_body,
     )
-    copy_dir_files(scripts_dir, os.path.join(codex_skill, "scripts"), executable=True)
+    if capture_tmpl is not None:
+        codex_capture_skill = os.path.join(codex_root, "skills", "ui-capture")
+        populate_skill_dir(codex_capture_skill, render_capture_skill(codex_adapter))
+        write_text(
+            os.path.join(codex_capture_skill, "agents", "openai.yaml"),
+            "\n".join(
+                [
+                    "interface:",
+                    '  display_name: "UI Capture"',
+                    '  short_description: "Run UI tests with synchronized video capture and runtime probe instrumentation."',
+                    '  default_prompt: "Execute UI tests with probe instrumentation and write synchronized run artifacts."',
+                    "",
+                ]
+            ),
+        )
 
     # 4. Root Marketplace manifests
     write_json(

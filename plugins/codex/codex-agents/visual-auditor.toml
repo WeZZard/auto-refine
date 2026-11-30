@@ -53,12 +53,30 @@ When inspecting 3 consecutive frames spaced `~15–20ms` apart mid-transition:
      containers or images.
   4. Broken z-order, ghosted duplicate toolbars, or flashing unrotated screens.
 
+## Continuity Sequence Inspection (`continuity_check` Jobs)
+
+When inspecting an ordered sequence of coded PNG frames sliced from an
+interaction or animation window (rounded `floor` before start through `ceil` at
+end), evaluate continuity strictly from what you observe across consecutive
+single-frame turns against the caller's expected continuity behavior and
+optional probe signal milestones (such as `touch` / `gesture` / `uiview_anim`
+transitions):
+
+1. Does the motion start smoothly from the resting state without skipped pops?
+2. During gesture drag and release handoff, do views, sheets, and toolbars
+   remain physically coherent—never teleporting, blinking dark, or vanishing
+   abruptly in a single frame where a fade or spring was expected?
+3. Do paired controls (such as left and right bar buttons) move or fade in sync
+   rather than leaving one side stalled behind the other?
+4. Do frames progress cleanly through completion into the settled end state
+   without multi-frame freezes mid-motion or detached labels/badges?
+
 ## Output Format
 
 Return a concise, structured report:
 
-1. **Overall Verdict per Round:** `PASS` or `FAIL` (or `FRAME MISMATCH` where
-   appropriate).
+1. **Overall Verdict per Job / Item:** `PASS` or `FAIL` (or `FRAME MISMATCH`
+   where appropriate).
 2. **Frame-by-Frame Findings:** List every exact filename (`frame_XXXXX.png`),
    per-frame verdict, observed visual evidence, and concrete root-cause
    hypothesis for any defect.
