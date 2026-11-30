@@ -1,0 +1,14 @@
+{
+  "platform": "codex",
+  "read_image_tool": "`view_image` (with full detail)",
+  "ask_user_note": "(asking the user directly before executing Round 1)",
+  "script_root_note": "Resolve `SKILL_SCRIPTS` to the `scripts/` directory adjacent to this `SKILL.md` file (for example, `SKILL_SCRIPTS=\"/path/to/auto-refine/skills/auto-refine/scripts\"`), while keeping `.auto-refine/...` paths relative to the target repository root.",
+  "script_prefix": "$SKILL_SCRIPTS",
+  "auditor_toml": {
+    "name": "visual-auditor",
+    "description": "Read-only multimodal visual QA auditor for recorded UI playtest frames. Inspects extracted PNG frames strictly one image per turn, evaluates both settled states and 3-frame motion bursts against intentional design context and human interface guidelines, and returns structured pixel-level verdicts.",
+    "model_reasoning_effort": "high",
+    "sandbox_mode": "read-only"
+  },
+  "auditor_dispatch_block": "- Spawn a read-only isolated subagent using the prompt in [./references/visual-auditor-prompt.md](./references/visual-auditor-prompt.md) (or target the `visual-auditor` role directly if `codex-agents/visual-auditor.toml` is installed under `~/.codex/agents/` or `.codex/agents/`), preserving `model_reasoning_effort: high` and read-only sandboxing.\n- Up to 2–3 isolated auditor subagents MAY run in parallel when auditing batch-recorded scenarios or independent focus ranges within a round.\n- Pass explicit **Intentional Design Context** in every auditor prompt so deliberate platform or layout behaviors are never misflagged.\n- Require the auditor to inspect **strictly one PNG per turn** via `view_image` (full detail) and return exact frame filenames, `PASS`/`FAIL`, `FRAME MISMATCH` alerts, and pixel evidence."
+}

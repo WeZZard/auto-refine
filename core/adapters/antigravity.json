@@ -1,0 +1,18 @@
+{
+  "platform": "antigravity",
+  "read_image_tool": "`read_file`",
+  "ask_user_note": "(using `ask_question` when available)",
+  "script_root_note": "Resolve `SKILL_SCRIPTS` to the `scripts/` directory adjacent to this `SKILL.md` file (for example, `SKILL_SCRIPTS=\"/path/to/auto-refine/skills/auto-refine/scripts\"`), while keeping `.auto-refine/...` paths relative to the target repository root.",
+  "script_prefix": "$SKILL_SCRIPTS",
+  "auditor_frontmatter": {
+    "name": "visual-auditor",
+    "description": "Read-only multimodal visual QA auditor for recorded UI playtest frames. Inspects extracted PNG frames strictly one image per turn, evaluates both settled states and 3-frame motion bursts against intentional design context and human interface guidelines, and returns structured pixel-level verdicts.",
+    "model": "pro",
+    "mainAgent": false,
+    "subagent": true,
+    "commandExecutionPolicy": "sandbox",
+    "inheritMcp": false,
+    "inheritCustomizations": false
+  },
+  "auditor_dispatch_block": "- Invoke the `visual-auditor` subagent via `invoke_subagent` (passing `Model` from `auditor_model` in `.auto-refine/config.json`, default `pro`; `visual-auditor` runs sandboxed and read-only).\n- Up to 2–3 `visual-auditor` instances MAY run in parallel when auditing batch-recorded scenarios or independent focus ranges within a round.\n- Pass explicit **Intentional Design Context** in every auditor prompt so deliberate platform or layout behaviors are never misflagged.\n- Require the auditor to inspect **strictly one PNG per turn** via `read_file` and return exact frame filenames, `PASS`/`FAIL`, `FRAME MISMATCH` alerts, and pixel evidence."
+}

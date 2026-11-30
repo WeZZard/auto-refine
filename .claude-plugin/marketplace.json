@@ -1,0 +1,14 @@
+{
+  "name": "auto-refine",
+  "owner": {
+    "name": "WeZZard"
+  },
+  "description": "Autonomous multi-round visual and interactive UI refinement with explicit project configuration, programmatic round/deadline control, hybrid VFR/CFR frame extraction, and sequential multimodal auditing.",
+  "plugins": [
+    {
+      "name": "auto-refine",
+      "source": "./plugins/claude-code",
+      "description": "Autonomous multi-round visual and interactive UI refinement with explicit project configuration, programmatic round/deadline control, hybrid VFR/CFR frame extraction, and sequential multimodal auditing."
+    }
+  ]
+}

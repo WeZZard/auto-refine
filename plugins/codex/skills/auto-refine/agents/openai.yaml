@@ -1,0 +1,4 @@
+interface:
+  display_name: "Auto Refine"
+  short_description: "Autonomous frame-by-frame visual QA & UI refinement"
+  default_prompt: "Run 20 rounds of autonomous visual QA refinement across my app"
