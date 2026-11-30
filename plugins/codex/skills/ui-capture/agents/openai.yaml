@@ -1,0 +1,4 @@
+interface:
+  display_name: "UI Capture"
+  short_description: "Run UI tests with synchronized video capture and runtime probe instrumentation."
+  default_prompt: "Execute UI tests with probe instrumentation and write synchronized run artifacts."

@@ -48,6 +48,93 @@ def probe_video_dimensions(video_path: str) -> tuple[int, int]:
     return (int(streams[0].get("width") or 1080), int(streams[0].get("height") or 1920))
 
 
+def read_decoded_frame_table(video_path: str) -> list[dict[str, Any]]:
+    """
+    Read ordered 1-to-1 decoded frame metadata (`index`, `pts_sec`, `pict_type`)
+    using `ffprobe` so every index maps directly to an actual coded I/P/B frame.
+    """
+    out = subprocess.check_output(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "frame=best_effort_timestamp_time,pict_type",
+            "-of",
+            "csv=p=0",
+            video_path,
+        ],
+        text=True,
+    )
+    table: list[dict[str, Any]] = []
+    for line in out.splitlines():
+        raw = line.strip()
+        if not raw:
+            continue
+        parts = [p.strip() for p in raw.split(",")]
+        pts_tok = parts[0] if parts else ""
+        ptype = parts[1] if len(parts) > 1 and parts[1] else "?"
+        if not pts_tok or pts_tok.upper() == "N/A":
+            continue
+        table.append(
+            {
+                "index": len(table),
+                "pts_sec": float(pts_tok),
+                "pict_type": ptype,
+            }
+        )
+    return table
+
+
+def extract_frame_slice(
+    video_path: str,
+    out_dir: str,
+    start_idx: int,
+    end_idx: int,
+) -> list[str]:
+    """
+    Extract exact coded frames `[start_idx .. end_idx]` (0-based inclusive)
+    1-to-1 into `out_dir/frame_<N+1:05d>.png` with zero time resampling.
+    """
+    if end_idx < start_idx:
+        raise ValueError(f"end_idx ({end_idx}) must be >= start_idx ({start_idx})")
+    if os.path.exists(out_dir):
+        shutil.rmtree(out_dir)
+    os.makedirs(out_dir, exist_ok=True)
+
+    expected_count = end_idx - start_idx + 1
+    pattern = os.path.join(out_dir, "frame_%05d.png")
+    vf_expr = f"select='between(n\\,{start_idx}\\,{end_idx})',setpts=N/60/TB"
+    subprocess.check_call(
+        [
+            "ffmpeg",
+            "-y",
+            "-v",
+            "error",
+            "-i",
+            video_path,
+            "-vf",
+            vf_expr,
+            "-fps_mode",
+            "passthrough",
+            "-start_number",
+            str(start_idx + 1),
+            pattern,
+        ]
+    )
+    extracted = sorted(
+        f for f in os.listdir(out_dir) if f.startswith("frame_") and f.endswith(".png")
+    )
+    if len(extracted) != expected_count:
+        raise RuntimeError(
+            f"Slice extraction count mismatch for [{start_idx}..{end_idx}] in {video_path}: "
+            f"expected {expected_count}, got {len(extracted)}"
+        )
+    return [os.path.join(out_dir, fn) for fn in extracted]
+
+
 def extract_raw_frames(video_path: str, raw_dir: str) -> int:
     """Decode all video frames with passthrough timestamps into `raw_dir`."""
     if os.path.exists(raw_dir):

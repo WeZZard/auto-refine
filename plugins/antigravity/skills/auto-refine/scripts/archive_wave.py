@@ -31,6 +31,24 @@ def _matches_prefix(entry: str, prefix: str) -> bool:
     return entry == prefix or entry.startswith(f"{prefix}_") or entry.startswith(f"{prefix}-")
 
 
+def _find_source_frame(round_dir: str, rel_or_name: str) -> str | None:
+    """Locate a frame to archive under raw/, selected/, slices/, or round root."""
+    direct = os.path.join(round_dir, rel_or_name)
+    if os.path.isfile(direct):
+        return direct
+    for rel_base in (os.path.join("frames", "raw"), os.path.join("frames", "selected"), "slices"):
+        cand = os.path.join(round_dir, rel_base, rel_or_name)
+        if os.path.isfile(cand):
+            return cand
+    slices_dir = os.path.join(round_dir, "slices")
+    if os.path.isdir(slices_dir):
+        target_name = os.path.basename(rel_or_name)
+        for root, _, files in os.walk(slices_dir):
+            if target_name in files:
+                return os.path.join(root, target_name)
+    return None
+
+
 def archive_and_prune(
     base_dir: str,
     keep_specs: list[str],
@@ -50,13 +68,13 @@ def archive_and_prune(
         audited_dir = os.path.join(round_dir, "audited")
         os.makedirs(audited_dir, exist_ok=True)
         for fn in [x.strip() for x in files_csv.split(",") if x.strip()]:
-            src = os.path.join(round_dir, "frames", "raw", fn)
-            if os.path.exists(src):
-                dst = os.path.join(audited_dir, fn)
+            src = _find_source_frame(round_dir, fn)
+            if src is not None:
+                dst = os.path.join(audited_dir, os.path.basename(fn))
                 shutil.copy2(src, dst)
                 archived.append(dst)
             else:
-                missing.append(src)
+                missing.append(os.path.join(round_dir, "frames", "raw", fn))
 
     if missing and not allow_missing:
         return {
@@ -80,7 +98,7 @@ def archive_and_prune(
             round_path = os.path.join(base_dir, entry)
             if not os.path.isdir(round_path):
                 continue
-            for rel in (os.path.join("frames", "raw"), os.path.join("frames", "selected")):
+            for rel in (os.path.join("frames", "raw"), os.path.join("frames", "selected"), "slices"):
                 target = os.path.join(round_path, rel)
                 if os.path.isdir(target):
                     reclaimed_bytes += dir_size_bytes(target)
