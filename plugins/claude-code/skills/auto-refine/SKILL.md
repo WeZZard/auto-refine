@@ -110,8 +110,13 @@ For each round inside a wave (using `<session_dir>/run-<N>`):
      and [./references/continuity-probe.md](./references/continuity-probe.md).
    - Delegate test execution, platform instrumentation, and synchronized screen
      recording to an isolated execution subagent (or `relay-operator` for
-     remote/macOS guests) equipped with the **`ui-capture` skill**, keeping raw
-     build and simulator output out of the main agent's context window.
+     macOS `pilot-macos27` guests: compile `.app` + `build_macos_probe.py` on host,
+     stage into VM, run `record_macos_probe.py record-case --recorder cua-driver`,
+     and extract `run-<N>/` back to host) equipped with the **`ui-capture` skill**,
+     keeping raw build and runner output out of the main agent's context window.
+     (On macOS, `AutoRefineMacContinuityProbe` covers mouse clicks/drags, keyboard
+     events, trackpad/AppKit gestures, scroll, animations, and windows; joystick /
+     game-controller events are TBD.)
    - Confirm the subagent populated `run_manifest.json` and `cases/<case_id>/`
      (`video.mp4`, `recording_meta.json`, `test.log`, and `probe.jsonl` whenever
      instrumentation is attached).
