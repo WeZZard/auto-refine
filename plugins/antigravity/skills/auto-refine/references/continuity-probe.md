@@ -21,8 +21,8 @@ Each `(task-name, product-name, platform)` tuple runs in its own isolated
         test.log
     slices/
       <case_id>/
-        window_<id>/frame_00001.png ...
-        visual/frame_00001.png ...
+        window_<id>/frame_00000.png ...
+        visual/frame_00000.png ...
     audit_plan.json
 ```
 
@@ -41,10 +41,10 @@ Each `(task-name, product-name, platform)` tuple runs in its own isolated
   - **Mutually exclusive probe injection (`--probe-mode`)**:
     - `xcuitest` (default whenever command does not directly invoke `simctl launch`): exports unified `AUTO_REFINE_*` and `TEST_RUNNER_AUTO_REFINE_*` only; never exports `SIMCTL_CHILD_DYLD_INSERT_LIBRARIES` or `TEST_RUNNER_DYLD_INSERT_LIBRARIES`.
     - `direct`: exports `SIMCTL_CHILD_DYLD_INSERT_LIBRARIES` and `SIMCTL_CHILD_AUTO_REFINE_*` solely for direct `simctl launch --terminate-running-process` invocations.
-  - **macOS (`record_macos_probe.py`, `AutoRefineMacRecorder.m`, & `AutoRefineMacContinuityProbe.m`)**: supports three recording backends sharing the same `CLOCK_UPTIME_RAW` domain:
-    1. **Primary (`--recorder native-sck`, chosen by `auto` when `CGPreflightScreenCaptureAccess()` is true)**: runs `AutoRefineMacRecorder` (`SCStream` + `AVAssetWriter`) which reads exact Frame-0 `CMSampleBufferGetPresentationTimeStamp` (`CMClockGetHostTimeClock()` == `CLOCK_UPTIME_RAW`) and emits `{"event":"recording_started","frame0_media_time":T2,...}` so `T1 <= T2 <= T3` with zero IPC latency bias.
-    2. **Relay / Service (`--recorder cua-driver`, chosen by `auto` when only the `cua-driver` daemon holds Screen Recording permission)**: runs `cua-driver mcp` `start_recording` -> `stop_recording`, anchoring `record_start_media_time` to `t_after_start + clock_offset_sec`.
-    3. **Fallback (`--recorder screencapture`)**: launches `/usr/sbin/screencapture -v -x` locally when neither `native-sck` permission nor `cua-driver` is available.
+  - **macOS (`record_macos_probe.py`, `AutoRefineMacRecorder.m`, & `AutoRefineMacContinuityProbe.m`)**: strictly native-only via `AutoRefineMacRecorder` (`native-sck`, `SCStream` + `AVAssetWriter`, `target_fps: 60`) on the shared `CLOCK_UPTIME_RAW` domain:
+    - Requires macOS Screen Recording permission (`CGPreflightScreenCaptureAccess()`; grant in System Settings > Privacy & Security > Screen & System Audio Recording, or pre-bake into the macOS VM image) — fails immediately with `RuntimeError` if permission is missing (zero fallbacks).
+    - Performs a bounded startup handshake (`--startup-timeout-sec`, default `15.0s`) reading exact Frame-0 `CMSampleBufferGetPresentationTimeStamp` (`CMClockGetHostTimeClock()` == `CLOCK_UPTIME_RAW`) from stdout (`{"event":"recording_started","frame0_media_time":T2,...}`) so `T1 <= T2 <= T3` with zero IPC latency bias.
+    - Enforces clean `SIGINT` teardown (`stop_rc == 0`), non-empty `video.mp4`, and valid `probe_init` in `AUTO_REFINE_PROBE_LOG` whenever probe instrumentation is active before writing `recording_meta.json`.
     - Inside the AppKit target, `AutoRefineMacContinuityProbe.m` tracks active intervals on `CACurrentMediaTime()` across `mouse` (clicks/drags), `keyboard` (key down/up, shortcuts, typing bursts, key repeats), `gesture` (trackpad & `NSGestureRecognizer`), `scroll` (`NSEventTypeScrollWheel` / live `NSScrollView` scroll & momentum), `appkit_anim` (`NSAnimation` / `NSViewAnimation`), `ca_anim` (`CALayer`), `ca_action` (`CAAction`), `window` (`NSWindow` resize/sheet/fullscreen & `NSPopover`), and `metal_draw`, while filtering out passive hover/cursor moves, blinking `NSTextInsertionIndicator` carets, and indeterminate spinners. Joystick / game-controller events (`GCController` / HID gamepad) are **TBD**.
 
 ## 3. macOS Host-Compile -> VM-Stage -> VM-Capture -> Host-Extract Topology
@@ -53,35 +53,36 @@ When targeting macOS AppKit apps with an isolated `pilot-macos27` relay VM:
 
 1. **Compile on Host:** Build the target `.app` in the host worktree (`xcodebuild ... build`) and build/cache `AutoRefineMacContinuityProbe.dylib` via `python3 build_macos_probe.py --sdk macosx --arch arm64`.
 2. **Stage into VM:** Copy the built `.app`, `AutoRefineMacContinuityProbe.dylib`, `record_macos_probe.py`, and `record_ios_probe.py` into the acquired `pilot-macos27` guest via `relay-operator`.
-3. **Capture inside VM:** Run `record_macos_probe.py record-case --recorder auto` (uses `native-sck` if Screen Recording permission is granted, or `cua-driver`; pass `--probe-mode harness` for `cua-driver` scripts launching the `.app` with `DYLD_INSERT_LIBRARIES` + `AUTO_REFINE_PROBE_LOG`), producing `run-<N>/run_manifest.json` and `cases/<case_id>/`.
+3. **Capture inside VM:** Ensure Screen Recording permission is pre-baked in the `pilot-macos27` VM image (or granted in System Settings), then run `record_macos_probe.py record-case` (native `AutoRefineMacRecorder`; pass `--probe-mode harness` for driver scripts launching the `.app` with `DYLD_INSERT_LIBRARIES` + `AUTO_REFINE_PROBE_LOG`), producing `run-<N>/run_manifest.json` and `cases/<case_id>/`.
 4. **Extract & Audit on Host:** Pull `run-<N>/` back to the host repository under `.auto-refine/runs/<session_id>/`, run `prepare_audit_jobs.py` (optionally `--curate`), and fan out blind `visual-auditor` jobs locally.
 
-## 4. Coded-Frame Rounding, VFR Hold Expansion & Lifecycle Sampling
+## 4. Fixed-FPS 0-Based Time Grid & Lifecycle Sampling
 
 `prepare_audit_jobs.py` maps each window `[start_media_time, end_media_time]` to
-video time (`target_pts = probe_media_time - record_start_media_time`) and indexes
-the actual decoded I/P/B frame table strictly via `ffprobe` (`frame=pts_time,pict_type`,
-never `best_effort_timestamp_time`) with zero `-r` time resampling:
+video time (`target_pts = probe_media_time - record_start_media_time`) and places
+decoded I/P/B frames (`ffprobe` `frame=pts_time,pict_type`, never
+`best_effort_timestamp_time`, zero `-r` time resampling) onto a unified 0-based
+fixed-FPS time grid (`frame_00000.png` at `t = 0.0`, `t_n = n / target_fps`):
 
-- **Start boundary (`floor`)**: largest coded frame index `i` with
-  `pts[i] <= target_start_pts` (clamped to `0`).
-- **End boundary (`ceil`)**: smallest coded frame index `j` with
-  `pts[j] >= target_end_pts` (clamped to `N - 1`).
-- **Static VFR tail reuse**: when VFR video emits no new frame before
-  `close_pts` (`pts[j] > close_pts`), reuse `j - 1`, which is the actual
-  displayed frame that held unchanged across `target_end_pts`.
-- **VFR hold expansion via POSIX hard links**: within `[target_start_pts, target_end_pts]`,
-  every real coded frame is preserved once and multi-tick static gaps are filled at
-  `min(60.0, r_frame_rate)` using POSIX hard links (`os.link`, falling back to
-  `shutil.copy2` on `OSError`, never symlinks or Finder aliases) so visual auditors
-  observe true freeze durations with zero extra disk bytes.
-- **Lifecycle-bounded settled sampling**: excludes pre-render launch blanks
-  (`<= probe_init + 0.4s`) and post-teardown SpringBoard frames, sampling the settled
-  initial screen before `window_1`, inter-window idle gap midpoints (`>= 0.20s`),
-  and the final settled frame at the last `window_end`.
-- **Opt-in high-signal curation (`--curate`)**: preserves all full slices on disk
-  while repacking `audit_plan.json` and `curated_audit_frames.json` using
-  aspect-ratio-preserving downscaled RGB L1 peak-motion bursts and settled anchors.
+- **Mandatory `target_fps` in `recording_meta.json`**: every case MUST record a
+  positive numeric `"target_fps"` (e.g. `60` from `record_ios_probe.py`); missing
+  or non-positive `target_fps` raises `ValueError` immediately with no fallback to
+  container `r_frame_rate`.
+- **0-based grid mapping (`floor` / `ceil`)**:
+  - Time-to-grid index: `n = floor(max(0, t) * target_fps + 1e-6)`.
+  - Window start: `n_start = min(max_grid_n, floor(max(0, target_start_pts) * target_fps + 1e-6))`.
+  - Window end: `n_end = min(max_grid_n, max(n_start, ceil(max(0, target_end_pts) * target_fps - 1e-6)))`.
+  - Coded frame lookup at slot `n`: latest decoded frame with `pts_sec <= (n / target_fps) + 1e-6`, normalizing sub-tick VFR jitter onto `frame_<n:05d>.png`.
+- **VFR hold expansion via POSIX hard links**: only the needed coded range
+  `[min_coded .. max_coded]` is decoded once via passthrough extraction; repeated
+  grid slots share the underlying regular file via POSIX hard links (`os.link`,
+  falling back to `shutil.copy2` on `OSError`, never symlinks or Finder aliases)
+  with zero extra disk bytes.
+- **Lifecycle-bounded settled sampling (`visual/`)**: excludes pre-render launch
+  blanks (`<= probe_init + 0.4s`) and post-teardown SpringBoard frames, sampling
+  the settled initial screen before `window_1`, inter-window idle gap midpoints
+  (`>= 0.20s`), and the final settled frame at the last `window_end`, using the
+  same unified 0-based `target_fps` grid numbering `frame_<n:05d>.png`.
 
 ## 5. Workload-Aware Job Packing
 

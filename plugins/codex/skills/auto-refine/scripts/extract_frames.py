@@ -16,7 +16,9 @@ plateaus, 3-frame consecutive motion burst triples, and UI-log event alignments.
 from __future__ import annotations
 
 import argparse
+import bisect
 import json
+import math
 import os
 import re
 import shutil
@@ -89,44 +91,6 @@ def read_decoded_frame_table(video_path: str) -> list[dict[str, Any]]:
     return table
 
 
-def read_stream_nominal_fps(video_path: str, max_fps: float = 60.0) -> float:
-    """
-    Read the video stream's nominal container cadence (`r_frame_rate`) capped at
-    `max_fps` so 600/1 VFR Simulator recordings expand holds at `max_fps` (60 fps)
-    while 30/1 CFR recordings keep their native 30 fps cadence.
-    """
-    out = subprocess.check_output(
-        [
-            "ffprobe",
-            "-v",
-            "error",
-            "-select_streams",
-            "v:0",
-            "-show_entries",
-            "stream=r_frame_rate",
-            "-of",
-            "json",
-            video_path,
-        ],
-        text=True,
-    )
-    streams = json.loads(out).get("streams") or []
-    if streams:
-        rate_str = str(streams[0].get("r_frame_rate") or "").strip()
-        if "/" in rate_str:
-            num_s, den_s = rate_str.split("/", 1)
-            den = float(den_s)
-            if den > 0.0:
-                fps = float(num_s) / den
-                if fps > 0.0:
-                    return min(float(max_fps), fps)
-        elif rate_str:
-            fps = float(rate_str)
-            if fps > 0.0:
-                return min(float(max_fps), fps)
-    return float(max_fps)
-
-
 def link_or_copy_file(src_path: str, dst_path: str) -> None:
     """
     Create a POSIX hard link (`os.link`) so hold frames appear as regular files
@@ -140,98 +104,104 @@ def link_or_copy_file(src_path: str, dst_path: str) -> None:
         shutil.copy2(src_path, dst_path)
 
 
-def plan_vfr_window_frames(
+def map_time_to_frame_index(time_sec: float, fps: float) -> int:
+    """Map continuous video time `time_sec >= 0` onto the 0-based fixed-FPS grid index."""
+    rate = float(fps)
+    if not math.isfinite(rate) or rate <= 0.0:
+        raise ValueError(f"fps must be positive, got {fps!r}")
+    return max(0, int(math.floor(max(0.0, float(time_sec)) * rate + 1e-6)))
+
+
+def lookup_coded_index_at_grid_frame(pts_list: list[float], frame_index: int, fps: float) -> int:
+    """Return the latest decoded frame index active at 0-based grid slot `frame_index`."""
+    if not pts_list:
+        raise ValueError("Cannot lookup coded index in empty pts_list")
+    rate = float(fps)
+    if not math.isfinite(rate) or rate <= 0.0:
+        raise ValueError(f"fps must be positive, got {fps!r}")
+    t_n = max(0, int(frame_index)) / rate
+    idx = bisect.bisect_right(pts_list, t_n + 1e-6) - 1
+    return max(0, min(len(pts_list) - 1, idx))
+
+
+def plan_fixed_fps_window_frames(
     frame_table: list[dict[str, Any]],
-    start_idx: int,
-    end_idx: int,
-    target_start_pts: float,
-    target_end_pts: float,
-    nominal_fps: float = 60.0,
+    start_frame_idx: int,
+    end_frame_idx: int,
+    fps: float,
 ) -> list[dict[str, Any]]:
     """
-    Plan an ordered sequence of coded frames plus uniform-cadence hold repeats
-    bounded strictly to `[target_start_pts, target_end_pts]`.
+    Plan an ordered sequence of 0-based fixed-FPS grid slots `[start_frame_idx .. end_frame_idx]`
+    mapped to actual decoded I/P/B coded frames without time resampling.
     """
-    if end_idx < start_idx:
-        raise ValueError(f"end_idx ({end_idx}) must be >= start_idx ({start_idx})")
-    fps = float(nominal_fps) if nominal_fps > 0.0 else 60.0
-    step = 1.0 / fps
-    max_holds_per_gap = max(1, int(round(fps * 10.0)))
-    planned: list[dict[str, Any]] = []
-    prev_t = float(target_start_pts)
+    if not frame_table:
+        raise ValueError("Cannot plan frames on empty frame_table")
+    rate = float(fps)
+    if not math.isfinite(rate) or rate <= 0.0:
+        raise ValueError(f"fps must be positive, got {fps!r}")
+    if end_frame_idx < start_frame_idx:
+        raise ValueError(f"end_frame_idx ({end_frame_idx}) must be >= start_frame_idx ({start_frame_idx})")
 
-    for k in range(start_idx, end_idx + 1):
-        raw_t = float(frame_table[k]["pts_sec"])
-        cur_t = max(raw_t, float(target_start_pts)) if k == start_idx else max(prev_t, raw_t)
-        prev_t = cur_t
-        ptype = str(frame_table[k]["pict_type"])
+    start_n = max(0, int(start_frame_idx))
+    end_n = max(start_n, int(end_frame_idx))
+    pts_list = [float(row["pts_sec"]) for row in frame_table]
+    seen_coded: set[int] = set()
+    planned: list[dict[str, Any]] = []
+
+    for n in range(start_n, end_n + 1):
+        coded_idx = lookup_coded_index_at_grid_frame(pts_list, n, rate)
+        is_hold = coded_idx in seen_coded
+        seen_coded.add(coded_idx)
+        row = frame_table[coded_idx]
         planned.append(
             {
-                "coded_index": k,
-                "pts_sec": round(raw_t, 6),
-                "display_pts_sec": round(cur_t, 6),
-                "pict_type": ptype,
-                "is_hold_frame": False,
+                "frame_index": n,
+                "filename": f"frame_{n:05d}.png",
+                "coded_index": coded_idx,
+                "pts_sec": round(n / rate, 6),
+                "coded_pts_sec": round(float(row["pts_sec"]), 6),
+                "pict_type": str(row["pict_type"]),
+                "is_hold_frame": is_hold,
             }
         )
-
-        if k < end_idx:
-            next_t = max(cur_t, float(frame_table[k + 1]["pts_sec"]))
-        else:
-            next_t = max(cur_t, float(target_end_pts))
-
-        dt = next_t - cur_t
-        if dt > 1.5 * step:
-            hold_count = min(max_holds_per_gap, max(0, int(round(dt * fps)) - 1))
-            for h in range(1, hold_count + 1):
-                planned.append(
-                    {
-                        "coded_index": k,
-                        "pts_sec": round(cur_t + h * step, 6),
-                        "display_pts_sec": round(cur_t + h * step, 6),
-                        "pict_type": ptype,
-                        "is_hold_frame": True,
-                    }
-                )
     return planned
 
 
-def extract_vfr_window_slice(
+def extract_fixed_fps_window_slice(
     video_path: str,
     out_dir: str,
     frame_table: list[dict[str, Any]],
-    start_idx: int,
-    end_idx: int,
-    target_start_pts: float,
-    target_end_pts: float,
-    nominal_fps: float | None = None,
+    start_frame_idx: int,
+    end_frame_idx: int,
+    fps: float,
 ) -> list[dict[str, Any]]:
     """
-    Extract real coded frames `[start_idx .. end_idx]` into `out_dir`, expanding
-    multi-tick VFR holds within `[target_start_pts, target_end_pts]` at nominal
-    cadence via POSIX hard links (falling back to `shutil.copy2` on `OSError`).
+    Extract unique decoded coded frames needed for 0-based fixed-FPS grid slots
+    `[start_frame_idx .. end_frame_idx]` into `out_dir/frame_<n:05d>.png`, using
+    POSIX hard links (falling back to `shutil.copy2` on `OSError`) for repeated slots.
     """
-    fps = float(nominal_fps) if nominal_fps is not None else read_stream_nominal_fps(video_path, max_fps=60.0)
-    planned = plan_vfr_window_frames(
+    planned = plan_fixed_fps_window_frames(
         frame_table=frame_table,
-        start_idx=start_idx,
-        end_idx=end_idx,
-        target_start_pts=target_start_pts,
-        target_end_pts=target_end_pts,
-        nominal_fps=fps,
+        start_frame_idx=start_frame_idx,
+        end_frame_idx=end_frame_idx,
+        fps=fps,
     )
-
     if os.path.exists(out_dir):
         shutil.rmtree(out_dir)
+    os.makedirs(out_dir, exist_ok=True)
+
+    coded_indices = [int(entry["coded_index"]) for entry in planned]
+    min_coded = min(coded_indices)
+    max_coded = max(coded_indices)
     coded_dir = os.path.join(out_dir, "_coded")
-    coded_paths = extract_frame_slice(video_path, coded_dir, start_idx, end_idx)
-    coded_by_idx = {start_idx + i: coded_paths[i] for i in range(len(coded_paths))}
+    coded_paths = extract_frame_slice(video_path, coded_dir, min_coded, max_coded)
+    coded_by_idx = {min_coded + i: coded_paths[i] for i in range(len(coded_paths))}
 
     placed_first_by_idx: dict[int, str] = {}
     frames_meta: list[dict[str, Any]] = []
-    for offset, entry in enumerate(planned):
+    for entry in planned:
         coded_idx = int(entry["coded_index"])
-        filename = f"frame_{start_idx + 1 + offset:05d}.png"
+        filename = str(entry["filename"])
         dst_path = os.path.join(out_dir, filename)
         if coded_idx not in placed_first_by_idx:
             os.replace(coded_by_idx[coded_idx], dst_path)
@@ -242,12 +212,7 @@ def extract_vfr_window_slice(
         frames_meta.append(
             {
                 "path": dst_path,
-                "filename": filename,
-                "coded_index": coded_idx,
-                "pts_sec": float(entry["pts_sec"]),
-                "display_pts_sec": float(entry["display_pts_sec"]),
-                "pict_type": str(entry["pict_type"]),
-                "is_hold_frame": bool(entry["is_hold_frame"]),
+                **entry,
             }
         )
 

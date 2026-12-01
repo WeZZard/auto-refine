@@ -77,17 +77,16 @@ Every capture run MUST populate `.auto-refine/runs/<session_id>/run-<N>/`:
        }
        ```
      - Only direct `simctl launch --terminate-running-process` invocations use `--probe-mode direct` (`SIMCTL_CHILD_DYLD_INSERT_LIBRARIES` + `SIMCTL_CHILD_AUTO_REFINE_PROBE_LOG`).
-   - **macOS AppKit runs** (recommended topology: compile target `.app` and probe on host, stage into `pilot-macos27` VM via `relay-operator`, run & record inside VM, and extract `run-<N>/` back to host): invoke `record_macos_probe.py record-case`, which defaults to `--recorder auto` (`native-sck` `AutoRefineMacRecorder` when Screen Recording permission is held, reporting exact Frame-0 `CMSampleBufferGetPresentationTimeStamp` / `CLOCK_UPTIME_RAW` via stdout handshake, falling back to `cua-driver` `ScreenCaptureKit` or `/usr/sbin/screencapture -v`), and injects `AutoRefineMacContinuityProbe.dylib`:
+   - **macOS AppKit runs** (recommended topology: compile target `.app` and probe on host, stage into `pilot-macos27` VM via `relay-operator`, run & record inside VM, and extract `run-<N>/` back to host): invoke `record_macos_probe.py record-case`, which strictly requires Screen Recording permission and uses `AutoRefineMacRecorder` (`native-sck` `ScreenCaptureKit`, 60 fps, reporting exact Frame-0 `CMSampleBufferGetPresentationTimeStamp` / `CLOCK_UPTIME_RAW` via bounded stdout handshake with `--startup-timeout-sec` and mandatory `probe_init` verification), and injects `AutoRefineMacContinuityProbe.dylib`:
      ```bash
      python3 $SKILL_SCRIPTS/record_macos_probe.py record-case \
        --run-dir "$run_dir" \
        --case-id "<case_id>" \
-       --recorder auto \
        --probe-mode direct \
        --auto-build-probe \
        -- <test_command...>
      ```
-     Pass `--probe-mode harness` when `<test_command...>` is a Python/`cua-driver` driver script that spawns the `.app` with `DYLD_INSERT_LIBRARIES=$AUTO_REFINE_PROBE_DYLIB` and `AUTO_REFINE_PROBE_LOG`.
+     Pass `--probe-mode harness` when `<test_command...>` is a Python/UI driver script that spawns the `.app` with `DYLD_INSERT_LIBRARIES=$AUTO_REFINE_PROBE_DYLIB` and `AUTO_REFINE_PROBE_LOG`.
    - **Other platforms** (e.g., Web via Playwright/OBS): write the same `cases/<case_id>/` files (`video.mp4`, `recording_meta.json`, `test.log`, and optional `probe.jsonl`) and register them in `run_manifest.json`.
 
 4. **Return Compact Handoff**
