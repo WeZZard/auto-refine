@@ -55,16 +55,29 @@ Every capture run MUST populate `.auto-refine/runs/<session_id>/run-<N>/`:
      ```
 
 3. **Run Test Command with Synchronized Recording & Instrumentation**
-   - **iOS / iPadOS Simulator runs**: invoke `record_ios_probe.py record-case`, which listens for `simctl recordVideo`'s `"Recording started"`, records `CLOCK_UPTIME_RAW`, injects `SIMCTL_CHILD_DYLD_INSERT_LIBRARIES` + `SIMCTL_CHILD_AUTO_REFINE_PROBE_LOG`, executes the command, and flushes `video.mp4` cleanly via `SIGINT`:
+   - **iOS / iPadOS Simulator runs**: invoke `record_ios_probe.py record-case`, which verifies `xcrun simctl bootstatus <udid> -b`, performs strict startup handshake on `simctl recordVideo`'s `"Recording started"` (`CLOCK_UPTIME_RAW`), checks teardown exit code + stderr, and enforces `probe_init` presence before writing `recording_meta.json`:
      ```bash
      python3 $SKILL_SCRIPTS/record_ios_probe.py record-case \
        --run-dir "$run_dir" \
        --case-id "<case_id>" \
        --udid "<udid>" \
+       --probe-mode auto \
        --auto-build-probe \
        -- <test_command...>
      ```
-   - **macOS AppKit runs** (recommended topology: compile target `.app` and probe on host, stage into `pilot-macos27` VM via `relay-operator`, run & record inside VM, and extract `run-<N>/` back to host): invoke `record_macos_probe.py record-case`, which defaults to `--recorder auto` (`cua-driver` `ScreenCaptureKit` via `cua-driver mcp`, with local `/usr/sbin/screencapture -v` fallback), anchors `CLOCK_UPTIME_RAW`, and injects `AutoRefineMacContinuityProbe.dylib`:
+     - All probe environment variables MUST use the unified `AUTO_REFINE_*` prefix (never `AUTOREFINE_*`).
+     - In `xcuitest` mode (default whenever `<test_command...>` does not directly invoke `simctl launch`), `record_ios_probe.py` exports `AUTO_REFINE_*` and `TEST_RUNNER_AUTO_REFINE_*` and NEVER exports `SIMCTL_CHILD_DYLD_INSERT_LIBRARIES` or `TEST_RUNNER_DYLD_INSERT_LIBRARIES`. Forward them inside `XCTestCase` via:
+       ```swift
+       let env = ProcessInfo.processInfo.environment
+       if let dylib = env["AUTO_REFINE_PROBE_DYLIB"], !dylib.isEmpty {
+           app.launchEnvironment["DYLD_INSERT_LIBRARIES"] = dylib
+       }
+       for key in ["AUTO_REFINE_PROBE_LOG", "AUTO_REFINE_PROBE_IDLE_GAP_MS", "AUTO_REFINE_PROBE_VERBOSE_TICKS"] {
+           if let val = env[key], !val.isEmpty { app.launchEnvironment[key] = val }
+       }
+       ```
+     - Only direct `simctl launch --terminate-running-process` invocations use `--probe-mode direct` (`SIMCTL_CHILD_DYLD_INSERT_LIBRARIES` + `SIMCTL_CHILD_AUTO_REFINE_PROBE_LOG`).
+   - **macOS AppKit runs** (recommended topology: compile target `.app` and probe on host, stage into `pilot-macos27` VM via `relay-operator`, run & record inside VM, and extract `run-<N>/` back to host): invoke `record_macos_probe.py record-case`, which defaults to `--recorder auto` (`native-sck` `AutoRefineMacRecorder` when Screen Recording permission is held, reporting exact Frame-0 `CMSampleBufferGetPresentationTimeStamp` / `CLOCK_UPTIME_RAW` via stdout handshake, falling back to `cua-driver` `ScreenCaptureKit` or `/usr/sbin/screencapture -v`), and injects `AutoRefineMacContinuityProbe.dylib`:
      ```bash
      python3 $SKILL_SCRIPTS/record_macos_probe.py record-case \
        --run-dir "$run_dir" \

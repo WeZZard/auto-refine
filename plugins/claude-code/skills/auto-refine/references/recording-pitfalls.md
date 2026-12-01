@@ -10,8 +10,10 @@ Operational guardrails derived from long-horizon UI playtesting runs:
 - **Never compute frame numbers as `t * fps`.** Always extract decoded frames
   with `-fps_mode passthrough` and examine `sorted(pts)` from `ffprobe`.
 - H.264/HEVC B-frames appear out of order in raw `ffprobe packet=pts_time`
-  output (decode order != presentation order). Always sort `pts_time`
-  numerically before matching against UI automation logs.
+  output (decode order != presentation order). Always read decoded
+  `frame=pts_time,pict_type` directly (never `best_effort_timestamp_time`, which
+  can fall back to lagging `pkt_dts_time` on consecutive duplicate `pts_time`
+  frames) and expand VFR holds via POSIX hard links rather than symlinks.
 - Use `extract_frames.py`, which fuses sorted-PTS analysis with downscaled L1
   pixel diffs (`compute_frame_diffs`) so VFR, CFR, and hybrid captures produce
   accurate settled holds and 3-frame motion burst triples.

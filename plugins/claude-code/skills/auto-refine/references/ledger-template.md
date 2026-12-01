@@ -1,7 +1,9 @@
 # Playtest Ledger Template (`playtest-ledger.md`)
 
 Initialize the ledger file declared in `.auto-refine/config.json` (`ledger_path`,
-default `playtest-ledger.md`) using the structure below and update it after
+default `playtest-ledger.md`, or target-scoped `playtest-ledger-<target>.md`
+when running parallel worktrees such as `--ledger-target iphone` /
+`--ledger-target ipad`) using the structure below and update it after
 every wave checkpoint.
 
 ```markdown

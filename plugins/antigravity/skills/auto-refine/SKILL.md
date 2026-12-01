@@ -57,7 +57,7 @@ If the user did **not** specify a clear stop condition, ask immediately
      workspace.
    - Persist and validate `.auto-refine/config.json`:
      ```bash
-     python3 $SKILL_SCRIPTS/refine_controller.py init-config --config .auto-refine/config.json ...
+     python3 $SKILL_SCRIPTS/refine_controller.py init-config --config .auto-refine/config.json [--ledger-target <target>] ...
      python3 $SKILL_SCRIPTS/refine_controller.py validate-config --config .auto-refine/config.json
      ```
 2. **Initialize the run state controller (`state.json`) & session directory:**
@@ -69,7 +69,7 @@ If the user did **not** specify a clear stop condition, ask immediately
 
    # Example: rounds mode inside the isolated session directory
    python3 $SKILL_SCRIPTS/refine_controller.py init \
-     --state "$session_dir/state.json" \
+     --session-dir "$session_dir" \
      --config .auto-refine/config.json \
      --mode rounds --rounds 20
    ```
@@ -127,7 +127,7 @@ For each round inside a wave (using `<session_dir>/run-<N>`):
    - When the run contains `cases/` under `run-<N>` (or `probe.jsonl`), run the
      deterministic job planner:
      ```bash
-     python3 $SKILL_SCRIPTS/prepare_audit_jobs.py --run-dir "$run_dir"
+     python3 $SKILL_SCRIPTS/prepare_audit_jobs.py --run-dir "$run_dir" [--curate]
      ```
      This maps `CLOCK_UPTIME_RAW` probe intervals onto 1-to-1 decoded I/P/B
      frames via backward `floor` (start) and forward `ceil` (end), exports PNGs
@@ -146,6 +146,7 @@ For each round inside a wave (using `<session_dir>/run-<N>`):
 - Up to 2–3 `visual-auditor` instances MAY run in parallel when auditing batch-recorded scenarios or independent focus ranges within a round.
 - Pass explicit **Intentional Design Context** in every auditor prompt so deliberate platform or layout behaviors are never misflagged.
 - Require the auditor to inspect **strictly one PNG per turn** via `read_file` and return exact frame filenames, `PASS`/`FAIL`, `FRAME MISMATCH` alerts, and pixel evidence.
+- After collecting each batch or wave of verdicts, terminate completed `visual-auditor` instances with `manage_subagents(Action="kill", ConversationIds=[...])` so finished subagents do not accumulate over multi-hour sessions.
 
 4. **Fix, Re-Record & Re-Verify**
    - Fix every genuine visual, layout, contrast, flicker, clipping, or state
@@ -166,9 +167,10 @@ For each round inside a wave (using `<session_dir>/run-<N>`):
    - Archive verified frames into `audited/` and prune raw PNG dumps:
      ```bash
      python3 $SKILL_SCRIPTS/archive_wave.py \
-       --base-dir .auto-refine/runs \
-       --keep round_01:frame_00120.png,frame_00245.png \
-       --prune-rounds round_01
+       --base-dir "$session_dir" \
+       --keep run-1:slices/<case_id>/window_1/frame_00120.png \
+       --prune-rounds run-1 \
+       --prune-videos
      ```
    - Update `playtest-ledger.md` with audited frame references and code paths.
    - Run `static_check_command` (if configured) and `full_test_command`.

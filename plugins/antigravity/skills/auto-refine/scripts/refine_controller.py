@@ -19,6 +19,7 @@ import argparse
 import datetime as dt
 import json
 import os
+import re
 import sys
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -116,8 +117,33 @@ def validate_config_dict(cfg: dict[str, Any]) -> list[str]:
     return errors
 
 
-def compute_avg_round_sec(history: list[dict[str, Any]], default_sec: float) -> float:
-    """Compute moving average round duration using cumulative retry totals."""
+def _resolve_state_path(args: argparse.Namespace) -> str:
+    """Resolve state JSON path from `--state` or `--session-dir`."""
+    state = getattr(args, "state", None)
+    if state:
+        return str(state)
+    session_dir = getattr(args, "session_dir", None)
+    if session_dir:
+        return os.path.join(str(session_dir), "state.json")
+    raise SystemExit("Either --state or --session-dir must be provided")
+
+
+def _slugify_ledger_target(raw: str) -> str:
+    cleaned = re.sub(r"[^a-z0-9]+", "-", raw.strip().lower()).strip("-")
+    return cleaned or "target"
+
+
+def compute_avg_round_sec(
+    history: list[dict[str, Any]],
+    default_sec: float,
+    created_at_iso: str | None = None,
+    tz: ZoneInfo | None = None,
+) -> float:
+    """
+    Compute moving average round duration from explicit durations, or fall back
+    to `(latest recorded_at - session created_at) / len(history)` when rounds were
+    logged without `--duration-sec`.
+    """
     durations: list[float] = []
     for entry in history:
         raw = entry.get("total_duration_sec")
@@ -125,10 +151,27 @@ def compute_avg_round_sec(history: list[dict[str, Any]], default_sec: float) -> 
             raw = entry.get("duration_sec")
         if raw is not None and float(raw) > 0:
             durations.append(float(raw))
-    if not durations:
-        return default_sec
-    recent = durations[-8:]
-    return sum(recent) / len(recent)
+    if durations:
+        recent = durations[-8:]
+        return sum(recent) / len(recent)
+
+    if history and created_at_iso:
+        zone = tz or ZoneInfo("UTC")
+        try:
+            created_dt = parse_clock_or_iso(str(created_at_iso), zone, dt.datetime.now(zone))
+            recorded_dts: list[dt.datetime] = []
+            for entry in history:
+                rec_iso = entry.get("recorded_at")
+                if rec_iso:
+                    recorded_dts.append(parse_clock_or_iso(str(rec_iso), zone, created_dt))
+            if recorded_dts:
+                elapsed = (max(recorded_dts) - created_dt).total_seconds()
+                if elapsed > 0.0:
+                    return elapsed / len(history)
+        except ValueError:
+            pass
+
+    return default_sec
 
 
 def evaluate_state(
@@ -142,7 +185,12 @@ def evaluate_state(
     wave_size = int(state.get("wave_size") or 5)
     history = state.get("rounds", [])
     passed_rounds = sum(1 for r in history if r.get("status") == "pass")
-    avg_round_sec = compute_avg_round_sec(history, float(state.get("default_round_sec") or 180.0))
+    avg_round_sec = compute_avg_round_sec(
+        history,
+        float(state.get("default_round_sec") or 180.0),
+        created_at_iso=state.get("created_at"),
+        tz=tz,
+    )
 
     deadline_iso = state.get("deadline")
     cutoff_iso = state.get("cutoff")
@@ -238,6 +286,13 @@ def _resolve_config_path_for_status(state_path: str, stored_config_path: str | N
 
 
 def cmd_init_config(args: argparse.Namespace) -> int:
+    if args.ledger_path:
+        ledger_path = args.ledger_path
+    elif args.ledger_target:
+        ledger_path = f"playtest-ledger-{_slugify_ledger_target(args.ledger_target)}.md"
+    else:
+        ledger_path = "playtest-ledger.md"
+
     cfg: dict[str, Any] = {
         "app_name": args.app_name,
         "platform": args.platform,
@@ -251,7 +306,7 @@ def cmd_init_config(args: argparse.Namespace) -> int:
         "full_test_command": args.full_test_command,
         "static_check_command": args.static_check_command,
         "deploy_command": args.deploy_command,
-        "ledger_path": args.ledger_path,
+        "ledger_path": ledger_path,
     }
     errors = validate_config_dict(cfg)
     if errors:
@@ -271,6 +326,7 @@ def cmd_validate_config(args: argparse.Namespace) -> int:
 
 
 def cmd_init(args: argparse.Namespace) -> int:
+    state_path = _resolve_state_path(args)
     tz = ZoneInfo(args.tz)
     now = resolve_now(args.now, tz)
 
@@ -293,7 +349,7 @@ def cmd_init(args: argparse.Namespace) -> int:
         errors = validate_config_dict(cfg)
         if errors:
             raise SystemExit(f"Invalid config at {args.config}: {'; '.join(errors)}")
-        state_dir = os.path.dirname(os.path.abspath(args.state))
+        state_dir = os.path.dirname(os.path.abspath(state_path))
         config_path = os.path.relpath(os.path.abspath(args.config), state_dir)
 
     deadline_dt = parse_clock_or_iso(args.until, tz, now) if args.until else None
@@ -314,13 +370,14 @@ def cmd_init(args: argparse.Namespace) -> int:
         "waves": [],
         "rounds": [],
     }
-    save_json(args.state, state)
+    save_json(state_path, state)
     print(json.dumps(evaluate_state(state, args.now, for_wave=True), indent=2))
     return 0
 
 
 def cmd_record_round(args: argparse.Namespace) -> int:
-    state = load_json(args.state)
+    state_path = _resolve_state_path(args)
+    state = load_json(state_path)
     tz = ZoneInfo(state.get("timezone") or "UTC")
     now = resolve_now(args.now, tz)
     rounds: list[dict[str, Any]] = state.setdefault("rounds", [])
@@ -362,13 +419,14 @@ def cmd_record_round(args: argparse.Namespace) -> int:
     else:
         rounds.append(entry)
 
-    save_json(args.state, state)
+    save_json(state_path, state)
     print(json.dumps(evaluate_state(state, args.now, for_wave=True), indent=2))
     return 0
 
 
 def cmd_record_wave(args: argparse.Namespace) -> int:
-    state = load_json(args.state)
+    state_path = _resolve_state_path(args)
+    state = load_json(state_path)
     tz = ZoneInfo(state.get("timezone") or "UTC")
     now = resolve_now(args.now, tz)
     waves: list[dict[str, Any]] = state.setdefault("waves", [])
@@ -386,22 +444,24 @@ def cmd_record_wave(args: argparse.Namespace) -> int:
             break
     else:
         waves.append(entry)
-    save_json(args.state, state)
+    save_json(state_path, state)
     print(json.dumps(evaluate_state(state, args.now, for_wave=True), indent=2))
     return 0
 
 
 def cmd_check(args: argparse.Namespace) -> int:
-    state = load_json(args.state)
+    state_path = _resolve_state_path(args)
+    state = load_json(state_path)
     result = evaluate_state(state, args.now, for_wave=args.for_wave)
     print(json.dumps(result, indent=2))
     return 0 if result["action"] == "continue" else WRAP_UP_EXIT_CODE
 
 
 def cmd_status(args: argparse.Namespace) -> int:
-    state = load_json(args.state)
+    state_path = _resolve_state_path(args)
+    state = load_json(state_path)
     cfg = None
-    resolved_cfg = _resolve_config_path_for_status(args.state, state.get("config_path"))
+    resolved_cfg = _resolve_config_path_for_status(state_path, state.get("config_path"))
     if resolved_cfg and os.path.exists(resolved_cfg):
         cfg = load_json(resolved_cfg)
     summary = {
@@ -435,7 +495,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_cfg.add_argument("--full-test-command", required=True)
     p_cfg.add_argument("--static-check-command", default=None)
     p_cfg.add_argument("--deploy-command", default=None)
-    p_cfg.add_argument("--ledger-path", default="playtest-ledger.md")
+    p_cfg.add_argument("--ledger-path", default=None)
+    p_cfg.add_argument(
+        "--ledger-target",
+        default=None,
+        help="Optional target identifier to derive playtest-ledger-<target>.md when --ledger-path is omitted.",
+    )
     p_cfg.set_defaults(func=cmd_init_config)
 
     p_val = sub.add_parser("validate-config", help="Validate an existing .auto-refine/config.json.")
@@ -443,12 +508,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_val.set_defaults(func=cmd_validate_config)
 
     p_init = sub.add_parser("init", help="Initialize run controller state.")
-    p_init.add_argument("--state", required=True, help="Path to state JSON file.")
+    p_init.add_argument("--state", default=None, help="Path to state JSON file.")
+    p_init.add_argument("--session-dir", default=None, help="Session directory containing state.json.")
     p_init.add_argument("--config", default=None, help="Optional path to .auto-refine/config.json.")
     p_init.add_argument("--mode", required=True, choices=["rounds", "until", "hybrid"])
     p_init.add_argument("--rounds", type=int, default=None, help="Target round count.")
     p_init.add_argument("--until", default=None, help="Deadline time ('HH:MM' or ISO-8601).")
-    p_init.add_argument("--tz", default="UTC", help="IANA timezone name (e.g. 'Asia/Shanghai').")
+    p_init.add_argument("--tz", default="UTC", help="IANA timezone name (e.g. 'UTC').")
     p_init.add_argument("--buffer-minutes", type=int, default=20, help="Wrap-up buffer before deadline.")
     p_init.add_argument("--wave-size", type=int, default=5, help="Rounds per wave checkpoint.")
     p_init.add_argument("--default-round-sec", type=float, default=180.0, help="Initial round estimate.")
@@ -456,7 +522,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.set_defaults(func=cmd_init)
 
     p_rec = sub.add_parser("record-round", help="Record a completed round result and duration.")
-    p_rec.add_argument("--state", required=True)
+    p_rec.add_argument("--state", default=None)
+    p_rec.add_argument("--session-dir", default=None)
     p_rec.add_argument("--round-id", required=True)
     p_rec.add_argument("--wave", type=int, default=None)
     p_rec.add_argument("--status", required=True, choices=["pass", "fail", "deferred"])
@@ -467,7 +534,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_rec.set_defaults(func=cmd_record_round)
 
     p_wave = sub.add_parser("record-wave", help="Record a banked wave commit checkpoint.")
-    p_wave.add_argument("--state", required=True)
+    p_wave.add_argument("--state", default=None)
+    p_wave.add_argument("--session-dir", default=None)
     p_wave.add_argument("--wave", type=int, required=True)
     p_wave.add_argument("--commit", required=True)
     p_wave.add_argument("--rounds", default="", help="Comma-separated round IDs in this wave.")
@@ -476,13 +544,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_wave.set_defaults(func=cmd_record_wave)
 
     p_chk = sub.add_parser("check", help="Check whether to continue or wrap up (exit 0 or 10).")
-    p_chk.add_argument("--state", required=True)
+    p_chk.add_argument("--state", default=None)
+    p_chk.add_argument("--session-dir", default=None)
     p_chk.add_argument("--for-wave", action="store_true", help="Compute recommended next wave size.")
     p_chk.add_argument("--now", default=None)
     p_chk.set_defaults(func=cmd_check)
 
     p_st = sub.add_parser("status", help="Print full controller state and pacing summary.")
-    p_st.add_argument("--state", required=True)
+    p_st.add_argument("--state", default=None)
+    p_st.add_argument("--session-dir", default=None)
     p_st.add_argument("--now", default=None)
     p_st.set_defaults(func=cmd_status)
 
