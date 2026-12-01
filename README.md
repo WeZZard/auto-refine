@@ -30,10 +30,11 @@ Edit only `core/` and regenerate the committed platform bundles via `tools/build
 - `core/` — Single source of truth:
   - `plugin.meta.json` — Shared identity, version, author, license, keywords, and suggested prompts.
   - `assets/` — Shared square PNG (`icon.png`, 512x512) and vector SVG (`logo.svg`).
-  - `scripts/` — Shared Python 3 stdlib scripts (`refine_controller.py`, `extract_frames.py`, `archive_wave.py`).
-  - `references/` — Shared project config schema, ledger template, and recording pitfalls guide.
-  - `prompts/` — Canonical skill workflow (`auto-refine.skill.md`) and auditor rubric (`visual-auditor.body.md`).
+  - `scripts/` — Shared Python 3 stdlib scripts (`refine_controller.py`, `exploration_map.py`, `build_report.py`, `extract_frames.py`, `prepare_audit_jobs.py`, `record_ios_probe.py`, `record_macos_probe.py`, `archive_wave.py`).
+  - `references/` — Shared project config schema, autonomous exploration path discovery (`exploration-path-discovery.md`), offline Before/After comparison report spec (`comparison-report.md`), continuity probe contract, ledger template, and recording pitfalls guide.
+  - `prompts/` — Canonical skill workflows (`auto-refine.skill.md`, `ui-capture.skill.md`) and auditor rubric (`visual-auditor.body.md`).
   - `adapters/` — Thin platform adapters (`antigravity.json`, `claude-code.json`, `codex.json`).
+- `docs/engineering-backlog.md` — Archived engineering follow-ups for low-level capture, timestamping, pruning, and throughput improvements.
 - `tools/build_plugins.py` — Deterministic generator (`--check` verifies zero drift between `core/` and generated outputs).
 - `plugins/antigravity/` — Native Antigravity plugin (`.antigravity-plugin/plugin.json`, `agents/visual-auditor.md` with `model: pro` + `commandExecutionPolicy: sandbox` + `read_file`, and `skills/auto-refine/`).
 - `plugins/claude-code/` — Native Claude Code plugin (`.claude-plugin/plugin.json` + `icon.png`, `agents/visual-auditor.md` with `tools: Read`, `disallowedTools: Write, Edit, Bash`, `model: opus`, `effort: high`, and `skills/auto-refine/`).
