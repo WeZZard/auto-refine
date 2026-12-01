@@ -23,6 +23,8 @@ VALID_PATH_STATUSES = ("pending", "in_progress", "passed", "deferred", "skipped"
 VALID_DEFECT_CATEGORIES = ("static", "motion")
 VALID_DEFECT_SEVERITIES = ("high", "medium", "low")
 VALID_DEFECT_STATUSES = ("open", "fixed", "deferred")
+VALID_ANNOTATION_SIDES = ("both", "before", "after")
+VALID_ANNOTATION_SOURCES = ("audit", "diff")
 
 
 def utc_now_iso() -> str:
@@ -333,6 +335,43 @@ def _build_evidence_dict(
     return base
 
 
+def _normalize_annotations(raw_annotations: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Normalize defect highlight bounding boxes to clamped [0.0, 1.0] coordinates."""
+    normalized: list[dict[str, Any]] = []
+    for raw in raw_annotations:
+        if not isinstance(raw, dict):
+            continue
+        try:
+            x = float(raw.get("x", 0.0))
+            y = float(raw.get("y", 0.0))
+            w = float(raw.get("w", 0.0))
+            h = float(raw.get("h", 0.0))
+        except (TypeError, ValueError):
+            continue
+        x = max(0.0, min(0.99, x))
+        y = max(0.0, min(0.99, y))
+        w = max(0.01, min(1.0 - x, w))
+        h = max(0.01, min(1.0 - y, h))
+        side_raw = str(raw.get("side") or "both").strip().lower()
+        side = side_raw if side_raw in VALID_ANNOTATION_SIDES else "both"
+        src_raw = str(raw.get("source") or "audit").strip().lower()
+        source = src_raw if src_raw in VALID_ANNOTATION_SOURCES else "audit"
+        entry: dict[str, Any] = {
+            "x": round(x, 4),
+            "y": round(y, 4),
+            "w": round(w, 4),
+            "h": round(h, 4),
+            "label": str(raw.get("label") or "").strip(),
+            "side": side,
+            "source": source,
+        }
+        note = str(raw.get("note") or "").strip()
+        if note:
+            entry["note"] = note
+        normalized.append(entry)
+    return normalized
+
+
 def record_defect(
     map_path: str,
     path_id: str,
@@ -357,6 +396,7 @@ def record_defect(
     after_note: str | None = None,
     fix_summary: str | None = None,
     changed_files: list[str] | None = None,
+    annotations: list[dict[str, Any]] | None = None,
     overwrite_before: bool = False,
 ) -> dict[str, Any]:
     """
@@ -413,6 +453,7 @@ def record_defect(
             "after": after_obj,
             "fix_summary": fix_summary or "",
             "changed_files": list(changed_files or []),
+            "annotations": _normalize_annotations(annotations or []),
             "created_at": now,
             "updated_at": now,
         }
@@ -460,6 +501,8 @@ def record_defect(
             existing["fix_summary"] = fix_summary
         if changed_files is not None:
             existing["changed_files"] = list(changed_files)
+        if annotations is not None:
+            existing["annotations"] = _normalize_annotations(annotations)
         existing["updated_at"] = now
         defect_obj = existing
 
@@ -513,7 +556,7 @@ def summarize_map(map_path: str) -> dict[str, Any]:
     }
 
 
-def _parse_steps_arg(raw: str | None) -> list[dict[str, Any]] | None:
+def _parse_json_list_arg(raw: str | None, flag_name: str = "--steps-json") -> list[dict[str, Any]] | None:
     if raw is None:
         return None
     stripped = raw.strip()
@@ -525,8 +568,12 @@ def _parse_steps_arg(raw: str | None) -> list[dict[str, Any]] | None:
     else:
         parsed = json.loads(stripped)
     if not isinstance(parsed, list):
-        raise ValueError("--steps-json must decode to a JSON array of step objects")
+        raise ValueError(f"{flag_name} must decode to a JSON array of objects")
     return parsed
+
+
+def _parse_steps_arg(raw: str | None) -> list[dict[str, Any]] | None:
+    return _parse_json_list_arg(raw, flag_name="--steps-json")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -608,6 +655,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_def.add_argument("--after-note", default=None)
     p_def.add_argument("--fix-summary", default=None)
     p_def.add_argument("--changed-files", default=None, help="Comma-separated file paths.")
+    p_def.add_argument(
+        "--annotations-json",
+        default=None,
+        help="JSON array string or path to JSON file of normalized defect highlight boxes.",
+    )
     p_def.add_argument("--overwrite-before", action="store_true")
 
     p_sum = sub.add_parser("summary", help="Print JSON summary of exploration map.")
@@ -719,6 +771,7 @@ def main() -> int:
             after_note=args.after_note,
             fix_summary=args.fix_summary,
             changed_files=changed,
+            annotations=_parse_json_list_arg(args.annotations_json, flag_name="--annotations-json"),
             overwrite_before=args.overwrite_before,
         )
         print(json.dumps(out, indent=2))

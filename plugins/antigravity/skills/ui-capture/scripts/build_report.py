@@ -20,6 +20,7 @@ import html
 import json
 import os
 import shutil
+import struct
 import subprocess
 import sys
 from typing import Any
@@ -161,8 +162,8 @@ def _stitch_side_by_side(before_mp4: str, after_mp4: str, compare_mp4: str, gap_
     dur_b = max(0.0, float(info_b["duration"]))
     dur_a = max(0.0, float(info_a["duration"]))
 
-    left_chain = f"[0:v]scale=-2:{target_h}"
-    right_chain = f"[1:v]scale=-2:{target_h}"
+    left_chain = f"[0:v]fps=30,scale=-2:{target_h}"
+    right_chain = f"[1:v]fps=30,scale=-2:{target_h}"
 
     if dur_b > 0.0 and dur_a > 0.0 and abs(dur_b - dur_a) > 0.02:
         if dur_b < dur_a:
@@ -191,8 +192,16 @@ def _stitch_side_by_side(before_mp4: str, after_mp4: str, compare_mp4: str, gap_
         "-map",
         "[outv]",
         "-an",
+        "-r",
+        "30",
+        "-video_track_timescale",
+        "30000",
         "-c:v",
         "libx264",
+        "-profile:v",
+        "high",
+        "-level:v",
+        "4.2",
         "-pix_fmt",
         "yuv420p",
         "-movflags",
@@ -201,6 +210,36 @@ def _stitch_side_by_side(before_mp4: str, after_mp4: str, compare_mp4: str, gap_
     ]
     subprocess.check_call(cmd)
     return compare_mp4
+
+
+def _compute_stitched_video_layout(
+    before_mp4: str,
+    after_mp4: str,
+    gap_px: int = 8,
+) -> dict[str, float] | None:
+    """Compute exact normalized [0..1] Before/After pane offsets and widths for `compare.mp4`."""
+    try:
+        info_b = _probe_video_stream(before_mp4)
+        info_a = _probe_video_stream(after_mp4)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    bw, bh = int(info_b.get("width") or 0), int(info_b.get("height") or 0)
+    aw, ah = int(info_a.get("width") or 0), int(info_a.get("height") or 0)
+    if bw <= 0 or bh <= 0 or aw <= 0 or ah <= 0:
+        return None
+    target_h = min(720, max(bh, ah, 2))
+    target_h = max(2, target_h - (target_h % 2))
+    left_w = max(2, int(round((target_h * bw / bh) / 2.0)) * 2)
+    right_w = max(2, int(round((target_h * aw / ah) / 2.0)) * 2)
+    total_w = float(left_w + gap_px + right_w)
+    if total_w <= 0:
+        return None
+    return {
+        "before_x": 0.0,
+        "before_w": round(left_w / total_w, 5),
+        "after_x": round((left_w + gap_px) / total_w, 5),
+        "after_w": round(right_w / total_w, 5),
+    }
 
 
 def _package_snapshot_media(
@@ -236,6 +275,167 @@ def _package_snapshot_media(
     }
 
 
+def _probe_image_dimensions(path: str) -> tuple[int, int] | None:
+    """Return `(width, height)` for PNGs quickly via header or via ffprobe."""
+    if not path or not os.path.isfile(path):
+        return None
+    try:
+        with open(path, "rb") as fh:
+            header = fh.read(24)
+        if len(header) >= 24 and header[:8] == b"\x89PNG\r\n\x1a\n" and header[12:16] == b"IHDR":
+            w, h = struct.unpack(">II", header[16:24])
+            if w > 0 and h > 0:
+                return (int(w), int(h))
+    except OSError:
+        pass
+
+    if shutil.which("ffprobe"):
+        try:
+            out = subprocess.check_output(
+                [
+                    "ffprobe",
+                    "-v",
+                    "error",
+                    "-select_streams",
+                    "v:0",
+                    "-show_entries",
+                    "stream=width,height",
+                    "-of",
+                    "json",
+                    path,
+                ],
+                text=True,
+            )
+            streams = json.loads(out).get("streams") or []
+            if streams:
+                w = int(streams[0].get("width") or 0)
+                h = int(streams[0].get("height") or 0)
+                if w > 0 and h > 0:
+                    return (w, h)
+        except (OSError, subprocess.SubprocessError, ValueError):
+            pass
+    return None
+
+
+def _detect_diff_annotations(before_path: str, after_path: str) -> list[dict[str, Any]]:
+    """Detect localized pixel-diff bounding boxes between matching Before/After images."""
+    if not before_path or not after_path or not shutil.which("ffmpeg"):
+        return []
+    if not (os.path.isfile(before_path) and os.path.isfile(after_path)):
+        return []
+    dim_b = _probe_image_dimensions(before_path)
+    dim_a = _probe_image_dimensions(after_path)
+    if not dim_b or not dim_a:
+        return []
+    iw_b, ih_b = dim_b
+    iw_a, ih_a = dim_a
+    ar_b = iw_b / max(1, ih_b)
+    ar_a = iw_a / max(1, ih_a)
+    if abs(ar_b - ar_a) / max(ar_b, 1e-6) > 0.05:
+        return []
+
+    w = 120
+    h = max(32, min(160, int(round(120 * ih_b / max(1, iw_b)))))
+    expected_bytes = w * h * 3
+
+    def _decode_rgb(img_path: str) -> bytes | None:
+        try:
+            raw = subprocess.check_output(
+                [
+                    "ffmpeg",
+                    "-v",
+                    "error",
+                    "-i",
+                    img_path,
+                    "-vf",
+                    f"scale={w}:{h}",
+                    "-f",
+                    "rawvideo",
+                    "-pix_fmt",
+                    "rgb24",
+                    "-",
+                ]
+            )
+            return raw if len(raw) >= expected_bytes else None
+        except (OSError, subprocess.SubprocessError):
+            return None
+
+    rgb_b = _decode_rgb(before_path)
+    rgb_a = _decode_rgb(after_path)
+    if not rgb_b or not rgb_a:
+        return []
+
+    grid = [[0] * w for _ in range(h)]
+    for y in range(h):
+        row_off = y * w * 3
+        for x in range(w):
+            idx = row_off + x * 3
+            diff = abs(rgb_b[idx] - rgb_a[idx]) + abs(rgb_b[idx + 1] - rgb_a[idx + 1]) + abs(rgb_b[idx + 2] - rgb_a[idx + 2])
+            if diff > 48:
+                grid[y][x] = 1
+
+    vis = [[False] * w for _ in range(h)]
+    candidates: list[tuple[int, float, float, float, float]] = []
+    total_cells = float(w * h)
+    for y in range(h):
+        for x in range(w):
+            if not grid[y][x] or vis[y][x]:
+                continue
+            stack = [(x, y)]
+            vis[y][x] = True
+            x0 = x1 = x
+            y0 = y1 = y
+            cnt = 0
+            while stack:
+                cx, cy = stack.pop()
+                cnt += 1
+                if cx < x0:
+                    x0 = cx
+                if cx > x1:
+                    x1 = cx
+                if cy < y0:
+                    y0 = cy
+                if cy > y1:
+                    y1 = cy
+                for dy in range(-3, 4):
+                    ny = cy + dy
+                    if ny < 0 or ny >= h:
+                        continue
+                    row = grid[ny]
+                    vrow = vis[ny]
+                    for dx in range(-3, 4):
+                        nx = cx + dx
+                        if 0 <= nx < w and row[nx] and not vrow[nx]:
+                            vrow[nx] = True
+                            stack.append((nx, ny))
+            box_area_frac = ((x1 - x0 + 1) * (y1 - y0 + 1)) / total_cells
+            if cnt < 8 or box_area_frac > 0.65:
+                continue
+            pad = 0.015
+            nx0 = max(0.0, (x0 / float(w)) - pad)
+            ny0 = max(0.0, (y0 / float(h)) - pad)
+            nx1 = min(1.0, ((x1 + 1) / float(w)) + pad)
+            ny1 = min(1.0, ((y1 + 1) / float(h)) + pad)
+            candidates.append((cnt, nx0, ny0, max(0.01, nx1 - nx0), max(0.01, ny1 - ny0)))
+
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    out: list[dict[str, Any]] = []
+    for idx, (_cnt, nx, ny, nw, nh) in enumerate(candidates[:3], start=1):
+        out.append(
+            {
+                "x": round(nx, 4),
+                "y": round(ny, 4),
+                "w": round(nw, 4),
+                "h": round(nh, 4),
+                "label": f"Pixel diff #{idx}",
+                "side": "both",
+                "source": "diff",
+                "auto_detected": True,
+            }
+        )
+    return out
+
+
 def _package_defect_media(
     defect: dict[str, Any],
     path_id: str,
@@ -261,6 +461,7 @@ def _package_defect_media(
     b_vid_dst: str | None = None
     a_vid_dst: str | None = None
     cmp_vid_dst: str | None = None
+    cmp_vid_layout: dict[str, float] | None = None
 
     has_ffmpeg = bool(shutil.which("ffmpeg") and shutil.which("ffprobe"))
     if stitch_videos and has_ffmpeg and defect.get("category") == "motion":
@@ -284,6 +485,7 @@ def _package_defect_media(
                 a_vid_dst,
                 os.path.join(dst_dir, "compare.mp4"),
             )
+            cmp_vid_layout = _compute_stitched_video_layout(b_vid_dst, a_vid_dst)
     else:
         if b_vid_src:
             os.makedirs(dst_dir, exist_ok=True)
@@ -297,6 +499,18 @@ def _package_defect_media(
     def _rel(p: str | None) -> str | None:
         return os.path.relpath(p, out_dir).replace(os.sep, "/") if p else None
 
+    raw_annotations = defect.get("annotations")
+    audit_annotations: list[dict[str, Any]] = []
+    if isinstance(raw_annotations, list) and len(raw_annotations) > 0:
+        audit_annotations = [
+            {**ann, "source": "audit", "auto_detected": False}
+            for ann in exploration_map._normalize_annotations(raw_annotations)
+        ]
+    diff_annotations: list[dict[str, Any]] = []
+    if b_frame_dst and a_frame_dst:
+        diff_annotations = _detect_diff_annotations(b_frame_dst, a_frame_dst)
+    packaged_annotations = audit_annotations + diff_annotations
+
     return {
         "defect_id": defect_id,
         "path_id": path_id,
@@ -308,6 +522,7 @@ def _package_defect_media(
         "status": str(defect.get("status") or "open"),
         "fix_summary": str(defect.get("fix_summary") or ""),
         "changed_files": list(defect.get("changed_files") or []),
+        "annotations": packaged_annotations,
         "before": {
             "frame_rel": _rel(b_frame_dst),
             "video_rel": _rel(b_vid_dst),
@@ -321,6 +536,7 @@ def _package_defect_media(
             "run_dir": str(after_obj.get("run_dir") or ""),
         },
         "compare_video_rel": _rel(cmp_vid_dst),
+        "compare_video_layout": cmp_vid_layout,
     }
 
 
@@ -407,8 +623,366 @@ def _render_summary_markdown(model: dict[str, Any]) -> str:
     return "\n".join(lines).rstrip() + "\n"
 
 
+def _compute_layered_graph_layout(
+    screens: list[dict[str, Any]],
+    paths: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Compute a 4-stage Sugiyama layered directed graph layout offline.
+
+    Stages:
+      1. DFS cycle breaking (mark/reverse back-edges for DAG layering).
+      2. Longest-path topological layering (+ root compaction toward children).
+      3. Virtual routing nodes for multi-layer edges + multi-pass barycenter ordering.
+      4. Straight-chain alignment + vertical overlap resolution + routed waypoints.
+    """
+    node_w = 196
+    node_h = 58
+    col_gap = 84
+    row_gap = 26
+    col_step = node_w + col_gap
+    row_step = node_h + row_gap
+    pad_x = 48
+    pad_y = 48
+
+    screen_meta: dict[str, dict[str, Any]] = {}
+    appearance_order: list[str] = []
+
+    def ensure_screen(sid: str, title: str | None = None) -> None:
+        if not sid:
+            return
+        if sid not in screen_meta:
+            screen_meta[sid] = {"screen_id": sid, "title": title or sid}
+            appearance_order.append(sid)
+        elif title and screen_meta[sid].get("title") == sid:
+            screen_meta[sid]["title"] = title
+
+    for s in screens:
+        sid = str(s.get("screen_id") or "")
+        if sid:
+            ensure_screen(sid, str(s.get("title") or sid))
+
+    defect_counts: dict[str, int] = {}
+    topo_map: dict[tuple[str, str], dict[str, Any]] = {}
+    topo_order: list[tuple[str, str]] = []
+    self_loops: list[dict[str, Any]] = []
+
+    for p in paths:
+        pid = str(p.get("path_id") or "")
+        entry = str(p.get("entry_screen") or "")
+        if entry:
+            ensure_screen(entry)
+        for st in p.get("steps") or []:
+            u = str(st.get("from_screen") or "")
+            v = str(st.get("to_screen") or "")
+            act = str(st.get("action") or st.get("accessibility_target") or "navigate")
+            if u:
+                ensure_screen(u)
+            if v:
+                ensure_screen(v)
+            if u and v:
+                if u == v:
+                    self_loops.append({"from": u, "to": v, "path_id": pid, "action": act})
+                else:
+                    pair = (u, v)
+                    if pair not in topo_map:
+                        topo_map[pair] = {"from": u, "to": v, "path_ids": [], "actions": []}
+                        topo_order.append(pair)
+                    if pid and pid not in topo_map[pair]["path_ids"]:
+                        topo_map[pair]["path_ids"].append(pid)
+                    if act and act not in topo_map[pair]["actions"]:
+                        topo_map[pair]["actions"].append(act)
+        for d in p.get("defects") or []:
+            sc = str(d.get("scene_screen") or entry or "")
+            if sc:
+                ensure_screen(sc)
+                defect_counts[sc] = defect_counts.get(sc, 0) + 1
+
+    if not appearance_order:
+        return {"nodes": [], "edges": [], "width": 560, "height": 240}
+
+    # Stage 1: Cycle breaking via DFS (back-edges reversed in DAG, kept marked as reversed)
+    raw_adj: dict[str, list[str]] = {sid: [] for sid in appearance_order}
+    raw_indeg: dict[str, int] = {sid: 0 for sid in appearance_order}
+    for u, v in topo_order:
+        raw_adj[u].append(v)
+        raw_indeg[v] += 1
+
+    dfs_seeds: list[str] = []
+    for p in paths:
+        e = str(p.get("entry_screen") or "")
+        if e and e not in dfs_seeds:
+            dfs_seeds.append(e)
+    for sid in appearance_order:
+        if raw_indeg[sid] == 0 and sid not in dfs_seeds:
+            dfs_seeds.append(sid)
+    for sid in appearance_order:
+        if sid not in dfs_seeds:
+            dfs_seeds.append(sid)
+
+    color: dict[str, int] = {sid: 0 for sid in appearance_order}  # 0=unvisited, 1=active, 2=done
+    reversed_pairs: set[tuple[str, str]] = set()
+
+    def dfs(u: str) -> None:
+        color[u] = 1
+        for v in raw_adj[u]:
+            if color[v] == 1:
+                reversed_pairs.add((u, v))
+            elif color[v] == 0:
+                dfs(v)
+        color[u] = 2
+
+    for seed in dfs_seeds:
+        if color[seed] == 0:
+            dfs(seed)
+
+    dag_edges: list[tuple[str, str, tuple[str, str], bool]] = []
+    dag_succs: dict[str, list[str]] = {sid: [] for sid in appearance_order}
+    dag_preds: dict[str, list[str]] = {sid: [] for sid in appearance_order}
+    for pair in topo_order:
+        u, v = pair
+        is_rev = pair in reversed_pairs
+        du, dv = (v, u) if is_rev else (u, v)
+        if du == dv:
+            continue
+        dag_edges.append((du, dv, pair, is_rev))
+        if dv not in dag_succs[du]:
+            dag_succs[du].append(dv)
+            dag_preds[dv].append(du)
+
+    # Stage 2: Longest-path topological layering
+    indeg: dict[str, int] = {sid: len(dag_preds[sid]) for sid in appearance_order}
+    topo_seq: list[str] = []
+    zero_q: list[str] = [sid for sid in dfs_seeds if indeg[sid] == 0]
+    while zero_q:
+        u = zero_q.pop(0)
+        topo_seq.append(u)
+        for v in dag_succs[u]:
+            indeg[v] -= 1
+            if indeg[v] == 0:
+                zero_q.append(v)
+
+    layer_of: dict[str, int] = {sid: 0 for sid in appearance_order}
+    for u in topo_seq:
+        for v in dag_succs[u]:
+            if layer_of[v] < layer_of[u] + 1:
+                layer_of[v] = layer_of[u] + 1
+
+    # Compact root nodes toward their earliest child so chains sit tightly together
+    for u in reversed(topo_seq):
+        if not dag_preds[u] and dag_succs[u]:
+            target_l = min(layer_of[c] for c in dag_succs[u]) - 1
+            if target_l > layer_of[u]:
+                layer_of[u] = target_l
+
+    min_layer = min(layer_of.values())
+    if min_layer != 0:
+        for sid in layer_of:
+            layer_of[sid] -= min_layer
+    max_layer = max(layer_of.values())
+
+    # Stage 3: Virtual routing nodes + multi-pass barycenter crossing minimization
+    app_rank = {sid: idx for idx, sid in enumerate(appearance_order)}
+    layer_items: dict[int, list[str]] = {l: [] for l in range(max_layer + 1)}
+    for sid in sorted(appearance_order, key=lambda s: app_rank[s]):
+        layer_items[layer_of[sid]].append(sid)
+
+    is_virtual: set[str] = set()
+    edge_chains: list[dict[str, Any]] = []
+    seg_next: dict[str, list[str]] = {sid: [] for sid in appearance_order}
+    seg_prev: dict[str, list[str]] = {sid: [] for sid in appearance_order}
+
+    for e_idx, (du, dv, orig_pair, is_rev) in enumerate(dag_edges):
+        lu = layer_of[du]
+        lv = layer_of[dv]
+        if lv <= lu:
+            continue
+        chain: list[str] = [du]
+        for l in range(lu + 1, lv):
+            vid = f"__v_{e_idx}_{l}"
+            is_virtual.add(vid)
+            layer_of[vid] = l
+            layer_items[l].append(vid)
+            seg_next[vid] = []
+            seg_prev[vid] = []
+            chain.append(vid)
+        chain.append(dv)
+        for a, b in zip(chain, chain[1:]):
+            seg_next[a].append(b)
+            seg_prev[b].append(a)
+        edge_chains.append({"orig": orig_pair, "reversed": is_rev, "chain": chain})
+
+    for _ in range(6):
+        # Forward sweep (left -> right)
+        for l in range(1, max_layer + 1):
+            prev_pos = {nid: idx for idx, nid in enumerate(layer_items[l - 1])}
+            cur_pos = {nid: idx for idx, nid in enumerate(layer_items[l])}
+
+            def bary_left(nid: str) -> tuple[float, int, int]:
+                preds = [prev_pos[p] for p in seg_prev.get(nid, []) if p in prev_pos]
+                score = (sum(preds) / len(preds)) if preds else float(cur_pos[nid])
+                return (score, 1 if nid in is_virtual else 0, cur_pos[nid])
+
+            layer_items[l].sort(key=bary_left)
+
+        # Backward sweep (right -> left)
+        for l in range(max_layer - 1, -1, -1):
+            next_pos = {nid: idx for idx, nid in enumerate(layer_items[l + 1])}
+            cur_pos = {nid: idx for idx, nid in enumerate(layer_items[l])}
+
+            def bary_right(nid: str) -> tuple[float, int, int]:
+                succs = [next_pos[s] for s in seg_next.get(nid, []) if s in next_pos]
+                score = (sum(succs) / len(succs)) if succs else float(cur_pos[nid])
+                return (score, 1 if nid in is_virtual else 0, cur_pos[nid])
+
+            layer_items[l].sort(key=bary_right)
+
+    # Stage 4: Coordinate assignment, straight-chain alignment & non-overlap guarantee
+    max_slots = max(len(items) for items in layer_items.values())
+    canvas_w = max(560, (max_layer + 1) * node_w + max(0, max_layer) * col_gap + 2 * pad_x)
+    canvas_h = max(240, max_slots * row_step - row_gap + 2 * pad_y)
+
+    coords: dict[str, tuple[float, float]] = {}  # top-left for real, or bounding slot for virtual
+    for l in range(max_layer + 1):
+        items = layer_items[l]
+        total_h = len(items) * row_step - (row_gap if items else 0)
+        start_y = max(float(pad_y), (canvas_h - total_h) / 2.0)
+        x = float(pad_x + l * col_step)
+        for idx, nid in enumerate(items):
+            y = start_y + idx * row_step
+            coords[nid] = (x, y)
+
+    # Gently pull 1-to-1 successors into horizontal alignment when space allows
+    for l in range(1, max_layer + 1):
+        items = layer_items[l]
+        if not items:
+            continue
+        x = coords[items[0]][0]
+        desired: list[float] = []
+        for idx, nid in enumerate(items):
+            cur_y = coords[nid][1]
+            preds = seg_prev.get(nid, [])
+            if len(preds) == 1 and len(seg_next.get(preds[0], [])) == 1:
+                desired.append(coords[preds[0]][1])
+            else:
+                desired.append(cur_y)
+        # Resolve top-down minimum vertical spacing
+        for i in range(1, len(desired)):
+            if desired[i] < desired[i - 1] + row_step:
+                desired[i] = desired[i - 1] + row_step
+        max_allowed = canvas_h - pad_y - node_h
+        if desired[-1] > max_allowed:
+            shift = desired[-1] - max_allowed
+            desired = [y - shift for y in desired]
+            for i in range(len(desired) - 2, -1, -1):
+                if desired[i] > desired[i + 1] - row_step:
+                    desired[i] = desired[i + 1] - row_step
+        for idx, nid in enumerate(items):
+            y_val = max(float(pad_y), desired[idx])
+            if idx > 0 and y_val < coords[items[idx - 1]][1] + row_step:
+                y_val = coords[items[idx - 1]][1] + row_step
+            coords[nid] = (x, y_val)
+
+    # Expand canvas height cleanly if alignment shifted any item past bottom margin
+    max_y_bottom = max(coords[nid][1] + node_h for nid in coords) + pad_y
+    if max_y_bottom > canvas_h:
+        canvas_h = int(round(max_y_bottom))
+
+    nodes_out: list[dict[str, Any]] = []
+    for l in range(max_layer + 1):
+        for nid in layer_items[l]:
+            if nid in is_virtual:
+                continue
+            x, y = coords[nid]
+            meta = screen_meta[nid]
+            nodes_out.append(
+                {
+                    "screen_id": nid,
+                    "title": str(meta.get("title") or nid),
+                    "layer": l,
+                    "x": round(x, 1),
+                    "y": round(y, 1),
+                    "w": node_w,
+                    "h": node_h,
+                    "defect_count": defect_counts.get(nid, 0),
+                }
+            )
+
+    edges_out: list[dict[str, Any]] = []
+    for item in edge_chains:
+        orig_u, orig_v = item["orig"]
+        info = topo_map[(orig_u, orig_v)]
+        action = info["actions"][0] if info["actions"] else "navigate"
+        is_rev = bool(item["reversed"])
+        chain = list(reversed(item["chain"])) if is_rev else item["chain"]
+        pts: list[list[float]] = []
+        if is_rev:
+            ux, uy = coords[orig_u]
+            vx, vy = coords[orig_v]
+            y_arch = max(18.0, min(uy, vy) - 34.0)
+            pts = [
+                [round(ux + node_w * 0.5, 1), round(uy, 1)],
+                [round(ux + node_w * 0.5, 1), round(y_arch, 1)],
+                [round(vx + node_w * 0.5, 1), round(y_arch, 1)],
+                [round(vx + node_w * 0.5, 1), round(vy, 1)],
+            ]
+        else:
+            for idx, nid in enumerate(chain):
+                nx, ny = coords[nid]
+                cy = ny + node_h * 0.5
+                if idx == 0:
+                    pts.append([round(nx + node_w, 1), round(cy, 1)])
+                elif idx == len(chain) - 1:
+                    pts.append([round(nx, 1), round(cy, 1)])
+                else:
+                    pts.append([round(nx + node_w * 0.5, 1), round(cy, 1)])
+        edges_out.append(
+            {
+                "from": orig_u,
+                "to": orig_v,
+                "path_ids": list(info["path_ids"]),
+                "action": action,
+                "reversed": is_rev,
+                "points": pts,
+            }
+        )
+
+    for loop in self_loops:
+        u = loop["from"]
+        ux, uy = coords[u]
+        edges_out.append(
+            {
+                "from": u,
+                "to": u,
+                "path_ids": [loop["path_id"]] if loop["path_id"] else [],
+                "action": loop["action"],
+                "reversed": True,
+                "points": [
+                    [round(ux + node_w * 0.72, 1), round(uy, 1)],
+                    [round(ux + node_w * 0.85, 1), round(max(12.0, uy - 26.0), 1)],
+                    [round(ux + node_w * 0.28, 1), round(max(12.0, uy - 26.0), 1)],
+                    [round(ux + node_w * 0.28, 1), round(uy, 1)],
+                ],
+            }
+        )
+
+    return {
+        "nodes": nodes_out,
+        "edges": edges_out,
+        "width": int(round(canvas_w)),
+        "height": int(round(canvas_h)),
+    }
+
+
 def _render_offline_html(model: dict[str, Any]) -> str:
     """Render 100% offline self-contained interactive HTML comparison report."""
+    if "graph_layout" not in model:
+        model = {
+            **model,
+            "graph_layout": _compute_layered_graph_layout(
+                list(model.get("screens") or []),
+                list(model.get("paths") or []),
+            ),
+        }
     title_escaped = html.escape(f"{model.get('app_name') or 'Auto Refine'} — Before / After Comparison Report")
     payload_json = json.dumps(model, ensure_ascii=False).replace("</", "<\\/")
 
@@ -420,247 +994,547 @@ def _render_offline_html(model: dict[str, Any]) -> str:
 <title>{title_escaped}</title>
 <style>
   :root {{
-    --bg: #f6f7f9;
+    color-scheme: light dark;
+    --sidebar-w: 300px;
+    --content-max: 1080px;
+    --bg: #fafaf9;
     --surface: #ffffff;
-    --surface-alt: #f0f2f5;
-    --border: #d8dee6;
-    --text: #14181f;
-    --muted: #5a6577;
-    --accent: #2563eb;
-    --accent-fg: #ffffff;
-    --success: #15803d;
-    --success-bg: #dcfce7;
-    --warn: #b45309;
-    --warn-bg: #fef3c7;
-    --danger: #b91c1c;
-    --danger-bg: #fee2e2;
-    --shadow: 0 2px 10px rgba(15, 23, 42, 0.06);
+    --surface-subtle: #f2f2ef;
+    --ink: #18181b;
+    --ink-secondary: #52525b;
+    --ink-tertiary: #71717a;
+    --hairline: rgba(24, 24, 27, 0.10);
+    --hairline-strong: rgba(24, 24, 27, 0.18);
+    --btn-bg: linear-gradient(180deg, #ffffff 0%, #f7f7f5 100%);
+    --btn-bg-hover: linear-gradient(180deg, #ffffff 0%, #f0f0ec 100%);
+    --btn-shadow: 0 1px 2px rgba(24, 24, 27, 0.06), inset 0 1px 0 rgba(255, 255, 255, 0.9);
+    --thumb-bg: #ffffff;
+    --thumb-shadow: 0 1px 3px rgba(24, 24, 27, 0.12), 0 0 0 0.5px rgba(24, 24, 27, 0.08);
+    --track-shadow: inset 0 1px 2px rgba(24, 24, 27, 0.06);
+    --route: #2563eb;
+    --dot-pass: #16a34a;
+    --dot-warn: #d97706;
+    --dot-open: #dc2626;
   }}
   @media (prefers-color-scheme: dark) {{
     :root:not([data-theme="light"]) {{
-      --bg: #0f1318;
-      --surface: #171c23;
-      --surface-alt: #1e252f;
-      --border: #2c3544;
-      --text: #eef2f7;
-      --muted: #9aa7b8;
-      --accent: #60a5fa;
-      --accent-fg: #0b1220;
-      --success: #4ade80;
-      --success-bg: rgba(34, 197, 94, 0.15);
-      --warn: #fbbf24;
-      --warn-bg: rgba(245, 158, 11, 0.16);
-      --danger: #f87171;
-      --danger-bg: rgba(239, 68, 68, 0.16);
-      --shadow: 0 2px 14px rgba(0, 0, 0, 0.35);
+      --bg: #0c0c0e;
+      --surface: #18181b;
+      --surface-subtle: #141417;
+      --ink: #f4f4f5;
+      --ink-secondary: #a1a1aa;
+      --ink-tertiary: #71717a;
+      --hairline: rgba(255, 255, 255, 0.09);
+      --hairline-strong: rgba(255, 255, 255, 0.16);
+      --btn-bg: linear-gradient(180deg, #222226 0%, #1a1a1e 100%);
+      --btn-bg-hover: linear-gradient(180deg, #2a2a30 0%, #202025 100%);
+      --btn-shadow: 0 1px 2px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.07);
+      --thumb-bg: #27272b;
+      --thumb-shadow: 0 1px 3px rgba(0, 0, 0, 0.5), inset 0 1px 0 rgba(255, 255, 255, 0.10);
+      --track-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.45);
+      --route: #93c5fd;
+      --dot-pass: #4ade80;
+      --dot-warn: #fbbf24;
+      --dot-open: #f87171;
     }}
   }}
+  :root[data-theme="light"] {{
+    color-scheme: light;
+  }}
   :root[data-theme="dark"] {{
-    --bg: #0f1318;
-    --surface: #171c23;
-    --surface-alt: #1e252f;
-    --border: #2c3544;
-    --text: #eef2f7;
-    --muted: #9aa7b8;
-    --accent: #60a5fa;
-    --accent-fg: #0b1220;
-    --success: #4ade80;
-    --success-bg: rgba(34, 197, 94, 0.15);
-    --warn: #fbbf24;
-    --warn-bg: rgba(245, 158, 11, 0.16);
-    --danger: #f87171;
-    --danger-bg: rgba(239, 68, 68, 0.16);
-    --shadow: 0 2px 14px rgba(0, 0, 0, 0.35);
+    color-scheme: dark;
+    --bg: #0c0c0e;
+    --surface: #18181b;
+    --surface-subtle: #141417;
+    --ink: #f4f4f5;
+    --ink-secondary: #a1a1aa;
+    --ink-tertiary: #71717a;
+    --hairline: rgba(255, 255, 255, 0.09);
+    --hairline-strong: rgba(255, 255, 255, 0.16);
+    --btn-bg: linear-gradient(180deg, #222226 0%, #1a1a1e 100%);
+    --btn-bg-hover: linear-gradient(180deg, #2a2a30 0%, #202025 100%);
+    --btn-shadow: 0 1px 2px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.07);
+    --thumb-bg: #27272b;
+    --thumb-shadow: 0 1px 3px rgba(0, 0, 0, 0.5), inset 0 1px 0 rgba(255, 255, 255, 0.10);
+    --track-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.45);
+    --route: #93c5fd;
+    --dot-pass: #4ade80;
+    --dot-warn: #fbbf24;
+    --dot-open: #f87171;
   }}
   * {{ box-sizing: border-box; }}
+  html {{
+    -webkit-text-size-adjust: 100%;
+    overflow-x: clip;
+  }}
   body {{
     margin: 0;
     background: var(--bg);
-    color: var(--text);
+    color: var(--ink);
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
     font-size: 14px;
-    line-height: 1.5;
+    line-height: 1.55;
+    -webkit-font-smoothing: antialiased;
+    overflow-x: clip;
   }}
   .mono {{
     font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    overflow-wrap: anywhere;
+    word-break: break-word;
   }}
-  .container {{
-    max-width: 1240px;
-    margin: 0 auto;
-    padding: 20px;
+  h1 {{
+    margin: 0;
+    font-size: 17px;
+    font-weight: 650;
+    letter-spacing: -0.02em;
+    line-height: 1.25;
+    overflow-wrap: anywhere;
+    word-break: break-word;
   }}
-  .card {{
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: 12px;
-    box-shadow: var(--shadow);
+  h2 {{
+    margin: 0;
+    font-size: 22px;
+    font-weight: 650;
+    letter-spacing: -0.025em;
+    line-height: 1.26;
+    overflow-wrap: anywhere;
+    word-break: break-word;
   }}
-  header.hero {{
-    padding: 20px 24px;
-    margin-bottom: 16px;
+  h3 {{
+    margin: 0;
+    font-size: 16px;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+    line-height: 1.35;
+    overflow-wrap: anywhere;
+    word-break: break-word;
   }}
-  .hero-top {{
+  .muted {{ color: var(--ink-secondary); font-size: 13px; }}
+  .micro-label {{
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    color: var(--ink-tertiary);
+  }}
+  .section-heading {{
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--ink);
+    margin: 0 0 10px 0;
+  }}
+  .hidden {{ display: none !important; }}
+
+  /* Tactile Controls */
+  .segmented {{
+    display: inline-flex;
+    background: var(--surface-subtle);
+    border: 1px solid var(--hairline);
+    border-radius: 10px;
+    padding: 3px;
+    gap: 2px;
+    box-shadow: var(--track-shadow);
+    max-width: 100%;
+  }}
+  .seg-btn {{
+    appearance: none;
+    -webkit-appearance: none;
+    border: 0;
+    background: transparent;
+    color: var(--ink-secondary);
+    padding: 6px 12px;
+    border-radius: 7px;
+    font-size: 12.5px;
+    font-weight: 500;
+    cursor: pointer;
+    touch-action: manipulation;
+    white-space: nowrap;
+  }}
+  .seg-btn:hover {{ color: var(--ink); }}
+  .seg-btn.active {{
+    background: var(--thumb-bg);
+    color: var(--ink);
+    font-weight: 600;
+    box-shadow: var(--thumb-shadow);
+  }}
+  .segmented-sm {{
+    border-radius: 8px;
+    padding: 2px;
+  }}
+  .segmented-sm .seg-btn {{
+    padding: 5px 10px;
+    font-size: 12px;
+    border-radius: 6px;
+  }}
+  .btn {{
+    appearance: none;
+    -webkit-appearance: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    border: 1px solid var(--hairline-strong);
+    background: var(--btn-bg);
+    color: var(--ink);
+    padding: 6px 11px;
+    border-radius: 8px;
+    font-size: 12.5px;
+    font-weight: 500;
+    cursor: pointer;
+    touch-action: manipulation;
+    box-shadow: var(--btn-shadow);
+    transition: border-color 140ms ease, transform 80ms ease;
+    white-space: nowrap;
+  }}
+  .btn:hover {{
+    background: var(--btn-bg-hover);
+    border-color: var(--ink-tertiary);
+  }}
+  .btn:active {{ transform: translateY(0.5px); }}
+  .btn:disabled {{
+    opacity: 0.38;
+    cursor: default;
+    transform: none;
+  }}
+  .icon-btn {{
+    width: 34px;
+    height: 34px;
+    padding: 0;
+    border-radius: 8px;
+    flex: 0 0 auto;
+  }}
+  .ghost-link {{
+    appearance: none;
+    -webkit-appearance: none;
+    border: 0;
+    background: transparent;
+    color: var(--ink-secondary);
+    padding: 4px 0;
+    font-size: 13px;
+    font-weight: 500;
+    cursor: pointer;
+    touch-action: manipulation;
+  }}
+  .ghost-link:hover {{ color: var(--ink); }}
+
+  /* Quiet Metadata & Status Dots */
+  .meta-row {{
     display: flex;
     flex-wrap: wrap;
-    justify-content: space-between;
-    align-items: flex-start;
-    gap: 12px;
+    align-items: center;
+    gap: 6px 10px;
+    font-size: 12.5px;
+    color: var(--ink-secondary);
   }}
-  h1 {{ margin: 0 0 4px 0; font-size: 22px; }}
-  h2 {{ margin: 0 0 8px 0; font-size: 17px; }}
-  h3 {{ margin: 0 0 6px 0; font-size: 15px; }}
-  .muted {{ color: var(--muted); font-size: 13px; }}
-  .stats-grid {{
+  .meta-sep {{ color: var(--ink-tertiary); }}
+  .status-pill {{
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    color: var(--ink);
+    font-weight: 500;
+  }}
+  .status-dot {{
+    width: 6px;
+    height: 6px;
+    border-radius: 999px;
+    background: var(--ink-tertiary);
+    flex: 0 0 auto;
+  }}
+  .status-dot.passed, .status-dot.fixed {{ background: var(--dot-pass); }}
+  .status-dot.in_progress, .status-dot.motion {{ background: var(--dot-warn); }}
+  .status-dot.open, .status-dot.high {{ background: var(--dot-open); }}
+
+  /* Full-Viewport Desktop Workbench */
+  .app-shell {{
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
-    gap: 12px;
-    margin-top: 16px;
+    grid-template-columns: var(--sidebar-w) minmax(0, 1fr);
+    height: 100vh;
+    width: 100vw;
+    overflow: hidden;
   }}
-  .stat-box {{
-    background: var(--surface-alt);
-    border: 1px solid var(--border);
-    border-radius: 10px;
-    padding: 12px 14px;
+  .nav-drawer {{
+    height: 100vh;
+    display: flex;
+    flex-direction: column;
+    border-right: 1px solid var(--hairline);
+    background: var(--surface-subtle);
+    min-width: 0;
+    overflow: hidden;
   }}
-  .stat-val {{
-    font-size: 22px;
-    font-weight: 700;
-    margin-top: 4px;
+  .sheet-grab {{ display: none; }}
+  .sidebar-head {{
+    padding: 16px 14px 12px;
+    border-bottom: 1px solid var(--hairline);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }}
+  .sidebar-title-row {{
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 8px;
+  }}
+  .sidebar-title-row > * {{ min-width: 0; }}
+  .hub-back-link {{
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    margin-bottom: 6px;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--ink-secondary);
+    text-decoration: none;
+    transition: color 0.14s ease;
+  }}
+  .hub-back-link:hover {{ color: var(--ink); }}
+  .sidebar-kicker {{
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--ink-tertiary);
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    margin-bottom: 2px;
+  }}
+  .sidebar-summary {{
+    font-size: 12px;
+    color: var(--ink-secondary);
+    font-variant-numeric: tabular-nums;
   }}
   .progress-bar {{
-    height: 8px;
+    height: 2px;
     border-radius: 999px;
-    background: var(--border);
+    background: var(--hairline);
     overflow: hidden;
-    margin-top: 8px;
   }}
   .progress-fill {{
     height: 100%;
-    background: var(--success);
+    background: var(--dot-pass);
+    border-radius: 999px;
   }}
-  .nav-bar {{
+  .sidebar-controls {{
+    padding: 10px 12px 8px;
     display: flex;
-    flex-wrap: wrap;
+    flex-direction: column;
+    gap: 8px;
+    border-bottom: 1px solid var(--hairline);
+  }}
+  .sidebar-controls .segmented {{
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    width: 100%;
+  }}
+  .sidebar-controls .seg-btn {{ text-align: center; }}
+  .map-trigger-btn {{
+    appearance: none;
+    -webkit-appearance: none;
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 8px 10px;
+    border-radius: 8px;
+    border: 1px solid var(--hairline);
+    background: var(--bg);
+    color: var(--ink);
+    font-size: 13px;
+    font-weight: 500;
+    cursor: pointer;
+    touch-action: manipulation;
+  }}
+  .map-trigger-btn:hover {{ border-color: var(--hairline-strong); }}
+  .map-trigger-btn.active {{
+    background: var(--thumb-bg);
+    border-color: var(--hairline-strong);
+    box-shadow: var(--thumb-shadow);
+    font-weight: 600;
+  }}
+  .map-trigger-left {{
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+  }}
+  .map-trigger-count {{
+    font-size: 11.5px;
+    color: var(--ink-tertiary);
+    font-variant-numeric: tabular-nums;
+  }}
+  .sidebar-scroll {{
+    flex: 1;
+    overflow-y: auto;
+    padding: 10px 10px 24px;
+    min-height: 0;
+  }}
+  .path-list {{
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+  }}
+  .path-item {{
+    appearance: none;
+    -webkit-appearance: none;
+    text-align: left;
+    width: 100%;
+    border: 0;
+    border-left: 2px solid transparent;
+    background: transparent;
+    color: var(--ink);
+    border-radius: 0 8px 8px 0;
+    padding: 9px 10px;
+    cursor: pointer;
+    touch-action: manipulation;
+    transition: border-color 120ms ease;
+  }}
+  .path-item:hover {{ background: rgba(128, 128, 128, 0.08); }}
+  .path-item.active {{
+    background: var(--thumb-bg);
+    border-left-color: var(--ink);
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
+  }}
+  .path-item-title {{
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    font-size: 13px;
+    font-weight: 500;
+  }}
+  .path-item.active .path-item-title {{ font-weight: 600; }}
+  .path-item-meta {{
+    margin-top: 2px;
+    font-size: 11.5px;
+    color: var(--ink-tertiary);
+    font-variant-numeric: tabular-nums;
+  }}
+
+  /* Filters Bar (Inside Sidebar / Sheet when All Issues Active) */
+  .filters-bar {{
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin-bottom: 12px;
+    padding-bottom: 12px;
+    border-bottom: 1px solid var(--hairline);
+  }}
+  .filters-row {{
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 6px;
+  }}
+  .filters-bar select, .filters-bar input {{
+    width: 100%;
+    border: 1px solid var(--hairline-strong);
+    background: var(--surface);
+    color: var(--ink);
+    border-radius: 7px;
+    padding: 6px 8px;
+    font-size: 12.5px;
+    min-height: 32px;
+    min-width: 0;
+    max-width: 100%;
+  }}
+  .filter-search {{
+    width: 100%;
+    min-width: 0;
+  }}
+
+  /* Right Main Stage */
+  .stage-pane {{
+    height: 100vh;
+    overflow-y: auto;
+    background: var(--bg);
+    min-width: 0;
+    position: relative;
+  }}
+  .stage-inner {{
+    width: 100%;
+    max-width: var(--content-max);
+    margin-left: max(0px, calc(50vw - (var(--content-max) / 2) - var(--sidebar-w)));
+    margin-right: auto;
+    padding: 24px 36px 64px;
+    min-width: 0;
+  }}
+  .stage-topbar {{
+    display: flex;
     justify-content: space-between;
     align-items: center;
     gap: 12px;
-    margin-bottom: 16px;
+    padding-bottom: 14px;
+    margin-bottom: 22px;
+    border-bottom: 1px solid var(--hairline);
   }}
-  .segmented {{
-    display: inline-flex;
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: 10px;
-    padding: 4px;
-    gap: 4px;
-  }}
-  .seg-btn {{
-    border: 0;
-    background: transparent;
-    color: var(--muted);
-    padding: 8px 16px;
-    border-radius: 8px;
-    font-size: 13px;
-    font-weight: 600;
-    cursor: pointer;
-  }}
-  .seg-btn.active {{
-    background: var(--accent);
-    color: var(--accent-fg);
-  }}
-  .btn {{
-    border: 1px solid var(--border);
-    background: var(--surface);
-    color: var(--text);
-    padding: 6px 12px;
-    border-radius: 8px;
-    font-size: 13px;
-    font-weight: 600;
-    cursor: pointer;
-  }}
-  .btn:hover {{ border-color: var(--accent); }}
-  .btn.active {{
-    background: var(--accent);
-    color: var(--accent-fg);
-    border-color: var(--accent);
-  }}
-  .badge {{
-    display: inline-block;
-    padding: 2px 8px;
-    border-radius: 999px;
-    font-size: 12px;
-    font-weight: 600;
-    border: 1px solid var(--border);
-    background: var(--surface-alt);
-  }}
-  .badge.passed, .badge.fixed {{ color: var(--success); background: var(--success-bg); border-color: transparent; }}
-  .badge.in_progress, .badge.motion {{ color: var(--warn); background: var(--warn-bg); border-color: transparent; }}
-  .badge.open, .badge.high {{ color: var(--danger); background: var(--danger-bg); border-color: transparent; }}
-  .map-panel {{
-    padding: 18px 20px;
-    margin-bottom: 16px;
-  }}
-  .map-scroll {{
-    overflow-x: auto;
-    border: 1px solid var(--border);
-    border-radius: 10px;
-    background: var(--surface-alt);
-    padding: 10px;
-  }}
-  .split-layout {{
-    display: grid;
-    grid-template-columns: 300px 1fr;
-    gap: 16px;
-    align-items: start;
-  }}
-  @media (max-width: 900px) {{
-    .split-layout {{ grid-template-columns: 1fr; }}
-  }}
-  .path-list {{
-    padding: 12px;
+  .stage-topbar-actions {{
     display: flex;
-    flex-direction: column;
-    gap: 8px;
-  }}
-  .path-item {{
-    text-align: left;
-    width: 100%;
-    border: 1px solid var(--border);
-    background: var(--surface-alt);
-    color: var(--text);
-    border-radius: 10px;
-    padding: 10px 12px;
-    cursor: pointer;
-  }}
-  .path-item.active {{
-    border-color: var(--accent);
-    box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.2);
+    align-items: center;
+    gap: 6px;
   }}
   .detail-panel {{
-    padding: 18px 20px;
     display: flex;
     flex-direction: column;
-    gap: 18px;
+    gap: 28px;
+    min-width: 0;
   }}
+  .detail-panel > * {{ min-width: 0; }}
+  .path-detail-header {{
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    min-width: 0;
+  }}
+
+  /* Exploration Steps Trail */
   .steps-trail {{
     display: flex;
     flex-wrap: wrap;
-    gap: 8px;
+    gap: 8px 10px;
     align-items: center;
   }}
   .step-chip {{
-    border: 1px solid var(--border);
-    background: var(--surface-alt);
-    border-radius: 8px;
-    padding: 6px 10px;
-    font-size: 12px;
+    display: inline-flex;
+    flex-direction: column;
+    gap: 1px;
+    font-size: 13px;
+    color: var(--ink);
+    overflow-wrap: anywhere;
+    word-break: break-word;
+    min-width: 0;
   }}
-  .compare-box {{
-    border: 1px solid var(--border);
-    border-radius: 10px;
-    padding: 14px;
-    background: var(--surface-alt);
+  .step-chip-line {{
+    display: inline-flex;
+    align-items: baseline;
+    gap: 6px;
   }}
+  .step-num {{
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 18px;
+    height: 18px;
+    border-radius: 999px;
+    background: var(--surface-subtle);
+    border: 1px solid var(--hairline-strong);
+    color: var(--ink-secondary);
+    font-size: 11px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    flex: 0 0 auto;
+  }}
+  .step-sub {{
+    font-size: 11.5px;
+    color: var(--ink-tertiary);
+    padding-left: 24px;
+  }}
+  .step-arrow {{
+    color: var(--ink-tertiary);
+    font-size: 13px;
+    padding: 0 2px;
+  }}
+
+  /* Frameless Media & Wipe Comparison */
+  .compare-section {{ min-width: 0; }}
   .compare-toolbar {{
     display: flex;
     flex-wrap: wrap;
@@ -669,186 +1543,1231 @@ def _render_offline_html(model: dict[str, Any]) -> str:
     gap: 8px;
     margin-bottom: 10px;
   }}
+  .compare-toolbar-right {{
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }}
+  .ann-toggle-group {{
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }}
+  .ann-toggle-btn.active {{
+    background: var(--thumb-bg);
+    border-color: var(--ink-tertiary);
+    box-shadow: var(--thumb-shadow);
+    font-weight: 600;
+  }}
+  .ann-toggle-dot {{
+    width: 6px;
+    height: 6px;
+    border-radius: 999px;
+    background: var(--ink-tertiary);
+    flex: 0 0 auto;
+  }}
+  .ann-toggle-btn.active .ann-toggle-dot {{
+    background: #f97316;
+  }}
+  .ann-toggle-dot-diff {{
+    width: 8px;
+    height: 8px;
+    border-radius: 2px;
+    border: 1.5px dashed var(--ink-tertiary);
+    background: transparent;
+    flex: 0 0 auto;
+  }}
+  .ann-toggle-btn.active .ann-toggle-dot-diff {{
+    border-color: #0ea5e9;
+    background: rgba(14, 165, 233, 0.30);
+  }}
+  .ann-audit-off .ann-src-audit,
+  .ann-audit-off .ann-legend-audit-only {{
+    display: none !important;
+  }}
+  .ann-diff-off .ann-src-diff,
+  .ann-diff-off .ann-legend-diff-only {{
+    display: none !important;
+  }}
+  .ann-audit-off.ann-diff-off .ann-layer,
+  .ann-audit-off.ann-diff-off .ann-wipe-overlay-layer,
+  .ann-audit-off.ann-diff-off .ann-legend {{
+    display: none !important;
+  }}
+  .media-img-wrap {{
+    position: relative;
+    display: block;
+  }}
+  .video-canvas-wrap {{
+    position: relative;
+    width: 100%;
+    max-width: 920px;
+    margin: 0 auto;
+  }}
+  .ann-layer {{
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    z-index: 4;
+    overflow: hidden;
+    border-radius: 10px;
+  }}
+  .ann-wipe-overlay-layer {{
+    position: absolute;
+    left: 0;
+    top: 0;
+    height: 100%;
+    pointer-events: none;
+    z-index: 6;
+    overflow: hidden;
+    border-radius: 10px;
+  }}
+  .ann-box {{
+    position: absolute;
+    border-radius: 6px;
+    border: 2px solid #f97316;
+    background: rgba(249, 115, 22, 0.10);
+    box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.52), inset 0 0 0 1px rgba(255, 255, 255, 0.45);
+    transition: opacity 120ms ease, box-shadow 120ms ease;
+  }}
+  .ann-box.ann-after {{
+    border-color: #16a34a;
+    background: rgba(22, 163, 74, 0.09);
+  }}
+  .ann-box.ann-src-diff {{
+    border: 2px dashed #0ea5e9;
+    background: rgba(14, 165, 233, 0.08);
+    box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.45);
+  }}
+  .ann-box.highlighted {{
+    box-shadow: 0 0 0 2px #ffffff, 0 0 0 4px #f97316;
+    z-index: 2;
+  }}
+  .ann-box.ann-after.highlighted {{
+    box-shadow: 0 0 0 2px #ffffff, 0 0 0 4px #16a34a;
+  }}
+  .ann-box.ann-src-diff.highlighted {{
+    box-shadow: 0 0 0 2px #ffffff, 0 0 0 4px #0ea5e9;
+    z-index: 2;
+  }}
+  .ann-box.dimmed {{
+    opacity: 0.28;
+  }}
+  .ann-badge {{
+    position: absolute;
+    top: -10px;
+    left: -2px;
+    min-width: 18px;
+    height: 18px;
+    padding: 0 5px;
+    border-radius: 999px;
+    background: #f97316;
+    color: #ffffff;
+    font-size: 11px;
+    font-weight: 700;
+    line-height: 1;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.42);
+  }}
+  .ann-box.ann-after .ann-badge {{
+    background: #16a34a;
+  }}
+  .ann-box.ann-src-diff .ann-badge {{
+    border-radius: 5px;
+    background: #0284c7;
+  }}
+  .ann-box.ann-top-edge .ann-badge {{
+    top: 100%;
+    left: -2px;
+    margin-top: 3px;
+  }}
+  .ann-legend {{
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    max-width: 920px;
+    margin: 8px auto 0;
+  }}
+  .ann-chip {{
+    appearance: none;
+    -webkit-appearance: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 9px;
+    border-radius: 999px;
+    border: 1px solid var(--hairline-strong);
+    background: var(--surface);
+    color: var(--ink-secondary);
+    font-size: 12px;
+    cursor: pointer;
+    touch-action: manipulation;
+    text-align: left;
+  }}
+  .ann-chip:hover,
+  .ann-chip.highlighted {{
+    color: var(--ink);
+    border-color: var(--ink-tertiary);
+    background: var(--surface-subtle);
+  }}
+  .ann-chip-num {{
+    width: 16px;
+    height: 16px;
+    border-radius: 999px;
+    background: #f97316;
+    color: #ffffff;
+    font-size: 10.5px;
+    font-weight: 700;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: 0 0 auto;
+  }}
+  .ann-chip.ann-after .ann-chip-num {{
+    background: #16a34a;
+  }}
+  .ann-chip.ann-src-diff .ann-chip-num {{
+    border-radius: 4px;
+    background: #0284c7;
+    width: auto;
+    min-width: 18px;
+    padding: 0 5px;
+  }}
+  .ann-src-tag {{
+    font-size: 10px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--ink-tertiary);
+    padding-left: 2px;
+  }}
   .wipe-stage {{
     position: relative;
     width: 100%;
-    max-width: 760px;
+    max-width: 920px;
     margin: 0 auto;
     overflow: hidden;
-    border-radius: 8px;
-    border: 1px solid var(--border);
+    border-radius: 10px;
+    border: 1px solid var(--hairline);
     background: var(--surface);
+    touch-action: pan-y;
+    user-select: none;
+    -webkit-user-select: none;
   }}
   .wipe-stage img.base-img {{
     display: block;
     width: 100%;
     height: auto;
+    cursor: zoom-in;
   }}
   .wipe-overlay {{
     position: absolute;
     inset: 0;
     overflow: hidden;
+    pointer-events: none;
+    z-index: 5;
   }}
   .wipe-overlay img {{
     display: block;
     width: 100%;
     max-width: none;
     height: auto;
+    pointer-events: none;
   }}
   .wipe-divider {{
     position: absolute;
     top: 0;
     bottom: 0;
-    width: 2px;
-    background: var(--accent);
+    width: 1.5px;
+    background: rgba(255, 255, 255, 0.92);
+    box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.22);
     pointer-events: none;
+    z-index: 8;
+  }}
+  .wipe-divider::after {{
+    content: "\\2194";
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    transform: translate(-50%, -50%);
+    width: 28px;
+    height: 28px;
+    border-radius: 999px;
+    background: #ffffff;
+    color: #18181b;
+    border: 1px solid rgba(24, 24, 27, 0.16);
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.28);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 13px;
+    font-weight: 700;
+    line-height: 1;
   }}
   .wipe-range {{
     width: 100%;
-    max-width: 760px;
+    max-width: 920px;
+    min-height: 32px;
     display: block;
-    margin: 10px auto 0 auto;
-    accent-color: var(--accent);
+    margin: 8px auto 0 auto;
+    accent-color: var(--ink);
+    cursor: ew-resize;
+  }}
+  .wipe-range::-webkit-slider-thumb {{
+    width: 20px;
+    height: 20px;
+    border-radius: 999px;
+    cursor: ew-resize;
+  }}
+  .wipe-range::-moz-range-thumb {{
+    width: 20px;
+    height: 20px;
+    border-radius: 999px;
+    border: 0;
+    cursor: ew-resize;
+  }}
+  .wipe-captions {{
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 4px 12px;
+    max-width: 920px;
+    margin: 2px auto 0 auto;
+    font-size: 12px;
+    color: var(--ink-tertiary);
   }}
   .side-grid {{
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
-    gap: 12px;
+    grid-template-columns: repeat(auto-fit, minmax(min(260px, 100%), 1fr));
+    gap: 14px;
   }}
-  .media-card {{
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    background: var(--surface);
-    padding: 8px;
+  .media-frame {{
+    min-width: 0;
+    overflow-wrap: anywhere;
+    word-break: break-word;
   }}
-  .media-card img, .video-stage video {{
+  .media-frame-label {{
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    color: var(--ink-tertiary);
+    margin-bottom: 6px;
+  }}
+  .media-frame img, .video-stage video {{
     display: block;
     width: 100%;
+    max-width: 100%;
     height: auto;
-    border-radius: 6px;
+    border-radius: 10px;
+    border: 1px solid var(--hairline);
     cursor: zoom-in;
   }}
-  .video-stage video {{ cursor: default; }}
+  .video-stage video {{
+    cursor: default;
+    background: #000;
+    max-width: 920px;
+    margin: 0 auto;
+  }}
   .video-controls {{
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: 8px;
-    margin-top: 8px;
+    justify-content: space-between;
+    gap: 10px;
+    max-width: 920px;
+    margin: 10px auto 0;
   }}
-  .defect-card {{
-    border: 1px solid var(--border);
-    border-radius: 12px;
-    padding: 16px;
-    background: var(--surface);
+
+  /* Issues Stream */
+  .issues-list {{
     display: flex;
     flex-direction: column;
-    gap: 12px;
+    gap: 24px;
   }}
-  .filters-bar {{
-    padding: 14px 16px;
-    margin-bottom: 16px;
+  .defect-entry {{
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    padding-top: 24px;
+    border-top: 1px solid var(--hairline);
+    min-width: 0;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }}
+  .defect-entry:first-child {{
+    padding-top: 0;
+    border-top: 0;
+  }}
+  .defect-entry > * {{ min-width: 0; }}
+  .defect-header {{
     display: flex;
     flex-wrap: wrap;
-    gap: 10px;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 8px 16px;
+  }}
+  .defect-header-main {{
+    min-width: 0;
+    flex: 1 1 260px;
+  }}
+  .defect-header-aside {{
+    display: flex;
+    flex-wrap: wrap;
     align-items: center;
+    gap: 10px;
   }}
-  .filters-bar select, .filters-bar input {{
-    border: 1px solid var(--border);
-    background: var(--surface-alt);
-    color: var(--text);
-    border-radius: 8px;
-    padding: 6px 10px;
+  .notes-grid {{
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 14px 24px;
+  }}
+  .note-block {{
+    border-left: 2px solid var(--hairline-strong);
+    padding-left: 12px;
+    min-width: 0;
+    font-size: 13.5px;
+    color: var(--ink-secondary);
+  }}
+  .fix-summary {{
     font-size: 13px;
+    color: var(--ink-secondary);
   }}
-  .issues-list {{
+  .fix-summary strong {{ color: var(--ink); font-weight: 600; }}
+  .changed-files {{
+    font-size: 12.5px;
+    color: var(--ink-tertiary);
+  }}
+  .changed-files summary {{
+    cursor: pointer;
+    color: var(--ink-secondary);
+  }}
+  .changed-files-list {{
+    margin: 6px 0 0 0;
+    padding-left: 18px;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }}
+  .empty-state {{
+    padding: 36px 12px;
+    color: var(--ink-secondary);
+    text-align: center;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 12px;
+  }}
+
+  /* Full-Canvas & Picture-in-Picture Interactive Map View */
+  .map-view {{
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    background: var(--surface-subtle);
+  }}
+  .pip-resize-handle {{
+    display: none;
+  }}
+  .map-view.pip {{
+    position: fixed;
+    right: 24px;
+    bottom: 24px;
+    width: 400px;
+    height: 256px;
+    z-index: 400;
+    border-radius: 12px;
+    background: var(--surface);
+    border: 1px solid var(--hairline-strong);
+    box-shadow: 0 14px 40px rgba(0, 0, 0, 0.28), 0 0 0 1px rgba(255, 255, 255, 0.06);
+    overflow: hidden;
+  }}
+  .map-view.pip .pip-resize-handle {{
+    display: block;
+    position: absolute;
+    touch-action: none;
+  }}
+  .map-view.pip .pip-resize-nw {{
+    left: 0;
+    top: 0;
+    width: 18px;
+    height: 18px;
+    cursor: nwse-resize;
+    z-index: 20;
+  }}
+  .map-view.pip .pip-resize-nw::after {{
+    content: "";
+    position: absolute;
+    left: 5px;
+    top: 5px;
+    width: 7px;
+    height: 7px;
+    border-top: 2px solid var(--ink-tertiary);
+    border-left: 2px solid var(--ink-tertiary);
+    border-radius: 1px 0 0 0;
+    opacity: 0.85;
+    pointer-events: none;
+  }}
+  .map-view.pip .pip-resize-w {{
+    left: 0;
+    top: 18px;
+    bottom: 0;
+    width: 8px;
+    cursor: ew-resize;
+    z-index: 15;
+  }}
+  .map-view.pip .pip-resize-n {{
+    left: 18px;
+    right: 0;
+    top: 0;
+    height: 8px;
+    cursor: ns-resize;
+    z-index: 15;
+  }}
+  .map-view.pip .map-toolbar {{
+    padding: 6px 10px 6px 22px;
+    gap: 6px;
+    flex-wrap: nowrap;
+  }}
+  .map-view.pip .map-toolbar .section-heading {{
+    font-size: 12px;
+  }}
+  .map-view.pip #map-path-select,
+  .map-view.pip #map-zoom-out,
+  .map-view.pip #map-zoom-in,
+  .map-view.pip #map-pip-btn,
+  .map-view.pip .map-hint-float {{
+    display: none;
+  }}
+  .map-view.pip.pip-wide #map-zoom-out,
+  .map-view.pip.pip-wide #map-zoom-in {{
+    display: inline-flex;
+  }}
+  .map-view.pip .map-scale-btn {{
+    padding: 3px 7px;
+    font-size: 11px;
+    min-height: 26px;
+  }}
+  .map-view.pip .map-expand-btn {{
+    padding: 3px 8px;
+    font-size: 11px;
+    min-height: 26px;
+    gap: 4px;
+    border-radius: 6px;
+  }}
+  .map-view.pip .icon-btn {{
+    width: 26px;
+    height: 26px;
+    border-radius: 6px;
+  }}
+  .map-view.fullscreen {{
+    position: relative;
+    height: 100%;
+    width: 100%;
+    border-radius: 0;
+    border: 0;
+    box-shadow: none;
+  }}
+  .map-view.fullscreen #map-expand-btn {{
+    display: none;
+  }}
+  .app-shell.has-pip .stage-inner {{
+    padding-bottom: var(--pip-clearance, 296px);
+  }}
+  .map-scale-btn {{
+    font-variant-numeric: tabular-nums;
+    min-width: 50px;
+  }}
+  .map-toolbar {{
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: 10px;
+    padding: 12px 18px;
+    background: var(--bg);
+    border-bottom: 1px solid var(--hairline);
+  }}
+  .map-toolbar-left {{
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+  }}
+  .map-toolbar-right {{
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+  }}
+  .map-toolbar select {{
+    border: 1px solid var(--hairline-strong);
+    background: var(--surface);
+    color: var(--ink);
+    border-radius: 7px;
+    padding: 5px 8px;
+    font-size: 12.5px;
+    max-width: 240px;
+  }}
+  .map-viewport {{
+    flex: 1;
+    position: relative;
+    overflow: hidden;
+    cursor: grab;
+    touch-action: none;
+    user-select: none;
+    -webkit-user-select: none;
+  }}
+  .map-viewport.dragging {{ cursor: grabbing; }}
+  .map-stage-transform {{
+    position: absolute;
+    left: 0;
+    top: 0;
+    transform-origin: 0 0;
+  }}
+  #exploration-svg {{ display: block; }}
+  .map-hint-float {{
+    position: absolute;
+    left: 16px;
+    bottom: 16px;
+    padding: 5px 10px;
+    border-radius: 8px;
+    background: color-mix(in srgb, var(--bg) 88%, transparent);
+    border: 1px solid var(--hairline);
+    font-size: 11.5px;
+    color: var(--ink-secondary);
+    pointer-events: none;
+  }}
+
+  /* Mobile Topbar & Thumb Dock (Hidden on Desktop) */
+  .mobile-topbar, .mobile-dock, .drawer-backdrop, .sheet-close-btn {{
+    display: none;
+  }}
+
+  /* Modals (Session Info & Lightbox) */
+  .modal-overlay {{
+    position: fixed;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.52);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+    z-index: 9500;
+  }}
+  .modal-dialog {{
+    width: 100%;
+    max-width: 440px;
+    background: var(--bg);
+    border: 1px solid var(--hairline-strong);
+    border-radius: 14px;
+    padding: 18px 20px;
+    box-shadow: 0 18px 48px rgba(0, 0, 0, 0.32);
     display: flex;
     flex-direction: column;
     gap: 14px;
   }}
-  .hidden {{ display: none !important; }}
+  .modal-head {{
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 10px;
+  }}
+  .info-grid {{
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+    padding: 12px 0;
+    border-top: 1px solid var(--hairline);
+    border-bottom: 1px solid var(--hairline);
+  }}
+  .info-val {{
+    font-size: 18px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    margin-top: 2px;
+  }}
+  .info-meta {{
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    font-size: 12.5px;
+    color: var(--ink-secondary);
+  }}
+
+  body.lightbox-open {{
+    overflow: hidden;
+    overscroll-behavior: none;
+  }}
   .lightbox {{
     position: fixed;
     inset: 0;
-    background: rgba(0, 0, 0, 0.82);
+    background: rgba(9, 9, 11, 0.96);
+    display: flex;
+    flex-direction: column;
+    overscroll-behavior: contain;
+    touch-action: none;
+    z-index: 9999;
+  }}
+  .lightbox-header {{
+    flex: 0 0 auto;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: calc(10px + env(safe-area-inset-top)) max(14px, env(safe-area-inset-right)) 10px max(14px, env(safe-area-inset-left));
+    border-bottom: 1px solid rgba(255, 255, 255, 0.10);
+    background: rgba(14, 14, 17, 0.92);
+    color: #f4f4f5;
+    z-index: 2;
+  }}
+  .lightbox-caption {{
+    font-size: 13px;
+    font-weight: 500;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    min-width: 0;
+  }}
+  .lightbox-header-actions {{
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex: 0 0 auto;
+  }}
+  .lightbox-viewport {{
+    flex: 1 1 auto;
+    position: relative;
+    overflow: hidden;
+    touch-action: none;
+    user-select: none;
+    -webkit-user-select: none;
+    cursor: grab;
+  }}
+  .lightbox-viewport.dragging {{
+    cursor: grabbing;
+  }}
+  .lightbox-transform {{
+    position: absolute;
+    left: 0;
+    top: 0;
+    transform-origin: 0 0;
+    will-change: transform;
+  }}
+  .lightbox-stage {{
+    position: relative;
+    display: block;
+    border-radius: 8px;
+    overflow: hidden;
+    box-shadow: 0 12px 44px rgba(0, 0, 0, 0.55);
+  }}
+  .lightbox-stage img {{
+    display: block;
+    width: 100%;
+    height: 100%;
+    max-width: none;
+    max-height: none;
+    pointer-events: none;
+    user-select: none;
+    -webkit-user-drag: none;
+  }}
+  .lightbox-footer {{
+    flex: 0 0 auto;
     display: flex;
     align-items: center;
     justify-content: center;
-    padding: 24px;
-    z-index: 9999;
+    gap: 8px;
+    padding: 10px max(14px, env(safe-area-inset-right)) calc(10px + env(safe-area-inset-bottom)) max(14px, env(safe-area-inset-left));
+    border-top: 1px solid rgba(255, 255, 255, 0.10);
+    background: rgba(14, 14, 17, 0.92);
+    z-index: 2;
   }}
-  .lightbox img {{
-    max-width: 95vw;
-    max-height: 90vh;
-    border-radius: 10px;
-    box-shadow: 0 10px 40px rgba(0, 0, 0, 0.5);
+  .lb-btn {{
+    appearance: none;
+    -webkit-appearance: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    min-height: 36px;
+    padding: 0 12px;
+    border-radius: 9px;
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    background: rgba(39, 39, 42, 0.85);
+    color: #f4f4f5;
+    font-size: 13px;
+    font-weight: 500;
+    cursor: pointer;
+    touch-action: manipulation;
+    white-space: nowrap;
+  }}
+  .lb-btn:hover {{
+    background: rgba(63, 63, 70, 0.92);
+    border-color: rgba(255, 255, 255, 0.34);
+  }}
+  .lb-btn.active {{
+    background: rgba(63, 63, 70, 0.95);
+    border-color: rgba(255, 255, 255, 0.42);
+    font-weight: 600;
+  }}
+  .lb-icon-btn {{
+    width: 36px;
+    padding: 0;
+    font-size: 18px;
+    line-height: 1;
+  }}
+  .lb-scale-btn {{
+    min-width: 60px;
+    font-variant-numeric: tabular-nums;
+  }}
+  .lb-close-pill {{
+    display: none;
+  }}
+
+  /* Compact Desktop / Half-Screen Viewport */
+  @media (min-width: 701px) and (max-width: 1024px) {{
+    :root {{
+      --sidebar-w: 250px;
+    }}
+    .stage-inner {{
+      padding: 20px 24px 64px;
+    }}
+    .app-shell.has-pip .stage-inner {{
+      padding-bottom: var(--pip-clearance, 246px);
+    }}
+    .map-view.pip {{
+      width: 320px;
+      height: 210px;
+      right: 16px;
+      bottom: 16px;
+    }}
+  }}
+
+  /* Mobile Single-Task Focus + Bottom Thumb Dock */
+  @media (max-width: 700px), (max-height: 500px) and (pointer: coarse) {{
+    .lightbox-footer {{
+      justify-content: space-between;
+    }}
+    .lb-btn {{
+      min-height: 40px;
+    }}
+    .lb-icon-btn {{
+      width: 40px;
+    }}
+    .lb-close-pill {{
+      display: inline-flex;
+      margin-left: auto;
+      padding: 0 14px;
+    }}
+    .app-shell {{
+      display: block;
+      height: auto;
+      min-height: 100dvh;
+      width: 100%;
+      overflow: visible;
+    }}
+    .mobile-topbar {{
+      position: sticky;
+      top: 0;
+      z-index: 200;
+      height: 50px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 0 max(14px, env(safe-area-inset-left)) 0 max(14px, env(safe-area-inset-right));
+      border-bottom: 1px solid var(--hairline);
+      background: color-mix(in srgb, var(--bg) 88%, transparent);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+    }}
+    .mobile-topbar-left {{
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+      overflow: hidden;
+    }}
+    .hub-back-mobile {{
+      flex: 0 0 auto;
+      width: 28px;
+      height: 28px;
+      padding: 0;
+      text-decoration: none;
+      font-size: 14px;
+    }}
+    .mobile-app-name {{
+      font-size: 15px;
+      font-weight: 650;
+      letter-spacing: -0.02em;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }}
+    .mobile-topbar-meta {{
+      font-size: 12px;
+      color: var(--ink-secondary);
+      white-space: nowrap;
+      font-variant-numeric: tabular-nums;
+    }}
+    .mobile-topbar-actions {{
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex: 0 0 auto;
+    }}
+    .stage-pane {{
+      height: auto;
+      overflow: visible;
+      padding-bottom: calc(74px + env(safe-area-inset-bottom));
+    }}
+    .stage-inner {{
+      max-width: none;
+      margin-left: 0;
+      margin-right: 0;
+      padding: 16px max(16px, env(safe-area-inset-left)) 20px max(16px, env(safe-area-inset-right));
+    }}
+    .stage-topbar {{ display: none; }}
+    .mobile-dock {{
+      position: fixed;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      z-index: 700;
+      display: block;
+      padding: 8px max(12px, env(safe-area-inset-right)) calc(8px + env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left));
+      border-top: 1px solid var(--hairline);
+      background: var(--bg);
+    }}
+    .dock-review-grid {{
+      display: grid;
+      grid-template-columns: 44px minmax(0, 1fr) 44px 44px;
+      gap: 8px;
+      align-items: center;
+      width: 100%;
+    }}
+    .dock-map-grid {{
+      display: grid;
+      grid-template-columns: 40px 64px 40px minmax(0, 1fr);
+      gap: 8px;
+      align-items: center;
+      width: 100%;
+    }}
+    .dock-btn {{
+      height: 40px;
+      padding: 0;
+      border-radius: 10px;
+      font-size: 16px;
+    }}
+    .dock-scale-btn {{
+      height: 40px;
+      padding: 0 6px;
+      border-radius: 10px;
+      font-size: 12.5px;
+      font-variant-numeric: tabular-nums;
+    }}
+    .dock-back-btn {{
+      height: 40px;
+      width: 100%;
+      padding: 0 12px;
+      border-radius: 10px;
+      font-size: 13px;
+      font-weight: 600;
+    }}
+    .dock-picker {{
+      height: 40px;
+      width: 100%;
+      padding: 0 12px;
+      border-radius: 10px;
+      justify-content: space-between;
+      font-size: 13px;
+      min-width: 0;
+    }}
+    .dock-picker-text {{
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      min-width: 0;
+    }}
+    .drawer-backdrop {{
+      display: block;
+      position: fixed;
+      inset: 0;
+      z-index: 450;
+      background: rgba(0, 0, 0, 0.45);
+    }}
+    .nav-drawer {{
+      display: none;
+      position: fixed;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      height: auto;
+      max-height: 82dvh;
+      z-index: 500;
+      border-right: 0;
+      border-top: 1px solid var(--hairline-strong);
+      border-radius: 16px 16px 0 0;
+      background: var(--bg);
+      box-shadow: 0 -12px 36px rgba(0, 0, 0, 0.30);
+      padding-bottom: env(safe-area-inset-bottom);
+    }}
+    .nav-drawer.open {{
+      display: flex;
+    }}
+    .sheet-grab {{
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 12px 16px 8px;
+      border-bottom: 1px solid var(--hairline);
+    }}
+    .sheet-grab-title {{
+      font-size: 14px;
+      font-weight: 600;
+    }}
+    .sheet-close-btn {{ display: inline-flex; }}
+    .sidebar-head, #nav-map-btn {{ display: none; }}
+    .sidebar-controls {{ padding: 10px 14px; }}
+    .sidebar-scroll {{ padding: 10px 14px 20px; }}
+    .filters-bar select, .filters-bar input {{
+      min-height: 38px;
+      font-size: 16px;
+    }}
+    .app-shell.has-pip .stage-inner {{
+      padding-bottom: 20px;
+    }}
+    .map-view,
+    .map-view.pip,
+    .map-view.fullscreen {{
+      position: fixed;
+      inset: 0;
+      width: auto;
+      height: auto;
+      border-radius: 0;
+      border: 0;
+      box-shadow: none;
+      z-index: 600;
+      padding-top: env(safe-area-inset-top);
+      padding-bottom: calc(57px + env(safe-area-inset-bottom));
+    }}
+    .map-view .map-toolbar {{
+      padding: 10px 14px;
+      flex-wrap: nowrap;
+    }}
+    .map-view .map-toolbar .section-heading {{
+      white-space: nowrap;
+      flex: 0 0 auto;
+    }}
+    .map-view .map-toolbar-left {{
+      flex: 1 1 auto;
+      min-width: 0;
+      flex-wrap: nowrap;
+    }}
+    .map-view .map-toolbar-right {{
+      display: none;
+    }}
+    .map-view #map-path-select {{
+      display: block;
+      min-height: 36px;
+      font-size: 16px;
+      max-width: 100%;
+      flex: 1 1 auto;
+      min-width: 0;
+    }}
+    .map-view .pip-resize-handle {{
+      display: none !important;
+    }}
+    .map-view .map-hint-float {{
+      display: none;
+    }}
+  }}
+
+  @media (max-width: 640px) {{
+    h2 {{ font-size: 19px; }}
+    h3 {{ font-size: 15px; }}
+    .detail-panel {{ gap: 22px; }}
+    .steps-trail {{
+      flex-direction: column;
+      align-items: stretch;
+      gap: 10px;
+      border-left: 1px solid var(--hairline-strong);
+      margin-left: 8px;
+      padding-left: 14px;
+    }}
+    .step-arrow {{ display: none; }}
+    .compare-toolbar {{
+      flex-direction: column;
+      align-items: flex-start;
+    }}
+    .compare-toolbar .segmented-sm {{ width: 100%; display: grid; grid-template-columns: 1fr 1fr; }}
+    .compare-toolbar .seg-btn {{ text-align: center; }}
+    .side-grid, .notes-grid {{
+      grid-template-columns: minmax(0, 1fr);
+      gap: 12px;
+    }}
+    .lightbox {{ padding: 12px; }}
+  }}
+  @media (max-width: 360px) {{
+    .filters-row {{ grid-template-columns: minmax(0, 1fr); }}
   }}
 </style>
 </head>
 <body>
-  <div class="container">
-    <header class="card hero" id="hero"></header>
+  <header class="mobile-topbar" id="mobile-topbar"></header>
 
-    <div class="nav-bar">
-      <div class="segmented" role="tablist" aria-label="Report Navigation Mode">
-        <button id="mode-path-btn" class="seg-btn active" role="tab" aria-selected="true">By Exploration Path</button>
-        <button id="mode-issues-btn" class="seg-btn" role="tab" aria-selected="false">All Fixed Issues</button>
-      </div>
-      <div style="display:flex; gap:8px; align-items:center;">
-        <button id="theme-toggle" class="btn">Toggle Light / Dark</button>
-      </div>
-    </div>
+  <div class="app-shell">
+    <div id="drawer-backdrop" class="drawer-backdrop hidden"></div>
 
-    <main id="view-exploration-path">
-      <section class="card map-panel">
-        <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:8px; margin-bottom:10px;">
-          <div>
-            <h2>Visual Exploration Map</h2>
-            <div class="muted">Click any screen node or exploration path to inspect its step trail, overall before/after baseline, and fixed issues.</div>
+    <aside class="nav-drawer" id="nav-drawer" aria-label="Report Navigation">
+      <div class="sheet-grab">
+        <span class="sheet-grab-title">Navigate Report</span>
+        <button id="sheet-close-btn" class="btn icon-btn sheet-close-btn" type="button" aria-label="Close navigation">&times;</button>
+      </div>
+      <div class="sidebar-head" id="sidebar-head"></div>
+      <div class="sidebar-controls">
+        <button id="nav-map-btn" class="map-trigger-btn" type="button">
+          <span class="map-trigger-left">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="3 6 9 3 15 6 21 3 21 18 15 21 9 18 3 21"/><line x1="9" y1="3" x2="9" y2="18"/><line x1="15" y1="6" x2="15" y2="21"/></svg>
+            <span>Exploration Map</span>
+          </span>
+          <span class="map-trigger-count" id="nav-map-count"></span>
+        </button>
+        <div class="segmented" role="tablist" aria-label="Report Navigation Mode">
+          <button id="mode-path-btn" class="seg-btn active" type="button" role="tab" aria-selected="true">By Path</button>
+          <button id="mode-issues-btn" class="seg-btn" type="button" role="tab" aria-selected="false">All Issues</button>
+        </div>
+      </div>
+      <div class="sidebar-scroll">
+        <div id="nav-path-section">
+          <div class="path-list" id="path-sidebar"></div>
+        </div>
+        <div id="nav-issues-section" class="hidden">
+          <div class="filters-bar">
+            <input id="filter-search" class="filter-search" type="search" placeholder="Search issues..." />
+            <div class="filters-row">
+              <select id="filter-category" aria-label="Filter by category">
+                <option value="all">All Categories</option>
+                <option value="static">Static</option>
+                <option value="motion">Motion</option>
+              </select>
+              <select id="filter-status" aria-label="Filter by status">
+                <option value="all">All Statuses</option>
+                <option value="fixed">Fixed</option>
+                <option value="open">Open</option>
+                <option value="deferred">Deferred</option>
+              </select>
+            </div>
+            <select id="filter-path" aria-label="Filter by exploration path">
+              <option value="all">All Exploration Paths</option>
+            </select>
           </div>
-          <div id="map-legend" style="display:flex; flex-wrap:wrap; gap:8px;"></div>
+          <div class="path-list" id="issues-nav-list"></div>
         </div>
-        <div class="map-scroll">
-          <svg id="exploration-svg" width="900" height="240" aria-label="Visual Exploration Map"></svg>
-        </div>
-      </section>
-
-      <div class="split-layout">
-        <aside class="card path-list" id="path-sidebar"></aside>
-        <section class="card detail-panel" id="path-detail"></section>
       </div>
-    </main>
+    </aside>
 
-    <main id="view-all-issues" class="hidden">
-      <section class="card filters-bar">
-        <label>Category:
-          <select id="filter-category">
-            <option value="all">All Categories</option>
-            <option value="static">Static Layout</option>
-            <option value="motion">Motion &amp; Transition</option>
-          </select>
-        </label>
-        <label>Status:
-          <select id="filter-status">
-            <option value="all">All Statuses</option>
-            <option value="fixed">Fixed</option>
-            <option value="open">Open</option>
-            <option value="deferred">Deferred</option>
-          </select>
-        </label>
-        <label>Exploration Path:
-          <select id="filter-path">
-            <option value="all">All Paths</option>
-          </select>
-        </label>
-        <input id="filter-search" type="search" placeholder="Search issue title, scene, or fix summary..." style="flex:1; min-width:220px;" />
+    <main class="stage-pane" id="stage-pane">
+      <div id="review-view" class="stage-inner">
+        <div class="stage-topbar" id="stage-topbar"></div>
+        <div id="stage-review-content"></div>
+      </div>
+
+      <section id="map-view" class="map-view hidden" aria-label="Exploration Map">
+        <div class="pip-resize-handle pip-resize-nw" data-pip-resize="nw" title="Drag corner to resize map"></div>
+        <div class="pip-resize-handle pip-resize-w" data-pip-resize="w" title="Drag edge to resize width"></div>
+        <div class="pip-resize-handle pip-resize-n" data-pip-resize="n" title="Drag edge to resize height"></div>
+        <div class="map-toolbar">
+          <div class="map-toolbar-left">
+            <span class="section-heading" style="margin:0;">Exploration Map</span>
+            <select id="map-path-select" aria-label="Highlight exploration path"></select>
+          </div>
+          <div class="map-toolbar-right">
+            <button id="map-zoom-out" class="btn" type="button" aria-label="Zoom out">&minus;</button>
+            <button id="map-zoom-fit" class="btn map-scale-btn" type="button" title="Reset zoom to fit">100%</button>
+            <button id="map-zoom-in" class="btn" type="button" aria-label="Zoom in">+</button>
+            <button id="map-expand-btn" class="btn map-expand-btn" type="button" aria-label="Expand map to fullscreen" title="Expand to fullscreen">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
+              <span>Full</span>
+            </button>
+            <button id="map-pip-btn" class="btn" type="button" title="Switch to picture-in-picture">PiP</button>
+            <button id="map-hide-btn" class="btn icon-btn" type="button" aria-label="Hide exploration map" title="Hide map">&times;</button>
+          </div>
+        </div>
+        <div class="map-viewport" id="map-viewport">
+          <div class="map-stage-transform" id="map-stage-transform">
+            <svg id="exploration-svg" width="900" height="300" aria-label="Visual Exploration Map"></svg>
+          </div>
+          <div class="map-hint-float">Drag to pan &middot; Scroll or +/&minus; to zoom &middot; Click any node to review</div>
+        </div>
       </section>
-      <div class="issues-list" id="issues-list"></div>
     </main>
   </div>
 
-  <div id="lightbox" class="lightbox hidden" role="dialog" aria-label="Zoomed image preview">
-    <img id="lightbox-img" src="" alt="Zoomed preview" />
+  <nav class="mobile-dock" id="mobile-dock" aria-label="Mobile Quick Navigation">
+    <div id="dock-review-controls" class="dock-review-grid">
+      <button id="dock-prev" class="btn dock-btn" type="button" aria-label="Previous item">&lsaquo;</button>
+      <button id="dock-picker" class="btn dock-picker" type="button" aria-label="Open navigation list">
+        <span class="dock-picker-text" id="dock-picker-text">Select Path</span>
+        <span aria-hidden="true">&#9652;</span>
+      </button>
+      <button id="dock-map" class="btn dock-btn" type="button" aria-label="Open exploration map">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="3 6 9 3 15 6 21 3 21 18 15 21 9 18 3 21"/><line x1="9" y1="3" x2="9" y2="18"/><line x1="15" y1="6" x2="15" y2="21"/></svg>
+      </button>
+      <button id="dock-next" class="btn dock-btn" type="button" aria-label="Next item">&rsaquo;</button>
+    </div>
+    <div id="dock-map-controls" class="dock-map-grid hidden">
+      <button id="dock-zoom-out" class="btn dock-btn" type="button" aria-label="Zoom out">&minus;</button>
+      <button id="dock-scale-fit" class="btn dock-scale-btn" type="button" aria-label="Reset map zoom to fit">100%</button>
+      <button id="dock-zoom-in" class="btn dock-btn" type="button" aria-label="Zoom in">+</button>
+      <button id="dock-map-back" class="btn dock-back-btn" type="button">&larr; Back to Review</button>
+    </div>
+  </nav>
+
+  <div id="info-modal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-label="Session Information">
+    <div class="modal-dialog">
+      <div class="modal-head">
+        <h3>Session Overview</h3>
+        <button id="info-close-btn" class="btn icon-btn" type="button" aria-label="Close session info">&times;</button>
+      </div>
+      <div id="info-modal-body"></div>
+    </div>
+  </div>
+
+  <div id="lightbox" class="lightbox hidden" role="dialog" aria-modal="true" aria-label="Image Lightbox">
+    <div class="lightbox-header">
+      <div class="lightbox-caption" id="lightbox-caption">Image Preview</div>
+      <div class="lightbox-header-actions">
+        <button id="lightbox-ann-audit-btn" class="lb-btn ann-toggle-btn active" type="button" data-toggle-ann="audit" aria-pressed="true" title="Toggle AI Audit annotations">
+          <span class="ann-toggle-dot" aria-hidden="true"></span>
+          <span>Audit</span>
+        </button>
+        <button id="lightbox-ann-diff-btn" class="lb-btn ann-toggle-btn" type="button" data-toggle-ann="diff" aria-pressed="false" title="Toggle Pixel Diff annotations">
+          <span class="ann-toggle-dot-diff" aria-hidden="true"></span>
+          <span>Pixel Diff</span>
+        </button>
+        <button id="lightbox-close" class="lb-btn lb-icon-btn" type="button" aria-label="Close preview">&times;</button>
+      </div>
+    </div>
+    <div class="lightbox-viewport" id="lightbox-viewport">
+      <div class="lightbox-transform" id="lightbox-transform">
+        <div class="lightbox-stage" id="lightbox-stage">
+          <img id="lightbox-img" src="" alt="Zoomed preview" draggable="false" />
+          <div id="lightbox-ann-layer" class="ann-layer"></div>
+        </div>
+      </div>
+    </div>
+    <div class="lightbox-footer">
+      <button id="lightbox-zoom-out" class="lb-btn lb-icon-btn" type="button" aria-label="Zoom out">&minus;</button>
+      <button id="lightbox-zoom-reset" class="lb-btn lb-scale-btn" type="button" title="Reset zoom to fit">100%</button>
+      <button id="lightbox-zoom-in" class="lb-btn lb-icon-btn" type="button" aria-label="Zoom in">+</button>
+      <button id="lightbox-footer-close" class="lb-btn lb-close-pill" type="button">Close</button>
+    </div>
   </div>
 
   <script>
@@ -862,174 +2781,741 @@ def _render_offline_html(model: dict[str, Any]) -> str:
       .replace(/"/g, '&quot;');
   }}
 
-  const state = {{
-    mode: 'exploration_path',
-    selectedPathId: (MODEL.paths && MODEL.paths.length > 0) ? MODEL.paths[0].path_id : null,
-    selectedScreenId: null,
-    compareModes: {{}},
-    theme: null
-  }};
-
-  document.getElementById('theme-toggle').addEventListener('click', () => {{
-    const cur = document.documentElement.getAttribute('data-theme');
-    const next = cur === 'dark' ? 'light' : 'dark';
-    document.documentElement.setAttribute('data-theme', next);
-    state.theme = next;
-  }});
-
-  const lightbox = document.getElementById('lightbox');
-  const lightboxImg = document.getElementById('lightbox-img');
-  lightbox.addEventListener('click', () => lightbox.classList.add('hidden'));
-  function openZoom(src) {{
-    if (!src) return;
-    lightboxImg.src = src;
-    lightbox.classList.remove('hidden');
+  function isMobileLayout() {{
+    if (window.innerWidth <= 700) return true;
+    if (window.innerHeight <= 500 && window.matchMedia && window.matchMedia('(pointer: coarse)').matches) return true;
+    return false;
   }}
 
-  function renderHero() {{
+  function isDesktop() {{
+    return !isMobileLayout();
+  }}
+
+  const state = {{
+    mode: 'exploration_path',
+    mapMode: isDesktop() ? 'pip' : 'hidden',
+    selectedPathId: (MODEL.paths && MODEL.paths.length > 0) ? MODEL.paths[0].path_id : null,
+    selectedIssueKey: null,
+    compareModes: {{}},
+    annStates: {{}},
+    pipSize: {{ width: null, height: null }},
+    theme: null,
+    drawerOpen: false,
+    mapTransform: {{ scale: 1, tx: 24, ty: 24 }}
+  }};
+  let lightboxAnnScope = null;
+  window.__annRegistry = {{}};
+
+  function issueKeyOf(d) {{
+    return `${{d.path_id}}::${{d.defect_id}}`;
+  }}
+
+  function allDefectsFlat() {{
+    const out = [];
+    (MODEL.paths || []).forEach(p => {{
+      (p.defects || []).forEach(d => out.push({{ ...d, path_title: p.title }}));
+    }});
+    return out;
+  }}
+
+  function filteredDefects() {{
+    const catFilter = document.getElementById('filter-category').value;
+    const stFilter = document.getElementById('filter-status').value;
+    const pathFilter = document.getElementById('filter-path').value;
+    const query = document.getElementById('filter-search').value.trim().toLowerCase();
+    return allDefectsFlat().filter(d => {{
+      if (catFilter !== 'all' && d.category !== catFilter) return false;
+      if (stFilter !== 'all' && d.status !== stFilter) return false;
+      if (pathFilter !== 'all' && d.path_id !== pathFilter) return false;
+      if (query) {{
+        const hay = `${{d.title}} ${{d.scene_screen}} ${{d.fix_summary}} ${{d.path_title}}`.toLowerCase();
+        if (!hay.includes(query)) return false;
+      }}
+      return true;
+    }});
+  }}
+
+  function effectiveTheme() {{
+    const explicit = document.documentElement.getAttribute('data-theme');
+    if (explicit === 'dark' || explicit === 'light') return explicit;
+    return (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) ? 'dark' : 'light';
+  }}
+
+  function themeIconSvg(theme) {{
+    if (theme === 'dark') {{
+      return '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>';
+    }}
+    return '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>';
+  }}
+
+  function infoIconSvg() {{
+    return '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><line x1="12" y1="16" x2="12" y2="12"/><circle cx="12" cy="8" r="0.6" fill="currentColor"/></svg>';
+  }}
+
+  function getAnnState(scopeKey, hasAudit, hasDiff) {{
+    const key = String(scopeKey || '__default__');
+    if (!state.annStates[key]) {{
+      state.annStates[key] = {{ audit: true, diff: !hasAudit }};
+    }}
+    return state.annStates[key];
+  }}
+
+  function annScopeClassNames(scopeKey, hasAudit, hasDiff) {{
+    const st = getAnnState(scopeKey, hasAudit, hasDiff);
+    const cls = [];
+    if (!st.audit) cls.push('ann-audit-off');
+    if (!st.diff) cls.push('ann-diff-off');
+    return cls.join(' ');
+  }}
+
+  function renderAnnToggleControlsHtml(scopeKey, hasAudit, hasDiff) {{
+    if (!hasAudit && !hasDiff) return '';
+    const st = getAnnState(scopeKey, hasAudit, hasDiff);
+    const scopeAttr = esc(scopeKey || '__default__');
+    let btns = '';
+    if (hasAudit) {{
+      const act = st.audit ? 'active' : '';
+      const prs = st.audit ? 'true' : 'false';
+      btns += `<button class="btn ann-toggle-btn ${{act}}" type="button" data-ann-scope="${{scopeAttr}}" data-toggle-ann="audit" aria-pressed="${{prs}}" title="Toggle AI Audit annotations"><span class="ann-toggle-dot" aria-hidden="true"></span><span>Audit</span></button>`;
+    }}
+    if (hasDiff) {{
+      const act = st.diff ? 'active' : '';
+      const prs = st.diff ? 'true' : 'false';
+      btns += `<button class="btn ann-toggle-btn ${{act}}" type="button" data-ann-scope="${{scopeAttr}}" data-toggle-ann="diff" aria-pressed="${{prs}}" title="Toggle Pixel Diff regions"><span class="ann-toggle-dot-diff" aria-hidden="true"></span><span>Pixel Diff</span></button>`;
+    }}
+    return `<span class="ann-toggle-group">${{btns}}</span>`;
+  }}
+
+  function syncAnnotationScope(scopeKey) {{
+    const key = String(scopeKey || '__default__');
+    const st = getAnnState(key, true, true);
+    document.querySelectorAll('.compare-section[data-ann-scope]').forEach(sec => {{
+      if (sec.getAttribute('data-ann-scope') !== key) return;
+      sec.classList.toggle('ann-audit-off', !st.audit);
+      sec.classList.toggle('ann-diff-off', !st.diff);
+      sec.querySelectorAll('[data-toggle-ann="audit"]').forEach(btn => {{
+        btn.classList.toggle('active', st.audit);
+        btn.setAttribute('aria-pressed', st.audit ? 'true' : 'false');
+      }});
+      sec.querySelectorAll('[data-toggle-ann="diff"]').forEach(btn => {{
+        btn.classList.toggle('active', st.diff);
+        btn.setAttribute('aria-pressed', st.diff ? 'true' : 'false');
+      }});
+    }});
+    if (lightboxAnnScope === key && lightbox) {{
+      lightbox.classList.toggle('ann-audit-off', !st.audit);
+      lightbox.classList.toggle('ann-diff-off', !st.diff);
+      if (lightboxAnnAuditBtn) {{
+        lightboxAnnAuditBtn.classList.toggle('active', st.audit);
+        lightboxAnnAuditBtn.setAttribute('aria-pressed', st.audit ? 'true' : 'false');
+      }}
+      if (lightboxAnnDiffBtn) {{
+        lightboxAnnDiffBtn.classList.toggle('active', st.diff);
+        lightboxAnnDiffBtn.setAttribute('aria-pressed', st.diff ? 'true' : 'false');
+      }}
+    }}
+  }}
+
+  function toggleAnnotationSource(scopeKey, source) {{
+    const key = String(scopeKey || '__default__');
+    const st = getAnnState(key, true, true);
+    if (source === 'diff') st.diff = !st.diff;
+    else st.audit = !st.audit;
+    syncAnnotationScope(key);
+  }}
+
+  function clampPipSize(width, height) {{
+    const minW = 280;
+    const minH = 180;
+    const maxW = Math.max(minW, Math.floor(window.innerWidth * 0.5));
+    const maxH = Math.max(minH, Math.min(Math.floor(window.innerHeight * 0.78), window.innerHeight - 48));
+    return {{
+      width: Math.max(minW, Math.min(maxW, Math.round(width))),
+      height: Math.max(minH, Math.min(maxH, Math.round(height)))
+    }};
+  }}
+
+  function applyPipSize() {{
+    const mapView = document.getElementById('map-view');
+    const appShell = document.querySelector('.app-shell');
+    if (!mapView || !appShell) return;
+    if (state.mapMode !== 'pip' || !isDesktop()) {{
+      mapView.style.width = '';
+      mapView.style.height = '';
+      mapView.classList.remove('pip-wide');
+      appShell.style.removeProperty('--pip-clearance');
+      return;
+    }}
+    if (state.pipSize.width && state.pipSize.height) {{
+      const clamped = clampPipSize(state.pipSize.width, state.pipSize.height);
+      state.pipSize = clamped;
+      mapView.style.width = clamped.width + 'px';
+      mapView.style.height = clamped.height + 'px';
+      mapView.classList.toggle('pip-wide', clamped.width >= 460);
+      appShell.style.setProperty('--pip-clearance', (clamped.height + 48) + 'px');
+    }} else {{
+      mapView.style.width = '';
+      mapView.style.height = '';
+      mapView.classList.remove('pip-wide');
+      appShell.style.removeProperty('--pip-clearance');
+    }}
+  }}
+
+  function syncThemeIcons() {{
+    const icon = themeIconSvg(effectiveTheme());
+    ['theme-toggle', 'mobile-theme-toggle'].forEach(id => {{
+      const el = document.getElementById(id);
+      if (el) el.innerHTML = icon;
+    }});
+  }}
+
+  function toggleTheme() {{
+    const next = effectiveTheme() === 'dark' ? 'light' : 'dark';
+    document.documentElement.setAttribute('data-theme', next);
+    state.theme = next;
+    try {{ localStorage.setItem('auto-refine-theme', next); }} catch (_e) {{}}
+    syncThemeIcons();
+  }}
+
+  function pushOverlayHistory() {{
+    if (typeof history !== 'undefined' && history.pushState) {{
+      const cur = history.state;
+      if (!cur || !cur.autoRefineOverlay) {{
+        try {{ history.pushState({{ autoRefineOverlay: true }}, ''); }} catch (_err) {{}}
+      }}
+    }}
+  }}
+  function popOverlayHistoryIfNeeded() {{
+    if (typeof history !== 'undefined' && history.replaceState) {{
+      const cur = history.state;
+      if (cur && cur.autoRefineOverlay) {{
+        try {{ history.replaceState(null, ''); }} catch (_err) {{}}
+      }}
+    }}
+  }}
+
+  const infoModal = document.getElementById('info-modal');
+  function openInfoModal(opts = {{}}) {{
     const s = MODEL.stats;
     const pct = s.paths_total > 0 ? Math.round((s.paths_passed / s.paths_total) * 100) : 0;
     const sources = (MODEL.discovery_sources || []).join(', ');
-    document.getElementById('hero').innerHTML = `
-      <div class="hero-top">
-        <div>
-          <div class="muted mono">${{esc(MODEL.platform || 'Multi-Platform')}} · Session ${{esc(MODEL.session_id)}}</div>
-          <h1>${{esc(MODEL.app_name || 'Auto Refine')}} — Before / After Comparison Report</h1>
-          <div class="muted">Autonomously discovered from: <span class="mono">${{esc(sources || 'accessibility_tree')}}</span></div>
-        </div>
-        <div class="muted mono">Generated ${{esc(MODEL.generated_at)}}</div>
+    document.getElementById('info-modal-body').innerHTML = `
+      <div>
+        <div class="micro-label">${{esc(MODEL.platform || 'Multi-Platform')}}</div>
+        <div style="font-size:17px; font-weight:650; margin-top:2px;">${{esc(MODEL.app_name || 'Auto Refine')}}</div>
       </div>
-      <div class="stats-grid">
-        <div class="stat-box">
-          <div class="muted">Exploration Path Coverage</div>
-          <div class="stat-val">${{s.paths_passed}} / ${{s.paths_total}} <span class="muted">(${{pct}}%)</span></div>
-          <div class="progress-bar"><div class="progress-fill" style="width:${{pct}}%"></div></div>
+      <div class="info-grid">
+        <div>
+          <div class="micro-label">Path Coverage</div>
+          <div class="info-val">${{s.paths_passed}} / ${{s.paths_total}} (${{pct}}%)</div>
         </div>
-        <div class="stat-box">
-          <div class="muted">Mapped Screens</div>
-          <div class="stat-val">${{s.screens_total}}</div>
-          <div class="muted">Navigable UI destinations</div>
+        <div>
+          <div class="micro-label">Mapped Screens</div>
+          <div class="info-val">${{s.screens_total}}</div>
         </div>
-        <div class="stat-box">
-          <div class="muted">Fixed Issues</div>
-          <div class="stat-val">${{s.defects_fixed}} / ${{s.defects_total}}</div>
-          <div class="muted">${{s.defects_static}} static · ${{s.defects_motion}} motion</div>
+        <div>
+          <div class="micro-label">Fixed Issues</div>
+          <div class="info-val">${{s.defects_fixed}} / ${{s.defects_total}}</div>
+          <div class="muted">${{s.defects_static}} static &middot; ${{s.defects_motion}} motion</div>
         </div>
-        <div class="stat-box">
-          <div class="muted">Offline Media Package</div>
-          <div class="stat-val">${{s.packaged_media_files}} files</div>
-          <div class="muted">Self-contained under media/</div>
+        <div>
+          <div class="micro-label">Offline Media</div>
+          <div class="info-val">${{s.packaged_media_files}} files</div>
         </div>
+      </div>
+      <div class="info-meta">
+        <div><strong>Session:</strong> <span class="mono">${{esc(MODEL.session_id)}}</span></div>
+        <div><strong>Discovered from:</strong> <span class="mono">${{esc(sources || 'accessibility_tree')}}</span></div>
+        <div><strong>Generated:</strong> <span class="mono">${{esc(MODEL.generated_at)}}</span></div>
       </div>
     `;
+    if (infoModal.classList.contains('hidden')) {{
+      infoModal.classList.remove('hidden');
+      if (!opts.fromPopstate && !isDesktop()) pushOverlayHistory();
+    }}
+  }}
+  function closeInfoModal(opts = {{}}) {{
+    if (!infoModal.classList.contains('hidden')) {{
+      infoModal.classList.add('hidden');
+      if (!opts.fromPopstate && !isDesktop()) popOverlayHistoryIfNeeded();
+    }}
+  }}
+  document.getElementById('info-close-btn').addEventListener('click', () => closeInfoModal());
+  infoModal.addEventListener('click', (e) => {{ if (e.target === infoModal) closeInfoModal(); }});
+
+  const lightbox = document.getElementById('lightbox');
+  const lightboxCaption = document.getElementById('lightbox-caption');
+  const lightboxViewport = document.getElementById('lightbox-viewport');
+  const lightboxTransform = document.getElementById('lightbox-transform');
+  const lightboxStage = document.getElementById('lightbox-stage');
+  const lightboxImg = document.getElementById('lightbox-img');
+  const lightboxAnnLayer = document.getElementById('lightbox-ann-layer');
+  const lightboxClose = document.getElementById('lightbox-close');
+  const lightboxFooterClose = document.getElementById('lightbox-footer-close');
+  const lightboxAnnAuditBtn = document.getElementById('lightbox-ann-audit-btn');
+  const lightboxAnnDiffBtn = document.getElementById('lightbox-ann-diff-btn');
+  const lightboxZoomIn = document.getElementById('lightbox-zoom-in');
+  const lightboxZoomOut = document.getElementById('lightbox-zoom-out');
+  const lightboxZoomReset = document.getElementById('lightbox-zoom-reset');
+
+  const lightboxState = {{ scale: 1, tx: 0, ty: 0, baseW: 0, baseH: 0 }};
+
+  function clampLightboxTransform() {{
+    if (!lightboxViewport) return;
+    const vw = lightboxViewport.clientWidth || window.innerWidth;
+    const vh = lightboxViewport.clientHeight || window.innerHeight;
+    const s = Math.max(1.0, Math.min(6.0, lightboxState.scale));
+    lightboxState.scale = s;
+    const scaledW = lightboxState.baseW * s;
+    const scaledH = lightboxState.baseH * s;
+    if (scaledW <= vw) {{
+      lightboxState.tx = (vw - scaledW) / 2;
+    }} else {{
+      const minX = vw - scaledW - 24;
+      const maxX = 24;
+      lightboxState.tx = Math.max(minX, Math.min(maxX, lightboxState.tx));
+    }}
+    if (scaledH <= vh) {{
+      lightboxState.ty = (vh - scaledH) / 2;
+    }} else {{
+      const minY = vh - scaledH - 24;
+      const maxY = 24;
+      lightboxState.ty = Math.max(minY, Math.min(maxY, lightboxState.ty));
+    }}
   }}
 
-  function computeGraphLayout() {{
-    const screens = MODEL.screens || [];
-    const paths = MODEL.paths || [];
-    const adj = {{}};
-    const indeg = {{}};
-    screens.forEach(s => {{ adj[s.screen_id] = []; indeg[s.screen_id] = 0; }});
-    const edges = [];
-    paths.forEach(p => {{
-      (p.steps || []).forEach(st => {{
-        if (st.from_screen && st.to_screen) {{
-          if (!adj[st.from_screen]) adj[st.from_screen] = [];
-          if (!adj[st.to_screen]) adj[st.to_screen] = [];
-          adj[st.from_screen].push(st.to_screen);
-          indeg[st.to_screen] = (indeg[st.to_screen] || 0) + 1;
-          edges.push({{
-            path_id: p.path_id,
-            from: st.from_screen,
-            to: st.to_screen,
-            action: st.action || st.accessibility_target || 'navigate'
-          }});
-        }}
-      }});
-    }});
+  function applyLightboxTransform() {{
+    clampLightboxTransform();
+    if (lightboxTransform) {{
+      lightboxTransform.style.transform = `translate(${{lightboxState.tx}}px, ${{lightboxState.ty}}px) scale(${{lightboxState.scale}})`;
+    }}
+    if (lightboxZoomReset) {{
+      lightboxZoomReset.textContent = Math.round(lightboxState.scale * 100) + '%';
+    }}
+  }}
 
-    const layer = {{}};
-    const queue = [];
-    paths.forEach(p => {{
-      if (p.entry_screen && layer[p.entry_screen] == null) {{
-        layer[p.entry_screen] = 0;
-        queue.push(p.entry_screen);
+  function fitLightboxImage() {{
+    if (!lightboxViewport || !lightboxStage || !lightboxImg) return;
+    const vw = lightboxViewport.clientWidth || window.innerWidth;
+    const vh = lightboxViewport.clientHeight || window.innerHeight;
+    const pad = isDesktop() ? 32 : 16;
+    const natW = lightboxImg.naturalWidth || 800;
+    const natH = lightboxImg.naturalHeight || 600;
+    const availW = Math.max(120, vw - pad * 2);
+    const availH = Math.max(120, vh - pad * 2);
+    const fitRatio = Math.min(availW / natW, availH / natH);
+    const baseW = Math.max(60, Math.round(natW * fitRatio));
+    const baseH = Math.max(60, Math.round(natH * fitRatio));
+    lightboxStage.style.width = baseW + 'px';
+    lightboxStage.style.height = baseH + 'px';
+    lightboxState.baseW = baseW;
+    lightboxState.baseH = baseH;
+    lightboxState.scale = 1;
+    lightboxState.tx = (vw - baseW) / 2;
+    lightboxState.ty = (vh - baseH) / 2;
+    applyLightboxTransform();
+  }}
+
+  function zoomLightboxBy(factor, anchorX, anchorY) {{
+    if (!lightboxViewport) return;
+    const vw = lightboxViewport.clientWidth || window.innerWidth;
+    const vh = lightboxViewport.clientHeight || window.innerHeight;
+    const cx = typeof anchorX === 'number' ? anchorX : vw / 2;
+    const cy = typeof anchorY === 'number' ? anchorY : vh / 2;
+    const oldScale = lightboxState.scale;
+    const nextScale = Math.max(1.0, Math.min(6.0, oldScale * factor));
+    const ratio = nextScale / oldScale;
+    lightboxState.scale = nextScale;
+    lightboxState.tx = cx - (cx - lightboxState.tx) * ratio;
+    lightboxState.ty = cy - (cy - lightboxState.ty) * ratio;
+    applyLightboxTransform();
+  }}
+
+  function wireLightboxViewport() {{
+    if (!lightbox || !lightboxViewport) return;
+    const lbPointers = new Map();
+    const g = {{ mode: 'none', startX: 0, startY: 0, origTx: 0, origTy: 0, startDist: 1, startScale: 1, startMidX: 0, startMidY: 0, movedDist: 0 }};
+    let lastTapTime = 0;
+    let lastTapX = 0;
+    let lastTapY = 0;
+
+    const getTwo = () => Array.from(lbPointers.values()).slice(0, 2);
+    const beginPinch = () => {{
+      const [p1, p2] = getTwo();
+      const rect = lightboxViewport.getBoundingClientRect();
+      g.mode = 'pinch';
+      g.startDist = Math.max(10, Math.hypot(p2.x - p1.x, p2.y - p1.y));
+      g.startScale = lightboxState.scale;
+      g.origTx = lightboxState.tx;
+      g.origTy = lightboxState.ty;
+      g.startMidX = (p1.x + p2.x) / 2 - rect.left;
+      g.startMidY = (p1.y + p2.y) / 2 - rect.top;
+      g.movedDist = 12;
+    }};
+    const beginPan = (pt) => {{
+      g.mode = 'pan';
+      g.startX = pt.x;
+      g.startY = pt.y;
+      g.origTx = lightboxState.tx;
+      g.origTy = lightboxState.ty;
+    }};
+
+    lightboxViewport.addEventListener('pointerdown', (e) => {{
+      if (e.button !== 0 && e.pointerType === 'mouse') return;
+      lbPointers.set(e.pointerId, {{ x: e.clientX, y: e.clientY }});
+      try {{ lightboxViewport.setPointerCapture(e.pointerId); }} catch (_err) {{}}
+      lightboxViewport.classList.add('dragging');
+      if (lbPointers.size === 1) {{
+        g.movedDist = 0;
+        beginPan({{ x: e.clientX, y: e.clientY }});
+      }} else if (lbPointers.size >= 2) {{
+        beginPinch();
       }}
     }});
-    screens.forEach(s => {{
-      if ((indeg[s.screen_id] || 0) === 0 && layer[s.screen_id] == null) {{
-        layer[s.screen_id] = 0;
-        queue.push(s.screen_id);
+
+    lightboxViewport.addEventListener('pointermove', (e) => {{
+      if (!lbPointers.has(e.pointerId)) return;
+      lbPointers.set(e.pointerId, {{ x: e.clientX, y: e.clientY }});
+      if (lbPointers.size >= 2) {{
+        if (g.mode !== 'pinch') beginPinch();
+        const [p1, p2] = getTwo();
+        const rect = lightboxViewport.getBoundingClientRect();
+        const curDist = Math.max(10, Math.hypot(p2.x - p1.x, p2.y - p1.y));
+        const curMidX = (p1.x + p2.x) / 2 - rect.left;
+        const curMidY = (p1.y + p2.y) / 2 - rect.top;
+        const nextScale = Math.max(1.0, Math.min(6.0, g.startScale * (curDist / g.startDist)));
+        const ratio = nextScale / g.startScale;
+        lightboxState.scale = nextScale;
+        lightboxState.tx = curMidX - (g.startMidX - g.origTx) * ratio;
+        lightboxState.ty = curMidY - (g.startMidY - g.origTy) * ratio;
+        g.movedDist = Math.max(g.movedDist, 12);
+        applyLightboxTransform();
+      }} else if (lbPointers.size === 1 && g.mode === 'pan') {{
+        const dx = e.clientX - g.startX;
+        const dy = e.clientY - g.startY;
+        g.movedDist = Math.max(g.movedDist, Math.hypot(dx, dy));
+        if (lightboxState.scale > 1.01) {{
+          lightboxState.tx = g.origTx + dx;
+          lightboxState.ty = g.origTy + dy;
+          applyLightboxTransform();
+        }}
       }}
     }});
-    if (queue.length === 0 && screens.length > 0) {{
-      layer[screens[0].screen_id] = 0;
-      queue.push(screens[0].screen_id);
-    }}
-    while (queue.length > 0) {{
-      const u = queue.shift();
-      (adj[u] || []).forEach(v => {{
-        if (layer[v] == null) {{
-          layer[v] = layer[u] + 1;
-          queue.push(v);
+
+    const endLbPtr = (e) => {{
+      if (!lbPointers.has(e.pointerId)) return;
+      lbPointers.delete(e.pointerId);
+      try {{ lightboxViewport.releasePointerCapture(e.pointerId); }} catch (_err) {{}}
+      if (lbPointers.size >= 2) {{
+        beginPinch();
+      }} else if (lbPointers.size === 1) {{
+        beginPan(Array.from(lbPointers.values())[0]);
+      }} else {{
+        const wasTap = g.mode === 'pan' && g.movedDist < 8;
+        g.mode = 'none';
+        lightboxViewport.classList.remove('dragging');
+        if (wasTap) {{
+          const now = Date.now();
+          const rect = lightboxViewport.getBoundingClientRect();
+          const tapX = e.clientX - rect.left;
+          const tapY = e.clientY - rect.top;
+          if (now - lastTapTime < 300 && Math.hypot(tapX - lastTapX, tapY - lastTapY) < 32) {{
+            lastTapTime = 0;
+            if (lightboxState.scale > 1.05) fitLightboxImage();
+            else zoomLightboxBy(2.5, tapX, tapY);
+          }} else {{
+            lastTapTime = now;
+            lastTapX = tapX;
+            lastTapY = tapY;
+            if (e.target === lightboxViewport && lightboxState.scale <= 1.02) {{
+              closeZoom();
+            }}
+          }}
         }}
-      }});
+      }}
+    }};
+    lightboxViewport.addEventListener('pointerup', endLbPtr);
+    lightboxViewport.addEventListener('pointercancel', endLbPtr);
+    lightboxViewport.addEventListener('touchmove', (e) => {{
+      if (!lightbox.classList.contains('hidden')) e.preventDefault();
+    }}, {{ passive: false }});
+    ['gesturestart', 'gesturechange', 'gestureend'].forEach(evtName => {{
+      lightbox.addEventListener(evtName, (e) => e.preventDefault(), {{ passive: false }});
+    }});
+    lightboxViewport.addEventListener('wheel', (e) => {{
+      e.preventDefault();
+      const rect = lightboxViewport.getBoundingClientRect();
+      const factor = e.deltaY < 0 ? 1.15 : 0.87;
+      zoomLightboxBy(factor, e.clientX - rect.left, e.clientY - rect.top);
+    }}, {{ passive: false }});
+  }}
+
+  function closeZoom(opts = {{}}) {{
+    if (!lightbox.classList.contains('hidden')) {{
+      lightbox.classList.add('hidden');
+      document.body.classList.remove('lightbox-open');
+      if (lightboxAnnLayer) lightboxAnnLayer.innerHTML = '';
+      if (!opts.fromPopstate && !isDesktop()) popOverlayHistoryIfNeeded();
     }}
-    screens.forEach(s => {{
-      if (layer[s.screen_id] == null) layer[s.screen_id] = 0;
+  }}
+  if (lightboxClose) {{
+    lightboxClose.addEventListener('click', (e) => {{
+      e.stopPropagation();
+      closeZoom();
     }});
-
-    const byLayer = {{}};
-    screens.forEach(s => {{
-      const l = layer[s.screen_id];
-      if (!byLayer[l]) byLayer[l] = [];
-      byLayer[l].push(s);
+  }}
+  if (lightboxFooterClose) {{
+    lightboxFooterClose.addEventListener('click', (e) => {{
+      e.stopPropagation();
+      closeZoom();
     }});
-
-    const layers = Object.keys(byLayer).map(Number).sort((a, b) => a - b);
-    const nodePos = {{}};
-    const colGap = 230;
-    const rowGap = 96;
-    let maxRows = 1;
-    layers.forEach(l => {{ maxRows = Math.max(maxRows, byLayer[l].length); }});
-    const width = Math.max(760, (layers.length) * colGap + 60);
-    const height = Math.max(210, maxRows * rowGap + 70);
-
-    layers.forEach((l, li) => {{
-      const list = byLayer[l];
-      const totalH = list.length * rowGap;
-      const startY = Math.max(30, (height - totalH) / 2 + 12);
-      list.forEach((s, ri) => {{
-        nodePos[s.screen_id] = {{
-          x: 30 + li * colGap,
-          y: startY + ri * rowGap,
-          w: 170,
-          h: 58,
-          screen: s
-        }};
-      }});
+  }}
+  if (lightboxZoomIn) lightboxZoomIn.addEventListener('click', () => zoomLightboxBy(1.35));
+  if (lightboxZoomOut) lightboxZoomOut.addEventListener('click', () => zoomLightboxBy(1 / 1.35));
+  if (lightboxZoomReset) lightboxZoomReset.addEventListener('click', fitLightboxImage);
+  if (lightboxAnnAuditBtn) {{
+    lightboxAnnAuditBtn.addEventListener('click', (e) => {{
+      e.stopPropagation();
+      toggleAnnotationSource(lightboxAnnScope || '__lightbox__', 'audit');
     }});
+  }}
+  if (lightboxAnnDiffBtn) {{
+    lightboxAnnDiffBtn.addEventListener('click', (e) => {{
+      e.stopPropagation();
+      toggleAnnotationSource(lightboxAnnScope || '__lightbox__', 'diff');
+    }});
+  }}
+  if (lightboxImg) {{
+    lightboxImg.addEventListener('load', () => {{
+      if (!lightbox.classList.contains('hidden')) fitLightboxImage();
+    }});
+  }}
+  function openZoom(src, annotations, side, caption, scopeKey) {{
+    if (!src) return;
+    const list = Array.isArray(annotations) ? annotations : [];
+    const targetSide = side || 'both';
+    const hasAudit = list.some(a => (a.source || 'audit') === 'audit');
+    const hasDiff = list.some(a => a.source === 'diff');
+    lightboxAnnScope = scopeKey || '__lightbox__';
+    getAnnState(lightboxAnnScope, hasAudit, hasDiff);
+    if (lightboxCaption) lightboxCaption.textContent = caption || 'Image Preview';
+    if (lightboxAnnLayer) {{
+      lightboxAnnLayer.innerHTML = renderAnnotationBoxesHtml(list, targetSide, {{ isAfterVariant: targetSide === 'after' }});
+    }}
+    if (lightboxAnnAuditBtn) {{
+      lightboxAnnAuditBtn.classList.toggle('hidden', !hasAudit);
+    }}
+    if (lightboxAnnDiffBtn) {{
+      lightboxAnnDiffBtn.classList.toggle('hidden', !hasDiff);
+    }}
+    syncAnnotationScope(lightboxAnnScope);
+    if (lightbox.classList.contains('hidden')) {{
+      lightbox.classList.remove('hidden');
+      document.body.classList.add('lightbox-open');
+      if (!isDesktop()) pushOverlayHistory();
+    }}
+    lightboxImg.src = src;
+    fitLightboxImage();
+    requestAnimationFrame(fitLightboxImage);
+  }}
 
-    return {{ nodePos, edges, width, height }};
+  function openDrawer(opts = {{}}) {{
+    if (!state.drawerOpen) {{
+      state.drawerOpen = true;
+      document.getElementById('nav-drawer').classList.add('open');
+      document.getElementById('drawer-backdrop').classList.remove('hidden');
+      if (!opts.fromPopstate && !isDesktop()) pushOverlayHistory();
+    }}
+  }}
+  function closeDrawer(opts = {{}}) {{
+    if (state.drawerOpen) {{
+      state.drawerOpen = false;
+      document.getElementById('nav-drawer').classList.remove('open');
+      document.getElementById('drawer-backdrop').classList.add('hidden');
+      if (!opts.fromPopstate && !isDesktop()) popOverlayHistoryIfNeeded();
+    }}
+  }}
+  document.getElementById('drawer-backdrop').addEventListener('click', () => closeDrawer());
+  document.getElementById('sheet-close-btn').addEventListener('click', () => closeDrawer());
+
+  window.addEventListener('popstate', () => {{
+    if (!lightbox.classList.contains('hidden')) closeZoom({{ fromPopstate: true }});
+    else if (!infoModal.classList.contains('hidden')) closeInfoModal({{ fromPopstate: true }});
+    else if (state.drawerOpen) closeDrawer({{ fromPopstate: true }});
+    else if (!isDesktop() && state.mapMode === 'fullscreen') setMapMode('hidden', {{ fromPopstate: true }});
+  }});
+
+  document.addEventListener('keydown', (e) => {{
+    if (e.key === 'Escape') {{
+      if (!lightbox.classList.contains('hidden')) closeZoom();
+      else if (!infoModal.classList.contains('hidden')) closeInfoModal();
+      else if (state.drawerOpen) closeDrawer();
+      else if (state.mapMode === 'fullscreen') setMapMode(isDesktop() ? 'pip' : 'hidden');
+    }}
+  }});
+
+  const activeWipeObservers = [];
+  function syncAllWipeStages() {{
+    document.querySelectorAll('.wipe-stage').forEach(stage => {{
+      const overlayImg = stage.querySelector('.wipe-overlay img');
+      const overlayAnn = stage.querySelector('.ann-wipe-overlay-layer');
+      if (stage.clientWidth > 0) {{
+        const wPx = stage.clientWidth + 'px';
+        if (overlayImg) overlayImg.style.width = wPx;
+        if (overlayAnn) overlayAnn.style.width = wPx;
+      }}
+    }});
+  }}
+  window.addEventListener('resize', () => {{
+    syncAllWipeStages();
+    if (isDesktop() && state.drawerOpen) closeDrawer({{ fromPopstate: true }});
+    if (!isDesktop() && state.mapMode === 'pip') setMapMode('hidden', {{ fromPopstate: true }});
+    else {{
+      applyPipSize();
+      if (state.mapMode !== 'hidden') fitMapToViewport();
+    }}
+    if (!lightbox.classList.contains('hidden')) fitLightboxImage();
+  }});
+  window.addEventListener('orientationchange', () => {{
+    syncAllWipeStages();
+    if (state.mapMode !== 'hidden') setTimeout(fitMapToViewport, 120);
+    if (!lightbox.classList.contains('hidden')) setTimeout(fitLightboxImage, 120);
+  }});
+
+  function statusLabel(st) {{
+    if (st === 'passed') return 'Passed';
+    if (st === 'in_progress') return 'In Progress';
+    if (st === 'fixed') return 'Fixed';
+    if (st === 'open') return 'Open';
+    if (st === 'deferred') return 'Deferred';
+    return String(st || 'Pending');
+  }}
+
+  function isServedUnderRunsHub() {{
+    try {{
+      const proto = window.location && window.location.protocol;
+      if (proto !== 'http:' && proto !== 'https:') return false;
+      const path = String(window.location.pathname || '');
+      return /\\/runs\\/[^/]+\\//.test(path);
+    }} catch (_e) {{
+      return false;
+    }}
+  }}
+
+  function renderChromeHeaders() {{
+    const s = MODEL.stats;
+    const pct = s.paths_total > 0 ? Math.round((s.paths_passed / s.paths_total) * 100) : 0;
+    const showHubBack = isServedUnderRunsHub();
+    const sidebarHubBack = showHubBack
+      ? '<a class="hub-back-link" href="../../">&larr; All Runs</a>'
+      : '';
+    const mobileHubBack = showHubBack
+      ? '<a class="btn icon-btn hub-back-mobile" href="../../" aria-label="All runs" title="All runs">&larr;</a>'
+      : '';
+    document.getElementById('sidebar-head').innerHTML = `
+      <div class="sidebar-title-row">
+        <div>
+          ${{sidebarHubBack}}
+          <div class="sidebar-kicker">${{esc(MODEL.platform || 'Auto Refine')}}</div>
+          <h1>${{esc(MODEL.app_name || 'Comparison Report')}}</h1>
+        </div>
+        <div style="display:flex; gap:6px;">
+          <button id="info-btn" class="btn icon-btn" type="button" aria-label="Session info" title="Session info">${{infoIconSvg()}}</button>
+          <button id="theme-toggle" class="btn icon-btn" type="button" aria-label="Toggle theme" title="Toggle theme">${{themeIconSvg(effectiveTheme())}}</button>
+        </div>
+      </div>
+      <div class="sidebar-summary">${{s.paths_passed}}/${{s.paths_total}} paths &middot; ${{s.defects_fixed}}/${{s.defects_total}} fixed (${{pct}}%)</div>
+      <div class="progress-bar"><div class="progress-fill" style="width:${{pct}}%"></div></div>
+    `;
+    document.getElementById('nav-map-count').textContent = `${{s.screens_total}} screens`;
+
+    document.getElementById('mobile-topbar').innerHTML = `
+      <div class="mobile-topbar-left">
+        ${{mobileHubBack}}
+        <span class="mobile-app-name">${{esc(MODEL.app_name || 'Auto Refine')}}</span>
+        <span class="status-dot ${{s.defects_fixed === s.defects_total ? 'passed' : 'in_progress'}}"></span>
+        <span class="mobile-topbar-meta">${{s.defects_fixed}}/${{s.defects_total}} fixed</span>
+      </div>
+      <div class="mobile-topbar-actions">
+        <button id="mobile-info-btn" class="btn icon-btn" type="button" aria-label="Session info">${{infoIconSvg()}}</button>
+        <button id="mobile-theme-toggle" class="btn icon-btn" type="button" aria-label="Toggle theme">${{themeIconSvg(effectiveTheme())}}</button>
+      </div>
+    `;
+
+    document.getElementById('info-btn').addEventListener('click', openInfoModal);
+    document.getElementById('mobile-info-btn').addEventListener('click', openInfoModal);
+    document.getElementById('theme-toggle').addEventListener('click', toggleTheme);
+    document.getElementById('mobile-theme-toggle').addEventListener('click', toggleTheme);
+  }}
+
+  function buildEdgeSvgPath(points, reversed) {{
+    if (!points || points.length < 2) return '';
+    if (reversed && points.length === 4) {{
+      const [p0, c1, c2, p3] = points;
+      return `M ${{p0[0]}} ${{p0[1]}} C ${{c1[0]}} ${{c1[1]}}, ${{c2[0]}} ${{c2[1]}}, ${{p3[0]}} ${{p3[1]}}`;
+    }}
+    let d = `M ${{points[0][0]}} ${{points[0][1]}}`;
+    for (let i = 0; i < points.length - 1; i++) {{
+      const p0 = points[i];
+      const p1 = points[i + 1];
+      const dx = (p1[0] - p0[0]) * 0.48;
+      d += ` C ${{p0[0] + dx}} ${{p0[1]}}, ${{p1[0] - dx}} ${{p1[1]}}, ${{p1[0]}} ${{p1[1]}}`;
+    }}
+    return d;
+  }}
+
+  function applyMapTransform() {{
+    const el = document.getElementById('map-stage-transform');
+    if (el) {{
+      const {{ scale, tx, ty }} = state.mapTransform;
+      el.style.transform = `translate(${{tx}}px, ${{ty}}px) scale(${{scale}})`;
+    }}
+    const pctText = Math.round(state.mapTransform.scale * 100) + '%';
+    const fitBtn = document.getElementById('map-zoom-fit');
+    const dockScaleBtn = document.getElementById('dock-scale-fit');
+    if (fitBtn) fitBtn.textContent = pctText;
+    if (dockScaleBtn) dockScaleBtn.textContent = pctText;
+  }}
+
+  function fitMapToViewport() {{
+    const vp = document.getElementById('map-viewport');
+    const layout = MODEL.graph_layout;
+    if (!vp || !layout || !vp.clientWidth || !vp.clientHeight) return;
+    const gw = layout.width || 600;
+    const gh = layout.height || 300;
+    const pad = state.mapMode === 'pip' ? 16 : 28;
+    const scale = Math.min(1.18, Math.max(0.18, Math.min((vp.clientWidth - pad) / gw, (vp.clientHeight - pad) / gh)));
+    const tx = (vp.clientWidth - gw * scale) / 2;
+    const ty = (vp.clientHeight - gh * scale) / 2;
+    state.mapTransform = {{ scale, tx, ty }};
+    applyMapTransform();
+  }}
+
+  function zoomMapBy(factor, anchorX, anchorY) {{
+    const vp = document.getElementById('map-viewport');
+    if (!vp) return;
+    const cx = typeof anchorX === 'number' ? anchorX : vp.clientWidth / 2;
+    const cy = typeof anchorY === 'number' ? anchorY : vp.clientHeight / 2;
+    const oldScale = state.mapTransform.scale;
+    const nextScale = Math.min(3.0, Math.max(0.18, oldScale * factor));
+    const ratio = nextScale / oldScale;
+    state.mapTransform = {{
+      scale: nextScale,
+      tx: cx - (cx - state.mapTransform.tx) * ratio,
+      ty: cy - (cy - state.mapTransform.ty) * ratio
+    }};
+    applyMapTransform();
   }}
 
   function renderExplorationMap() {{
     const svg = document.getElementById('exploration-svg');
-    const legend = document.getElementById('map-legend');
-    const {{ nodePos, edges, width, height }} = computeGraphLayout();
+    const layout = MODEL.graph_layout || {{ nodes: [], edges: [], width: 640, height: 280 }};
+    const width = layout.width || 640;
+    const height = layout.height || 280;
     svg.setAttribute('width', String(width));
     svg.setAttribute('height', String(height));
     svg.setAttribute('viewBox', `0 0 ${{width}} ${{height}}`);
 
-    const defectCountByScreen = {{}};
-    (MODEL.paths || []).forEach(p => {{
-      (p.defects || []).forEach(d => {{
-        const sc = d.scene_screen || p.entry_screen;
-        if (sc) defectCountByScreen[sc] = (defectCountByScreen[sc] || 0) + 1;
-      }});
-    }});
-
-    const activeEdges = new Set();
     const activeScreens = new Set();
     const selPath = (MODEL.paths || []).find(p => p.path_id === state.selectedPathId);
     if (selPath) {{
@@ -1037,55 +3523,56 @@ def _render_offline_html(model: dict[str, Any]) -> str:
       (selPath.steps || []).forEach(st => {{
         if (st.from_screen) activeScreens.add(st.from_screen);
         if (st.to_screen) activeScreens.add(st.to_screen);
-        activeEdges.add(`${{selPath.path_id}}:${{st.from_screen}}->${{st.to_screen}}`);
       }});
     }}
 
     let inner = `
       <defs>
-        <marker id="map-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-          <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--muted)" />
+        <marker id="map-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--ink-tertiary)" />
         </marker>
-        <marker id="map-arrow-active" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-          <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent)" />
+        <marker id="map-arrow-active" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--route)" />
         </marker>
       </defs>
     `;
 
-    edges.forEach((e, idx) => {{
-      const u = nodePos[e.from];
-      const v = nodePos[e.to];
-      if (!u || !v) return;
-      const isAct = activeEdges.has(`${{e.path_id}}:${{e.from}}->${{e.to}}`);
-      const x1 = u.x + u.w;
-      const y1 = u.y + u.h / 2;
-      const x2 = v.x;
-      const y2 = v.y + v.h / 2;
-      const bend = (idx % 2 === 0 ? -18 : 18);
-      const cx = (x1 + x2) / 2;
-      const cy = (y1 + y2) / 2 + (x2 <= x1 ? -46 : bend);
-      const stroke = isAct ? 'var(--accent)' : 'var(--muted)';
-      const sw = isAct ? '2.5' : '1.4';
-      const marker = isAct ? 'url(#map-arrow-active)' : 'url(#map-arrow)';
-      inner += `<path d="M ${{x1}} ${{y1}} Q ${{cx}} ${{cy}} ${{x2}} ${{y2}}" fill="none" stroke="${{stroke}}" stroke-width="${{sw}}" marker-end="${{marker}}" opacity="${{isAct ? '1' : '0.55'}}" />`;
-      if (isAct && e.action) {{
-        const lx = cx;
-        const ly = (y1 + y2) / 2 + (x2 <= x1 ? -26 : bend * 0.6) - 4;
-        inner += `<text x="${{lx}}" y="${{ly}}" text-anchor="middle" fill="var(--accent)" font-size="12" font-weight="600">${{esc(e.action.slice(0, 26))}}</text>`;
-      }}
+    const inactiveEdges = [];
+    const activeEdges = [];
+    (layout.edges || []).forEach(e => {{
+      const isAct = Boolean(state.selectedPathId && (e.path_ids || []).includes(state.selectedPathId));
+      if (isAct) activeEdges.push(e);
+      else inactiveEdges.push(e);
     }});
 
-    Object.values(nodePos).forEach(np => {{
-      const sid = np.screen.screen_id;
+    const drawEdge = (e, isAct) => {{
+      const d = buildEdgeSvgPath(e.points, e.reversed);
+      if (!d) return '';
+      const stroke = isAct ? 'var(--route)' : 'var(--hairline-strong)';
+      const sw = isAct ? '2' : '1.2';
+      const dash = e.reversed ? ' stroke-dasharray="4 4"' : '';
+      const marker = isAct ? 'url(#map-arrow-active)' : 'url(#map-arrow)';
+      const titleTag = e.action ? `<title>${{esc(e.action)}}</title>` : '';
+      return `<path d="${{d}}" fill="none" stroke="${{stroke}}" stroke-width="${{sw}}"${{dash}} marker-end="${{marker}}">${{titleTag}}</path>`;
+    }};
+
+    inactiveEdges.forEach(e => {{ inner += drawEdge(e, false); }});
+    activeEdges.forEach(e => {{ inner += drawEdge(e, true); }});
+
+    (layout.nodes || []).forEach(np => {{
+      const sid = np.screen_id;
       const isAct = activeScreens.has(sid);
-      const dCnt = defectCountByScreen[sid] || 0;
-      const stroke = isAct ? 'var(--accent)' : 'var(--border)';
-      const sw = isAct ? '2.2' : '1.2';
+      const dCnt = np.defect_count || 0;
+      const countText = dCnt === 0 ? 'No issues' : (dCnt === 1 ? '1 fix' : `${{dCnt}} fixes`);
+      const stroke = isAct ? 'var(--ink)' : 'var(--hairline-strong)';
+      const sw = isAct ? '1.6' : '1';
+      const dot = isAct ? `<circle cx="${{np.x + np.w - 13}}" cy="${{np.y + 17}}" r="3.2" fill="var(--route)" />` : '';
       inner += `
         <g class="map-node" data-screen="${{esc(sid)}}" style="cursor:pointer;">
-          <rect x="${{np.x}}" y="${{np.y}}" width="${{np.w}}" height="${{np.h}}" rx="10" fill="var(--surface)" stroke="${{stroke}}" stroke-width="${{sw}}" />
-          <text x="${{np.x + 12}}" y="${{np.y + 24}}" fill="var(--text)" font-size="12" font-weight="700">${{esc((np.screen.title || sid).slice(0, 20))}}</text>
-          <text x="${{np.x + 12}}" y="${{np.y + 43}}" fill="var(--muted)" font-size="12">${{dCnt}} issue(s)</text>
+          <rect x="${{np.x}}" y="${{np.y}}" width="${{np.w}}" height="${{np.h}}" rx="8" fill="var(--surface)" stroke="${{stroke}}" stroke-width="${{sw}}" />
+          ${{dot}}
+          <text x="${{np.x + 12}}" y="${{np.y + 24}}" fill="var(--ink)" font-size="12.5" font-weight="${{isAct ? '600' : '500'}}">${{esc((np.title || sid).slice(0, 21))}}</text>
+          <text x="${{np.x + 12}}" y="${{np.y + 42}}" fill="var(--ink-tertiary)" font-size="11">${{esc(countText)}}</text>
         </g>
       `;
     }});
@@ -1093,6 +3580,7 @@ def _render_offline_html(model: dict[str, Any]) -> str:
     svg.innerHTML = inner;
     svg.querySelectorAll('.map-node').forEach(node => {{
       node.addEventListener('click', () => {{
+        if (window.__mapJustDragged) return;
         const sid = node.getAttribute('data-screen');
         const match = (MODEL.paths || []).find(p =>
           p.entry_screen === sid ||
@@ -1101,70 +3589,389 @@ def _render_offline_html(model: dict[str, Any]) -> str:
         if (match) {{
           state.selectedPathId = match.path_id;
           state.selectedScreenId = sid;
-          renderPathView();
+          state.mode = 'exploration_path';
+          if (state.mapMode === 'fullscreen') {{
+            setMapMode(isDesktop() ? 'pip' : 'hidden');
+          }}
+          renderApp();
+          scrollReviewToTop();
         }}
       }});
     }});
 
-    legend.innerHTML = (MODEL.paths || []).map(p => `
-      <button class="btn ${{p.path_id === state.selectedPathId ? 'active' : ''}}" data-legend-path="${{esc(p.path_id)}}">
-        ${{esc(p.title)}}
-      </button>
-    `).join('');
-    legend.querySelectorAll('[data-legend-path]').forEach(btn => {{
-      btn.addEventListener('click', () => {{
-        state.selectedPathId = btn.getAttribute('data-legend-path');
-        renderPathView();
+    const mapSelect = document.getElementById('map-path-select');
+    if (mapSelect && mapSelect.options.length === 0) {{
+      (MODEL.paths || []).forEach(p => {{
+        const opt = document.createElement('option');
+        opt.value = p.path_id;
+        opt.textContent = p.title;
+        mapSelect.appendChild(opt);
       }});
+    }}
+    if (mapSelect && state.selectedPathId) mapSelect.value = state.selectedPathId;
+  }}
+
+  function wireMapViewport() {{
+    const vp = document.getElementById('map-viewport');
+    if (!vp) return;
+    const activePointers = new Map();
+    let gesture = {{
+      mode: 'none',
+      startX: 0,
+      startY: 0,
+      origTx: 0,
+      origTy: 0,
+      startDist: 1,
+      startScale: 1,
+      startMidX: 0,
+      startMidY: 0,
+      movedDist: 0
+    }};
+    window.__mapJustDragged = false;
+
+    const getTwoPointers = () => Array.from(activePointers.values()).slice(0, 2);
+    const beginPinch = () => {{
+      const [p1, p2] = getTwoPointers();
+      const rect = vp.getBoundingClientRect();
+      gesture.mode = 'pinch';
+      gesture.startDist = Math.max(10, Math.hypot(p2.x - p1.x, p2.y - p1.y));
+      gesture.startScale = state.mapTransform.scale;
+      gesture.origTx = state.mapTransform.tx;
+      gesture.origTy = state.mapTransform.ty;
+      gesture.startMidX = (p1.x + p2.x) / 2 - rect.left;
+      gesture.startMidY = (p1.y + p2.y) / 2 - rect.top;
+      gesture.movedDist = 10;
+    }};
+    const beginPan = (pt) => {{
+      gesture.mode = 'pan';
+      gesture.startX = pt.x;
+      gesture.startY = pt.y;
+      gesture.origTx = state.mapTransform.tx;
+      gesture.origTy = state.mapTransform.ty;
+    }};
+
+    vp.addEventListener('pointerdown', (e) => {{
+      if (e.button !== 0 && e.pointerType === 'mouse') return;
+      activePointers.set(e.pointerId, {{ x: e.clientX, y: e.clientY }});
+      try {{ vp.setPointerCapture(e.pointerId); }} catch (_err) {{}}
+      vp.classList.add('dragging');
+      if (activePointers.size === 1) {{
+        gesture.movedDist = 0;
+        beginPan({{ x: e.clientX, y: e.clientY }});
+      }} else if (activePointers.size >= 2) {{
+        beginPinch();
+      }}
+    }});
+
+    vp.addEventListener('pointermove', (e) => {{
+      if (!activePointers.has(e.pointerId)) return;
+      activePointers.set(e.pointerId, {{ x: e.clientX, y: e.clientY }});
+      if (activePointers.size >= 2) {{
+        if (gesture.mode !== 'pinch') beginPinch();
+        const [p1, p2] = getTwoPointers();
+        const rect = vp.getBoundingClientRect();
+        const curDist = Math.max(10, Math.hypot(p2.x - p1.x, p2.y - p1.y));
+        const curMidX = (p1.x + p2.x) / 2 - rect.left;
+        const curMidY = (p1.y + p2.y) / 2 - rect.top;
+        const nextScale = Math.min(3.0, Math.max(0.18, gesture.startScale * (curDist / gesture.startDist)));
+        const ratio = nextScale / gesture.startScale;
+        state.mapTransform = {{
+          scale: nextScale,
+          tx: curMidX - (gesture.startMidX - gesture.origTx) * ratio,
+          ty: curMidY - (gesture.startMidY - gesture.origTy) * ratio
+        }};
+        gesture.movedDist = Math.max(gesture.movedDist, 10);
+        applyMapTransform();
+      }} else if (activePointers.size === 1 && gesture.mode === 'pan') {{
+        const dx = e.clientX - gesture.startX;
+        const dy = e.clientY - gesture.startY;
+        gesture.movedDist = Math.max(gesture.movedDist, Math.hypot(dx, dy));
+        state.mapTransform.tx = gesture.origTx + dx;
+        state.mapTransform.ty = gesture.origTy + dy;
+        applyMapTransform();
+      }}
+    }});
+
+    const endPointer = (e) => {{
+      if (!activePointers.has(e.pointerId)) return;
+      activePointers.delete(e.pointerId);
+      try {{ vp.releasePointerCapture(e.pointerId); }} catch (_err) {{}}
+      if (activePointers.size >= 2) {{
+        beginPinch();
+      }} else if (activePointers.size === 1) {{
+        const remaining = Array.from(activePointers.values())[0];
+        beginPan(remaining);
+      }} else {{
+        gesture.mode = 'none';
+        vp.classList.remove('dragging');
+        if (gesture.movedDist >= 6) {{
+          window.__mapJustDragged = true;
+          setTimeout(() => {{ window.__mapJustDragged = false; }}, 80);
+        }}
+      }}
+    }};
+    vp.addEventListener('pointerup', endPointer);
+    vp.addEventListener('pointercancel', endPointer);
+    ['gesturestart', 'gesturechange', 'gestureend'].forEach(evtName => {{
+      vp.addEventListener(evtName, (e) => e.preventDefault(), {{ passive: false }});
+    }});
+    vp.addEventListener('wheel', (e) => {{
+      e.preventDefault();
+      const rect = vp.getBoundingClientRect();
+      const factor = e.deltaY < 0 ? 1.12 : 0.89;
+      zoomMapBy(factor, e.clientX - rect.left, e.clientY - rect.top);
+    }}, {{ passive: false }});
+  }}
+
+  function wirePipResize() {{
+    const mapView = document.getElementById('map-view');
+    if (!mapView) return;
+    mapView.querySelectorAll('[data-pip-resize]').forEach(handle => {{
+      const edge = handle.getAttribute('data-pip-resize');
+      let resizing = false;
+      let startX = 0;
+      let startY = 0;
+      let startW = 400;
+      let startH = 256;
+
+      handle.addEventListener('pointerdown', (e) => {{
+        if (state.mapMode !== 'pip' || !isDesktop()) return;
+        if (e.button !== 0 && e.pointerType === 'mouse') return;
+        e.preventDefault();
+        e.stopPropagation();
+        const rect = mapView.getBoundingClientRect();
+        resizing = true;
+        startX = e.clientX;
+        startY = e.clientY;
+        startW = rect.width;
+        startH = rect.height;
+        try {{ handle.setPointerCapture(e.pointerId); }} catch (_err) {{}}
+      }});
+
+      handle.addEventListener('pointermove', (e) => {{
+        if (!resizing) return;
+        let nextW = startW;
+        let nextH = startH;
+        if (edge === 'nw' || edge === 'w') nextW = startW + (startX - e.clientX);
+        if (edge === 'nw' || edge === 'n') nextH = startH + (startY - e.clientY);
+        state.pipSize = clampPipSize(nextW, nextH);
+        applyPipSize();
+        fitMapToViewport();
+      }});
+
+      const endResize = (e) => {{
+        if (!resizing) return;
+        resizing = false;
+        try {{ handle.releasePointerCapture(e.pointerId); }} catch (_err) {{}}
+        fitMapToViewport();
+      }};
+      handle.addEventListener('pointerup', endResize);
+      handle.addEventListener('pointercancel', endResize);
     }});
   }}
 
-  function renderImageComparisonHtml(key, beforeRel, afterRel, beforeLabel, afterLabel) {{
+  function setMapMode(nextMode, opts = {{}}) {{
+    const prevMode = state.mapMode;
+    let resolved = nextMode;
+    if (!isDesktop() && resolved === 'pip') resolved = 'hidden';
+    state.mapMode = resolved;
+
+    if (!isDesktop()) {{
+      if (prevMode !== 'fullscreen' && resolved === 'fullscreen' && !opts.fromPopstate) {{
+        pushOverlayHistory();
+      }} else if (prevMode === 'fullscreen' && resolved !== 'fullscreen' && !opts.fromPopstate) {{
+        popOverlayHistoryIfNeeded();
+      }}
+    }}
+
+    if (resolved === 'fullscreen') closeDrawer({{ fromPopstate: true }});
+
+    const appShell = document.querySelector('.app-shell');
+    const reviewView = document.getElementById('review-view');
+    const mapView = document.getElementById('map-view');
+    const navMapBtn = document.getElementById('nav-map-btn');
+    const navMapCount = document.getElementById('nav-map-count');
+    const dockReview = document.getElementById('dock-review-controls');
+    const dockMap = document.getElementById('dock-map-controls');
+
+    mapView.classList.remove('hidden', 'pip', 'fullscreen');
+    appShell.classList.toggle('has-pip', resolved === 'pip');
+
+    if (resolved === 'hidden') {{
+      mapView.classList.add('hidden');
+      reviewView.classList.remove('hidden');
+      navMapBtn.classList.remove('active');
+      navMapCount.textContent = `${{MODEL.stats.screens_total}} screens`;
+      dockReview.classList.remove('hidden');
+      dockMap.classList.add('hidden');
+    }} else if (resolved === 'pip') {{
+      mapView.classList.add('pip');
+      reviewView.classList.remove('hidden');
+      navMapBtn.classList.add('active');
+      navMapCount.textContent = 'PiP';
+      dockReview.classList.remove('hidden');
+      dockMap.classList.add('hidden');
+      applyPipSize();
+      renderExplorationMap();
+      fitMapToViewport();
+      requestAnimationFrame(fitMapToViewport);
+    }} else {{
+      mapView.classList.add('fullscreen');
+      if (isDesktop()) reviewView.classList.add('hidden');
+      else reviewView.classList.remove('hidden');
+      navMapBtn.classList.add('active');
+      navMapCount.textContent = 'Full';
+      dockReview.classList.add('hidden');
+      dockMap.classList.remove('hidden');
+      applyPipSize();
+      renderExplorationMap();
+      fitMapToViewport();
+      requestAnimationFrame(fitMapToViewport);
+    }}
+    if (resolved === 'hidden') applyPipSize();
+    updateTopMapButtonLabel();
+  }}
+
+  function updateTopMapButtonLabel() {{
+    const topBtn = document.getElementById('top-map-btn');
+    if (!topBtn) return;
+    if (state.mapMode === 'pip') topBtn.textContent = 'Hide Map';
+    else if (state.mapMode === 'fullscreen') topBtn.textContent = 'PiP Map';
+    else topBtn.textContent = 'Show Map';
+  }}
+
+  function scrollReviewToTop() {{
+    const stagePane = document.getElementById('stage-pane');
+    if (isDesktop() && stagePane) stagePane.scrollTo({{ top: 0 }});
+    else window.scrollTo({{ top: 0 }});
+  }}
+
+  function renderAnnotationBoxesHtml(annotations, sideFilter, opts = {{}}) {{
+    const list = Array.isArray(annotations) ? annotations : [];
+    const xScale = typeof opts.xScale === 'number' ? opts.xScale : 1.0;
+    const xOffset = typeof opts.xOffset === 'number' ? opts.xOffset : 0.0;
+    const forceAfter = Boolean(opts.isAfterVariant);
+    let auditNum = 0;
+    let diffNum = 0;
+    let out = '';
+    list.forEach((ann) => {{
+      const isDiff = ann.source === 'diff';
+      const numIdx = isDiff ? diffNum++ : auditNum++;
+      const aSide = (ann.side || 'both');
+      if (sideFilter && sideFilter !== 'all' && aSide !== 'both' && aSide !== sideFilter) return;
+      const isAfter = !isDiff && (forceAfter || aSide === 'after');
+      const leftPct = (xOffset + (Number(ann.x) || 0) * xScale) * 100;
+      const topPct = (Number(ann.y) || 0) * 100;
+      const widthPct = Math.max(1, (Number(ann.w) || 0.02) * xScale * 100);
+      const heightPct = Math.max(1, (Number(ann.h) || 0.02) * 100);
+      const topEdgeCls = (Number(ann.y) || 0) < 0.05 ? 'ann-top-edge' : '';
+      const srcCls = isDiff ? 'ann-src-diff' : 'ann-src-audit';
+      const sideCls = isAfter ? 'ann-after' : '';
+      const annKey = isDiff ? `diff-${{numIdx}}` : `audit-${{numIdx}}`;
+      const badgeText = isDiff ? `\u0394${{numIdx + 1}}` : `${{numIdx + 1}}`;
+      const titleAttr = ann.label ? ` title="${{esc(ann.label)}}"` : '';
+      out += `<div class="ann-box ${{srcCls}} ${{sideCls}} ${{topEdgeCls}}" data-ann-idx="${{annKey}}" style="left:${{leftPct.toFixed(3)}}%; top:${{topPct.toFixed(3)}}%; width:${{widthPct.toFixed(3)}}%; height:${{heightPct.toFixed(3)}}%;"${{titleAttr}}><span class="ann-badge">${{badgeText}}</span></div>`;
+    }});
+    return out;
+  }}
+
+  function renderAnnotationLegendHtml(annotations) {{
+    const list = Array.isArray(annotations) ? annotations : [];
+    if (list.length === 0) return '';
+    let hasAudit = false;
+    let hasDiff = false;
+    let auditNum = 0;
+    let diffNum = 0;
+    const chipsHtml = list.map((ann) => {{
+      const isDiff = ann.source === 'diff';
+      if (isDiff) hasDiff = true;
+      else hasAudit = true;
+      const numIdx = isDiff ? diffNum++ : auditNum++;
+      const isAfter = !isDiff && ann.side === 'after';
+      const srcCls = isDiff ? 'ann-src-diff' : 'ann-src-audit';
+      const sideCls = isAfter ? 'ann-after' : '';
+      const annKey = isDiff ? `diff-${{numIdx}}` : `audit-${{numIdx}}`;
+      const badgeText = isDiff ? `\u0394${{numIdx + 1}}` : `${{numIdx + 1}}`;
+      const tag = ann.side === 'before' ? 'Before: ' : (ann.side === 'after' ? 'After: ' : '');
+      const label = ann.label || (isDiff ? `Pixel diff #${{numIdx + 1}}` : `Region #${{numIdx + 1}}`);
+      const srcTag = isDiff ? 'Diff' : 'AI';
+      return `<button class="ann-chip ${{srcCls}} ${{sideCls}}" type="button" data-ann-chip-idx="${{annKey}}"><span class="ann-chip-num">${{badgeText}}</span><span>${{esc(tag + label)}}</span><span class="ann-src-tag">${{srcTag}}</span></button>`;
+    }}).join('');
+    const legendCls = (hasAudit && !hasDiff)
+      ? 'ann-legend-audit-only'
+      : ((hasDiff && !hasAudit) ? 'ann-legend-diff-only' : '');
+    return `<div class="ann-legend ${{legendCls}}" aria-label="Annotated Regions">${{chipsHtml}}</div>`;
+  }}
+
+  function renderImageComparisonHtml(key, beforeRel, afterRel, beforeLabel, afterLabel, annotations = []) {{
+    const anns = Array.isArray(annotations) ? annotations : [];
+    window.__annRegistry[key] = anns;
     const mode = state.compareModes[key] || 'wipe';
     const hasBoth = Boolean(beforeRel && afterRel);
+    const hasAudit = anns.some(a => (a.source || 'audit') === 'audit');
+    const hasDiff = anns.some(a => a.source === 'diff');
+    const scopeCls = annScopeClassNames(key, hasAudit, hasDiff);
+    const annControls = renderAnnToggleControlsHtml(key, hasAudit, hasDiff);
     const controls = hasBoth ? `
       <div class="compare-toolbar">
-        <span class="muted">Image Comparison</span>
-        <div style="display:flex; gap:6px;">
-          <button class="btn ${{mode === 'wipe' ? 'active' : ''}}" data-cmp-key="${{esc(key)}}" data-cmp-mode="wipe">Wipe Slider</button>
-          <button class="btn ${{mode === 'side' ? 'active' : ''}}" data-cmp-key="${{esc(key)}}" data-cmp-mode="side">Side-by-Side</button>
+        <span class="micro-label">Before &amp; After</span>
+        <div class="compare-toolbar-right">
+          ${{annControls}}
+          <div class="segmented segmented-sm" role="group" aria-label="Image Comparison Mode">
+            <button class="seg-btn ${{mode === 'wipe' ? 'active' : ''}}" type="button" data-cmp-key="${{esc(key)}}" data-cmp-mode="wipe">Wipe Slider</button>
+            <button class="seg-btn ${{mode === 'side' ? 'active' : ''}}" type="button" data-cmp-key="${{esc(key)}}" data-cmp-mode="side">Side-by-Side</button>
+          </div>
         </div>
       </div>
-    ` : '';
+    ` : (annControls ? `
+      <div class="compare-toolbar">
+        <span class="micro-label">Snapshot</span>
+        <div class="compare-toolbar-right">${{annControls}}</div>
+      </div>
+    ` : '');
+    const legendHtml = renderAnnotationLegendHtml(anns);
 
     if (hasBoth && mode === 'wipe') {{
+      const wipeBeforeAnns = renderAnnotationBoxesHtml(anns, 'before', {{ isAfterVariant: false }});
+      const wipeAfterAnns = renderAnnotationBoxesHtml(anns, 'after', {{ isAfterVariant: true }});
       return `
-        <div class="compare-box">
+        <div class="compare-section ${{scopeCls}}" data-ann-scope="${{esc(key)}}">
           ${{controls}}
-          <div class="wipe-stage" data-wipe-stage="${{esc(key)}}">
-            <img class="base-img" src="${{esc(afterRel)}}" alt="${{esc(afterLabel)}}" data-zoom-src="${{esc(afterRel)}}" />
+          <div class="wipe-stage" data-wipe-stage="${{esc(key)}}" data-before-src="${{esc(beforeRel)}}" data-after-src="${{esc(afterRel)}}" data-before-label="${{esc(beforeLabel)}}" data-after-label="${{esc(afterLabel)}}" data-ann-key="${{esc(key)}}">
+            <img class="base-img" src="${{esc(afterRel)}}" alt="${{esc(afterLabel)}}" />
+            ${{wipeAfterAnns ? `<div class="ann-layer">${{wipeAfterAnns}}</div>` : ''}}
             <div class="wipe-overlay" style="width:50%;">
               <img src="${{esc(beforeRel)}}" alt="${{esc(beforeLabel)}}" />
+              ${{wipeBeforeAnns ? `<div class="ann-wipe-overlay-layer">${{wipeBeforeAnns}}</div>` : ''}}
             </div>
             <div class="wipe-divider" style="left:50%;"></div>
           </div>
           <input class="wipe-range" type="range" min="0" max="100" value="50" data-wipe-input="${{esc(key)}}" aria-label="Before and After wipe slider" />
-          <div style="display:flex; justify-content:space-between; max-width:760px; margin:4px auto 0 auto;" class="muted">
+          <div class="wipe-captions">
             <span>Left: ${{esc(beforeLabel)}}</span>
             <span>Right: ${{esc(afterLabel)}}</span>
           </div>
+          ${{legendHtml}}
         </div>
       `;
     }}
 
+    const sideBeforeAnns = renderAnnotationBoxesHtml(anns, 'before', {{ isAfterVariant: false }});
+    const sideAfterAnns = renderAnnotationBoxesHtml(anns, 'after', {{ isAfterVariant: true }});
     return `
-      <div class="compare-box">
+      <div class="compare-section ${{scopeCls}}" data-ann-scope="${{esc(key)}}">
         ${{controls}}
         <div class="side-grid">
-          <div class="media-card">
-            <div class="muted" style="margin-bottom:6px; font-weight:600;">${{esc(beforeLabel)}}</div>
-            ${{beforeRel ? `<img src="${{esc(beforeRel)}}" alt="${{esc(beforeLabel)}}" data-zoom-src="${{esc(beforeRel)}}" />` : '<div class="muted">No image recorded</div>'}}
+          <div class="media-frame">
+            <div class="media-frame-label">${{esc(beforeLabel)}}</div>
+            ${{beforeRel ? `<div class="media-img-wrap"><img src="${{esc(beforeRel)}}" alt="${{esc(beforeLabel)}}" data-zoom-src="${{esc(beforeRel)}}" data-ann-key="${{esc(key)}}" data-ann-side="before" />${{sideBeforeAnns ? `<div class="ann-layer">${{sideBeforeAnns}}</div>` : ''}}</div>` : '<div class="muted">No image recorded</div>'}}
           </div>
-          <div class="media-card">
-            <div class="muted" style="margin-bottom:6px; font-weight:600;">${{esc(afterLabel)}}</div>
-            ${{afterRel ? `<img src="${{esc(afterRel)}}" alt="${{esc(afterLabel)}}" data-zoom-src="${{esc(afterRel)}}" />` : '<div class="muted">No image recorded</div>'}}
+          <div class="media-frame">
+            <div class="media-frame-label">${{esc(afterLabel)}}</div>
+            ${{afterRel ? `<div class="media-img-wrap"><img src="${{esc(afterRel)}}" alt="${{esc(afterLabel)}}" data-zoom-src="${{esc(afterRel)}}" data-ann-key="${{esc(key)}}" data-ann-side="after" />${{sideAfterAnns ? `<div class="ann-layer">${{sideAfterAnns}}</div>` : ''}}</div>` : '<div class="muted">No image recorded</div>'}}
           </div>
         </div>
+        ${{legendHtml}}
       </div>
     `;
   }}
@@ -1173,85 +3980,109 @@ def _render_offline_html(model: dict[str, Any]) -> str:
     const catLabel = d.category === 'motion' ? 'Motion & Transition' : 'Static Layout';
     const cmpKey = `defect-${{d.path_id}}-${{d.defect_id}}`;
     const vidKey = `vid-${{d.path_id}}-${{d.defect_id}}`;
+    const anns = Array.isArray(d.annotations) ? d.annotations : [];
+    const hasAudit = anns.some(a => (a.source || 'audit') === 'audit');
+    const hasDiff = anns.some(a => a.source === 'diff');
+    const scopeCls = annScopeClassNames(cmpKey, hasAudit, hasDiff);
+    const annControls = renderAnnToggleControlsHtml(cmpKey, hasAudit, hasDiff);
     let motionHtml = '';
     if (d.category === 'motion') {{
       if (d.compare_video_rel) {{
+        const vl = d.compare_video_layout || {{ before_x: 0.0, before_w: 0.496, after_x: 0.504, after_w: 0.496 }};
+        const vidBeforeBoxes = renderAnnotationBoxesHtml(anns, 'before', {{ xScale: vl.before_w, xOffset: vl.before_x, isAfterVariant: false }});
+        const vidAfterBoxes = renderAnnotationBoxesHtml(anns, 'after', {{ xScale: vl.after_w, xOffset: vl.after_x, isAfterVariant: true }});
+        const vidBoxes = vidBeforeBoxes + vidAfterBoxes;
         motionHtml = `
-          <div class="compare-box video-stage">
+          <div class="compare-section video-stage ${{scopeCls}}" data-ann-scope="${{esc(cmpKey)}}">
             <div class="compare-toolbar">
-              <span class="muted">Side-by-Side Motion Clip (Left: Before · Right: After)</span>
+              <span class="micro-label">Motion Comparison &middot; Left: Before &middot; Right: After</span>
+              ${{annControls ? `<div class="compare-toolbar-right">${{annControls}}</div>` : ''}}
             </div>
-            <video id="${{esc(vidKey)}}" src="${{esc(d.compare_video_rel)}}" controls loop playsinline></video>
+            <div class="video-canvas-wrap">
+              <video id="${{esc(vidKey)}}" src="${{esc(d.compare_video_rel)}}" controls loop playsinline webkit-playsinline muted preload="metadata"></video>
+              ${{vidBoxes ? `<div class="ann-layer">${{vidBoxes}}</div>` : ''}}
+            </div>
             <div class="video-controls">
-              <button class="btn" data-vid-toggle="${{esc(vidKey)}}">Play / Pause</button>
-              <button class="btn" data-vid-speed="${{esc(vidKey)}}" data-rate="0.25">0.25x</button>
-              <button class="btn" data-vid-speed="${{esc(vidKey)}}" data-rate="0.5">0.5x</button>
-              <button class="btn active" data-vid-speed="${{esc(vidKey)}}" data-rate="1">1x</button>
+              <button class="btn" type="button" data-vid-toggle="${{esc(vidKey)}}">Play / Pause</button>
+              <div class="segmented segmented-sm" role="group" aria-label="Playback speed">
+                <button class="seg-btn" type="button" data-vid-speed="${{esc(vidKey)}}" data-rate="0.25">0.25&times;</button>
+                <button class="seg-btn" type="button" data-vid-speed="${{esc(vidKey)}}" data-rate="0.5">0.5&times;</button>
+                <button class="seg-btn active" type="button" data-vid-speed="${{esc(vidKey)}}" data-rate="1">1&times;</button>
+              </div>
             </div>
+            ${{renderAnnotationLegendHtml(anns)}}
           </div>
         `;
       }} else if (d.before.video_rel || d.after.video_rel) {{
+        const vidB = renderAnnotationBoxesHtml(anns, 'before', {{ isAfterVariant: false }});
+        const vidA = renderAnnotationBoxesHtml(anns, 'after', {{ isAfterVariant: true }});
         motionHtml = `
-          <div class="compare-box">
+          <div class="compare-section video-stage ${{scopeCls}}" data-ann-scope="${{esc(cmpKey)}}">
+            ${{annControls ? `<div class="compare-toolbar"><span class="micro-label">Motion Clips</span><div class="compare-toolbar-right">${{annControls}}</div></div>` : ''}}
             <div class="side-grid">
-              <div class="media-card">
-                <div class="muted" style="margin-bottom:6px;">Before Clip</div>
-                ${{d.before.video_rel ? `<video src="${{esc(d.before.video_rel)}}" controls loop playsinline></video>` : '<div class="muted">No clip</div>'}}
+              <div class="media-frame">
+                <div class="media-frame-label">Before Clip</div>
+                ${{d.before.video_rel ? `<div class="media-img-wrap"><video src="${{esc(d.before.video_rel)}}" controls loop playsinline webkit-playsinline muted preload="metadata"></video>${{vidB ? `<div class="ann-layer">${{vidB}}</div>` : ''}}</div>` : '<div class="muted">No clip</div>'}}
               </div>
-              <div class="media-card">
-                <div class="muted" style="margin-bottom:6px;">After Clip</div>
-                ${{d.after.video_rel ? `<video src="${{esc(d.after.video_rel)}}" controls loop playsinline></video>` : '<div class="muted">No clip</div>'}}
+              <div class="media-frame">
+                <div class="media-frame-label">After Clip</div>
+                ${{d.after.video_rel ? `<div class="media-img-wrap"><video src="${{esc(d.after.video_rel)}}" controls loop playsinline webkit-playsinline muted preload="metadata"></video>${{vidA ? `<div class="ann-layer">${{vidA}}</div>` : ''}}</div>` : '<div class="muted">No clip</div>'}}
               </div>
             </div>
+            ${{renderAnnotationLegendHtml(anns)}}
           </div>
         `;
       }}
     }}
 
-    const imgHtml = (d.before.frame_rel || d.after.frame_rel)
+    const hasMotionVideo = Boolean(
+      d.category === 'motion' && (d.compare_video_rel || d.before.video_rel || d.after.video_rel)
+    );
+    const imgHtml = (!hasMotionVideo && (d.before.frame_rel || d.after.frame_rel))
       ? renderImageComparisonHtml(
           cmpKey,
           d.before.frame_rel,
           d.after.frame_rel,
-          d.category === 'motion' ? 'Before Freeze Frame' : 'Before',
-          d.category === 'motion' ? 'After Freeze Frame' : 'After'
+          'Before',
+          'After',
+          anns
         )
       : '';
 
     const filesHtml = (d.changed_files && d.changed_files.length > 0)
-      ? `<details style="font-size:13px;"><summary class="muted" style="cursor:pointer;">Changed Files (${{d.changed_files.length}})</summary><ul class="mono" style="margin:6px 0 0 18px;">${{d.changed_files.map(f => `<li>${{esc(f)}}</li>`).join('')}}</ul></details>`
+      ? `<details class="changed-files"><summary>Changed Files (${{d.changed_files.length}})</summary><ul class="mono changed-files-list">${{d.changed_files.map(f => `<li>${{esc(f)}}</li>`).join('')}}</ul></details>`
       : '';
 
     return `
-      <article class="defect-card" id="card-${{esc(d.path_id)}}-${{esc(d.defect_id)}}">
-        <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:flex-start; gap:8px;">
-          <div>
+      <article class="defect-entry" id="card-${{esc(d.path_id)}}-${{esc(d.defect_id)}}">
+        <div class="defect-header">
+          <div class="defect-header-main">
             <h3>${{esc(d.title)}}</h3>
-            <div class="muted">
-              Path: <strong>${{esc(d.path_title || d.path_id)}}</strong>
-              ${{d.scene_screen ? ` · Scene: <span class="mono">${{esc(d.scene_screen)}}</span>` : ''}}
+            <div class="meta-row" style="margin-top:4px;">
+              <span class="status-pill"><span class="status-dot ${{esc(d.status)}}"></span>${{esc(statusLabel(d.status))}}</span>
+              <span class="meta-sep">&middot;</span>
+              <span>${{esc(catLabel)}}</span>
+              <span class="meta-sep">&middot;</span>
+              <span>${{esc(d.severity || 'medium')}} severity</span>
+              ${{d.scene_screen ? `<span class="meta-sep">&middot;</span><span class="mono">${{esc(d.scene_screen)}}</span>` : ''}}
+              ${{showPathJump ? `<span class="meta-sep">&middot;</span><span>${{esc(d.path_title || d.path_id)}}</span>` : ''}}
             </div>
           </div>
-          <div style="display:flex; flex-wrap:wrap; gap:6px; align-items:center;">
-            <span class="badge ${{esc(d.status)}}">${{esc(d.status)}}</span>
-            <span class="badge ${{esc(d.category)}}">${{esc(catLabel)}}</span>
-            <span class="badge ${{esc(d.severity)}}">${{esc(d.severity)}}</span>
-            ${{showPathJump ? `<button class="btn" data-jump-path="${{esc(d.path_id)}}" data-jump-defect="${{esc(d.defect_id)}}">View in Exploration Path &rarr;</button>` : ''}}
-          </div>
+          ${{showPathJump ? `<div class="defect-header-aside"><button class="ghost-link" type="button" data-jump-path="${{esc(d.path_id)}}" data-jump-defect="${{esc(d.defect_id)}}">View in Path &rarr;</button></div>` : ''}}
         </div>
         ${{motionHtml}}
         ${{imgHtml}}
-        <div class="side-grid">
-          <div class="media-card">
-            <div class="muted" style="font-weight:600; margin-bottom:4px;">Before</div>
+        <div class="notes-grid">
+          <div class="note-block">
+            <div class="micro-label" style="margin-bottom:4px;">Before</div>
             <div>${{esc(d.before.note || 'Issue observed prior to fix.')}}</div>
           </div>
-          <div class="media-card">
-            <div class="muted" style="font-weight:600; margin-bottom:4px;">After</div>
+          <div class="note-block">
+            <div class="micro-label" style="margin-bottom:4px;">After</div>
             <div>${{esc(d.after.note || d.fix_summary || 'Verified resolved after fix.')}}</div>
           </div>
         </div>
-        ${{d.fix_summary ? `<div class="muted"><strong>Fix Summary:</strong> ${{esc(d.fix_summary)}}</div>` : ''}}
+        ${{d.fix_summary ? `<div class="fix-summary"><strong>Fix Summary:</strong> ${{esc(d.fix_summary)}}</div>` : ''}}
         ${{filesHtml}}
       </article>
     `;
@@ -1263,10 +4094,14 @@ def _render_offline_html(model: dict[str, Any]) -> str:
         const key = btn.getAttribute('data-cmp-key');
         const mode = btn.getAttribute('data-cmp-mode');
         state.compareModes[key] = mode;
-        if (state.mode === 'exploration_path') renderPathDetail();
-        else renderAllIssues();
+        renderReviewStage();
       }});
     }});
+
+    while (activeWipeObservers.length > 0) {{
+      const obs = activeWipeObservers.pop();
+      try {{ obs.disconnect(); }} catch (_err) {{}}
+    }}
 
     root.querySelectorAll('[data-wipe-input]').forEach(input => {{
       const key = input.getAttribute('data-wipe-input');
@@ -1274,24 +4109,146 @@ def _render_offline_html(model: dict[str, Any]) -> str:
       if (!stage) return;
       const overlay = stage.querySelector('.wipe-overlay');
       const divider = stage.querySelector('.wipe-divider');
+      const baseImg = stage.querySelector('img.base-img');
       const overlayImg = overlay ? overlay.querySelector('img') : null;
+      const overlayAnn = overlay ? overlay.querySelector('.ann-wipe-overlay-layer') : null;
       const syncWidth = () => {{
-        if (overlayImg && stage.clientWidth > 0) {{
-          overlayImg.style.width = stage.clientWidth + 'px';
+        if (stage.clientWidth > 0) {{
+          const wPx = stage.clientWidth + 'px';
+          if (overlayImg) overlayImg.style.width = wPx;
+          if (overlayAnn) overlayAnn.style.width = wPx;
         }}
       }};
-      syncWidth();
-      window.addEventListener('resize', syncWidth);
-      input.addEventListener('input', () => {{
-        const pct = input.value + '%';
+      const applyPct = (pctVal) => {{
+        const clamped = Math.max(0, Math.min(100, Number(pctVal) || 0));
+        const rounded = Math.round(clamped * 10) / 10;
+        input.value = String(Math.round(rounded));
+        const pct = rounded + '%';
         if (overlay) overlay.style.width = pct;
         if (divider) divider.style.left = pct;
         syncWidth();
+      }};
+
+      syncWidth();
+      requestAnimationFrame(syncWidth);
+      if (baseImg) baseImg.addEventListener('load', syncWidth);
+      if (overlayImg) overlayImg.addEventListener('load', syncWidth);
+      if (typeof ResizeObserver !== 'undefined') {{
+        const ro = new ResizeObserver(syncWidth);
+        ro.observe(stage);
+        activeWipeObservers.push(ro);
+      }}
+
+      input.addEventListener('input', () => {{
+        applyPct(input.value);
+      }});
+
+      let dragStartX = 0;
+      let dragStartY = 0;
+      let tracking = false;
+      let dragging = false;
+      let suppressNextClick = false;
+      const pctFromClientX = (clientX) => {{
+        const rect = stage.getBoundingClientRect();
+        if (!rect.width) return 50;
+        return ((clientX - rect.left) / rect.width) * 100;
+      }};
+      stage.addEventListener('pointerdown', (e) => {{
+        if (e.button !== 0 && e.pointerType === 'mouse') return;
+        tracking = true;
+        dragging = false;
+        dragStartX = e.clientX;
+        dragStartY = e.clientY;
+      }});
+      stage.addEventListener('pointermove', (e) => {{
+        if (!tracking) return;
+        const dx = e.clientX - dragStartX;
+        const dy = e.clientY - dragStartY;
+        if (!dragging) {{
+          if (Math.abs(dx) < 6 && Math.abs(dy) < 6) return;
+          if (Math.abs(dy) > Math.abs(dx)) {{
+            tracking = false;
+            return;
+          }}
+          dragging = true;
+          suppressNextClick = true;
+          try {{ stage.setPointerCapture(e.pointerId); }} catch (_err) {{}}
+        }}
+        if (dragging) {{
+          applyPct(pctFromClientX(e.clientX));
+        }}
+      }});
+      const endDrag = (e) => {{
+        if (!tracking) return;
+        if (dragging) {{
+          applyPct(pctFromClientX(e.clientX));
+          try {{ stage.releasePointerCapture(e.pointerId); }} catch (_err) {{}}
+        }}
+        tracking = false;
+        dragging = false;
+      }};
+      stage.addEventListener('pointerup', endDrag);
+      stage.addEventListener('pointercancel', endDrag);
+      stage.addEventListener('click', (e) => {{
+        if (suppressNextClick) {{
+          suppressNextClick = false;
+          e.preventDefault();
+          e.stopPropagation();
+          return;
+        }}
+        const pct = pctFromClientX(e.clientX);
+        const curSplit = parseFloat(input.value || '50');
+        const chooseBefore = pct <= curSplit;
+        const src = stage.getAttribute(chooseBefore ? 'data-before-src' : 'data-after-src');
+        const label = stage.getAttribute(chooseBefore ? 'data-before-label' : 'data-after-label');
+        const annKey = stage.getAttribute('data-ann-key');
+        const anns = (annKey && window.__annRegistry && window.__annRegistry[annKey]) || [];
+        openZoom(src, anns, chooseBefore ? 'before' : 'after', label, annKey);
       }});
     }});
 
     root.querySelectorAll('[data-zoom-src]').forEach(img => {{
-      img.addEventListener('click', () => openZoom(img.getAttribute('data-zoom-src')));
+      img.addEventListener('click', () => {{
+        const src = img.getAttribute('data-zoom-src');
+        const annKey = img.getAttribute('data-ann-key');
+        const annSide = img.getAttribute('data-ann-side') || 'both';
+        const anns = (annKey && window.__annRegistry && window.__annRegistry[annKey]) || [];
+        openZoom(src, anns, annSide, img.getAttribute('alt') || '', annKey);
+      }});
+    }});
+
+    root.querySelectorAll('[data-toggle-ann]').forEach(btn => {{
+      btn.addEventListener('click', () => {{
+        const sec = btn.closest('[data-ann-scope]');
+        const scopeKey = btn.getAttribute('data-ann-scope') || (sec && sec.getAttribute('data-ann-scope')) || '__default__';
+        toggleAnnotationSource(scopeKey, btn.getAttribute('data-toggle-ann'));
+      }});
+    }});
+
+    root.querySelectorAll('.compare-section').forEach(section => {{
+      const chips = section.querySelectorAll('[data-ann-chip-idx]');
+      const boxes = section.querySelectorAll('[data-ann-idx]');
+      if (chips.length === 0 || boxes.length === 0) return;
+      const setHighlight = (targetIdx) => {{
+        boxes.forEach(b => {{
+          const active = targetIdx !== null && b.getAttribute('data-ann-idx') === targetIdx;
+          b.classList.toggle('highlighted', active);
+          b.classList.toggle('dimmed', targetIdx !== null && !active);
+        }});
+        chips.forEach(c => {{
+          const active = targetIdx !== null && c.getAttribute('data-ann-chip-idx') === targetIdx;
+          c.classList.toggle('highlighted', active);
+        }});
+      }};
+      chips.forEach(chip => {{
+        const idx = chip.getAttribute('data-ann-chip-idx');
+        chip.addEventListener('mouseenter', () => setHighlight(idx));
+        chip.addEventListener('mouseleave', () => setHighlight(null));
+        chip.addEventListener('click', () => {{
+          const already = chip.classList.contains('highlighted');
+          setHighlight(already ? null : idx);
+        }});
+      }});
     }});
 
     root.querySelectorAll('[data-vid-toggle]').forEach(btn => {{
@@ -1319,165 +4276,305 @@ def _render_offline_html(model: dict[str, Any]) -> str:
         const pid = btn.getAttribute('data-jump-path');
         const did = btn.getAttribute('data-jump-defect');
         state.selectedPathId = pid;
-        switchMode('exploration_path');
+        state.mode = 'exploration_path';
+        if (state.mapMode === 'fullscreen') setMapMode(isDesktop() ? 'pip' : 'hidden');
+        renderApp();
         const target = document.getElementById(`card-${{pid}}-${{did}}`);
         if (target) target.scrollIntoView({{ behavior: 'smooth', block: 'center' }});
       }});
     }});
   }}
 
-  function renderPathSidebar() {{
-    const el = document.getElementById('path-sidebar');
-    const paths = MODEL.paths || [];
-    if (paths.length === 0) {{
-      el.innerHTML = '<div class="muted">No exploration paths recorded yet.</div>';
-      return;
+  function stepNavigation(delta) {{
+    if (state.mode === 'exploration_path') {{
+      const paths = MODEL.paths || [];
+      if (paths.length === 0) return;
+      const curIdx = Math.max(0, paths.findIndex(p => p.path_id === state.selectedPathId));
+      const nextIdx = Math.max(0, Math.min(paths.length - 1, curIdx + delta));
+      state.selectedPathId = paths[nextIdx].path_id;
+    }} else {{
+      const list = filteredDefects();
+      if (list.length === 0) return;
+      const curIdx = Math.max(0, list.findIndex(d => issueKeyOf(d) === state.selectedIssueKey));
+      const nextIdx = Math.max(0, Math.min(list.length - 1, curIdx + delta));
+      state.selectedIssueKey = issueKeyOf(list[nextIdx]);
     }}
-    el.innerHTML = paths.map(p => {{
-      const fixedCnt = (p.defects || []).filter(d => d.status === 'fixed').length;
-      const totalCnt = (p.defects || []).length;
-      return `
-        <button class="path-item ${{p.path_id === state.selectedPathId ? 'active' : ''}}" data-select-path="${{esc(p.path_id)}}">
-          <div style="display:flex; justify-content:space-between; gap:6px; align-items:center;">
-            <strong>${{esc(p.title)}}</strong>
-            <span class="badge ${{esc(p.status)}}">${{esc(p.status)}}</span>
-          </div>
-          <div class="muted" style="margin-top:4px;">${{esc(p.priority)}} · ${{fixedCnt}}/${{totalCnt}} fixed · ${{(p.steps || []).length}} steps</div>
-        </button>
-      `;
-    }}).join('');
-    el.querySelectorAll('[data-select-path]').forEach(btn => {{
-      btn.addEventListener('click', () => {{
-        state.selectedPathId = btn.getAttribute('data-select-path');
-        renderPathView();
-      }});
-    }});
+    if (state.mapMode === 'fullscreen') setMapMode(isDesktop() ? 'pip' : 'hidden');
+    renderApp();
+    scrollReviewToTop();
   }}
 
-  function renderPathDetail() {{
-    const el = document.getElementById('path-detail');
-    const p = (MODEL.paths || []).find(item => item.path_id === state.selectedPathId);
-    if (!p) {{
-      el.innerHTML = '<div class="muted">Select an exploration path to view its Before/After comparisons.</div>';
-      return;
+  function renderSidebarLists() {{
+    const paths = MODEL.paths || [];
+    const pathEl = document.getElementById('path-sidebar');
+    if (paths.length === 0) {{
+      pathEl.innerHTML = '<div class="muted" style="padding:8px;">No exploration paths recorded yet.</div>';
+    }} else {{
+      pathEl.innerHTML = paths.map(p => {{
+        const fixedCnt = (p.defects || []).filter(d => d.status === 'fixed').length;
+        const totalCnt = (p.defects || []).length;
+        const isAct = p.path_id === state.selectedPathId;
+        return `
+          <button class="path-item ${{isAct ? 'active' : ''}}" type="button" data-select-path="${{esc(p.path_id)}}">
+            <div class="path-item-title">
+              <span>${{esc(p.title)}}</span>
+              <span class="status-dot ${{esc(p.status)}}"></span>
+            </div>
+            <div class="path-item-meta">${{esc(p.priority)}} &middot; ${{fixedCnt}}/${{totalCnt}} fixed &middot; ${{(p.steps || []).length}} steps</div>
+          </button>
+        `;
+      }}).join('');
+      pathEl.querySelectorAll('[data-select-path]').forEach(btn => {{
+        btn.addEventListener('click', () => {{
+          state.selectedPathId = btn.getAttribute('data-select-path');
+          closeDrawer();
+          if (state.mapMode === 'fullscreen') setMapMode(isDesktop() ? 'pip' : 'hidden');
+          renderApp();
+          scrollReviewToTop();
+        }});
+      }});
     }}
 
-    const stepsHtml = (p.steps || []).length > 0
-      ? p.steps.map((st, idx) => `
-          <div class="step-chip">
-            <strong>${{idx + 1}}.</strong> ${{esc(st.action || 'Step')}}
-            ${{st.accessibility_target ? `<div class="muted mono">${{esc(st.accessibility_target)}}</div>` : ''}}
-            ${{st.to_screen ? `<div class="muted">&rarr; ${{esc(st.to_screen)}}</div>` : ''}}
-          </div>
-        `).join('<span class="muted">&rarr;</span>')
-      : '<div class="muted">No navigation steps recorded.</div>';
+    const issues = filteredDefects();
+    const issueNavEl = document.getElementById('issues-nav-list');
+    if (issues.length === 0) {{
+      issueNavEl.innerHTML = '<div class="muted" style="padding:8px;">No issues match the current filters.</div>';
+    }} else {{
+      if (!issues.some(d => issueKeyOf(d) === state.selectedIssueKey)) {{
+        state.selectedIssueKey = issueKeyOf(issues[0]);
+      }}
+      issueNavEl.innerHTML = issues.map(d => {{
+        const k = issueKeyOf(d);
+        const isAct = k === state.selectedIssueKey;
+        const cat = d.category === 'motion' ? 'Motion' : 'Static';
+        return `
+          <button class="path-item ${{isAct ? 'active' : ''}}" type="button" data-select-issue="${{esc(k)}}">
+            <div class="path-item-title">
+              <span>${{esc(d.title)}}</span>
+              <span class="status-dot ${{esc(d.status)}}"></span>
+            </div>
+            <div class="path-item-meta">${{esc(cat)}} &middot; ${{esc(d.severity || 'medium')}} &middot; ${{esc(d.path_title)}}</div>
+          </button>
+        `;
+      }}).join('');
+      issueNavEl.querySelectorAll('[data-select-issue]').forEach(btn => {{
+        btn.addEventListener('click', () => {{
+          state.selectedIssueKey = btn.getAttribute('data-select-issue');
+          closeDrawer();
+          if (state.mapMode === 'fullscreen') setMapMode(isDesktop() ? 'pip' : 'hidden');
+          renderApp();
+          scrollReviewToTop();
+        }});
+      }});
+    }}
+  }}
 
-    const baseFrame = p.baseline ? p.baseline.frame_rel : null;
-    const finFrame = p.final ? p.final.frame_rel : null;
-    const overviewHtml = (baseFrame || finFrame)
-      ? renderImageComparisonHtml(`overview-${{p.path_id}}`, baseFrame, finFrame, 'Before Campaign (Baseline)', 'After Campaign (Final)')
-      : '<div class="compare-box muted">Whole-path overview baseline/final frames were not attached for this path.</div>';
-
-    const defectsHtml = (p.defects || []).length > 0
-      ? p.defects.map(d => renderDefectCardHtml({{ ...d, path_title: p.title }}, false)).join('')
-      : '<div class="compare-box muted">No defects found on this exploration path.</div>';
-
-    el.innerHTML = `
-      <div>
-        <div style="display:flex; flex-wrap:wrap; justify-content:space-between; gap:8px; align-items:center;">
-          <div>
-            <h2>${{esc(p.title)}}</h2>
-            <div class="muted mono">${{esc(p.path_id)}} · Entry: ${{esc(p.entry_screen || 'app_launch')}} · Source: ${{esc(p.discovery_source || 'accessibility_tree')}}</div>
-          </div>
-          <div style="display:flex; gap:6px;">
-            <span class="badge">${{esc(p.priority)}}</span>
-            <span class="badge ${{esc(p.status)}}">${{esc(p.status)}}</span>
-          </div>
-        </div>
+  function renderStageTopbarAndDock(idx, total, label) {{
+    const topEl = document.getElementById('stage-topbar');
+    const canPrev = total > 0 && idx > 0;
+    const canNext = total > 0 && idx < total - 1;
+    topEl.innerHTML = `
+      <div class="meta-row">
+        <span style="font-weight:600; color:var(--ink);">${{esc(label)}}</span>
+        <span class="meta-sep">&middot;</span>
+        <span>${{total > 0 ? `${{idx + 1}} of ${{total}}` : '0 items'}}</span>
       </div>
-
-      <div>
-        <h3>Exploration Steps</h3>
-        <div class="steps-trail">${{stepsHtml}}</div>
-      </div>
-
-      <div>
-        <h3>Whole-Path Before vs After Overview</h3>
-        ${{overviewHtml}}
-      </div>
-
-      <div>
-        <h3>Issues Fixed on This Exploration Path (${{(p.defects || []).length}})</h3>
-        <div class="issues-list">${{defectsHtml}}</div>
+      <div class="stage-topbar-actions">
+        <button class="btn" type="button" id="top-prev-btn" ${{canPrev ? '' : 'disabled'}}>&larr; Prev</button>
+        <button class="btn" type="button" id="top-next-btn" ${{canNext ? '' : 'disabled'}}>Next &rarr;</button>
+        <button class="btn" type="button" id="top-map-btn">Map</button>
       </div>
     `;
-    wireInteractiveControls(el);
-  }}
-
-  function renderPathView() {{
-    renderExplorationMap();
-    renderPathSidebar();
-    renderPathDetail();
-  }}
-
-  function renderAllIssues() {{
-    const catFilter = document.getElementById('filter-category').value;
-    const stFilter = document.getElementById('filter-status').value;
-    const pathFilter = document.getElementById('filter-path').value;
-    const query = document.getElementById('filter-search').value.trim().toLowerCase();
-
-    const all = [];
-    (MODEL.paths || []).forEach(p => {{
-      (p.defects || []).forEach(d => all.push({{ ...d, path_title: p.title }}));
+    document.getElementById('top-prev-btn').addEventListener('click', () => stepNavigation(-1));
+    document.getElementById('top-next-btn').addEventListener('click', () => stepNavigation(1));
+    document.getElementById('top-map-btn').addEventListener('click', () => {{
+      if (state.mapMode === 'hidden') setMapMode(isDesktop() ? 'pip' : 'fullscreen');
+      else if (state.mapMode === 'fullscreen') setMapMode(isDesktop() ? 'pip' : 'hidden');
+      else setMapMode('hidden');
     }});
+    updateTopMapButtonLabel();
 
-    const filtered = all.filter(d => {{
-      if (catFilter !== 'all' && d.category !== catFilter) return false;
-      if (stFilter !== 'all' && d.status !== stFilter) return false;
-      if (pathFilter !== 'all' && d.path_id !== pathFilter) return false;
-      if (query) {{
-        const hay = `${{d.title}} ${{d.scene_screen}} ${{d.fix_summary}} ${{d.path_title}}`.toLowerCase();
-        if (!hay.includes(query)) return false;
+    const dockPrev = document.getElementById('dock-prev');
+    const dockNext = document.getElementById('dock-next');
+    const dockText = document.getElementById('dock-picker-text');
+    dockPrev.disabled = !canPrev;
+    dockNext.disabled = !canNext;
+    dockText.textContent = total > 0 ? `${{idx + 1}}/${{total}} \u00b7 ${{label}}` : label;
+  }}
+
+  function renderReviewStage() {{
+    const contentEl = document.getElementById('stage-review-content');
+    if (state.mode === 'exploration_path') {{
+      const paths = MODEL.paths || [];
+      const curIdx = paths.findIndex(p => p.path_id === state.selectedPathId);
+      const p = curIdx >= 0 ? paths[curIdx] : paths[0];
+      if (!p) {{
+        renderStageTopbarAndDock(0, 0, 'No Exploration Paths');
+        contentEl.innerHTML = '<div class="empty-state">No exploration paths recorded yet.</div>';
+        return;
       }}
-      return true;
-    }});
+      state.selectedPathId = p.path_id;
+      renderStageTopbarAndDock(Math.max(0, curIdx), paths.length, p.title);
 
-    const listEl = document.getElementById('issues-list');
-    if (filtered.length === 0) {{
-      listEl.innerHTML = '<div class="card" style="padding:20px;" class="muted">No issues match the current filters.</div>';
-      return;
+      const stepsHtml = (p.steps || []).length > 0
+        ? p.steps.map((st, idx) => `
+            <div class="step-chip">
+              <div class="step-chip-line">
+                <span class="step-num">${{idx + 1}}</span>
+                <span>${{esc(st.action || 'Step')}}</span>
+              </div>
+              ${{st.accessibility_target ? `<div class="step-sub mono">${{esc(st.accessibility_target)}}</div>` : ''}}
+              ${{st.to_screen ? `<div class="step-sub">&rarr; ${{esc(st.to_screen)}}</div>` : ''}}
+            </div>
+          `).join('<span class="step-arrow" aria-hidden="true">&rarr;</span>')
+        : '<div class="muted">No navigation steps recorded.</div>';
+
+      const baseFrame = p.baseline ? p.baseline.frame_rel : null;
+      const finFrame = p.final ? p.final.frame_rel : null;
+      const overviewHtml = (baseFrame || finFrame)
+        ? renderImageComparisonHtml(`overview-${{p.path_id}}`, baseFrame, finFrame, 'Before Campaign (Baseline)', 'After Campaign (Final)')
+        : '<div class="muted">Whole-path overview baseline/final frames were not attached for this path.</div>';
+
+      const defectsHtml = (p.defects || []).length > 0
+        ? p.defects.map(d => renderDefectCardHtml({{ ...d, path_title: p.title }}, false)).join('')
+        : '<div class="muted">No defects found on this exploration path.</div>';
+
+      contentEl.innerHTML = `
+        <div class="detail-panel">
+          <div class="path-detail-header">
+            <h2>${{esc(p.title)}}</h2>
+            <div class="meta-row">
+              <span class="status-pill"><span class="status-dot ${{esc(p.status)}}"></span>${{esc(statusLabel(p.status))}}</span>
+              <span class="meta-sep">&middot;</span>
+              <span>${{esc(p.priority)}}</span>
+              <span class="meta-sep">&middot;</span>
+              <span class="mono">${{esc(p.path_id)}}</span>
+              <span class="meta-sep">&middot;</span>
+              <span>Entry: <span class="mono">${{esc(p.entry_screen || 'app_launch')}}</span></span>
+            </div>
+          </div>
+
+          <div>
+            <div class="section-heading">Exploration Steps</div>
+            <div class="steps-trail">${{stepsHtml}}</div>
+          </div>
+
+          <div>
+            <div class="section-heading">Whole-Path Overview</div>
+            ${{overviewHtml}}
+          </div>
+
+          <div>
+            <div class="section-heading">Fixed Issues (${{(p.defects || []).length}})</div>
+            <div class="issues-list">${{defectsHtml}}</div>
+          </div>
+        </div>
+      `;
+      wireInteractiveControls(contentEl);
+    }} else {{
+      const issues = filteredDefects();
+      if (issues.length === 0) {{
+        renderStageTopbarAndDock(0, 0, 'No Matching Issues');
+        contentEl.innerHTML = `
+          <div class="empty-state">
+            <div>No issues match the current filters.</div>
+            <button id="reset-filters-btn" class="btn" type="button">Reset Filters</button>
+          </div>
+        `;
+        const resetBtn = document.getElementById('reset-filters-btn');
+        if (resetBtn) {{
+          resetBtn.addEventListener('click', () => {{
+            document.getElementById('filter-category').value = 'all';
+            document.getElementById('filter-status').value = 'all';
+            document.getElementById('filter-path').value = 'all';
+            document.getElementById('filter-search').value = '';
+            renderApp();
+          }});
+        }}
+        return;
+      }}
+      let curIdx = issues.findIndex(d => issueKeyOf(d) === state.selectedIssueKey);
+      if (curIdx < 0) {{
+        curIdx = 0;
+        state.selectedIssueKey = issueKeyOf(issues[0]);
+      }}
+      const d = issues[curIdx];
+      renderStageTopbarAndDock(curIdx, issues.length, d.title);
+      contentEl.innerHTML = `<div class="detail-panel">${{renderDefectCardHtml(d, true)}}</div>`;
+      wireInteractiveControls(contentEl);
     }}
-    listEl.innerHTML = filtered.map(d => renderDefectCardHtml(d, true)).join('');
-    wireInteractiveControls(listEl);
   }}
 
-  function switchMode(mode) {{
-    state.mode = mode;
+  function syncModeTabs() {{
     const pathBtn = document.getElementById('mode-path-btn');
     const issueBtn = document.getElementById('mode-issues-btn');
-    const pathView = document.getElementById('view-exploration-path');
-    const issueView = document.getElementById('view-all-issues');
-    if (mode === 'exploration_path') {{
+    const pathNav = document.getElementById('nav-path-section');
+    const issueNav = document.getElementById('nav-issues-section');
+    if (state.mode === 'exploration_path') {{
       pathBtn.classList.add('active');
       pathBtn.setAttribute('aria-selected', 'true');
       issueBtn.classList.remove('active');
       issueBtn.setAttribute('aria-selected', 'false');
-      pathView.classList.remove('hidden');
-      issueView.classList.add('hidden');
-      renderPathView();
+      pathNav.classList.remove('hidden');
+      issueNav.classList.add('hidden');
     }} else {{
       issueBtn.classList.add('active');
       issueBtn.setAttribute('aria-selected', 'true');
       pathBtn.classList.remove('active');
       pathBtn.setAttribute('aria-selected', 'false');
-      issueView.classList.remove('hidden');
-      pathView.classList.add('hidden');
-      renderAllIssues();
+      issueNav.classList.remove('hidden');
+      pathNav.classList.add('hidden');
     }}
   }}
 
-  document.getElementById('mode-path-btn').addEventListener('click', () => switchMode('exploration_path'));
-  document.getElementById('mode-issues-btn').addEventListener('click', () => switchMode('all_issues'));
+  function renderApp() {{
+    syncModeTabs();
+    renderSidebarLists();
+    renderReviewStage();
+    if (state.mapMode !== 'hidden') renderExplorationMap();
+  }}
+
+  document.getElementById('mode-path-btn').addEventListener('click', () => {{
+    state.mode = 'exploration_path';
+    if (state.mapMode === 'fullscreen') setMapMode(isDesktop() ? 'pip' : 'hidden');
+    renderApp();
+    scrollReviewToTop();
+  }});
+  document.getElementById('mode-issues-btn').addEventListener('click', () => {{
+    state.mode = 'all_issues';
+    if (state.mapMode === 'fullscreen') setMapMode(isDesktop() ? 'pip' : 'hidden');
+    renderApp();
+    scrollReviewToTop();
+  }});
+
+  document.getElementById('nav-map-btn').addEventListener('click', () => {{
+    if (state.mapMode === 'hidden') setMapMode(isDesktop() ? 'pip' : 'fullscreen');
+    else if (state.mapMode === 'fullscreen') setMapMode(isDesktop() ? 'pip' : 'hidden');
+    else setMapMode('hidden');
+  }});
+  document.getElementById('map-expand-btn').addEventListener('click', () => setMapMode('fullscreen'));
+  document.getElementById('map-pip-btn').addEventListener('click', () => setMapMode('pip'));
+  document.getElementById('map-hide-btn').addEventListener('click', () => setMapMode('hidden'));
+  document.getElementById('map-zoom-in').addEventListener('click', () => zoomMapBy(1.25));
+  document.getElementById('map-zoom-out').addEventListener('click', () => zoomMapBy(1 / 1.25));
+  document.getElementById('map-zoom-fit').addEventListener('click', fitMapToViewport);
+  document.getElementById('map-path-select').addEventListener('change', (e) => {{
+    state.selectedPathId = e.target.value;
+    renderExplorationMap();
+    renderSidebarLists();
+  }});
+
+  document.getElementById('dock-prev').addEventListener('click', () => stepNavigation(-1));
+  document.getElementById('dock-next').addEventListener('click', () => stepNavigation(1));
+  document.getElementById('dock-picker').addEventListener('click', () => {{
+    if (state.drawerOpen) closeDrawer();
+    else openDrawer();
+  }});
+  document.getElementById('dock-map').addEventListener('click', () => setMapMode('fullscreen'));
+  document.getElementById('dock-zoom-in').addEventListener('click', () => zoomMapBy(1.25));
+  document.getElementById('dock-zoom-out').addEventListener('click', () => zoomMapBy(1 / 1.25));
+  document.getElementById('dock-scale-fit').addEventListener('click', fitMapToViewport);
+  document.getElementById('dock-map-back').addEventListener('click', () => setMapMode('hidden'));
 
   const pathSelect = document.getElementById('filter-path');
   (MODEL.paths || []).forEach(p => {{
@@ -1487,12 +4584,29 @@ def _render_offline_html(model: dict[str, Any]) -> str:
     pathSelect.appendChild(opt);
   }});
   ['filter-category', 'filter-status', 'filter-path'].forEach(id => {{
-    document.getElementById(id).addEventListener('change', renderAllIssues);
+    document.getElementById(id).addEventListener('change', () => {{
+      renderSidebarLists();
+      renderReviewStage();
+    }});
   }});
-  document.getElementById('filter-search').addEventListener('input', renderAllIssues);
+  document.getElementById('filter-search').addEventListener('input', () => {{
+    renderSidebarLists();
+    renderReviewStage();
+  }});
 
-  renderHero();
-  renderPathView();
+  try {{
+    const savedTheme = localStorage.getItem('auto-refine-theme');
+    if (savedTheme === 'light' || savedTheme === 'dark') {{
+      document.documentElement.setAttribute('data-theme', savedTheme);
+      state.theme = savedTheme;
+    }}
+  }} catch (_e) {{}}
+  wireMapViewport();
+  wirePipResize();
+  wireLightboxViewport();
+  renderChromeHeaders();
+  setMapMode(state.mapMode, {{ fromPopstate: true }});
+  renderApp();
   </script>
 </body>
 </html>
@@ -1624,6 +4738,10 @@ def build_report(
         "generated_at": exploration_map.utc_now_iso(),
         "screens": list(raw_map.get("screens") or []),
         "paths": packaged_paths,
+        "graph_layout": _compute_layered_graph_layout(
+            list(raw_map.get("screens") or []),
+            packaged_paths,
+        ),
         "stats": {
             "screens_total": len(raw_map.get("screens") or []),
             "paths_total": len(packaged_paths),
