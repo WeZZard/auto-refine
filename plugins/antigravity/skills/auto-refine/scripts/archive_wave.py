@@ -31,16 +31,6 @@ def _matches_prefix(entry: str, prefix: str) -> bool:
     return entry == prefix or entry.startswith(f"{prefix}_") or entry.startswith(f"{prefix}-")
 
 
-def _link_or_copy(src: str, dst: str) -> None:
-    """Create a POSIX hard link, falling back to `shutil.copy2` on `OSError`."""
-    if os.path.exists(dst) or os.path.islink(dst):
-        os.remove(dst)
-    try:
-        os.link(src, dst)
-    except OSError:
-        shutil.copy2(src, dst)
-
-
 def _infer_case_id(round_dir: str, src_path: str) -> str | None:
     """Extract `<case_id>` when `src_path` resides under `slices/<case_id>/` or `cases/<case_id>/`."""
     rel = os.path.relpath(os.path.abspath(src_path), os.path.abspath(round_dir))
@@ -115,32 +105,21 @@ def archive_and_prune(
         audited_dir = os.path.join(round_dir, "audited")
         os.makedirs(audited_dir, exist_ok=True)
 
-        resolved_entries: list[tuple[str, str, str | None]] = []
-        basename_counts: dict[str, int] = {}
         for fn in [x.strip() for x in files_csv.split(",") if x.strip()]:
             src, searched = _find_source_frame(round_dir, fn)
             if src is not None:
                 base = os.path.basename(fn)
                 case_id = _infer_case_id(round_dir, src)
-                basename_counts[base] = basename_counts.get(base, 0) + 1
-                resolved_entries.append((src, base, case_id))
+                if case_id:
+                    case_dir = os.path.join(audited_dir, case_id)
+                    os.makedirs(case_dir, exist_ok=True)
+                    dst = os.path.join(case_dir, base)
+                else:
+                    dst = os.path.join(audited_dir, base)
+                shutil.copy2(src, dst)
+                archived.append(dst)
             else:
                 missing.append(f"{fn} (searched: {', '.join(searched)})")
-
-        for src, base, case_id in resolved_entries:
-            if case_id:
-                case_dir = os.path.join(audited_dir, case_id)
-                os.makedirs(case_dir, exist_ok=True)
-                dst = os.path.join(case_dir, base)
-                shutil.copy2(src, dst)
-                archived.append(dst)
-                # Keep unnested root hard link when filename is unique across kept cases.
-                if basename_counts.get(base, 0) == 1:
-                    _link_or_copy(dst, os.path.join(audited_dir, base))
-            else:
-                dst = os.path.join(audited_dir, base)
-                shutil.copy2(src, dst)
-                archived.append(dst)
 
     if missing and not allow_missing:
         return {

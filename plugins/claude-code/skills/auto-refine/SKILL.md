@@ -127,7 +127,7 @@ For each round inside a wave (using `<session_dir>/run-<N>`):
    - When the run contains `cases/` under `run-<N>` (or `probe.jsonl`), run the
      deterministic job planner:
      ```bash
-     python3 ${CLAUDE_PLUGIN_ROOT}/skills/auto-refine/scripts/prepare_audit_jobs.py --run-dir "$run_dir" [--curate]
+     python3 ${CLAUDE_PLUGIN_ROOT}/skills/auto-refine/scripts/prepare_audit_jobs.py --run-dir "$run_dir"
      ```
      This maps `CLOCK_UPTIME_RAW` probe intervals onto 1-to-1 decoded I/P/B
      frames via backward `floor` (start) and forward `ceil` (end), exports PNGs

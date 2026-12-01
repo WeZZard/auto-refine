@@ -410,6 +410,7 @@ def record_ios_case(
         "platform": "ios",
         "udid": udid,
         "clock_domain": "CLOCK_UPTIME_RAW",
+        "target_fps": 60,
         "t_request_media_time": t_request_media_time,
         "record_start_media_time": record_start_media_time,
         "t_stop_media_time": t_stop_media_time,
