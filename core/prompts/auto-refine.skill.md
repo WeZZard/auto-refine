@@ -136,6 +136,14 @@ active `path_id` from `$session_dir/exploration_map.json` (preferring
      (On macOS, `AutoRefineMacContinuityProbe` covers mouse clicks/drags, keyboard
      events, trackpad/AppKit gestures, scroll, animations, and windows; joystick /
      game-controller events are TBD.)
+   - For `relay-operator` runs (`mcp-relay v0.23+`), prefer declaring `run-<N>`
+     directly as a directory extraction on `relay_acquire` and consume the exact
+     `extractions[].destination` path returned by `relay_finish` (never blindly
+     search `relay-evidence/` with `find -name`). If any archive must be
+     unpacked on the host, ALWAYS execute the shell command with
+     `set -euo pipefail`, verify `test -f "$ARCHIVE"` before calling `tar` or
+     `bsdtar`, and redirect stdin from `/dev/null` (`</dev/null`) so an empty
+     path can never block waiting on PTY stdin.
    - Confirm the subagent populated `run_manifest.json` and `cases/<case_id>/`
      (`video.mp4`, `recording_meta.json`, `test.log`, and `probe.jsonl` whenever
      instrumentation is attached).
