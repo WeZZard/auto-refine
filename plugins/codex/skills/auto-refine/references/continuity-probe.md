@@ -50,7 +50,7 @@ When targeting macOS AppKit apps with an isolated `pilot-macos27` relay VM:
 1. **Compile on Host:** Build the target `.app` in the host worktree (`xcodebuild ... build`) and build/cache `AutoRefineMacContinuityProbe.dylib` via `python3 build_macos_probe.py --sdk macosx --arch arm64`.
 2. **Stage into VM:** Copy the built `.app`, `AutoRefineMacContinuityProbe.dylib`, `record_macos_probe.py`, and `record_ios_probe.py` into the acquired `pilot-macos27` guest via `relay-operator`.
 3. **Capture inside VM:** Run `record_macos_probe.py record-case --recorder cua-driver` (direct binary or `--probe-mode harness` for `cua-driver` scripts launching the `.app` with `DYLD_INSERT_LIBRARIES` + `AUTO_REFINE_PROBE_LOG`), producing `run-<N>/run_manifest.json` and `cases/<case_id>/`.
-4. **Extract & Audit on Host:** Pull `run-<N>/` back to the host repository under `.auto-refine/runs/<session_id>/`, run `prepare_audit_jobs.py`, and fan out blind `visual-auditor` jobs locally.
+4. **Extract & Audit on Host:** Declare `run-<N>` directly as a directory extraction on `relay_acquire` (preferred over tarring) and copy from the exact host `extractions[].destination` path returned by `relay_finish` (`extractions/<YYYYMMDDTHHMMSSZ>-<seq>/<relative-path>` preserving original filenames; unchanged prior extractions are reused automatically on finish) into `.auto-refine/runs/<session_id>/`, run `prepare_audit_jobs.py`, and fan out blind `visual-auditor` jobs locally. If unpacking any archive on the host, always use `set -euo pipefail`, verify `test -f "$ARCHIVE"` before invoking `tar`/`bsdtar`, and redirect stdin (`</dev/null`) so an empty path cannot stall on PTY stdin.
 
 ## 4. Coded-Frame Rounding (`floor` Start / `ceil` End)
 
