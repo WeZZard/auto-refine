@@ -17,6 +17,7 @@ import argparse
 import bisect
 import json
 import os
+import re
 import subprocess
 import sys
 from typing import Any
@@ -216,20 +217,169 @@ def _discover_cases(run_dir: str) -> list[dict[str, Any]]:
     return [cases_by_id[cid] for cid in ordered_ids]
 
 
+def compute_scaled_dimensions(width: int, height: int, long_edge: int = 240) -> tuple[int, int]:
+    """Scale `(width, height)` so its longest edge is `long_edge`, preserving aspect ratio."""
+    w_in = max(1, int(width))
+    h_in = max(1, int(height))
+    edge = max(16, int(long_edge))
+    if h_in > w_in:
+        h_out = edge if edge % 2 == 0 else edge + 1
+        w_out = max(2, int(round(h_out * (w_in / h_in))))
+        if w_out % 2 != 0:
+            w_out = max(2, w_out - 1)
+        return (w_out, h_out)
+    w_out = edge if edge % 2 == 0 else edge + 1
+    h_out = max(2, int(round(w_out * (h_in / w_in))))
+    if h_out % 2 != 0:
+        h_out = max(2, h_out - 1)
+    return (w_out, h_out)
+
+
+def _curate_slice_frames(
+    frames_meta: list[dict[str, Any]],
+    video_width: int,
+    video_height: int,
+) -> dict[str, Any]:
+    """
+    Select high-signal frames from an extracted continuity slice without
+    modifying the full slice on disk: start frame, aspect-preserving RGB L1
+    peak-motion 3-frame burst, sparse long-window midpoints, and settled end.
+    """
+    n = len(frames_meta)
+    if n <= 6:
+        return {
+            "selected_indices": list(range(n)),
+            "burst_indices": list(range(min(3, n))),
+            "peak_l1_diff": 0.0,
+        }
+
+    c = n // 2
+    peak_diff = 0.0
+    first_path = str(frames_meta[0]["path"])
+    slice_dir = os.path.dirname(first_path)
+    m = re.match(r"frame_(\d+)\.png$", os.path.basename(first_path))
+    if m and os.path.isfile(first_path):
+        start_num = int(m.group(1))
+        scale_w, scale_h = compute_scaled_dimensions(video_width, video_height, long_edge=240)
+        frame_bytes = scale_w * scale_h * 3
+        cmd = [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-f",
+            "image2",
+            "-start_number",
+            str(start_num),
+            "-i",
+            os.path.join(slice_dir, "frame_%05d.png"),
+            "-frames:v",
+            str(n),
+            "-vf",
+            f"setpts=N/25/TB,scale={scale_w}:{scale_h}",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "pipe:1",
+        ]
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        assert proc.stdout is not None
+        prev = proc.stdout.read(frame_bytes)
+        idx = 1
+        best_diff = -1.0
+        while len(prev) == frame_bytes and idx < n:
+            curr = proc.stdout.read(frame_bytes)
+            if len(curr) != frame_bytes:
+                break
+            diff = float(sum(abs(a - b) for a, b in zip(prev[::6], curr[::6])))
+            if diff > best_diff:
+                best_diff = diff
+                c = idx
+            prev = curr
+            idx += 1
+        proc.wait()
+        if best_diff >= 0.0:
+            peak_diff = best_diff
+
+    c = max(1, min(n - 2, c))
+    burst = [c - 1, c, c + 1]
+    picks = {0, *burst, n - 1}
+    if n >= 45:
+        for frac in (0.33, 0.66):
+            picks.add(max(1, min(n - 2, int(round((n - 1) * frac)))))
+    selected = sorted(picks)[:12]
+    return {
+        "selected_indices": selected,
+        "burst_indices": burst,
+        "peak_l1_diff": round(peak_diff, 2),
+    }
+
+
 def _pick_settled_indices(
     frame_table: list[dict[str, Any]],
     covered_ranges: list[tuple[int, int]],
+    probe_init_pts: float | None = None,
+    window_pts_ranges: list[tuple[float, float]] | None = None,
+    min_idle_gap_sec: float = 0.20,
 ) -> list[int]:
     n = len(frame_table)
     if n == 0:
         return []
     if n == 1:
         return [0]
+
+    pts_list = [float(r["pts_sec"]) for r in frame_table]
+
     if covered_ranges:
-        first_s = covered_ranges[0][0]
-        last_e = covered_ranges[-1][1]
-        picks = sorted({max(0, first_s), min(n - 1, last_e)})
-        return picks
+        picks: set[int] = set()
+        first_s = max(0, min(n - 1, covered_ranges[0][0]))
+        last_e = max(0, min(n - 1, covered_ranges[-1][1]))
+
+        # Initial settled UI prior to window_1 while avoiding pre-render launch blanks.
+        launch_guard = (probe_init_pts + 0.40) if probe_init_pts is not None else 0.0
+        pre_candidates = [idx for idx in range(0, first_s) if pts_list[idx] > launch_guard]
+        if pre_candidates:
+            picks.add(pre_candidates[-1])
+        else:
+            picks.add(first_s)
+
+        # Inter-window idle gap midpoints.
+        if window_pts_ranges and len(window_pts_ranges) >= 2:
+            for idx in range(len(window_pts_ranges) - 1):
+                end_t = float(window_pts_ranges[idx][1])
+                next_t = float(window_pts_ranges[idx + 1][0])
+                if next_t - end_t < min_idle_gap_sec:
+                    continue
+                mid_t = 0.5 * (end_t + next_t)
+                interior = [
+                    k
+                    for k, pt in enumerate(pts_list)
+                    if (end_t + 0.02) < pt < (next_t - 0.02)
+                ]
+                if interior:
+                    best_k = min(interior, key=lambda k: abs(pts_list[k] - mid_t))
+                    picks.add(best_k)
+                else:
+                    floor_k = max(0, min(n - 1, bisect.bisect_right(pts_list, mid_t) - 1))
+                    picks.add(floor_k)
+
+        picks.add(last_e)
+        return sorted(picks)
+
+    if probe_init_pts is not None:
+        last_t = pts_list[-1]
+        interior = [
+            k
+            for k, pt in enumerate(pts_list)
+            if (probe_init_pts + 0.50) < pt < (last_t - 0.50)
+        ]
+        if interior:
+            if len(interior) <= 3:
+                return interior
+            return sorted({interior[0], interior[len(interior) // 2], interior[-1]})
+        inner_all = list(range(1, n - 1)) if n >= 3 else [n // 2]
+        return sorted({inner_all[0], inner_all[len(inner_all) // 2], inner_all[-1]})
+
     return sorted({0, n // 2, n - 1})
 
 
@@ -259,6 +409,7 @@ def prepare_audit_jobs(
     hard_max_frames_per_window: int = 120,
     overlap_frames: int = 2,
     skip_extract: bool = False,
+    curate: bool = False,
 ) -> dict[str, Any]:
     """Read disk artifacts under `run_dir`, slice rounded coded frames, and write `audit_plan.json`."""
     run_abs = os.path.abspath(run_dir)
@@ -270,6 +421,7 @@ def prepare_audit_jobs(
 
     cases = _discover_cases(run_abs)
     items: list[dict[str, Any]] = []
+    curated_manifest: dict[str, list[dict[str, Any]]] = {}
 
     for c in cases:
         case_id = str(c["case_id"])
@@ -280,6 +432,7 @@ def prepare_audit_jobs(
         frame_table = extract_frames.read_decoded_frame_table(video_path)
         if not frame_table:
             continue
+        vid_w, vid_h = extract_frames.probe_video_dimensions(video_path)
 
         meta_rel = c.get("recording_meta")
         meta_path = os.path.join(run_abs, str(meta_rel)) if meta_rel else os.path.join(run_abs, "cases", case_id, "recording_meta.json")
@@ -294,11 +447,16 @@ def prepare_audit_jobs(
         probe_path = os.path.join(run_abs, str(probe_rel)) if probe_rel else None
 
         window_ranges: list[tuple[int, int]] = []
+        window_pts_ranges: list[tuple[float, float]] = []
+        probe_init_pts: float | None = None
         if probe_path and os.path.isfile(probe_path) and record_start_media is not None:
             with open(probe_path, "r", encoding="utf-8") as fh:
                 parsed = parse_probe_jsonl(fh.read())
+            if parsed.get("probe_init") and "media_time" in parsed["probe_init"]:
+                probe_init_pts = float(parsed["probe_init"]["media_time"]) - record_start_media
             signals = parsed["signal_changes"]
             pts_list = [float(r["pts_sec"]) for r in frame_table]
+            nominal_fps = extract_frames.read_stream_nominal_fps(video_path, max_fps=60.0)
 
             for w in parsed["windows"]:
                 wid = int(w["window_id"])
@@ -307,6 +465,7 @@ def prepare_audit_jobs(
                 close_pts = (float(w["close_media_time"]) - record_start_media) if "close_media_time" in w else None
                 start_i, end_j = round_window_to_frame_indices(frame_table, target_s, target_e, close_pts=close_pts)
                 window_ranges.append((start_i, end_j))
+                window_pts_ranges.append((target_s, target_e))
 
                 segments = split_extreme_window(
                     start_i,
@@ -317,24 +476,46 @@ def prepare_audit_jobs(
                 for seg_idx, (seg_s, seg_e) in enumerate(segments, start=1):
                     suffix = "" if len(segments) == 1 else f"_part{seg_idx}"
                     slice_dir = os.path.join(run_abs, "slices", case_id, f"window_{wid}{suffix}")
+                    seg_target_s = target_s if seg_idx == 1 else pts_list[seg_s]
+                    seg_target_e = target_e if seg_idx == len(segments) else pts_list[seg_e]
                     if skip_extract:
-                        png_paths = [
-                            os.path.join(slice_dir, f"frame_{k + 1:05d}.png")
-                            for k in range(seg_s, seg_e + 1)
+                        planned = extract_frames.plan_vfr_window_frames(
+                            frame_table=frame_table,
+                            start_idx=seg_s,
+                            end_idx=seg_e,
+                            target_start_pts=seg_target_s,
+                            target_end_pts=seg_target_e,
+                            nominal_fps=nominal_fps,
+                        )
+                        frames_meta = [
+                            {
+                                "path": os.path.join(slice_dir, f"frame_{seg_s + 1 + offset:05d}.png"),
+                                "filename": f"frame_{seg_s + 1 + offset:05d}.png",
+                                "coded_index": int(entry["coded_index"]),
+                                "pts_sec": float(entry["pts_sec"]),
+                                "display_pts_sec": float(entry["display_pts_sec"]),
+                                "pict_type": str(entry["pict_type"]),
+                                "is_hold_frame": bool(entry["is_hold_frame"]),
+                            }
+                            for offset, entry in enumerate(planned)
                         ]
                     else:
-                        png_paths = extract_frames.extract_frame_slice(video_path, slice_dir, seg_s, seg_e)
+                        frames_meta = extract_frames.extract_vfr_window_slice(
+                            video_path=video_path,
+                            out_dir=slice_dir,
+                            frame_table=frame_table,
+                            start_idx=seg_s,
+                            end_idx=seg_e,
+                            target_start_pts=seg_target_s,
+                            target_end_pts=seg_target_e,
+                            nominal_fps=nominal_fps,
+                        )
 
-                    frames_meta = [
-                        {
-                            "path": png_paths[offset],
-                            "filename": os.path.basename(png_paths[offset]),
-                            "coded_index": k,
-                            "pts_sec": round(pts_list[k], 6),
-                            "pict_type": frame_table[k]["pict_type"],
-                        }
-                        for offset, k in enumerate(range(seg_s, seg_e + 1))
-                    ]
+                    first_filename_by_coded: dict[int, str] = {}
+                    for fm in frames_meta:
+                        cidx = int(fm["coded_index"])
+                        if cidx not in first_filename_by_coded:
+                            first_filename_by_coded[cidx] = str(fm["filename"])
 
                     win_milestones = []
                     for sc in signals:
@@ -343,36 +524,66 @@ def prepare_audit_jobs(
                         sc_pts = float(sc["media_time"]) - record_start_media
                         m_idx = bisect.bisect_left(pts_list, sc_pts)
                         m_idx = max(seg_s, min(seg_e, m_idx))
+                        nearest_fn = first_filename_by_coded.get(m_idx, f"frame_{m_idx + 1:05d}.png")
                         win_milestones.append(
                             {
                                 "category": sc.get("category"),
                                 "active": int(sc.get("active", 0)),
                                 "pts_sec": round(sc_pts, 4),
-                                "nearest_frame": f"frame_{m_idx + 1:05d}.png",
+                                "nearest_frame": nearest_fn,
                             }
                         )
 
-                    items.append(
-                        {
-                            "item_id": f"{case_id}:window_{wid}{suffix}",
-                            "case_id": case_id,
-                            "check_type": "continuity_check",
-                            "window_id": wid,
-                            "segment_index": seg_idx,
-                            "segment_count": len(segments),
-                            "reasons": list(w.get("reasons", [])),
-                            "max_touches": int(w.get("max_touches", 0)),
-                            "max_gestures": int(w.get("max_gestures", 0)),
-                            "max_scrolls": int(w.get("max_scrolls", 0)),
-                            "target_pts_range": [round(target_s, 4), round(target_e, 4)],
-                            "rounded_frame_range": [seg_s, seg_e],
-                            "frame_count": seg_e - seg_s + 1,
-                            "milestones": win_milestones,
-                            "frames": frames_meta,
-                        }
-                    )
+                    full_count = len(frames_meta)
+                    packed_frames = frames_meta
+                    item_id = f"{case_id}:window_{wid}{suffix}"
+                    if curate:
+                        cur_info = _curate_slice_frames(frames_meta, vid_w, vid_h)
+                        sel_indices = cur_info["selected_indices"]
+                        burst_indices = cur_info["burst_indices"]
+                        packed_frames = [frames_meta[i] for i in sel_indices]
+                        curated_manifest.setdefault(case_id, []).append(
+                            {
+                                "item_id": item_id,
+                                "pts_range": [round(target_s, 4), round(target_e, 4)],
+                                "full_frame_count": full_count,
+                                "curated_frame_count": len(packed_frames),
+                                "peak_l1_diff": cur_info["peak_l1_diff"],
+                                "start": frames_meta[0]["path"],
+                                "burst_triple": [frames_meta[i]["path"] for i in burst_indices],
+                                "settled_end": frames_meta[-1]["path"],
+                                "curated_paths": [f["path"] for f in packed_frames],
+                            }
+                        )
 
-        settled_indices = _pick_settled_indices(frame_table, window_ranges)
+                    item_entry: dict[str, Any] = {
+                        "item_id": item_id,
+                        "case_id": case_id,
+                        "check_type": "continuity_check",
+                        "window_id": wid,
+                        "segment_index": seg_idx,
+                        "segment_count": len(segments),
+                        "reasons": list(w.get("reasons", [])),
+                        "max_touches": int(w.get("max_touches", 0)),
+                        "max_gestures": int(w.get("max_gestures", 0)),
+                        "max_scrolls": int(w.get("max_scrolls", 0)),
+                        "target_pts_range": [round(target_s, 4), round(target_e, 4)],
+                        "rounded_frame_range": [seg_s, seg_e],
+                        "frame_count": len(packed_frames),
+                        "milestones": win_milestones,
+                        "frames": packed_frames,
+                    }
+                    if curate:
+                        item_entry["curated"] = True
+                        item_entry["full_frame_count"] = full_count
+                    items.append(item_entry)
+
+        settled_indices = _pick_settled_indices(
+            frame_table,
+            window_ranges,
+            probe_init_pts=probe_init_pts,
+            window_pts_ranges=window_pts_ranges,
+        )
         if settled_indices:
             vis_dir = os.path.join(run_abs, "slices", case_id, "visual")
             if skip_extract:
@@ -430,8 +641,17 @@ def prepare_audit_jobs(
         json.dump(plan, fh, indent=2)
         fh.write("\n")
 
+    curated_path: str | None = None
+    if curate:
+        curated_path = os.path.join(run_abs, "curated_audit_frames.json")
+        with open(curated_path, "w", encoding="utf-8") as fh:
+            json.dump(curated_manifest, fh, indent=2)
+            fh.write("\n")
+
     return {
         "audit_plan_path": plan_path,
+        "curated_audit_frames_path": curated_path,
+        "curated": curate,
         "session_id": plan["session_id"],
         "run_index": plan["run_index"],
         "case_count": plan["case_count"],
@@ -451,6 +671,11 @@ def main() -> int:
     parser.add_argument("--heavy-window-frames", type=int, default=40)
     parser.add_argument("--hard-max-frames-per-window", type=int, default=120)
     parser.add_argument("--overlap-frames", type=int, default=2)
+    parser.add_argument(
+        "--curate",
+        action="store_true",
+        help="Pack high-signal curated subsets into audit_plan.json while preserving full slices on disk.",
+    )
     args = parser.parse_args()
 
     summary = prepare_audit_jobs(
@@ -460,6 +685,7 @@ def main() -> int:
         heavy_window_frames=args.heavy_window_frames,
         hard_max_frames_per_window=args.hard_max_frames_per_window,
         overlap_frames=args.overlap_frames,
+        curate=args.curate,
     )
     print(json.dumps(summary, indent=2))
     return 0

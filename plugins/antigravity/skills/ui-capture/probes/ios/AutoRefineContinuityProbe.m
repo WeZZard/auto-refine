@@ -1259,6 +1259,12 @@ static void autoRefineContinuityProbeInit(void) {
         return;
     }
 
+    NSString *bundleID = [[NSBundle mainBundle] bundleIdentifier];
+    if (!bundleID || bundleID.length == 0) {
+        return;
+    }
+    NSString *processName = [[NSProcessInfo processInfo] processName] ?: @"";
+
     const char *idleGapCStr = getenv("AUTO_REFINE_PROBE_IDLE_GAP_MS");
     if (idleGapCStr && idleGapCStr[0] != '\0') {
         double ms = atof(idleGapCStr);
@@ -1293,9 +1299,20 @@ static void autoRefineContinuityProbeInit(void) {
 
     double initWall = [[NSDate date] timeIntervalSince1970];
     double initMedia = monotonicMediaNowLocked();
-    NSString *initJson = [NSString stringWithFormat:
-        @"{\"type\":\"probe_init\",\"wall_time\":%.6f,\"media_time\":%.6f,\"idle_gap_sec\":%.4f}",
-        initWall, initMedia, gIdleGapSec];
+    NSDictionary *initPayload = @{
+        @"type": @"probe_init",
+        @"bundle_id": bundleID,
+        @"process": processName,
+        @"wall_time": @(initWall),
+        @"media_time": @(initMedia),
+        @"idle_gap_sec": @(gIdleGapSec),
+    };
+    NSData *initData = [NSJSONSerialization dataWithJSONObject:initPayload options:0 error:nil];
+    NSString *initJson = initData
+        ? [[NSString alloc] initWithData:initData encoding:NSUTF8StringEncoding]
+        : [NSString stringWithFormat:
+            @"{\"type\":\"probe_init\",\"bundle_id\":\"%@\",\"wall_time\":%.6f,\"media_time\":%.6f,\"idle_gap_sec\":%.4f}",
+            bundleID, initWall, initMedia, gIdleGapSec];
     writeJSONLineLocked(initJson);
     os_unfair_lock_unlock(&gProbeLock);
 

@@ -14,6 +14,7 @@ with `AutoRefineMacContinuityProbe.m` (`CACurrentMediaTime()`).
 from __future__ import annotations
 
 import argparse
+import ctypes
 from datetime import datetime, timezone
 import json
 import os
@@ -32,6 +33,7 @@ import record_ios_probe  # noqa: E402
 
 
 DEFAULT_CUA_CLOCK_OFFSET_SEC = 0.0
+NATIVE_RECORDER_BACKEND = "native-sck"
 
 
 class CuaDriverMcpClient:
@@ -120,6 +122,25 @@ class CuaDriverMcpClient:
                 self.proc.wait(timeout=2.0)
 
 
+def has_screen_capture_permission() -> bool:
+    """Return True when the current process holds macOS Screen Recording permission."""
+    try:
+        cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+        preflight = cg.CGPreflightScreenCaptureAccess
+        preflight.restype = ctypes.c_bool
+        return bool(preflight())
+    except (OSError, AttributeError):
+        return False
+
+
+def ensure_native_recorder_binary() -> str:
+    """Compile (if stale) and return the cached `AutoRefineMacRecorder` binary path."""
+    import build_macos_probe  # local module in core/scripts
+
+    info = build_macos_probe.build_macos_recorder()
+    return str(info["binary_path"])
+
+
 def is_cua_driver_available(executable: str = "cua-driver") -> bool:
     """Return True when `cua-driver` is on PATH and reports a running daemon."""
     if shutil.which(executable) is None:
@@ -135,12 +156,14 @@ def is_cua_driver_available(executable: str = "cua-driver") -> bool:
 
 
 def select_recorder(requested: str = "auto", cua_executable: str = "cua-driver") -> str:
-    """Resolve `auto` to `cua-driver` if available, else `screencapture`."""
+    """Resolve `auto` to `native-sck` when permitted, else `cua-driver`, else `screencapture`."""
     req = requested.strip().lower()
-    if req in ("cua-driver", "screencapture"):
+    if req in (NATIVE_RECORDER_BACKEND, "cua-driver", "screencapture"):
         return req
     if req != "auto":
         raise ValueError(f"Unsupported recorder backend: {requested}")
+    if has_screen_capture_permission():
+        return NATIVE_RECORDER_BACKEND
     return "cua-driver" if is_cua_driver_available(cua_executable) else "screencapture"
 
 
@@ -197,8 +220,8 @@ def record_macos_case(
         info = build_macos_probe.build_macos_probe()
         resolved_dylib = str(info["dylib_path"])
 
-    for stale in (probe_log_path, video_path):
-        if os.path.exists(stale):
+    for stale in (probe_log_path, video_path, meta_path):
+        if os.path.exists(stale) or os.path.islink(stale):
             os.remove(stale)
     if os.path.isdir(cua_rec_dir):
         shutil.rmtree(cua_rec_dir, ignore_errors=True)
@@ -227,7 +250,94 @@ def record_macos_case(
     cmd_proc: subprocess.CompletedProcess[str]
     recorder_notes: dict[str, Any] = {}
 
-    if backend == "cua-driver":
+    if backend == NATIVE_RECORDER_BACKEND:
+        native_bin = ensure_native_recorder_binary()
+        t_before_start = time.clock_gettime(time.CLOCK_UPTIME_RAW)
+        rec_proc = subprocess.Popen(
+            [native_bin, video_path],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+        )
+        assert rec_proc.stdout is not None
+        handshake_line = rec_proc.stdout.readline().strip()
+        t_after_start = time.clock_gettime(time.CLOCK_UPTIME_RAW)
+
+        early_rc = rec_proc.poll()
+        if not handshake_line or early_rc is not None:
+            if rec_proc.poll() is None:
+                rec_proc.terminate()
+                try:
+                    rec_proc.wait(timeout=5.0)
+                except subprocess.TimeoutExpired:
+                    rec_proc.kill()
+                    rec_proc.wait(timeout=2.0)
+            err_tail = rec_proc.stderr.read().strip() if rec_proc.stderr else ""
+            raise RuntimeError(
+                f"{NATIVE_RECORDER_BACKEND} failed Frame-0 startup handshake "
+                f"(rc={rec_proc.poll()}, line={handshake_line!r}, stderr={err_tail!r})"
+            )
+
+        try:
+            ack_payload = json.loads(handshake_line)
+        except ValueError as exc:
+            rec_proc.terminate()
+            rec_proc.wait(timeout=5.0)
+            raise RuntimeError(f"Invalid {NATIVE_RECORDER_BACKEND} handshake JSON: {handshake_line!r}") from exc
+
+        if ack_payload.get("event") != "recording_started" or "frame0_media_time" not in ack_payload:
+            rec_proc.terminate()
+            rec_proc.wait(timeout=5.0)
+            raise RuntimeError(f"Unexpected {NATIVE_RECORDER_BACKEND} handshake payload: {ack_payload!r}")
+
+        frame0_media = float(ack_payload["frame0_media_time"])
+        if not (t_before_start - 0.1 <= frame0_media <= t_after_start + 0.1):
+            rec_proc.terminate()
+            rec_proc.wait(timeout=5.0)
+            raise RuntimeError(
+                f"{NATIVE_RECORDER_BACKEND} Frame-0 timestamp {frame0_media} outside handshake bracket "
+                f"[{t_before_start}, {t_after_start}]"
+            )
+        record_start_media_time = frame0_media
+        recorder_notes["handshake"] = ack_payload
+
+        if lead_in_sec > 0.0:
+            time.sleep(lead_in_sec)
+
+        cmd_proc = subprocess.run(
+            command,
+            env=cmd_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            check=False,
+        )
+
+        if settle_after_sec > 0.0:
+            time.sleep(settle_after_sec)
+
+        early_stop_rc = rec_proc.poll()
+        if early_stop_rc is not None:
+            err_tail = rec_proc.stderr.read().strip() if rec_proc.stderr else ""
+            raise RuntimeError(
+                f"{NATIVE_RECORDER_BACKEND} exited unexpectedly before SIGINT (rc={early_stop_rc}, stderr={err_tail!r})"
+            )
+
+        t_before_stop = time.clock_gettime(time.CLOCK_UPTIME_RAW)
+        rec_proc.send_signal(signal.SIGINT)
+        try:
+            stop_rc = rec_proc.wait(timeout=15.0)
+        except subprocess.TimeoutExpired as exc:
+            rec_proc.terminate()
+            rec_proc.wait(timeout=5.0)
+            raise RuntimeError(f"{NATIVE_RECORDER_BACKEND} timed out finalizing {video_path}") from exc
+        t_after_stop = time.clock_gettime(time.CLOCK_UPTIME_RAW)
+        err_tail = rec_proc.stderr.read().strip() if rec_proc.stderr else ""
+        recorder_notes["native_stderr"] = err_tail
+        if stop_rc != 0:
+            raise RuntimeError(f"{NATIVE_RECORDER_BACKEND} failed on stop (rc={stop_rc}, stderr={err_tail!r})")
+    elif backend == "cua-driver":
         os.makedirs(cua_rec_dir, exist_ok=True)
         client = CuaDriverMcpClient(executable=cua_executable)
         try:
@@ -328,7 +438,9 @@ def record_macos_case(
         "platform": "macos",
         "recorder": backend,
         "clock_domain": "CLOCK_UPTIME_RAW",
+        "t_request_media_time": t_before_start,
         "record_start_media_time": record_start_media_time,
+        "t_ack_media_time": t_after_start,
         "clock_offset_sec": clock_offset_sec,
         "t_before_start": t_before_start,
         "t_after_start": t_after_start,
@@ -387,7 +499,11 @@ def main() -> int:
     p_rec = sub.add_parser("record-case", help="Record one macOS UI case into run-N/cases/<case_id>/.")
     p_rec.add_argument("--run-dir", required=True, help="Target run-N directory path.")
     p_rec.add_argument("--case-id", required=True, help="Test case identifier.")
-    p_rec.add_argument("--recorder", default="auto", choices=["auto", "cua-driver", "screencapture"])
+    p_rec.add_argument(
+        "--recorder",
+        default="auto",
+        choices=["auto", NATIVE_RECORDER_BACKEND, "cua-driver", "screencapture"],
+    )
     p_rec.add_argument("--cua-executable", default="cua-driver", help="Path/name of cua-driver executable.")
     p_rec.add_argument("--probe-dylib", default=None, help="Optional path to AutoRefineMacContinuityProbe.dylib.")
     p_rec.add_argument("--auto-build-probe", action="store_true", help="Compile/cache the macOS probe dylib.")

@@ -30,7 +30,7 @@ sandbox rejections.
 | `auditor_reasoning_effort` | Optional | `string` | Reasoning effort bar (defaults: Claude Code `effort: high`, Codex `model_reasoning_effort: "high"`, advisory on Antigravity) |
 | `static_check_command` | Optional | `string` | Repository static invariant gate (e.g., prohibited APIs, i18n/language check, linter) |
 | `deploy_command` | Optional | `string \| null` | Physical device or staging smoke deploy command for final wrap-up |
-| `ledger_path` | Optional | `string` | Path to persistent playtest ledger (default `"playtest-ledger.md"`) |
+| `ledger_path` | Optional | `string` | Path to persistent playtest ledger (default `"playtest-ledger.md"`, or `"playtest-ledger-<target>.md"` via `--ledger-target <target>`) |
 
 ## Example
 
