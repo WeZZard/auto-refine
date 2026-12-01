@@ -181,8 +181,11 @@ active `path_id` from `$session_dir/exploration_map.json` (preferring
    - Whenever the auditor uncovers a genuine visual, layout, contrast, flicker,
      clipping, motion, or state defect, **immediately** call
      `exploration_map.py record-defect` (`--status open`, `--category static|motion`,
-     attaching `--before-frame` and, for `motion` defects, `--before-video` +
-     `--before-start`/`--before-end`) **before** modifying application code.
+     attaching `--before-frame`, **`--annotations-json`** with normalized defect
+     regions—preferring normalized Accessibility Tree element bounds when
+     available, otherwise the `visual-auditor` bounding boxes—and, for `motion`
+     defects, `--before-video` + `--before-start`/`--before-end`) **before**
+     modifying application code.
    - Fix the defect, record any failed retry (`--status fail`) if tracking
      intermediate retries, and re-run capture + extraction + audit until the
      path passes cleanly.
@@ -232,14 +235,20 @@ active `path_id` from `$session_dir/exploration_map.json` (preferring
 2. Run `static_check_command` and `full_test_command` after final edits and
    verify a clean VCS working tree.
 3. Run `deploy_command` (if configured and a target device is attached).
-4. Generate the final **100% offline Before/After comparison report**:
+4. Generate the final **100% offline Before/After comparison report** and ensure the
+   per-project streaming dev server is running (reusing the single server across runs):
    ```bash
    python3 ${CLAUDE_PLUGIN_ROOT}/skills/auto-refine/scripts/build_report.py --session-dir "$session_dir"
+   python3 ${CLAUDE_PLUGIN_ROOT}/skills/auto-refine/scripts/serve_reports.py ensure \
+     --runs-root "$(dirname "$session_dir")" \
+     --session "$(basename "$session_dir")"
    ```
 5. Read `refine_controller.py status --state "$session_dir/state.json"`,
    `exploration_map.py summary --map "$session_dir/exploration_map.json"`,
    and `playtest-ledger.md`, then deliver a concise final report with completion
    timestamp, exploration path coverage, fixed issues summary, test results,
-   commits, device deploy status, and clickable links to
+   commits, device deploy status, the **direct streaming URL for this run**
+   (`/runs/<session_id>/` returned by `serve_reports.py ensure`) plus the
+   **Project Runs Hub URL** (`/`), and clickable links to
    `"$session_dir/report/index.html"` (interactive offline comparison report),
    `"$session_dir/report/summary.md"`, and `playtest-ledger.md`.
