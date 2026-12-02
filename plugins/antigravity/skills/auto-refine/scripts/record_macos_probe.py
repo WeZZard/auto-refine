@@ -5,25 +5,29 @@ Synchronized macOS screen capture, AppKit probe injection, and run layout helper
 Writes the standard `auto-refine` capture structure under `.auto-refine/runs/`:
   <task-name>-<product-name>-<platform>-<YYYYMMDD>T<HHMMSS><tz>/run-<N>/cases/<case_id>/
 
-Uses strictly native ScreenCaptureKit via `AutoRefineMacRecorder` (`SCStream` +
-`AVAssetWriter`, `target_fps: 60`), anchored to `CLOCK_UPTIME_RAW` via Frame-0
-`CMSampleBufferGetPresentationTimeStamp` stdout handshake to align with
+Uses strictly native ScreenCaptureKit via the signed `AutoRefineMacRecorder.app`
+bundle (`SCStream` + `AVAssetWriter`, `target_fps: 60`) launched through macOS
+LaunchServices (`open -n -g`) so TCC attributes Screen Recording permission to
+the `.app` bundle rather than the calling shell. Communicates over a short-path
+`AF_UNIX` `SOCK_STREAM` control socket anchored to `CLOCK_UPTIME_RAW` via
+Frame-0 `CMSampleBufferGetPresentationTimeStamp` handshake to align with
 `AutoRefineMacContinuityProbe.m` (`CACurrentMediaTime()`).
 """
 
 from __future__ import annotations
 
 import argparse
-import ctypes
 from datetime import datetime, timezone
 import json
 import os
 import signal
+import socket
 import subprocess
 import sys
-import threading
+import tempfile
 import time
 from typing import Any
+import uuid
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPT_DIR not in sys.path:
@@ -33,36 +37,104 @@ import record_ios_probe  # noqa: E402
 
 
 NATIVE_RECORDER_BACKEND = "native-sck"
+DEFAULT_RECORDER_APP_PATH = "/Applications/AutoRefineMacRecorder.app"
+RECORDER_APP_ENV = "AUTO_REFINE_MAC_RECORDER_APP"
 
 
-def has_screen_capture_permission() -> bool:
-    """Return True when the current process holds macOS Screen Recording permission."""
+def resolve_recorder_app_path(recorder_app: str | None = None) -> str:
+    """Resolve and validate the installed signed `AutoRefineMacRecorder.app` path."""
+    raw = (recorder_app or "").strip() or os.environ.get(RECORDER_APP_ENV, "").strip() or DEFAULT_RECORDER_APP_PATH
+    app_path = os.path.abspath(os.path.expanduser(raw))
+    exec_path = os.path.join(app_path, "Contents", "MacOS", "AutoRefineMacRecorder")
+    if not os.path.isdir(app_path) or not os.path.isfile(exec_path):
+        raise RuntimeError(
+            f"Signed macOS recorder app bundle not found at '{app_path}'. "
+            "Build and install AutoRefineMacRecorder.app using "
+            "`build_macos_probe.py --target recorder` with an Apple Developer signing identity."
+        )
+    return app_path
+
+
+def has_screen_capture_permission(recorder_app: str | None = None) -> bool:
+    """Query Screen Recording permission from the `.app` bundle via LaunchServices."""
     try:
-        cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
-        preflight = cg.CGPreflightScreenCaptureAccess
-        preflight.restype = ctypes.c_bool
-        return bool(preflight())
-    except (OSError, AttributeError):
+        app_path = resolve_recorder_app_path(recorder_app)
+    except RuntimeError:
         return False
 
-
-def ensure_native_recorder_binary() -> str:
-    """Compile (if stale) and return the cached `AutoRefineMacRecorder` binary path."""
-    import build_macos_probe  # local module in core/scripts
-
-    info = build_macos_probe.build_macos_recorder()
-    return str(info["binary_path"])
-
-
-def _terminate_proc(proc: subprocess.Popen[str]) -> None:
-    """Terminate a subprocess gracefully, falling back to SIGKILL if it hangs."""
-    if proc.poll() is None:
-        proc.terminate()
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        perm_file = os.path.join(tmp_dir, "perm.txt")
         try:
-            proc.wait(timeout=5.0)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait(timeout=2.0)
+            subprocess.run(
+                [
+                    "open",
+                    "-n",
+                    "-g",
+                    "-W",
+                    app_path,
+                    "--args",
+                    "--check-permission",
+                    perm_file,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+                check=False,
+            )
+        except (subprocess.TimeoutExpired, OSError):
+            return False
+
+        if not os.path.isfile(perm_file):
+            return False
+        try:
+            with open(perm_file, "r", encoding="utf-8") as fh:
+                return fh.read().strip() == "1"
+        except OSError:
+            return False
+
+
+def _create_control_socket() -> tuple[socket.socket, str]:
+    sock_path = f"/tmp/ar-rec-{os.getpid()}-{uuid.uuid4().hex[:8]}.sock"
+    if len(sock_path.encode("utf-8")) >= 104:
+        raise RuntimeError(f"Control socket path exceeds macOS sun_path limit: {sock_path!r}")
+    if os.path.lexists(sock_path):
+        os.unlink(sock_path)
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        srv.bind(sock_path)
+        srv.listen(1)
+    except Exception:
+        srv.close()
+        if os.path.lexists(sock_path):
+            os.unlink(sock_path)
+        raise
+    return srv, sock_path
+
+
+def _recv_json_line(conn: socket.socket, buf: bytearray, deadline: float, label: str) -> dict[str, Any]:
+    while b"\n" not in buf:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            raise TimeoutError(f"Timed out waiting for {label}")
+        conn.settimeout(remaining)
+        chunk = conn.recv(4096)
+        if not chunk:
+            raise EOFError(f"Recorder closed control socket unexpectedly while waiting for {label}")
+        buf.extend(chunk)
+    nl_idx = buf.index(b"\n")
+    raw_line = bytes(buf[:nl_idx]).decode("utf-8", errors="replace").strip()
+    del buf[: nl_idx + 1]
+    if not raw_line:
+        raise ValueError(f"Empty JSON control line received for {label}")
+    return json.loads(raw_line)
+
+
+def _terminate_recorder_pid(pid: int | None) -> None:
+    if isinstance(pid, int) and pid > 0:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
 
 
 def record_macos_case(
@@ -76,20 +148,22 @@ def record_macos_case(
     lead_in_sec: float = 0.20,
     startup_timeout_sec: float = 15.0,
     extra_env: dict[str, str] | None = None,
+    recorder_app: str | None = None,
 ) -> dict[str, Any]:
     """
     Record one macOS UI test case into `<run_dir>/cases/<case_id>/` strictly
-    using `AutoRefineMacRecorder` (`native-sck`), injecting the
-    `AutoRefineMacContinuityProbe` dylib and registering `run_manifest.json`.
+    using the signed `AutoRefineMacRecorder.app` (`native-sck`), injecting
+    `AutoRefineMacContinuityProbe.dylib` and registering `run_manifest.json`.
     """
     if not command:
         raise ValueError("A target command is required after `--`.")
 
-    if not has_screen_capture_permission():
+    resolved_app = resolve_recorder_app_path(recorder_app)
+    if not has_screen_capture_permission(resolved_app):
         raise RuntimeError(
-            "macOS Screen Recording permission is required for native ScreenCaptureKit "
-            "capture (AutoRefineMacRecorder). Grant Screen Recording permission in "
-            "System Settings > Privacy & Security > Screen & System Audio Recording, "
+            f"macOS Screen Recording permission is required for '{resolved_app}' "
+            "(AutoRefineMacRecorder). Grant Screen Recording permission to AutoRefineMacRecorder "
+            "in System Settings > Privacy & Security > Screen & System Audio Recording, "
             "or pre-bake it into the macOS VM image."
         )
 
@@ -134,103 +208,124 @@ def record_macos_case(
             )
 
     recorder_notes: dict[str, Any] = {}
-    native_bin = ensure_native_recorder_binary()
-    t_before_start = time.clock_gettime(time.CLOCK_UPTIME_RAW)
-    rec_proc = subprocess.Popen(
-        [native_bin, video_path],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        bufsize=1,
-    )
-    assert rec_proc.stdout is not None
+    server_sock, sock_path = _create_control_socket()
+    conn: socket.socket | None = None
+    rx_buf = bytearray()
+    recorder_pid: int | None = None
+    stop_completed = False
 
-    handshake_event = threading.Event()
-    handshake_holder: list[str] = []
+    try:
+        deadline = time.monotonic() + max(0.01, float(startup_timeout_sec))
+        server_sock.settimeout(max(0.01, deadline - time.monotonic()))
+        t_before_start = time.clock_gettime(time.CLOCK_UPTIME_RAW)
+        launch_res = subprocess.run(
+            [
+                "open",
+                "-n",
+                "-g",
+                resolved_app,
+                "--args",
+                "--output",
+                video_path,
+                "--control-socket",
+                sock_path,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if launch_res.returncode != 0:
+            raise RuntimeError(
+                f"{NATIVE_RECORDER_BACKEND} LaunchServices open failed "
+                f"(rc={launch_res.returncode}, stderr={launch_res.stderr.strip()!r})"
+            )
 
-    def _read_handshake() -> None:
-        assert rec_proc.stdout is not None
         try:
-            line = rec_proc.stdout.readline()
-        except Exception:
-            line = ""
-        handshake_holder.append(line.strip())
-        handshake_event.set()
+            conn, _ = server_sock.accept()
+            ack_payload = _recv_json_line(conn, rx_buf, deadline, "Frame-0 startup handshake")
+        except (TimeoutError, socket.timeout, EOFError, ValueError, OSError) as exc:
+            raise RuntimeError(
+                f"{NATIVE_RECORDER_BACKEND} failed Frame-0 startup handshake ({type(exc).__name__}: {exc})"
+            ) from exc
 
-    reader_thread = threading.Thread(target=_read_handshake, daemon=True)
-    reader_thread.start()
+        t_after_start = time.clock_gettime(time.CLOCK_UPTIME_RAW)
+        if isinstance(ack_payload.get("pid"), int):
+            recorder_pid = int(ack_payload["pid"])
 
-    handshake_ok = handshake_event.wait(timeout=startup_timeout_sec)
-    t_after_start = time.clock_gettime(time.CLOCK_UPTIME_RAW)
-    handshake_line = handshake_holder[0] if handshake_holder else ""
-    early_rc = rec_proc.poll()
+        if ack_payload.get("event") == "error":
+            raise RuntimeError(
+                f"{NATIVE_RECORDER_BACKEND} failed to start capture: "
+                f"{ack_payload.get('message', 'unknown error')}"
+            )
 
-    if not handshake_ok or not handshake_line or early_rc is not None:
-        _terminate_proc(rec_proc)
-        reader_thread.join(timeout=1.0)
-        err_tail = rec_proc.stderr.read().strip() if rec_proc.stderr else ""
-        raise RuntimeError(
-            f"{NATIVE_RECORDER_BACKEND} failed Frame-0 startup handshake "
-            f"(timed_out={not handshake_ok}, rc={rec_proc.poll()}, "
-            f"line={handshake_line!r}, stderr={err_tail!r})"
+        if ack_payload.get("event") != "recording_started" or "frame0_media_time" not in ack_payload:
+            raise RuntimeError(f"Unexpected {NATIVE_RECORDER_BACKEND} handshake payload: {ack_payload!r}")
+
+        frame0_media = float(ack_payload["frame0_media_time"])
+        if not (t_before_start - 0.1 <= frame0_media <= t_after_start + 0.1):
+            raise RuntimeError(
+                f"{NATIVE_RECORDER_BACKEND} Frame-0 timestamp {frame0_media} outside handshake bracket "
+                f"[{t_before_start}, {t_after_start}]"
+            )
+        record_start_media_time = frame0_media
+        recorder_notes["handshake"] = ack_payload
+
+        if lead_in_sec > 0.0:
+            time.sleep(lead_in_sec)
+
+        cmd_proc = subprocess.run(
+            command,
+            env=cmd_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            check=False,
         )
+        with open(test_log_path, "w", encoding="utf-8") as fh:
+            fh.write(cmd_proc.stdout or "")
 
-    try:
-        ack_payload = json.loads(handshake_line)
-    except ValueError as exc:
-        _terminate_proc(rec_proc)
-        raise RuntimeError(f"Invalid {NATIVE_RECORDER_BACKEND} handshake JSON: {handshake_line!r}") from exc
+        if settle_after_sec > 0.0:
+            time.sleep(settle_after_sec)
 
-    if ack_payload.get("event") != "recording_started" or "frame0_media_time" not in ack_payload:
-        _terminate_proc(rec_proc)
-        raise RuntimeError(f"Unexpected {NATIVE_RECORDER_BACKEND} handshake payload: {ack_payload!r}")
+        t_before_stop = time.clock_gettime(time.CLOCK_UPTIME_RAW)
+        try:
+            assert conn is not None
+            conn.sendall(b"stop\n")
+            stop_payload = _recv_json_line(
+                conn,
+                rx_buf,
+                time.monotonic() + 15.0,
+                "recording_stopped confirmation",
+            )
+        except (TimeoutError, socket.timeout, EOFError, ValueError, OSError) as exc:
+            raise RuntimeError(
+                f"{NATIVE_RECORDER_BACKEND} failed on stop ({type(exc).__name__}: {exc})"
+            ) from exc
+        t_after_stop = time.clock_gettime(time.CLOCK_UPTIME_RAW)
+        stop_completed = True
+        recorder_notes["stop"] = stop_payload
 
-    frame0_media = float(ack_payload["frame0_media_time"])
-    if not (t_before_start - 0.1 <= frame0_media <= t_after_start + 0.1):
-        _terminate_proc(rec_proc)
-        raise RuntimeError(
-            f"{NATIVE_RECORDER_BACKEND} Frame-0 timestamp {frame0_media} outside handshake bracket "
-            f"[{t_before_start}, {t_after_start}]"
-        )
-    record_start_media_time = frame0_media
-    recorder_notes["handshake"] = ack_payload
-
-    if lead_in_sec > 0.0:
-        time.sleep(lead_in_sec)
-
-    cmd_proc = subprocess.run(
-        command,
-        env=cmd_env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        check=False,
-    )
-    with open(test_log_path, "w", encoding="utf-8") as fh:
-        fh.write(cmd_proc.stdout or "")
-
-    if settle_after_sec > 0.0:
-        time.sleep(settle_after_sec)
-
-    early_stop_rc = rec_proc.poll()
-    if early_stop_rc is not None:
-        err_tail = rec_proc.stderr.read().strip() if rec_proc.stderr else ""
-        raise RuntimeError(
-            f"{NATIVE_RECORDER_BACKEND} exited unexpectedly before SIGINT (rc={early_stop_rc}, stderr={err_tail!r})"
-        )
-
-    t_before_stop = time.clock_gettime(time.CLOCK_UPTIME_RAW)
-    rec_proc.send_signal(signal.SIGINT)
-    try:
-        stop_rc = rec_proc.wait(timeout=15.0)
-    except subprocess.TimeoutExpired as exc:
-        _terminate_proc(rec_proc)
-        raise RuntimeError(f"{NATIVE_RECORDER_BACKEND} timed out finalizing {video_path}") from exc
-    t_after_stop = time.clock_gettime(time.CLOCK_UPTIME_RAW)
-    err_tail = rec_proc.stderr.read().strip() if rec_proc.stderr else ""
-    recorder_notes["native_stderr"] = err_tail
-    if stop_rc != 0:
-        raise RuntimeError(f"{NATIVE_RECORDER_BACKEND} failed on stop (rc={stop_rc}, stderr={err_tail!r})")
+        if stop_payload.get("event") != "recording_stopped" or stop_payload.get("ok") is not True:
+            raise RuntimeError(
+                f"{NATIVE_RECORDER_BACKEND} failed finalizing {video_path}: {stop_payload!r}"
+            )
+    finally:
+        if not stop_completed and recorder_pid is not None:
+            _terminate_recorder_pid(recorder_pid)
+        if conn is not None:
+            try:
+                conn.close()
+            except OSError:
+                pass
+        try:
+            server_sock.close()
+        except OSError:
+            pass
+        if os.path.lexists(sock_path):
+            try:
+                os.unlink(sock_path)
+            except OSError:
+                pass
 
     if not os.path.isfile(video_path) or os.path.getsize(video_path) == 0:
         raise RuntimeError(f"Recorded video is missing or empty ({video_path}); details={recorder_notes}")
@@ -246,6 +341,7 @@ def record_macos_case(
         "case_id": case_slug,
         "platform": "macos",
         "recorder": NATIVE_RECORDER_BACKEND,
+        "recorder_app": resolved_app,
         "target_fps": 60,
         "clock_domain": "CLOCK_UPTIME_RAW",
         "t_request_media_time": t_before_start,
@@ -286,6 +382,7 @@ def record_macos_case(
         "run_dir": run_abs,
         "case": case_entry,
         "recorder": NATIVE_RECORDER_BACKEND,
+        "recorder_app": resolved_app,
         "record_start_media_time": record_start_media_time,
     }
 
@@ -322,7 +419,12 @@ def main() -> int:
         "--startup-timeout-sec",
         type=float,
         default=15.0,
-        help="Seconds to wait for AutoRefineMacRecorder Frame-0 startup handshake (default: 15.0).",
+        help="Seconds to wait for AutoRefineMacRecorder.app Frame-0 startup handshake (default: 15.0).",
+    )
+    p_rec.add_argument(
+        "--recorder-app",
+        default=None,
+        help=f"Optional override path to signed AutoRefineMacRecorder.app (env: {RECORDER_APP_ENV}).",
     )
     p_rec.add_argument("command", nargs=argparse.REMAINDER, help="Target command prefixed with `--`.")
 
@@ -356,6 +458,7 @@ def main() -> int:
             settle_after_sec=args.settle_after,
             lead_in_sec=args.lead_in,
             startup_timeout_sec=args.startup_timeout_sec,
+            recorder_app=args.recorder_app,
         )
         print(json.dumps(res, indent=2))
         return 0 if res["case"]["exit_code"] == 0 else 1

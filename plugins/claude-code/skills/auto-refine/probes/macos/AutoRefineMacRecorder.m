@@ -1,25 +1,107 @@
 /*
  * AutoRefineMacRecorder.m
  *
- * Lightweight native macOS ScreenCaptureKit recorder that reports the exact
- * kernel monotonic presentation timestamp (`CMSampleBufferGetPresentationTimeStamp` /
+ * Lightweight native macOS ScreenCaptureKit recorder `.app` that reports the
+ * exact kernel monotonic presentation timestamp (`CMSampleBufferGetPresentationTimeStamp` /
  * `CLOCK_UPTIME_RAW` / `CACurrentMediaTime()`) of video frame 0 via a single
- * flushed JSON handshake line on stdout before finalizing MP4 output on SIGINT.
+ * flushed JSON handshake line over a Unix-domain control socket (or stdout)
+ * before finalizing MP4 output on control-socket `stop` (or `SIGINT`/`SIGTERM`).
  */
 
 #import <AVFoundation/AVFoundation.h>
+#import <AppKit/AppKit.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
 #import <Foundation/Foundation.h>
 #import <QuartzCore/QuartzCore.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
+#import <errno.h>
 #import <os/lock.h>
 #import <signal.h>
 #import <stdio.h>
+#import <stdlib.h>
+#import <string.h>
+#import <sys/socket.h>
+#import <sys/un.h>
+#import <unistd.h>
+
+static int ConnectControlSocket(NSString *socketPath, NSString **outError) {
+    if (socketPath.length == 0) {
+        return -1;
+    }
+    const char *rawPath = socketPath.fileSystemRepresentation;
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    if (strlen(rawPath) >= sizeof(addr.sun_path)) {
+        if (outError) {
+            *outError = [NSString stringWithFormat:@"Control socket path exceeds sun_path limit: %@", socketPath];
+        }
+        return -1;
+    }
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) {
+        if (outError) {
+            *outError = [NSString stringWithFormat:@"socket() failed: %s", strerror(errno)];
+        }
+        return -1;
+    }
+    addr.sun_family = AF_UNIX;
+    strncpy(addr.sun_path, rawPath, sizeof(addr.sun_path) - 1);
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        int err = errno;
+        close(fd);
+        if (outError) {
+            *outError = [NSString stringWithFormat:@"connect(%@) failed: %s", socketPath, strerror(err)];
+        }
+        return -1;
+    }
+    return fd;
+}
+
+static BOOL WriteAllBytes(int fd, const uint8_t *bytes, size_t length) {
+    size_t offset = 0;
+    while (offset < length) {
+        ssize_t n = write(fd, bytes + offset, length - offset);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return NO;
+        }
+        if (n == 0) {
+            return NO;
+        }
+        offset += (size_t)n;
+    }
+    return YES;
+}
+
+static BOOL WritePermissionFileAtomically(NSString *path, BOOL allowed) {
+    NSString *dir = [path stringByDeletingLastPathComponent];
+    NSString *tmpPath = [dir stringByAppendingPathComponent:
+        [NSString stringWithFormat:@".ar-perm-%d-%u.tmp", getpid(), arc4random()]];
+    const char *payload = allowed ? "1\n" : "0\n";
+    int fd = open(tmpPath.fileSystemRepresentation, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) {
+        return NO;
+    }
+    BOOL ok = WriteAllBytes(fd, (const uint8_t *)payload, 2);
+    close(fd);
+    if (!ok) {
+        unlink(tmpPath.fileSystemRepresentation);
+        return NO;
+    }
+    if (rename(tmpPath.fileSystemRepresentation, path.fileSystemRepresentation) != 0) {
+        unlink(tmpPath.fileSystemRepresentation);
+        return NO;
+    }
+    return YES;
+}
 
 @interface AutoRefineMacScreenRecorder : NSObject <SCStreamOutput, SCStreamDelegate>
 @property (nonatomic, copy) NSURL *outputURL;
+@property (nonatomic, assign) int controlFD;
 @property (nonatomic, strong) AVAssetWriter *writer;
 @property (nonatomic, strong) AVAssetWriterInput *videoInput;
 @property (nonatomic, strong) SCStream *stream;
@@ -27,20 +109,53 @@
 @property (nonatomic, assign) BOOL sessionStarted;
 @property (nonatomic, assign) BOOL stopping;
 @property (nonatomic, assign) BOOL finishedWithError;
+@property (nonatomic, copy, nullable) NSString *lastErrorMessage;
 @end
 
 @implementation AutoRefineMacScreenRecorder {
     os_unfair_lock _lock;
+    os_unfair_lock _ipcLock;
 }
 
-- (instancetype)initWithOutputURL:(NSURL *)outputURL {
+- (instancetype)initWithOutputURL:(NSURL *)outputURL controlFD:(int)controlFD {
     self = [super init];
     if (self) {
         _outputURL = [outputURL copy];
-        _sampleQueue = dispatch_queue_create("com.autorefine.mac.recorder.samples", DISPATCH_QUEUE_SERIAL);
+        _controlFD = controlFD;
+        _sampleQueue = dispatch_queue_create("com.wezzard-design.auto-refine.mac.recorder.samples", DISPATCH_QUEUE_SERIAL);
         _lock = OS_UNFAIR_LOCK_INIT;
+        _ipcLock = OS_UNFAIR_LOCK_INIT;
     }
     return self;
+}
+
+- (void)emitEvent:(NSDictionary *)payload alsoStdout:(BOOL)alsoStdout {
+    NSError *jsonErr = nil;
+    NSData *jsonData = [NSJSONSerialization dataWithJSONObject:payload options:0 error:&jsonErr];
+    if (!jsonData || jsonErr) {
+        return;
+    }
+    NSMutableData *line = [jsonData mutableCopy];
+    [line appendBytes:"\n" length:1];
+
+    os_unfair_lock_lock(&_ipcLock);
+    if (self.controlFD >= 0) {
+        WriteAllBytes(self.controlFD, (const uint8_t *)line.bytes, line.length);
+    }
+    if (alsoStdout || self.controlFD < 0) {
+        fwrite(line.bytes, 1, line.length, stdout);
+        fflush(stdout);
+    }
+    os_unfair_lock_unlock(&_ipcLock);
+}
+
+- (void)closeControlSocket {
+    os_unfair_lock_lock(&_ipcLock);
+    if (self.controlFD >= 0) {
+        close(self.controlFD);
+        self.controlFD = -1;
+    }
+    os_unfair_lock_unlock(&_ipcLock);
 }
 
 - (void)startCaptureWithCompletion:(void (^)(NSError * _Nullable error))completion {
@@ -157,16 +272,20 @@
         [writer startSessionAtSourceTime:pts];
         double frame0Sec = CMTimeGetSeconds(pts);
         double ackSec = CACurrentMediaTime();
-        fprintf(stdout,
-                "{\"event\":\"recording_started\",\"frame0_media_time\":%.6f,\"ack_emit_media_time\":%.6f}\n",
-                frame0Sec,
-                ackSec);
-        fflush(stdout);
+        [self emitEvent:@{
+            @"event": @"recording_started",
+            @"frame0_media_time": @(frame0Sec),
+            @"ack_emit_media_time": @(ackSec),
+            @"pid": @(getpid()),
+        } alsoStdout:NO];
     }
 
     if (input.isReadyForMoreMediaData) {
         if (![input appendSampleBuffer:sampleBuffer] && writer.status == AVAssetWriterStatusFailed) {
             self.finishedWithError = YES;
+            if (writer.error && !self.lastErrorMessage) {
+                self.lastErrorMessage = writer.error.localizedDescription;
+            }
         }
     }
 }
@@ -175,12 +294,13 @@
     (void)stream;
     if (error) {
         self.finishedWithError = YES;
+        self.lastErrorMessage = error.localizedDescription;
         fprintf(stderr, "SCStream stopped with error: %s\n", error.localizedDescription.UTF8String);
         fflush(stderr);
     }
 }
 
-- (void)stopCaptureWithCompletion:(void (^)(int exitCode))completion {
+- (void)stopCaptureWithCompletion:(void (^)(int exitCode, NSString * _Nullable errorMessage))completion {
     os_unfair_lock_lock(&_lock);
     if (self.stopping) {
         os_unfair_lock_unlock(&_lock);
@@ -198,17 +318,19 @@
                 if (writer && writer.status == AVAssetWriterStatusWriting) {
                     [writer cancelWriting];
                 }
-                completion(1);
+                completion(1, self.lastErrorMessage ?: @"No frames captured before stop");
                 return;
             }
             [input markAsFinished];
             [writer finishWritingWithCompletionHandler:^{
                 BOOL ok = (!self.finishedWithError && writer.status == AVAssetWriterStatusCompleted);
+                NSString *errMsg = self.lastErrorMessage;
                 if (!ok && writer.error) {
-                    fprintf(stderr, "AVAssetWriter finish error: %s\n", writer.error.localizedDescription.UTF8String);
+                    errMsg = writer.error.localizedDescription;
+                    fprintf(stderr, "AVAssetWriter finish error: %s\n", errMsg.UTF8String);
                     fflush(stderr);
                 }
-                completion(ok ? 0 : 1);
+                completion(ok ? 0 : 1, ok ? nil : (errMsg ?: @"AVAssetWriter failed to finalize recording"));
             }];
         });
     };
@@ -216,6 +338,9 @@
     if (stream) {
         [stream stopCaptureWithCompletionHandler:^(NSError * _Nullable stopErr) {
             if (stopErr) {
+                if (!self.lastErrorMessage) {
+                    self.lastErrorMessage = stopErr.localizedDescription;
+                }
                 fprintf(stderr, "SCStream stopCapture error: %s\n", stopErr.localizedDescription.UTF8String);
                 fflush(stderr);
             }
@@ -228,24 +353,83 @@
 
 @end
 
+static void PrintUsage(void) {
+    fprintf(stderr,
+            "Usage:\n"
+            "  AutoRefineMacRecorder --check-permission [<output_file>]\n"
+            "  AutoRefineMacRecorder --output <output.mp4> [--control-socket <sock_path>]\n"
+            "  AutoRefineMacRecorder <output.mp4>\n");
+}
+
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
-        if (argc == 2 && strcmp(argv[1], "--check-permission") == 0) {
+        signal(SIGPIPE, SIG_IGN);
+
+        NSMutableArray<NSString *> *args = [NSMutableArray array];
+        for (int i = 1; i < argc; i++) {
+            NSString *arg = [NSString stringWithUTF8String:argv[i]];
+            if ([arg hasPrefix:@"-psn_"]) {
+                continue;
+            }
+            [args addObject:arg];
+        }
+
+        if (args.count >= 1 && [args[0] isEqualToString:@"--check-permission"]) {
+            if (args.count > 2) {
+                PrintUsage();
+                return 2;
+            }
             BOOL ok = CGPreflightScreenCaptureAccess();
+            if (args.count == 2) {
+                if (!WritePermissionFileAtomically(args[1], ok)) {
+                    fprintf(stderr, "Failed to write permission status file: %s\n", args[1].UTF8String);
+                    return 2;
+                }
+            }
             fprintf(stdout, "%s\n", ok ? "1" : "0");
             fflush(stdout);
             return ok ? 0 : 1;
         }
-        if (argc != 2 || argv[1][0] == '-') {
-            fprintf(stderr, "Usage: AutoRefineMacRecorder <output.mp4> | --check-permission\n");
+
+        NSString *outPath = nil;
+        NSString *socketPath = nil;
+        if (args.count == 1 && ![args[0] hasPrefix:@"-"]) {
+            outPath = args[0];
+        } else {
+            for (NSUInteger i = 0; i < args.count; i++) {
+                NSString *arg = args[i];
+                if ([arg isEqualToString:@"--output"] && i + 1 < args.count) {
+                    outPath = args[++i];
+                } else if ([arg isEqualToString:@"--control-socket"] && i + 1 < args.count) {
+                    socketPath = args[++i];
+                } else {
+                    PrintUsage();
+                    return 2;
+                }
+            }
+        }
+
+        if (outPath.length == 0) {
+            PrintUsage();
             return 2;
         }
 
-        NSString *outPath = [NSString stringWithUTF8String:argv[1]];
+        int controlFD = -1;
+        if (socketPath.length > 0) {
+            NSString *connErr = nil;
+            controlFD = ConnectControlSocket(socketPath, &connErr);
+            if (controlFD < 0) {
+                fprintf(stderr, "AutoRefineMacRecorder control socket error: %s\n",
+                        connErr.UTF8String ?: "connect failed");
+                fflush(stderr);
+                return 1;
+            }
+        }
+
         [[NSFileManager defaultManager] removeItemAtPath:outPath error:nil];
         NSURL *outURL = [NSURL fileURLWithPath:outPath];
 
-        AutoRefineMacScreenRecorder *recorder = [[AutoRefineMacScreenRecorder alloc] initWithOutputURL:outURL];
+        AutoRefineMacScreenRecorder *recorder = [[AutoRefineMacScreenRecorder alloc] initWithOutputURL:outURL controlFD:controlFD];
 
         signal(SIGINT, SIG_IGN);
         signal(SIGTERM, SIG_IGN);
@@ -254,7 +438,16 @@ int main(int argc, const char *argv[]) {
         dispatch_source_t sigtermSrc = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGTERM, 0, sigQueue);
 
         void (^handleStop)(void) = ^{
-            [recorder stopCaptureWithCompletion:^(int exitCode) {
+            [recorder stopCaptureWithCompletion:^(int exitCode, NSString * _Nullable errMsg) {
+                NSDictionary *stoppedPayload = @{
+                    @"event": @"recording_stopped",
+                    @"ok": @(exitCode == 0),
+                    @"error": errMsg ?: [NSNull null],
+                };
+                [recorder emitEvent:stoppedPayload alsoStdout:NO];
+                [recorder closeControlSocket];
+                fflush(stdout);
+                fflush(stderr);
                 exit(exitCode);
             }];
         };
@@ -263,15 +456,58 @@ int main(int argc, const char *argv[]) {
         dispatch_resume(sigintSrc);
         dispatch_resume(sigtermSrc);
 
+        if (controlFD >= 0) {
+            dispatch_async(sigQueue, ^{
+                char buf[256];
+                NSMutableString *lineBuf = [NSMutableString string];
+                while (1) {
+                    ssize_t n = read(controlFD, buf, sizeof(buf));
+                    if (n < 0) {
+                        if (errno == EINTR) {
+                            continue;
+                        }
+                        handleStop();
+                        break;
+                    }
+                    if (n == 0) {
+                        handleStop();
+                        break;
+                    }
+                    NSString *chunk = [[NSString alloc] initWithBytes:buf length:(NSUInteger)n encoding:NSUTF8StringEncoding];
+                    if (chunk) {
+                        [lineBuf appendString:chunk];
+                    }
+                    NSRange nlRange = [lineBuf rangeOfString:@"\n"];
+                    while (nlRange.location != NSNotFound) {
+                        NSString *cmdLine = [[lineBuf substringToIndex:nlRange.location]
+                            stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                        [lineBuf deleteCharactersInRange:NSMakeRange(0, nlRange.location + 1)];
+                        if ([cmdLine isEqualToString:@"stop"]) {
+                            handleStop();
+                            return;
+                        }
+                        nlRange = [lineBuf rangeOfString:@"\n"];
+                    }
+                }
+            });
+        }
+
+        [NSApplication sharedApplication];
         [recorder startCaptureWithCompletion:^(NSError * _Nullable error) {
             if (error) {
-                fprintf(stderr, "AutoRefineMacRecorder start error: %s\n", error.localizedDescription.UTF8String);
+                NSString *errDesc = error.localizedDescription ?: @"Failed to start ScreenCaptureKit stream";
+                fprintf(stderr, "AutoRefineMacRecorder start error: %s\n", errDesc.UTF8String);
                 fflush(stderr);
+                [recorder emitEvent:@{
+                    @"event": @"error",
+                    @"message": errDesc,
+                } alsoStdout:NO];
+                [recorder closeControlSocket];
                 exit(1);
             }
         }];
 
-        dispatch_main();
+        [NSApp run];
     }
     return 0;
 }
