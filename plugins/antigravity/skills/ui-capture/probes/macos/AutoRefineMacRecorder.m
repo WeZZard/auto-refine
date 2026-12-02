@@ -128,11 +128,60 @@ static BOOL WritePermissionFileAtomically(NSString *path, BOOL allowed) {
     return YES;
 }
 
+static NSDictionary * _Nullable DetectBlockingSystemModalWindow(void) {
+    NSArray *windows = CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly, kCGNullWindowID));
+    if (![windows isKindOfClass:[NSArray class]]) {
+        return nil;
+    }
+    NSSet<NSString *> *blockingOwners = [NSSet setWithArray:@[
+        @"UserNotificationCenter",
+        @"CoreServicesUIAgent",
+        @"SecurityAgent",
+        @"Setup Assistant",
+    ]];
+    for (id item in windows) {
+        if (![item isKindOfClass:[NSDictionary class]]) {
+            continue;
+        }
+        NSDictionary *win = (NSDictionary *)item;
+        NSString *owner = win[(id)kCGWindowOwnerName];
+        if (![owner isKindOfClass:[NSString class]] || ![blockingOwners containsObject:owner]) {
+            continue;
+        }
+        NSNumber *layerNum = win[(id)kCGWindowLayer];
+        NSInteger layer = [layerNum isKindOfClass:[NSNumber class]] ? layerNum.integerValue : 0;
+        if (layer <= 0) {
+            continue;
+        }
+        NSDictionary *boundsDict = win[(id)kCGWindowBounds];
+        CGRect bounds = CGRectZero;
+        if (![boundsDict isKindOfClass:[NSDictionary class]] ||
+            !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)boundsDict, &bounds)) {
+            continue;
+        }
+        if (bounds.size.width < 120.0 || bounds.size.height < 80.0) {
+            continue;
+        }
+        NSString *name = [win[(id)kCGWindowName] isKindOfClass:[NSString class]] ? win[(id)kCGWindowName] : @"";
+        return @{
+            @"owner": owner,
+            @"name": name,
+            @"layer": @(layer),
+            @"width": @((int)bounds.size.width),
+            @"height": @((int)bounds.size.height),
+        };
+    }
+    return nil;
+}
+
 @interface AutoRefineMacSmokeProbe : NSObject <SCStreamOutput, SCStreamDelegate>
 @property (nonatomic, copy) NSString *outputPath;
 @property (nonatomic, strong) SCStream *stream;
 @property (nonatomic, strong) dispatch_queue_t sampleQueue;
 @property (nonatomic, assign) BOOL finished;
+@property (nonatomic, assign) BOOL frame0Observed;
+@property (nonatomic, assign) BOOL exitDispatched;
+@property (nonatomic, assign) double timeoutSec;
 @property (nonatomic, assign) size_t displayWidth;
 @property (nonatomic, assign) size_t displayHeight;
 @end
@@ -147,6 +196,7 @@ static BOOL WritePermissionFileAtomically(NSString *path, BOOL allowed) {
         _outputPath = [outputPath copy];
         _sampleQueue = dispatch_queue_create("com.wezzard-design.auto-refine.mac.recorder.smoke", DISPATCH_QUEUE_SERIAL);
         _lock = OS_UNFAIR_LOCK_INIT;
+        _timeoutSec = 2.5;
     }
     return self;
 }
@@ -162,20 +212,32 @@ static BOOL WritePermissionFileAtomically(NSString *path, BOOL allowed) {
     self.stream = nil;
     os_unfair_lock_unlock(&_lock);
 
-    void (^writeAndExit)(void) = ^{
+    void (^writeAndExitOnce)(void) = ^{
+        os_unfair_lock_lock(&self->_lock);
+        if (self.exitDispatched) {
+            os_unfair_lock_unlock(&self->_lock);
+            return;
+        }
+        self.exitDispatched = YES;
+        os_unfair_lock_unlock(&self->_lock);
+
         WriteJSONFileAtomically(self.outputPath, payload);
         fflush(stdout);
         fflush(stderr);
         exit(code);
     };
 
-    if (stream && code == 0) {
+    if (stream) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * (double)NSEC_PER_SEC)),
+                       dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            writeAndExitOnce();
+        });
         [stream stopCaptureWithCompletionHandler:^(NSError * _Nullable stopErr) {
             (void)stopErr;
-            writeAndExit();
+            writeAndExitOnce();
         }];
     } else {
-        writeAndExit();
+        writeAndExitOnce();
     }
 }
 
@@ -189,7 +251,19 @@ static BOOL WritePermissionFileAtomically(NSString *path, BOOL allowed) {
         return;
     }
 
+    NSDictionary *existingModal = DetectBlockingSystemModalWindow();
+    if (existingModal) {
+        [self finishWithPayload:@{
+            @"ok": @NO,
+            @"reason": @"system_consent_modal_present",
+            @"modal": existingModal,
+            @"message": [NSString stringWithFormat:@"macOS system dialog (%@ at window layer %@) is on screen waiting for confirmation.", existingModal[@"owner"], existingModal[@"layer"]],
+        } exitCode:1];
+        return;
+    }
+
     double bounded = timeoutSec >= 0.2 ? timeoutSec : 0.2;
+    self.timeoutSec = bounded;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(bounded * (double)NSEC_PER_SEC)),
                    dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         [self finishWithPayload:@{
@@ -274,12 +348,49 @@ static BOOL WritePermissionFileAtomically(NSString *path, BOOL allowed) {
     if (!CMTIME_IS_VALID(pts)) {
         return;
     }
-    [self finishWithPayload:@{
-        @"ok": @YES,
-        @"frame0_media_time": @(CMTimeGetSeconds(pts)),
-        @"width": @(self.displayWidth),
-        @"height": @(self.displayHeight),
-    } exitCode:0];
+
+    os_unfair_lock_lock(&_lock);
+    if (self.finished || self.frame0Observed) {
+        os_unfair_lock_unlock(&_lock);
+        return;
+    }
+    self.frame0Observed = YES;
+    double timeoutSec = self.timeoutSec;
+    os_unfair_lock_unlock(&_lock);
+
+    double frame0Sec = CMTimeGetSeconds(pts);
+    double settleSec = 0.30;
+    if (timeoutSec < 1.0) {
+        settleSec = timeoutSec * 0.4;
+        if (settleSec < 0.05) {
+            settleSec = 0.05;
+        }
+    }
+
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(settleSec * (double)NSEC_PER_SEC)),
+                   self.sampleQueue, ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) {
+            return;
+        }
+        NSDictionary *modal = DetectBlockingSystemModalWindow();
+        if (modal) {
+            [strongSelf finishWithPayload:@{
+                @"ok": @NO,
+                @"reason": @"system_consent_modal_present",
+                @"modal": modal,
+                @"message": [NSString stringWithFormat:@"macOS system dialog (%@ at window layer %@) is on screen waiting for confirmation.", modal[@"owner"], modal[@"layer"]],
+            } exitCode:1];
+            return;
+        }
+        [strongSelf finishWithPayload:@{
+            @"ok": @YES,
+            @"frame0_media_time": @(frame0Sec),
+            @"width": @(strongSelf.displayWidth),
+            @"height": @(strongSelf.displayHeight),
+        } exitCode:0];
+    });
 }
 
 - (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
@@ -355,6 +466,20 @@ static BOOL WritePermissionFileAtomically(NSString *path, BOOL allowed) {
 }
 
 - (void)startCaptureWithCompletion:(void (^)(NSError * _Nullable error))completion {
+    NSDictionary *existingModal = DetectBlockingSystemModalWindow();
+    if (existingModal) {
+        NSString *owner = existingModal[@"owner"] ?: @"UserNotificationCenter";
+        NSError *modalErr = [NSError errorWithDomain:@"AutoRefineMacRecorder"
+                                                code:6
+                                            userInfo:@{
+            NSLocalizedDescriptionKey: [NSString stringWithFormat:
+                @"macOS system consent/onboarding dialog (%@) is on screen; click Allow and verify with doctor before recording",
+                owner]
+        }];
+        completion(modalErr);
+        return;
+    }
+
     [SCShareableContent getShareableContentExcludingDesktopWindows:NO
                                               onScreenWindowsOnly:YES
                                                 completionHandler:^(SCShareableContent * _Nullable content, NSError * _Nullable error) {
@@ -474,6 +599,26 @@ static BOOL WritePermissionFileAtomically(NSString *path, BOOL allowed) {
             @"ack_emit_media_time": @(ackSec),
             @"pid": @(getpid()),
         } alsoStdout:NO];
+        __weak typeof(self) weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.30 * (double)NSEC_PER_SEC)),
+                       self.sampleQueue, ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) {
+                return;
+            }
+            os_unfair_lock_lock(&strongSelf->_lock);
+            BOOL alreadyStopping = strongSelf.stopping;
+            os_unfair_lock_unlock(&strongSelf->_lock);
+            if (alreadyStopping) {
+                return;
+            }
+            if (DetectBlockingSystemModalWindow() != nil) {
+                os_unfair_lock_lock(&strongSelf->_lock);
+                strongSelf.finishedWithError = YES;
+                strongSelf.lastErrorMessage = @"macOS system consent/onboarding dialog appeared during capture; recording aborted to prevent occluded frames";
+                os_unfair_lock_unlock(&strongSelf->_lock);
+            }
+        });
     }
 
     if (input.isReadyForMoreMediaData) {
