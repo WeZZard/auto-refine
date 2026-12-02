@@ -104,6 +104,25 @@ If the user did **not** specify a clear stop condition, ask immediately
        when `13`; `request-permission` when `15`), then re-run `doctor`.
      - **Non-zero in `isolated-vm` or `physical-mac`**: Stop before waves and follow
        [./references/macos-vm-setup.md](./references/macos-vm-setup.md).
+     - **Mandatory VM Image Creation & Recovery Disclosure:** Whenever the user
+       is creating, baking, or updating a macOS VM image (`isolated-vm`), or
+       whenever `doctor` reports `checks.virtual_machine.is_vm == true` during
+       setup or exit `15` remediation, explicitly inform the user of:
+       1. Both macOS approval steps: enabling `AutoRefineMacRecorder` in
+          **System Settings > Privacy & Security > Screen & System Audio Recording**
+          (`request-permission`) **and** clicking **Allow** on macOS's system
+          confirmation dialog (*"requesting to bypass the system private window
+          picker and directly access your screen and audio"*) triggered on first
+          capture (`doctor`), verifying `doctor` exits `0` afterwards.
+       2. macOS's 30-day inactivity re-prompt behavior (`vm_image_notice`):
+          macOS re-displays that confirmation dialog if the recorder goes
+          unused for more than 30 days, and saving a reusable VM base image or
+          snapshot freezes that last-used timestamp on disk—so clones booted
+          more than 30 days after baking will prompt again unless you either
+          boot the writable base image in GUI to click **Allow** and re-save
+          cleanly, or enroll the VM fleet in MDM with Apple's
+          `com.apple.applicationaccess` `forceBypassScreenCaptureAlert`
+          restriction enabled.
 
 ## Step 3: Gated Wave Loop
 

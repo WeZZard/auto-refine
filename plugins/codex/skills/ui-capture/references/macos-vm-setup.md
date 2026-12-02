@@ -33,45 +33,75 @@ base image (`isolated-vm`):
    - If an older copy exists at `/Applications/AutoRefineMacRecorder.app`, pass
      `--remove-legacy-applications` (or remove it manually) so System Settings
      does not show duplicate toggles.
-3. **Register and manually grant Screen Recording permission:**
-   - Run:
+3. **Complete both macOS Screen Recording approvals:**
+   - **Approval A — System Settings Screen Recording toggle:** Run:
      ```bash
      python3 <SCRIPT_PREFIX>/record_macos_probe.py request-permission
      ```
      This invokes `CGRequestScreenCaptureAccess()` from the `.app` bundle and
      opens **System Settings > Privacy & Security > Screen & System Audio Recording**
      so you do not have to browse hidden `~/Library/` folders in Finder.
-   - Toggle **AutoRefineMacRecorder** on. If permission was previously denied or
+     Toggle **AutoRefineMacRecorder** on. If permission was previously denied or
      expired, reset TCC first (`tccutil reset ScreenCapture com.wezzard-design.auto-refine.mac.recorder`)
      and re-run `request-permission`.
+   - **Approval B — System Private-Window-Picker Bypass Confirmation:** On macOS
+     15+, enabling the System Settings toggle alone is not enough for
+     unattended full-display `ScreenCaptureKit` capture. Run `doctor` (Step 4):
+     macOS displays a system confirmation alert (*"AutoRefineMacRecorder is
+     requesting to bypass the system private window picker and directly access
+     your screen and audio"*), and `doctor` detects that blocking modal and
+     exits `15`. Click **Allow** in the VM GUI window.
 4. **Verify readiness and perform a clean 1-frame capture check before sealing:**
-   - Run the strictly read-only diagnostic check:
+   - Re-run the strictly read-only diagnostic check:
      ```bash
      python3 <SCRIPT_PREFIX>/record_macos_probe.py doctor --require-release-signature
      ```
      Confirm exit code `0` (`status == "ready"`), confirming unlocked GUI session,
      valid non-`cdhash` signature, no quarantine attribute, `ffmpeg`/`ffprobe`,
-     and a live 1-frame `ScreenCaptureKit` smoke capture (which also clears any
-     first-time / 30-day consent dialog).
+     no blocking system consent modals (`UserNotificationCenter`,
+     `CoreServicesUIAgent`, `SecurityAgent`, `Setup Assistant`) on screen, and a
+     live 1-frame `ScreenCaptureKit` smoke capture.
    - Remove any temporary test runs (`.auto-refine/runs/`), private keys,
      developer certificates, or notary profiles before shutting down.
 5. **Cleanly shut down and save the base image / snapshot:**
    - Always shut down gracefully (`sudo shutdown -h now` or Apple menu > Shut
-     Down) so `tccd` and `ScreenCaptureApprovals` state flush cleanly to disk.
+     Down) so `tccd` and `replayd` state flush cleanly to disk.
    - Never hard-power-off before saving the template or snapshot. Rebuilding and
      overwriting `AutoRefineMacRecorder.app` later with the same Apple Developer
      certificate and `CFBundleIdentifier` keeps this permission valid without
      re-prompting.
 
-## 2. Automated / Headless Image Pipelines (SIP-Disabled Policy)
+### 30-Day Inactivity Re-Prompt Behavior on Frozen VM Base Images
 
-- On **SIP-enabled** VMs and physical Macs, automated scripts **MUST NOT** modify
-  `TCC.db` or `ScreenCaptureApprovals.plist`; use the GUI workflow in Section 1.
-- Only in **SIP-disabled**, offline automated base-image pipelines (such as
-  headless image builders) may controlled image provisioning pre-populate
-  permission state, and any such image **MUST** still boot to an unlocked GUI
-  session and pass `record_macos_probe.py doctor` (including the live 1-frame
-  smoke capture) plus a zero-credential hygiene check before promotion.
+- After you click **Allow** on the system private-window-picker dialog, macOS
+  (`replayd`) tracks when `AutoRefineMacRecorder` was last used and
+  re-displays the confirmation alert if the app goes unused for more than
+  **30 days** (`2592000` seconds).
+- On an actively used host Mac, routine captures keep advancing that timestamp.
+  On a frozen VM base image or snapshot, however, the timestamp saved inside the
+  image does not advance while the image sits idle—so new clones booted more than
+  30 days after the base image was saved will show that dialog again on their
+  first capture (which `doctor` catches with exit `15` and `system_consent_modal_present`).
+- **Supported ways to handle this behavior:**
+  - **Refresh the writable base image periodically:** Boot the writable base
+    image in GUI mode, run `record_macos_probe.py doctor`, click **Allow** if
+    macOS prompts, confirm exit `0`, and cleanly shut down to save an updated
+    base image.
+  - **Enterprise / Lab MDM Fleet Suppression (macOS 15.1+):** For MDM-enrolled
+    VM fleets, configure Apple's official Restrictions payload
+    (`com.apple.applicationaccess`) with `forceBypassScreenCaptureAlert` set to
+    `true` via your MDM server. (Self-installed local configuration profiles do
+    not activate this key on unmanaged machines.)
+
+## 2. Automated / Coordinated Image Environments
+
+- `auto-refine` scripts and skills **MUST NOT** modify `TCC.db` or `replayd`
+  approval stores; every target image or host is verified strictly through
+  `record_macos_probe.py doctor` in an unlocked GUI session with zero-credential
+  hygiene checks passing before promotion.
+- On MDM-managed macOS 15.1+ fleets, use an MDM Restrictions profile
+  (`com.apple.applicationaccess` with `forceBypassScreenCaptureAlert = true`) to
+  suppress recurring system capture confirmation dialogs across clones.
 - In orchestrated VM fleets (`mcp-relay`), `cua-driver` (accessibility/GUI input
   and optional screenshot gate) and `AutoRefineMacRecorder.app` (60 fps
   `CLOCK_UPTIME_RAW` recording in `~/Library/Application Support/AutoRefine/`)

@@ -76,6 +76,18 @@ EXIT_DESKTOP_SESSION_LOCKED = 14
 EXIT_PERMISSION_OR_CONSENT = 15
 EXIT_MULTIMEDIA_TOOLS_MISSING = 16
 
+VM_IMAGE_CAPTURE_BEHAVIOR_NOTICE = (
+    "macOS 15+ full-screen ScreenCaptureKit capture requires two separate approvals: "
+    "(1) enabling AutoRefineMacRecorder in System Settings > Privacy & Security > Screen & System Audio Recording, "
+    "and (2) clicking Allow on macOS's system confirmation dialog (\"requesting to bypass the system private window picker "
+    "and directly access your screen and audio\") triggered on first capture. "
+    "macOS re-displays this confirmation dialog if the recorder goes unused for more than 30 days (2592000 seconds). "
+    "Because saving a reusable VM base image or snapshot freezes the last-used capture timestamp on disk, "
+    "clones booted more than 30 days after the base image was saved will show that dialog again unless you boot the "
+    "writable base image in GUI to click Allow and re-save it cleanly, or enroll the VM fleet in MDM with Apple's "
+    "com.apple.applicationaccess `forceBypassScreenCaptureAlert` restriction enabled."
+)
+
 
 def resolve_expected_recorder_app_path(recorder_app: str | None = None) -> str:
     """Resolve the configured `AutoRefineMacRecorder.app` path without requiring it on disk."""
@@ -419,6 +431,22 @@ def run_smoke_frame_check(app_path: str, timeout_sec: float = 2.5) -> dict[str, 
         return {"ok": False, "reason": "invalid_output", "message": "Malformed smoke JSON"}
 
 
+def detect_virtual_machine_environment() -> dict[str, Any]:
+    """Detect whether the current macOS runtime is inside a virtual machine."""
+    try:
+        res = subprocess.run(
+            ["sysctl", "-n", "kern.hv_vmm_present"],
+            capture_output=True,
+            text=True,
+            timeout=3.0,
+            check=False,
+        )
+        is_vm = res.returncode == 0 and res.stdout.strip() == "1"
+    except (subprocess.TimeoutExpired, OSError):
+        is_vm = False
+    return {"is_vm": is_vm}
+
+
 def run_doctor(
     recorder_app: str | None = None,
     require_release_signature: bool = False,
@@ -429,11 +457,14 @@ def run_doctor(
     resolved_app = resolve_expected_recorder_app_path(recorder_app)
     legacy_abs = os.path.abspath(LEGACY_APPLICATIONS_APP_PATH)
     legacy_duplicate = resolved_app != legacy_abs and os.path.exists(legacy_abs)
+    vm_info = detect_virtual_machine_environment()
+    vm_notice = VM_IMAGE_CAPTURE_BEHAVIOR_NOTICE if vm_info.get("is_vm") else None
 
     checks: dict[str, Any] = {
         "recorder_app": resolved_app,
         "legacy_duplicate_path": legacy_abs if legacy_duplicate else None,
         "legacy_duplicate_present": legacy_duplicate,
+        "virtual_machine": vm_info,
         "installed": False,
         "signature": None,
         "multimedia_tools": {
@@ -446,13 +477,19 @@ def run_doctor(
     }
 
     def _finish(status: str, exit_code: int, remediation: str) -> dict[str, Any]:
+        final_remediation = remediation
+        if vm_notice and exit_code == EXIT_PERMISSION_OR_CONSENT:
+            final_remediation = (
+                f"{remediation} VM image note: {vm_notice}" if remediation else vm_notice
+            )
         return {
             "status": status,
             "exit_code": exit_code,
             "elapsed_sec": round(time.monotonic() - t_start, 3),
             "recorder_app": resolved_app,
             "checks": checks,
-            "remediation": remediation,
+            "vm_image_notice": vm_notice,
+            "remediation": final_remediation,
         }
 
     if legacy_duplicate:
@@ -511,11 +548,27 @@ def run_doctor(
     smoke_info = run_smoke_frame_check(resolved_app, timeout_sec=smoke_timeout_sec)
     checks["smoke_frame"] = smoke_info
     if not smoke_info.get("ok"):
+        if smoke_info.get("reason") == "system_consent_modal_present":
+            modal = smoke_info.get("modal") or {}
+            modal_owner = modal.get("owner") or "UserNotificationCenter"
+            modal_layer = modal.get("layer")
+            modal_desc = (
+                f"{modal_owner} (layer {modal_layer})" if modal_layer is not None else str(modal_owner)
+            )
+            remediation_msg = (
+                f"Blocking macOS system dialog detected on screen ({modal_desc}). "
+                "Click Allow on the on-screen \"AutoRefineMacRecorder is requesting to bypass the system private window picker "
+                "and directly access your screen and audio\" dialog in the target desktop GUI window, then re-run doctor."
+            )
+        else:
+            remediation_msg = (
+                f"Live 1-frame capture blocked ({smoke_info.get('message')}). Re-confirm Screen Recording in System Settings "
+                f"or reset TCC via `tccutil reset ScreenCapture {sig_info.get('bundle_id')}`."
+            )
         return _finish(
             "permission_or_consent_required",
             EXIT_PERMISSION_OR_CONSENT,
-            f"Live 1-frame capture blocked ({smoke_info.get('message')}). Re-confirm Screen Recording in System Settings "
-            f"or reset TCC via `tccutil reset ScreenCapture {sig_info.get('bundle_id')}`.",
+            remediation_msg,
         )
 
     return _finish("ready", EXIT_READY, "")
