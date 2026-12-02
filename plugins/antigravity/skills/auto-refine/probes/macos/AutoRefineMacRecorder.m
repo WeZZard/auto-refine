@@ -670,7 +670,7 @@ int main(int argc, const char *argv[]) {
             [recorder stopCaptureWithCompletion:^(int exitCode, NSString * _Nullable errMsg) {
                 NSDictionary *stoppedPayload = @{
                     @"event": @"recording_stopped",
-                    @"ok": @(exitCode == 0),
+                    @"ok": (exitCode == 0 ? @YES : @NO),
                     @"error": errMsg ?: [NSNull null],
                 };
                 [recorder emitEvent:stoppedPayload alsoStdout:NO];
