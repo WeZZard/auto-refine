@@ -18,8 +18,12 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
+import getpass
+import hashlib
 import json
 import os
+import plistlib
+import shutil
 import signal
 import socket
 import subprocess
@@ -27,6 +31,8 @@ import sys
 import tempfile
 import time
 from typing import Any
+import urllib.error
+import urllib.request
 import uuid
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -37,22 +43,295 @@ import record_ios_probe  # noqa: E402
 
 
 NATIVE_RECORDER_BACKEND = "native-sck"
-DEFAULT_RECORDER_APP_PATH = "/Applications/AutoRefineMacRecorder.app"
+DEFAULT_RECORDER_APP_PATH = os.path.join(
+    "~",
+    "Library",
+    "Application Support",
+    "AutoRefine",
+    "AutoRefineMacRecorder.app",
+)
+LEGACY_APPLICATIONS_APP_PATH = "/Applications/AutoRefineMacRecorder.app"
+DEFAULT_RECORDER_BUNDLE_ID = "com.wezzard-design.auto-refine.mac.recorder"
 RECORDER_APP_ENV = "AUTO_REFINE_MAC_RECORDER_APP"
+RECORDER_BUNDLE_ID_ENV = "AUTO_REFINE_MAC_RECORDER_BUNDLE_ID"
+
+DEFAULT_RELEASE_ARCHIVE_URL = (
+    "https://github.com/WeZZard/auto-refine/releases/latest/download/AutoRefineMacRecorder-macos-arm64.zip"
+)
+DEFAULT_RELEASE_SHA256SUMS_URL = (
+    "https://github.com/WeZZard/auto-refine/releases/latest/download/SHA256SUMS"
+)
+RELEASE_URL_ENV = "AUTO_REFINE_MAC_RECORDER_URL"
+RELEASE_SHA256SUMS_URL_ENV = "AUTO_REFINE_MAC_RECORDER_SHA256SUMS_URL"
+
+LOCAL_ENV_CONFIG_PATH = os.path.join("~", ".config", "auto-refine", "macos-env.json")
+LOCAL_ENV_CONFIG_ENV = "AUTO_REFINE_LOCAL_CONFIG"
+
+EXIT_READY = 0
+EXIT_TARGET_UNREACHABLE = 10
+EXIT_RECORDER_MISSING = 11
+EXIT_SIGNATURE_OR_QUARANTINE = 12
+EXIT_DUPLICATE_LEGACY_APP = 13
+EXIT_DESKTOP_SESSION_LOCKED = 14
+EXIT_PERMISSION_OR_CONSENT = 15
+EXIT_MULTIMEDIA_TOOLS_MISSING = 16
+
+
+def resolve_expected_recorder_app_path(recorder_app: str | None = None) -> str:
+    """Resolve the configured `AutoRefineMacRecorder.app` path without requiring it on disk."""
+    raw = (recorder_app or "").strip() or os.environ.get(RECORDER_APP_ENV, "").strip() or DEFAULT_RECORDER_APP_PATH
+    return os.path.abspath(os.path.expanduser(raw))
+
+
+def resolve_expected_recorder_bundle_id(bundle_id: str | None = None) -> str:
+    """Resolve expected CFBundleIdentifier for `AutoRefineMacRecorder.app`."""
+    raw = (bundle_id or "").strip() or os.environ.get(RECORDER_BUNDLE_ID_ENV, "").strip() or DEFAULT_RECORDER_BUNDLE_ID
+    return raw
 
 
 def resolve_recorder_app_path(recorder_app: str | None = None) -> str:
     """Resolve and validate the installed signed `AutoRefineMacRecorder.app` path."""
-    raw = (recorder_app or "").strip() or os.environ.get(RECORDER_APP_ENV, "").strip() or DEFAULT_RECORDER_APP_PATH
-    app_path = os.path.abspath(os.path.expanduser(raw))
+    app_path = resolve_expected_recorder_app_path(recorder_app)
     exec_path = os.path.join(app_path, "Contents", "MacOS", "AutoRefineMacRecorder")
     if not os.path.isdir(app_path) or not os.path.isfile(exec_path):
         raise RuntimeError(
             f"Signed macOS recorder app bundle not found at '{app_path}'. "
-            "Build and install AutoRefineMacRecorder.app using "
-            "`build_macos_probe.py --target recorder` with an Apple Developer signing identity."
+            "Install via `record_macos_probe.py install-recorder` or build with "
+            "`build_macos_probe.py --target recorder` using an Apple Developer signing identity."
         )
     return app_path
+
+
+def _read_bundle_id_from_app(app_path: str) -> str | None:
+    plist_path = os.path.join(app_path, "Contents", "Info.plist")
+    if not os.path.isfile(plist_path):
+        return None
+    try:
+        with open(plist_path, "rb") as pfh:
+            plist_data = plistlib.load(pfh)
+        val = str(plist_data.get("CFBundleIdentifier") or "").strip()
+        return val or None
+    except Exception:
+        return None
+
+
+def _compute_file_sha256(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _parse_sha256sums_entry(text: str, filename: str) -> str:
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = line.split()
+        if len(parts) >= 2 and os.path.basename(parts[-1].lstrip("*")) == filename:
+            return parts[0].lower()
+    raise RuntimeError(f"Checksum entry for '{filename}' not found in SHA256SUMS")
+
+
+def verify_recorder_app_signature(
+    app_path: str,
+    bundle_id: str | None = None,
+    require_release: bool = False,
+) -> dict[str, Any]:
+    """Validate quarantine status, code signature, no-cdhash requirement, and optional notarization/Gatekeeper."""
+    resolved_app = os.path.abspath(os.path.expanduser(app_path))
+    expected_bundle_id = resolve_expected_recorder_bundle_id(bundle_id)
+    actual_bundle_id = _read_bundle_id_from_app(resolved_app)
+    if actual_bundle_id and actual_bundle_id != expected_bundle_id:
+        return {
+            "valid": False,
+            "bundle_id": actual_bundle_id,
+            "expected_bundle_id": expected_bundle_id,
+            "has_quarantine": False,
+            "require_release": require_release,
+            "designated_requirement": None,
+            "reason": f"Unexpected CFBundleIdentifier '{actual_bundle_id}' (expected '{expected_bundle_id}')",
+        }
+
+    xattr_res = subprocess.run(
+        ["xattr", "-p", "com.apple.quarantine", resolved_app],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if xattr_res.returncode == 0:
+        return {
+            "valid": False,
+            "bundle_id": actual_bundle_id or expected_bundle_id,
+            "expected_bundle_id": expected_bundle_id,
+            "has_quarantine": True,
+            "require_release": require_release,
+            "designated_requirement": None,
+            "reason": f"App carries com.apple.quarantine attribute ({xattr_res.stdout.strip()!r})",
+        }
+
+    verify_res = subprocess.run(
+        ["codesign", "--verify", "--deep", "--strict", resolved_app],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if verify_res.returncode != 0:
+        return {
+            "valid": False,
+            "bundle_id": actual_bundle_id or expected_bundle_id,
+            "expected_bundle_id": expected_bundle_id,
+            "has_quarantine": False,
+            "require_release": require_release,
+            "designated_requirement": None,
+            "reason": f"codesign --verify failed: {(verify_res.stderr or verify_res.stdout).strip()}",
+        }
+
+    dr_res = subprocess.run(
+        ["codesign", "-dr", "-", resolved_app],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    dr_out = "\n".join(part for part in (dr_res.stdout, dr_res.stderr) if part).strip()
+    if dr_res.returncode != 0:
+        return {
+            "valid": False,
+            "bundle_id": actual_bundle_id or expected_bundle_id,
+            "expected_bundle_id": expected_bundle_id,
+            "has_quarantine": False,
+            "require_release": require_release,
+            "designated_requirement": dr_out or None,
+            "reason": f"codesign -dr - failed: {dr_out}",
+        }
+
+    if "cdhash" in dr_out.lower():
+        return {
+            "valid": False,
+            "bundle_id": actual_bundle_id or expected_bundle_id,
+            "expected_bundle_id": expected_bundle_id,
+            "has_quarantine": False,
+            "require_release": require_release,
+            "designated_requirement": dr_out,
+            "reason": "Designated Requirement contains cdhash (breaks TCC persistence across rebuilds)",
+        }
+
+    expected_ident = f'identifier "{expected_bundle_id}"'
+    if expected_ident not in dr_out or not any(
+        marker in dr_out for marker in ("anchor apple", "subject.OU", "certificate")
+    ):
+        return {
+            "valid": False,
+            "bundle_id": actual_bundle_id or expected_bundle_id,
+            "expected_bundle_id": expected_bundle_id,
+            "has_quarantine": False,
+            "require_release": require_release,
+            "designated_requirement": dr_out,
+            "reason": f"Designated Requirement missing expected {expected_ident} or Apple certificate anchor",
+        }
+
+    if require_release:
+        staple_res = subprocess.run(
+            ["xcrun", "stapler", "validate", resolved_app],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if staple_res.returncode != 0:
+            return {
+                "valid": False,
+                "bundle_id": actual_bundle_id or expected_bundle_id,
+                "expected_bundle_id": expected_bundle_id,
+                "has_quarantine": False,
+                "require_release": True,
+                "designated_requirement": dr_out,
+                "reason": f"stapler validate failed: {(staple_res.stderr or staple_res.stdout).strip()}",
+            }
+        spctl_res = subprocess.run(
+            ["spctl", "-a", "-vv", resolved_app],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if spctl_res.returncode != 0:
+            return {
+                "valid": False,
+                "bundle_id": actual_bundle_id or expected_bundle_id,
+                "expected_bundle_id": expected_bundle_id,
+                "has_quarantine": False,
+                "require_release": True,
+                "designated_requirement": dr_out,
+                "reason": f"spctl Gatekeeper check failed: {(spctl_res.stderr or spctl_res.stdout).strip()}",
+            }
+
+    return {
+        "valid": True,
+        "bundle_id": actual_bundle_id or expected_bundle_id,
+        "expected_bundle_id": expected_bundle_id,
+        "has_quarantine": False,
+        "require_release": require_release,
+        "designated_requirement": dr_out,
+        "reason": None,
+    }
+
+
+def check_unlocked_desktop_session() -> dict[str, Any]:
+    """Verify the target macOS host has an active unlocked Aqua GUI session for the current user."""
+    current_user = getpass.getuser()
+    stat_res = subprocess.run(
+        ["stat", "-f", "%Su", "/dev/console"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    console_user = stat_res.stdout.strip()
+    if stat_res.returncode != 0 or not console_user or console_user in ("root", "loginwindow"):
+        return {
+            "unlocked": False,
+            "current_user": current_user,
+            "console_user": console_user or None,
+            "screen_locked": True,
+            "reason": f"No active GUI desktop user on /dev/console (got {console_user!r}, expected {current_user!r})",
+        }
+    if console_user != current_user:
+        return {
+            "unlocked": False,
+            "current_user": current_user,
+            "console_user": console_user,
+            "screen_locked": True,
+            "reason": f"Desktop /dev/console belongs to '{console_user}', not current user '{current_user}'",
+        }
+
+    ioreg_res = subprocess.run(
+        ["ioreg", "-n", "Root", "-d1"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    ioreg_out = ioreg_res.stdout or ""
+    screen_locked = (
+        "CGSSessionScreenIsLocked = Yes" in ioreg_out
+        or "IOConsoleLocked = Yes" in ioreg_out
+    )
+    if screen_locked:
+        return {
+            "unlocked": False,
+            "current_user": current_user,
+            "console_user": console_user,
+            "screen_locked": True,
+            "reason": "Desktop GUI session is currently locked",
+        }
+    return {
+        "unlocked": True,
+        "current_user": current_user,
+        "console_user": console_user,
+        "screen_locked": False,
+        "reason": None,
+    }
 
 
 def has_screen_capture_permission(recorder_app: str | None = None) -> bool:
@@ -91,6 +370,402 @@ def has_screen_capture_permission(recorder_app: str | None = None) -> bool:
                 return fh.read().strip() == "1"
         except OSError:
             return False
+
+
+def run_smoke_frame_check(app_path: str, timeout_sec: float = 2.5) -> dict[str, Any]:
+    """Verify non-blocking 1-frame ScreenCaptureKit capture (catches 30-day consent modals)."""
+    bounded = max(0.2, float(timeout_sec))
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        out_json = os.path.join(tmp_dir, "smoke.json")
+        try:
+            subprocess.run(
+                [
+                    "open",
+                    "-n",
+                    "-g",
+                    "-W",
+                    app_path,
+                    "--args",
+                    "--smoke-frame",
+                    out_json,
+                    "--timeout-sec",
+                    f"{bounded:.2f}",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=bounded + 1.5,
+                check=False,
+            )
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            return {
+                "ok": False,
+                "reason": "timeout_or_consent_required",
+                "message": f"Smoke frame check failed: {exc}",
+            }
+
+        if not os.path.isfile(out_json):
+            return {
+                "ok": False,
+                "reason": "no_output",
+                "message": "Smoke frame probe exited without writing status JSON.",
+            }
+        try:
+            with open(out_json, "r", encoding="utf-8") as fh:
+                payload = json.load(fh)
+            if isinstance(payload, dict):
+                return payload
+        except (OSError, ValueError) as exc:
+            return {"ok": False, "reason": "invalid_output", "message": str(exc)}
+        return {"ok": False, "reason": "invalid_output", "message": "Malformed smoke JSON"}
+
+
+def run_doctor(
+    recorder_app: str | None = None,
+    require_release_signature: bool = False,
+    smoke_timeout_sec: float = 2.5,
+) -> dict[str, Any]:
+    """Strictly read-only diagnostic check for macOS Screen Recording readiness."""
+    t_start = time.monotonic()
+    resolved_app = resolve_expected_recorder_app_path(recorder_app)
+    legacy_abs = os.path.abspath(LEGACY_APPLICATIONS_APP_PATH)
+    legacy_duplicate = resolved_app != legacy_abs and os.path.exists(legacy_abs)
+
+    checks: dict[str, Any] = {
+        "recorder_app": resolved_app,
+        "legacy_duplicate_path": legacy_abs if legacy_duplicate else None,
+        "legacy_duplicate_present": legacy_duplicate,
+        "installed": False,
+        "signature": None,
+        "multimedia_tools": {
+            "ffmpeg": shutil.which("ffmpeg"),
+            "ffprobe": shutil.which("ffprobe"),
+        },
+        "desktop_session": None,
+        "preflight_permission": None,
+        "smoke_frame": None,
+    }
+
+    def _finish(status: str, exit_code: int, remediation: str) -> dict[str, Any]:
+        return {
+            "status": status,
+            "exit_code": exit_code,
+            "elapsed_sec": round(time.monotonic() - t_start, 3),
+            "recorder_app": resolved_app,
+            "checks": checks,
+            "remediation": remediation,
+        }
+
+    if legacy_duplicate:
+        return _finish(
+            "duplicate_legacy_app",
+            EXIT_DUPLICATE_LEGACY_APP,
+            f"Remove legacy bundle '{legacy_abs}' (or pass --remove-legacy-applications to install-recorder) "
+            "to avoid duplicate Screen Recording toggles in System Settings.",
+        )
+
+    exec_path = os.path.join(resolved_app, "Contents", "MacOS", "AutoRefineMacRecorder")
+    installed = os.path.isdir(resolved_app) and os.path.isfile(exec_path)
+    checks["installed"] = installed
+    if not installed:
+        return _finish(
+            "recorder_missing",
+            EXIT_RECORDER_MISSING,
+            f"Run `record_macos_probe.py install-recorder` to install AutoRefineMacRecorder.app at '{resolved_app}'.",
+        )
+
+    sig_info = verify_recorder_app_signature(resolved_app, require_release=require_release_signature)
+    checks["signature"] = sig_info
+    if not sig_info.get("valid"):
+        return _finish(
+            "signature_or_quarantine_invalid",
+            EXIT_SIGNATURE_OR_QUARANTINE,
+            f"Reinstall a verified signed bundle to '{resolved_app}' (reason: {sig_info.get('reason')}).",
+        )
+
+    if not checks["multimedia_tools"]["ffmpeg"] or not checks["multimedia_tools"]["ffprobe"]:
+        return _finish(
+            "multimedia_tools_missing",
+            EXIT_MULTIMEDIA_TOOLS_MISSING,
+            "Install `ffmpeg` and `ffprobe` on the target macOS host so recorded videos can be sliced.",
+        )
+
+    session_info = check_unlocked_desktop_session()
+    checks["desktop_session"] = session_info
+    if not session_info.get("unlocked"):
+        return _finish(
+            "desktop_session_locked_or_missing",
+            EXIT_DESKTOP_SESSION_LOCKED,
+            f"Ensure target user desktop session is logged in and unlocked ({session_info.get('reason')}).",
+        )
+
+    preflight_ok = has_screen_capture_permission(resolved_app)
+    checks["preflight_permission"] = preflight_ok
+    if not preflight_ok:
+        return _finish(
+            "permission_or_consent_required",
+            EXIT_PERMISSION_OR_CONSENT,
+            "Run `record_macos_probe.py request-permission` (or toggle AutoRefineMacRecorder in System Settings > "
+            "Privacy & Security > Screen & System Audio Recording).",
+        )
+
+    smoke_info = run_smoke_frame_check(resolved_app, timeout_sec=smoke_timeout_sec)
+    checks["smoke_frame"] = smoke_info
+    if not smoke_info.get("ok"):
+        return _finish(
+            "permission_or_consent_required",
+            EXIT_PERMISSION_OR_CONSENT,
+            f"Live 1-frame capture blocked ({smoke_info.get('message')}). Re-confirm Screen Recording in System Settings "
+            f"or reset TCC via `tccutil reset ScreenCapture {sig_info.get('bundle_id')}`.",
+        )
+
+    return _finish("ready", EXIT_READY, "")
+
+
+def _locate_extracted_app(root_dir: str) -> str:
+    direct = os.path.join(root_dir, "AutoRefineMacRecorder.app")
+    if os.path.isdir(direct):
+        return direct
+    for dirpath, dirnames, _ in os.walk(root_dir):
+        for d in sorted(dirnames):
+            if d.endswith(".app"):
+                cand = os.path.join(dirpath, d)
+                if os.path.isfile(os.path.join(cand, "Contents", "MacOS", "AutoRefineMacRecorder")):
+                    return cand
+    raise FileNotFoundError(f"AutoRefineMacRecorder.app not found in extracted archive under {root_dir}")
+
+
+def _install_bundle_atomically(staged_app: str, dest_app: str) -> None:
+    parent_dir = os.path.dirname(dest_app)
+    os.makedirs(parent_dir, exist_ok=True)
+    pid = os.getpid()
+    staging_copy = os.path.join(parent_dir, f".AutoRefineMacRecorder.staging.{pid}.app")
+    backup_copy = os.path.join(parent_dir, f".AutoRefineMacRecorder.backup.{pid}.app")
+    for p in (staging_copy, backup_copy):
+        if os.path.lexists(p):
+            shutil.rmtree(p)
+    shutil.copytree(staged_app, staging_copy, symlinks=True)
+    had_existing = os.path.lexists(dest_app)
+    try:
+        if had_existing:
+            os.rename(dest_app, backup_copy)
+        os.rename(staging_copy, dest_app)
+    except Exception:
+        if had_existing and os.path.lexists(backup_copy) and not os.path.lexists(dest_app):
+            os.rename(backup_copy, dest_app)
+        if os.path.lexists(staging_copy):
+            shutil.rmtree(staging_copy, ignore_errors=True)
+        raise
+    if os.path.lexists(backup_copy):
+        shutil.rmtree(backup_copy, ignore_errors=True)
+
+
+def install_recorder_app(
+    app_path: str | None = None,
+    from_archive: str | None = None,
+    from_app: str | None = None,
+    release_url: str | None = None,
+    sha256: str | None = None,
+    sha256_url: str | None = None,
+    allow_dev_signed: bool = False,
+    remove_legacy_applications: bool = False,
+) -> dict[str, Any]:
+    """Download/import, clear quarantine unconditionally, verify signature, and atomically install `.app`."""
+    dest_app = resolve_expected_recorder_app_path(app_path)
+    sources_specified = sum(bool(x) for x in (from_archive, from_app, release_url))
+    if sources_specified > 1:
+        raise ValueError("Specify at most one of from_archive, from_app, or release_url.")
+
+    require_release = not allow_dev_signed
+
+    with tempfile.TemporaryDirectory() as work_dir:
+        staged_dir = os.path.join(work_dir, "staged")
+        os.makedirs(staged_dir, exist_ok=True)
+        verified_sha256: str | None = None
+        source_kind = "release"
+
+        if from_app:
+            source_kind = "local_app"
+            src_app = os.path.abspath(os.path.expanduser(from_app))
+            if not os.path.isdir(src_app):
+                raise FileNotFoundError(f"Source app bundle not found: {src_app}")
+            staged_app = os.path.join(staged_dir, os.path.basename(dest_app))
+            shutil.copytree(src_app, staged_app, symlinks=True)
+        else:
+            if from_archive:
+                source_kind = "local_archive"
+                archive_path = os.path.abspath(os.path.expanduser(from_archive))
+                if not os.path.isfile(archive_path):
+                    raise FileNotFoundError(f"Recorder archive not found: {archive_path}")
+                actual_hash = _compute_file_sha256(archive_path).lower()
+                if sha256:
+                    expected_hash = sha256.strip().lower()
+                    if actual_hash != expected_hash:
+                        raise RuntimeError(
+                            f"SHA-256 mismatch for '{archive_path}': got {actual_hash}, expected {expected_hash}"
+                        )
+                verified_sha256 = actual_hash
+            else:
+                source_kind = "release_download"
+                dl_url = (release_url or "").strip() or os.environ.get(RELEASE_URL_ENV, "").strip() or DEFAULT_RELEASE_ARCHIVE_URL
+                sums_url = (sha256_url or "").strip() or os.environ.get(RELEASE_SHA256SUMS_URL_ENV, "").strip() or DEFAULT_RELEASE_SHA256SUMS_URL
+                archive_name = os.path.basename(dl_url.split("?", 1)[0]) or "AutoRefineMacRecorder-macos-arm64.zip"
+                archive_path = os.path.join(work_dir, archive_name)
+                try:
+                    with urllib.request.urlopen(dl_url, timeout=60) as resp, open(archive_path, "wb") as out_fh:
+                        shutil.copyfileobj(resp, out_fh)
+                    expected_hash = sha256.strip().lower() if sha256 else ""
+                    if not expected_hash:
+                        with urllib.request.urlopen(sums_url, timeout=30) as sresp:
+                            sums_text = sresp.read().decode("utf-8", errors="replace")
+                        expected_hash = _parse_sha256sums_entry(sums_text, archive_name)
+                except (urllib.error.URLError, OSError, TimeoutError) as exc:
+                    raise RuntimeError(f"Failed to download recorder release or checksums: {exc}") from exc
+                actual_hash = _compute_file_sha256(archive_path).lower()
+                if actual_hash != expected_hash:
+                    raise RuntimeError(
+                        f"Downloaded archive SHA-256 mismatch: got {actual_hash}, expected {expected_hash}"
+                    )
+                verified_sha256 = actual_hash
+
+            extract_dir = os.path.join(work_dir, "extracted")
+            os.makedirs(extract_dir, exist_ok=True)
+            ditto_res = subprocess.run(
+                ["ditto", "-x", "-k", archive_path, extract_dir],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if ditto_res.returncode != 0:
+                raise RuntimeError(f"Failed to extract recorder archive: {(ditto_res.stderr or ditto_res.stdout).strip()}")
+            staged_app = _locate_extracted_app(extract_dir)
+
+        # Unconditionally strip quarantine attributes before verifying and installing
+        subprocess.run(
+            ["xattr", "-dr", "com.apple.quarantine", staged_app],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+        sig_info = verify_recorder_app_signature(staged_app, require_release=require_release)
+        if not sig_info.get("valid"):
+            raise RuntimeError(f"Downloaded/staged recorder failed signature validation: {sig_info.get('reason')}")
+
+        _install_bundle_atomically(staged_app, dest_app)
+
+    legacy_abs = os.path.abspath(LEGACY_APPLICATIONS_APP_PATH)
+    legacy_removed = False
+    if remove_legacy_applications and dest_app != legacy_abs and os.path.lexists(legacy_abs):
+        shutil.rmtree(legacy_abs)
+        legacy_removed = True
+
+    return {
+        "installed": True,
+        "source_kind": source_kind,
+        "app_path": dest_app,
+        "sha256": verified_sha256,
+        "quarantine_cleared": True,
+        "legacy_removed": legacy_removed,
+        "signature": sig_info,
+    }
+
+
+def request_screen_capture_permission(
+    recorder_app: str | None = None,
+    open_settings: bool = True,
+) -> dict[str, Any]:
+    """Register `AutoRefineMacRecorder.app` into Screen Recording settings and guide grant/recovery."""
+    app_path = resolve_recorder_app_path(recorder_app)
+    bundle_id = _read_bundle_id_from_app(app_path) or DEFAULT_RECORDER_BUNDLE_ID
+
+    granted = False
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        perm_file = os.path.join(tmp_dir, "perm.txt")
+        subprocess.run(
+            [
+                "open",
+                "-n",
+                "-g",
+                "-W",
+                app_path,
+                "--args",
+                "--request-permission",
+                perm_file,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15.0,
+            check=False,
+        )
+        if os.path.isfile(perm_file):
+            with open(perm_file, "r", encoding="utf-8") as fh:
+                granted = fh.read().strip() == "1"
+
+    settings_opened = False
+    if not granted and open_settings:
+        res = subprocess.run(
+            ["open", "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        settings_opened = res.returncode == 0
+
+    recovery = ""
+    if not granted:
+        recovery = (
+            f"Enable 'AutoRefineMacRecorder' in System Settings > Privacy & Security > Screen & System Audio Recording. "
+            f"If the toggle is missing or permission was previously denied/expired, run "
+            f"`tccutil reset ScreenCapture {bundle_id}` and re-run request-permission."
+        )
+    return {
+        "granted": granted,
+        "recorder_app": app_path,
+        "bundle_id": bundle_id,
+        "settings_opened": settings_opened,
+        "recovery": recovery,
+    }
+
+
+def resolve_local_env_config_path(config_path: str | None = None) -> str:
+    """Resolve per-machine environment config path outside shared repository configs."""
+    raw = (config_path or "").strip() or os.environ.get(LOCAL_ENV_CONFIG_ENV, "").strip() or LOCAL_ENV_CONFIG_PATH
+    return os.path.abspath(os.path.expanduser(raw))
+
+
+def load_local_env_config(config_path: str | None = None) -> dict[str, Any]:
+    """Load machine-local macOS execution topology preferences."""
+    path = resolve_local_env_config_path(config_path)
+    if not os.path.isfile(path):
+        return {}
+    with open(path, "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+    return data if isinstance(data, dict) else {}
+
+
+def save_local_env_config(
+    mode: str,
+    vm_provider: str | None = None,
+    vm_target: str | None = None,
+    environment_fingerprint: str | None = None,
+    config_path: str | None = None,
+) -> dict[str, Any]:
+    """Persist machine-local macOS execution topology preferences outside the project repo."""
+    if mode not in ("local", "isolated-vm", "physical-mac"):
+        raise ValueError(f"Unsupported macOS execution mode: {mode!r}")
+    path = resolve_local_env_config_path(config_path)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    payload: dict[str, Any] = {
+        "macos_execution_mode": mode,
+        "vm_provider": vm_provider,
+        "vm_target": vm_target,
+        "environment_fingerprint": environment_fingerprint or f"{mode}:{vm_provider or ''}:{vm_target or ''}",
+        "updated_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh, indent=2)
+        fh.write("\n")
+    return {"config_path": path, **payload}
 
 
 def _create_control_socket() -> tuple[socket.socket, str]:
@@ -428,6 +1103,63 @@ def main() -> int:
     )
     p_rec.add_argument("command", nargs=argparse.REMAINDER, help="Target command prefixed with `--`.")
 
+    p_doc = sub.add_parser("doctor", help="Run strict read-only macOS recorder & session readiness check.")
+    p_doc.add_argument("--recorder-app", default=None, help="Optional override path to AutoRefineMacRecorder.app.")
+    p_doc.add_argument(
+        "--require-release-signature",
+        action="store_true",
+        help="Require notarization + Gatekeeper spctl pass in addition to valid non-cdhash signature.",
+    )
+    p_doc.add_argument(
+        "--smoke-timeout-sec",
+        type=float,
+        default=2.5,
+        help="Seconds to wait for non-blocking 1-frame capture verification (default: 2.5).",
+    )
+
+    p_inst = sub.add_parser(
+        "install-recorder",
+        help="Download or import signed AutoRefineMacRecorder.app to standard Application Support directory.",
+    )
+    p_inst.add_argument("--app-path", default=None, help="Target .app install path.")
+    p_inst.add_argument("--from-archive", default=None, help="Install from a local signed release zip archive.")
+    p_inst.add_argument("--from-app", default=None, help="Install from an existing local signed .app directory.")
+    p_inst.add_argument("--release-url", default=None, help="Override GitHub Releases zip URL.")
+    p_inst.add_argument("--sha256", default=None, help="Expected hex SHA-256 digest of archive.")
+    p_inst.add_argument("--sha256-url", default=None, help="Override SHA256SUMS URL.")
+    p_inst.add_argument(
+        "--allow-dev-signed",
+        action="store_true",
+        help="Allow local Apple Development builds without notarization/spctl distribution check.",
+    )
+    p_inst.add_argument(
+        "--remove-legacy-applications",
+        action="store_true",
+        help="Remove legacy /Applications/AutoRefineMacRecorder.app copy if present.",
+    )
+
+    p_req = sub.add_parser(
+        "request-permission",
+        help="Register AutoRefineMacRecorder.app in Screen Recording settings and open Privacy settings.",
+    )
+    p_req.add_argument("--recorder-app", default=None, help="Optional override path to AutoRefineMacRecorder.app.")
+    p_req.add_argument("--no-open-settings", action="store_true", help="Do not launch System Settings GUI pane.")
+
+    p_env = sub.add_parser(
+        "env-config",
+        help="Read or write machine-local macOS execution topology outside shared repo configs.",
+    )
+    p_env.add_argument("--config", default=None, help=f"Optional override config path (env: {LOCAL_ENV_CONFIG_ENV}).")
+    p_env.add_argument("--show", action="store_true", help="Print current machine-local config.")
+    p_env.add_argument(
+        "--mode",
+        choices=["local", "isolated-vm", "physical-mac"],
+        default=None,
+        help="Set macOS execution topology mode.",
+    )
+    p_env.add_argument("--provider", default=None, help="Optional VM/orchestrator provider name.")
+    p_env.add_argument("--target", default=None, help="Optional VM/image/host target identifier.")
+
     args = parser.parse_args()
     if args.cmd == "init-session":
         manifest = record_ios_probe.init_session_and_run(
@@ -440,6 +1172,53 @@ def main() -> int:
             device=args.device,
         )
         print(json.dumps(manifest, indent=2))
+        return 0
+
+    if args.cmd == "doctor":
+        report = run_doctor(
+            recorder_app=args.recorder_app,
+            require_release_signature=args.require_release_signature,
+            smoke_timeout_sec=args.smoke_timeout_sec,
+        )
+        print(json.dumps(report, indent=2))
+        return int(report["exit_code"])
+
+    if args.cmd == "install-recorder":
+        info = install_recorder_app(
+            app_path=args.app_path,
+            from_archive=args.from_archive,
+            from_app=args.from_app,
+            release_url=args.release_url,
+            sha256=args.sha256,
+            sha256_url=args.sha256_url,
+            allow_dev_signed=args.allow_dev_signed,
+            remove_legacy_applications=args.remove_legacy_applications,
+        )
+        print(json.dumps(info, indent=2))
+        return 0
+
+    if args.cmd == "request-permission":
+        info = request_screen_capture_permission(
+            recorder_app=args.recorder_app,
+            open_settings=not args.no_open_settings,
+        )
+        print(json.dumps(info, indent=2))
+        return 0 if info["granted"] else EXIT_PERMISSION_OR_CONSENT
+
+    if args.cmd == "env-config":
+        if args.mode:
+            out = save_local_env_config(
+                mode=args.mode,
+                vm_provider=args.provider,
+                vm_target=args.target,
+                config_path=args.config,
+            )
+        else:
+            out = {
+                "config_path": resolve_local_env_config_path(args.config),
+                "config": load_local_env_config(args.config),
+            }
+        print(json.dumps(out, indent=2))
         return 0
 
     if args.cmd == "record-case":
