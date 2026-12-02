@@ -6,8 +6,9 @@ Builds:
 1. `core/probes/macos/AutoRefineMacContinuityProbe.m` into a Mach-O `.dylib`
    suitable for `DYLD_INSERT_LIBRARIES` on macOS targets.
 2. `core/probes/macos/AutoRefineMacRecorder.m` into a signed `.app` bundle
-   (default `/Applications/AutoRefineMacRecorder.app`) with optional notarization
-   and stapling via runtime environment variables or CLI options.
+   (default `~/Library/Application Support/AutoRefine/AutoRefineMacRecorder.app`)
+   with optional notarization and stapling via runtime environment variables or
+   CLI options.
 """
 
 from __future__ import annotations
@@ -28,7 +29,13 @@ SKILL_ROOT = os.path.abspath(os.path.join(SCRIPT_DIR, ".."))
 DEFAULT_SOURCE = os.path.join(SKILL_ROOT, "probes", "macos", "AutoRefineMacContinuityProbe.m")
 DEFAULT_RECORDER_SOURCE = os.path.join(SKILL_ROOT, "probes", "macos", "AutoRefineMacRecorder.m")
 
-DEFAULT_RECORDER_APP_PATH = "/Applications/AutoRefineMacRecorder.app"
+DEFAULT_RECORDER_APP_PATH = os.path.join(
+    "~",
+    "Library",
+    "Application Support",
+    "AutoRefine",
+    "AutoRefineMacRecorder.app",
+)
 DEFAULT_RECORDER_BUNDLE_ID = "com.wezzard-design.auto-refine.mac.recorder"
 RECORDER_APP_ENV = "AUTO_REFINE_MAC_RECORDER_APP"
 RECORDER_BUNDLE_ID_ENV = "AUTO_REFINE_MAC_RECORDER_BUNDLE_ID"
@@ -456,6 +463,42 @@ def build_macos_recorder_app(
     }
 
 
+def package_recorder_release(
+    app_path: str,
+    out_dir: str,
+    arch: str = "arm64",
+) -> dict[str, Any]:
+    """Package a verified signed `.app` bundle into a release zip and `SHA256SUMS`."""
+    resolved_app = os.path.abspath(os.path.expanduser(app_path))
+    plist_path = os.path.join(resolved_app, "Contents", "Info.plist")
+    if not os.path.isfile(plist_path):
+        raise FileNotFoundError(f"Recorder Info.plist not found at {plist_path}")
+    with open(plist_path, "rb") as pfh:
+        plist_data = plistlib.load(pfh)
+    bundle_id = str(plist_data.get("CFBundleIdentifier") or "").strip()
+    if not bundle_id:
+        raise ValueError(f"Missing CFBundleIdentifier in {plist_path}")
+
+    _verify_signed_app(resolved_app, bundle_id)
+
+    resolved_out = os.path.abspath(os.path.expanduser(out_dir))
+    os.makedirs(resolved_out, exist_ok=True)
+    archive_name = f"AutoRefineMacRecorder-macos-{arch}.zip"
+    archive_path = os.path.join(resolved_out, archive_name)
+    if os.path.lexists(archive_path):
+        os.remove(archive_path)
+    subprocess.check_call(["ditto", "-c", "-k", "--keepParent", resolved_app, archive_path])
+    digest = compute_source_sha256(archive_path)
+    sums_path = os.path.join(resolved_out, "SHA256SUMS")
+    with open(sums_path, "w", encoding="utf-8") as sfh:
+        sfh.write(f"{digest}  {archive_name}\n")
+    return {
+        "release_archive": archive_path,
+        "release_sha256": digest,
+        "sha256sums_path": sums_path,
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Build macOS continuity probe dylib or signed AutoRefineMacRecorder.app bundle."
@@ -487,6 +530,11 @@ def main() -> int:
         default=None,
         help=f"Optional keychain notary profile for --target recorder (env: {NOTARY_PROFILE_ENV}).",
     )
+    parser.add_argument(
+        "--package-dir",
+        default=None,
+        help="Optional directory to write release zip and SHA256SUMS when --target recorder is selected.",
+    )
     parser.add_argument("--bundle-version", default="1", help="CFBundleVersion string for --target recorder.")
     parser.add_argument("--sdk", default="macosx", help="macOS SDK name (default: macosx).")
     parser.add_argument("--arch", default="arm64", help="Target CPU architecture (default: arm64).")
@@ -508,6 +556,9 @@ def main() -> int:
             bundle_version=args.bundle_version,
             force=args.force,
         )
+        if args.package_dir:
+            pkg = package_recorder_release(result["app_path"], args.package_dir, arch=args.arch)
+            result.update(pkg)
     else:
         result = build_macos_probe(
             out_path=args.out,

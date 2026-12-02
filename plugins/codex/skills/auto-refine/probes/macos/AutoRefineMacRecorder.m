@@ -77,6 +77,35 @@ static BOOL WriteAllBytes(int fd, const uint8_t *bytes, size_t length) {
     return YES;
 }
 
+static BOOL WriteJSONFileAtomically(NSString *path, NSDictionary *payload) {
+    NSError *jsonErr = nil;
+    NSData *jsonData = [NSJSONSerialization dataWithJSONObject:payload options:0 error:&jsonErr];
+    if (!jsonData || jsonErr) {
+        return NO;
+    }
+    NSMutableData *line = [jsonData mutableCopy];
+    [line appendBytes:"\n" length:1];
+
+    NSString *dir = [path stringByDeletingLastPathComponent];
+    NSString *tmpPath = [dir stringByAppendingPathComponent:
+        [NSString stringWithFormat:@".ar-json-%d-%u.tmp", getpid(), arc4random()]];
+    int fd = open(tmpPath.fileSystemRepresentation, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) {
+        return NO;
+    }
+    BOOL ok = WriteAllBytes(fd, (const uint8_t *)line.bytes, line.length);
+    close(fd);
+    if (!ok) {
+        unlink(tmpPath.fileSystemRepresentation);
+        return NO;
+    }
+    if (rename(tmpPath.fileSystemRepresentation, path.fileSystemRepresentation) != 0) {
+        unlink(tmpPath.fileSystemRepresentation);
+        return NO;
+    }
+    return YES;
+}
+
 static BOOL WritePermissionFileAtomically(NSString *path, BOOL allowed) {
     NSString *dir = [path stringByDeletingLastPathComponent];
     NSString *tmpPath = [dir stringByAppendingPathComponent:
@@ -98,6 +127,173 @@ static BOOL WritePermissionFileAtomically(NSString *path, BOOL allowed) {
     }
     return YES;
 }
+
+@interface AutoRefineMacSmokeProbe : NSObject <SCStreamOutput, SCStreamDelegate>
+@property (nonatomic, copy) NSString *outputPath;
+@property (nonatomic, strong) SCStream *stream;
+@property (nonatomic, strong) dispatch_queue_t sampleQueue;
+@property (nonatomic, assign) BOOL finished;
+@property (nonatomic, assign) size_t displayWidth;
+@property (nonatomic, assign) size_t displayHeight;
+@end
+
+@implementation AutoRefineMacSmokeProbe {
+    os_unfair_lock _lock;
+}
+
+- (instancetype)initWithOutputPath:(NSString *)outputPath {
+    self = [super init];
+    if (self) {
+        _outputPath = [outputPath copy];
+        _sampleQueue = dispatch_queue_create("com.wezzard-design.auto-refine.mac.recorder.smoke", DISPATCH_QUEUE_SERIAL);
+        _lock = OS_UNFAIR_LOCK_INIT;
+    }
+    return self;
+}
+
+- (void)finishWithPayload:(NSDictionary *)payload exitCode:(int)code {
+    os_unfair_lock_lock(&_lock);
+    if (self.finished) {
+        os_unfair_lock_unlock(&_lock);
+        return;
+    }
+    self.finished = YES;
+    SCStream *stream = self.stream;
+    self.stream = nil;
+    os_unfair_lock_unlock(&_lock);
+
+    void (^writeAndExit)(void) = ^{
+        WriteJSONFileAtomically(self.outputPath, payload);
+        fflush(stdout);
+        fflush(stderr);
+        exit(code);
+    };
+
+    if (stream && code == 0) {
+        [stream stopCaptureWithCompletionHandler:^(NSError * _Nullable stopErr) {
+            (void)stopErr;
+            writeAndExit();
+        }];
+    } else {
+        writeAndExit();
+    }
+}
+
+- (void)startWithTimeoutSeconds:(double)timeoutSec {
+    if (!CGPreflightScreenCaptureAccess()) {
+        [self finishWithPayload:@{
+            @"ok": @NO,
+            @"reason": @"permission_denied",
+            @"message": @"Screen Recording permission is not granted for AutoRefineMacRecorder.",
+        } exitCode:1];
+        return;
+    }
+
+    double bounded = timeoutSec >= 0.2 ? timeoutSec : 0.2;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(bounded * (double)NSEC_PER_SEC)),
+                   dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        [self finishWithPayload:@{
+            @"ok": @NO,
+            @"reason": @"timeout_or_consent_required",
+            @"message": @"Timed out waiting for first ScreenCaptureKit frame.",
+        } exitCode:1];
+    });
+
+    [SCShareableContent getShareableContentExcludingDesktopWindows:NO
+                                              onScreenWindowsOnly:YES
+                                                completionHandler:^(SCShareableContent * _Nullable content, NSError * _Nullable error) {
+        if (error || !content || content.displays.count == 0) {
+            NSString *msg = error.localizedDescription ?: @"No shareable display found";
+            [self finishWithPayload:@{
+                @"ok": @NO,
+                @"reason": @"capture_error",
+                @"message": msg,
+            } exitCode:1];
+            return;
+        }
+
+        SCDisplay *primaryDisplay = content.displays.firstObject;
+        self.displayWidth = (size_t)primaryDisplay.width;
+        self.displayHeight = (size_t)primaryDisplay.height;
+        SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:primaryDisplay excludingWindows:@[]];
+
+        SCStreamConfiguration *cfg = [[SCStreamConfiguration alloc] init];
+        cfg.width = 320;
+        cfg.height = 180;
+        cfg.minimumFrameInterval = CMTimeMake(1, 60);
+        cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+        cfg.showsCursor = YES;
+
+        SCStream *stream = [[SCStream alloc] initWithFilter:filter configuration:cfg delegate:self];
+        NSError *outputErr = nil;
+        if (![stream addStreamOutput:self type:SCStreamOutputTypeScreen sampleHandlerQueue:self.sampleQueue error:&outputErr]) {
+            NSString *msg = outputErr.localizedDescription ?: @"Failed to add SCStream screen output";
+            [self finishWithPayload:@{
+                @"ok": @NO,
+                @"reason": @"capture_error",
+                @"message": msg,
+            } exitCode:1];
+            return;
+        }
+
+        os_unfair_lock_lock(&self->_lock);
+        if (self.finished) {
+            os_unfair_lock_unlock(&self->_lock);
+            return;
+        }
+        self.stream = stream;
+        os_unfair_lock_unlock(&self->_lock);
+
+        [stream startCaptureWithCompletionHandler:^(NSError * _Nullable startErr) {
+            if (startErr) {
+                [self finishWithPayload:@{
+                    @"ok": @NO,
+                    @"reason": @"capture_error",
+                    @"message": startErr.localizedDescription ?: @"SCStream failed to start",
+                } exitCode:1];
+            }
+        }];
+    }];
+}
+
+- (void)stream:(SCStream *)stream didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer ofType:(SCStreamOutputType)type {
+    (void)stream;
+    if (type != SCStreamOutputTypeScreen || !CMSampleBufferDataIsReady(sampleBuffer)) {
+        return;
+    }
+    CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, false);
+    if (!attachments || CFArrayGetCount(attachments) == 0) {
+        return;
+    }
+    CFDictionaryRef firstDict = (CFDictionaryRef)CFArrayGetValueAtIndex(attachments, 0);
+    NSNumber *statusNum = (__bridge NSNumber *)CFDictionaryGetValue(firstDict, (__bridge const void *)SCStreamFrameInfoStatus);
+    if (!statusNum || statusNum.integerValue != SCFrameStatusComplete) {
+        return;
+    }
+    CMTime pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer);
+    if (!CMTIME_IS_VALID(pts)) {
+        return;
+    }
+    [self finishWithPayload:@{
+        @"ok": @YES,
+        @"frame0_media_time": @(CMTimeGetSeconds(pts)),
+        @"width": @(self.displayWidth),
+        @"height": @(self.displayHeight),
+    } exitCode:0];
+}
+
+- (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
+    (void)stream;
+    if (error) {
+        [self finishWithPayload:@{
+            @"ok": @NO,
+            @"reason": @"capture_error",
+            @"message": error.localizedDescription ?: @"SCStream stopped with error",
+        } exitCode:1];
+    }
+}
+
+@end
 
 @interface AutoRefineMacScreenRecorder : NSObject <SCStreamOutput, SCStreamDelegate>
 @property (nonatomic, copy) NSURL *outputURL;
@@ -357,6 +553,8 @@ static void PrintUsage(void) {
     fprintf(stderr,
             "Usage:\n"
             "  AutoRefineMacRecorder --check-permission [<output_file>]\n"
+            "  AutoRefineMacRecorder --request-permission [<output_file>]\n"
+            "  AutoRefineMacRecorder --smoke-frame <output_json> [--timeout-sec <sec>]\n"
             "  AutoRefineMacRecorder --output <output.mp4> [--control-socket <sock_path>]\n"
             "  AutoRefineMacRecorder <output.mp4>\n");
 }
@@ -374,12 +572,17 @@ int main(int argc, const char *argv[]) {
             [args addObject:arg];
         }
 
-        if (args.count >= 1 && [args[0] isEqualToString:@"--check-permission"]) {
+        if (args.count >= 1 && ([args[0] isEqualToString:@"--check-permission"] ||
+                                [args[0] isEqualToString:@"--request-permission"])) {
             if (args.count > 2) {
                 PrintUsage();
                 return 2;
             }
-            BOOL ok = CGPreflightScreenCaptureAccess();
+            BOOL isRequest = [args[0] isEqualToString:@"--request-permission"];
+            if (isRequest) {
+                [NSApplication sharedApplication];
+            }
+            BOOL ok = isRequest ? CGRequestScreenCaptureAccess() : CGPreflightScreenCaptureAccess();
             if (args.count == 2) {
                 if (!WritePermissionFileAtomically(args[1], ok)) {
                     fprintf(stderr, "Failed to write permission status file: %s\n", args[1].UTF8String);
@@ -389,6 +592,32 @@ int main(int argc, const char *argv[]) {
             fprintf(stdout, "%s\n", ok ? "1" : "0");
             fflush(stdout);
             return ok ? 0 : 1;
+        }
+
+        if (args.count >= 1 && [args[0] isEqualToString:@"--smoke-frame"]) {
+            NSString *smokeOutPath = nil;
+            double timeoutSec = 2.5;
+            for (NSUInteger i = 1; i < args.count; i++) {
+                NSString *arg = args[i];
+                if (!smokeOutPath && ![arg hasPrefix:@"-"]) {
+                    smokeOutPath = arg;
+                } else if ([arg isEqualToString:@"--timeout-sec"] && i + 1 < args.count) {
+                    timeoutSec = [args[++i] doubleValue];
+                } else {
+                    PrintUsage();
+                    return 2;
+                }
+            }
+            if (smokeOutPath.length == 0) {
+                PrintUsage();
+                return 2;
+            }
+            [[NSFileManager defaultManager] removeItemAtPath:smokeOutPath error:nil];
+            [NSApplication sharedApplication];
+            AutoRefineMacSmokeProbe *probe = [[AutoRefineMacSmokeProbe alloc] initWithOutputPath:smokeOutPath];
+            [probe startWithTimeoutSeconds:timeoutSec];
+            [NSApp run];
+            return 0;
         }
 
         NSString *outPath = nil;

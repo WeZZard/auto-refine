@@ -52,10 +52,11 @@ Every capture run MUST populate `.auto-refine/runs/<session_id>/run-<N>/`:
    - For macOS AppKit targets (`mouse`, `keyboard`, `gesture`, `scroll`, `appkit_anim`, `ca_anim`, `window`, `metal_draw`; joystick/gamepad events are TBD):
      ```bash
      python3 {{SCRIPT_PREFIX}}/build_macos_probe.py --sdk macosx --arch arm64
-     # Build & install signed /Applications/AutoRefineMacRecorder.app once per developer identity:
-     AUTO_REFINE_MAC_SIGN_IDENTITY="<Developer Signing Identity>" \
-       python3 {{SCRIPT_PREFIX}}/build_macos_probe.py --target recorder --sdk macosx --arch arm64
      ```
+     Note: `ui-capture` NEVER downloads, compiles, installs, or requests permissions
+     for `~/Library/Application Support/AutoRefine/AutoRefineMacRecorder.app`. That
+     pre-flight belongs to `auto-refine` Step 2 (`doctor` / `install-recorder` /
+     `request-permission` and `references/macos-vm-setup.md`).
 
 3. **Run Test Command with Synchronized Recording & Instrumentation**
    - **iOS / iPadOS Simulator runs**: invoke `record_ios_probe.py record-case`, which verifies `xcrun simctl bootstatus <udid> -b`, performs strict startup handshake on `simctl recordVideo`'s `"Recording started"` (`CLOCK_UPTIME_RAW`), checks teardown exit code + stderr, and enforces `probe_init` presence before writing `recording_meta.json`:
@@ -80,7 +81,7 @@ Every capture run MUST populate `.auto-refine/runs/<session_id>/run-<N>/`:
        }
        ```
      - Only direct `simctl launch --terminate-running-process` invocations use `--probe-mode direct` (`SIMCTL_CHILD_DYLD_INSERT_LIBRARIES` + `SIMCTL_CHILD_AUTO_REFINE_PROBE_LOG`).
-   - **macOS AppKit runs** (recommended topology: compile target `.app` and probe on host, stage signed `/Applications/AutoRefineMacRecorder.app` + artifacts into `pilot-macos27` VM via `relay-operator`, run & record inside VM, and extract `run-<N>/` back to host): invoke `record_macos_probe.py record-case`, which launches the signed `AutoRefineMacRecorder.app` bundle via LaunchServices (`open -n -g`, never ad-hoc or direct child process) over an `AF_UNIX` control socket, checks Screen Recording permission from the `.app` itself (`--check-permission`), captures native `ScreenCaptureKit` at 60 fps with exact Frame-0 `CMSampleBufferGetPresentationTimeStamp` / `CLOCK_UPTIME_RAW` handshake (`--startup-timeout-sec`) and mandatory `probe_init` verification, and injects `AutoRefineMacContinuityProbe.dylib`:
+   - **macOS AppKit runs** (isolated capture strictly assuming `~/Library/Application Support/AutoRefine/AutoRefineMacRecorder.app` is already installed and authorized per `doctor` / `references/macos-vm-setup.md`): invoke `record_macos_probe.py record-case`, which launches the signed `AutoRefineMacRecorder.app` bundle via LaunchServices (`open -n -g`, never ad-hoc or direct child process) over an `AF_UNIX` control socket, checks Screen Recording permission non-interactively (`--check-permission`), captures native `ScreenCaptureKit` at 60 fps with exact Frame-0 `CMSampleBufferGetPresentationTimeStamp` / `CLOCK_UPTIME_RAW` handshake (`--startup-timeout-sec`) and mandatory `probe_init` verification, and injects `AutoRefineMacContinuityProbe.dylib`:
      ```bash
      python3 {{SCRIPT_PREFIX}}/record_macos_probe.py record-case \
        --run-dir "$run_dir" \

@@ -79,6 +79,31 @@ If the user did **not** specify a clear stop condition, ask immediately
    - Create or resume `playtest-ledger.md` using
      [./references/ledger-template.md](./references/ledger-template.md), recording
      the Design Charter from `design_principles` and `hig_standard`.
+4. **macOS Pre-Run Environment & Setup Gate (`platform == "macos"` only):**
+   Run this mandatory gate before Step 3 so `ui-capture` subagents stay strictly
+   non-interactive:
+   - **Stage A (`CK-1` — Resolve Target Topology First):** Read the user's current
+     instructions and machine-local preferences at `~/.config/auto-refine/macos-env.json`
+     (`python3 ${CLAUDE_PLUGIN_ROOT}/skills/auto-refine/scripts/record_macos_probe.py env-config --show`) — NEVER
+     store personal VM paths or host-local topology inside shared `.auto-refine/config.json`.
+     Proactively detect available macOS virtualization (local hypervisors such as
+     Tart/UTM/Parallels/VMware/VirtualBuddy/Lume, or `mcp-relay` via read-only
+     `relay_probe(scope="host")` and `relay_acquisition_capabilities`). Do NOT use
+     `relay_search` to assume `~/Library/Application Support/AutoRefine/AutoRefineMacRecorder.app`
+     is missing (image scanners only catalog `/Applications`). Persist any confirmed
+     mode (`local`, `isolated-vm`, `physical-mac`) with `env-config --mode ...`.
+   - **Stage B (`CK-2` — Target-Scoped Read-Only Doctor):** Execute inside the
+     resolved target environment (local Mac, acquired VM guest, or physical Mac):
+     ```bash
+     python3 ${CLAUDE_PLUGIN_ROOT}/skills/auto-refine/scripts/record_macos_probe.py doctor
+     ```
+     - **Exit `0` (`ready`)**: Skip Setup completely with zero file writes or installs
+       and proceed immediately to Step 3.
+     - **Exit `11`/`12`/`13`/`15` (local mode)**: Activate one-time Setup for the
+       specific failure only (`install-recorder` with `--remove-legacy-applications`
+       when `13`; `request-permission` when `15`), then re-run `doctor`.
+     - **Non-zero in `isolated-vm` or `physical-mac`**: Stop before waves and follow
+       [./references/macos-vm-setup.md](./references/macos-vm-setup.md).
 
 ## Step 3: Gated Wave Loop
 
@@ -109,9 +134,11 @@ For each round inside a wave (using `<session_dir>/run-<N>`):
    - Follow [./references/recording-pitfalls.md](./references/recording-pitfalls.md)
      and [./references/continuity-probe.md](./references/continuity-probe.md).
    - Delegate test execution, platform instrumentation, and synchronized screen
-     recording to an isolated execution subagent (or `relay-operator` for
-     macOS `pilot-macos27` guests: compile `.app` + `build_macos_probe.py` on host,
-     stage into VM, run `record_macos_probe.py record-case --recorder cua-driver`,
+     recording to an isolated execution subagent (or `relay-operator` / your VM
+     runner for `isolated-vm` macOS guests: compile target `.app` +
+     `build_macos_probe.py` probe dylib on host, stage into VM, run
+     `record_macos_probe.py record-case` using the pre-installed
+     `~/Library/Application Support/AutoRefine/AutoRefineMacRecorder.app`,
      and extract `run-<N>/` back to host) equipped with the **`ui-capture` skill**,
      keeping raw build and runner output out of the main agent's context window.
      (On macOS, `AutoRefineMacContinuityProbe` covers mouse clicks/drags, keyboard
