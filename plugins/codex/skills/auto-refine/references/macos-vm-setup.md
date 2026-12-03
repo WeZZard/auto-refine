@@ -6,6 +6,14 @@ any macOS virtualization tool (Tart, UTM, Parallels Desktop, VMware Fusion,
 VirtualBuddy, Lume, cloud macOS instances, or optional `mcp-relay` guests) as
 well as standalone remote physical test Macs.
 
+> [!IMPORTANT]
+> **Two macOS Virtualization UX Traps to Watch For:**
+>
+> 1. **UX Pitfall 1 — System Settings Toggle Alone Leaves a Hidden Second Popup:**
+>    Enabling `AutoRefineMacRecorder` in **System Settings > Privacy & Security > Screen & System Audio Recording** only completes step 1 of 2. On macOS 15+, macOS does not display its second confirmation dialog (*"AutoRefineMacRecorder is requesting to bypass the system private window picker and directly access your screen and audio"*) until an actual screen capture runs (`doctor`). Sealing or snapshotting a VM right after toggling System Settings leaves clones blocked by that popup on first capture.
+> 2. **UX Pitfall 2 — Frozen VM Timestamp Triggers a 30-Day Re-Prompt (Unlike Daily-Use Macs):**
+>    You rarely encounter this reminder on an actively used personal Mac because routine captures continuously refresh macOS's last-used timestamp. Saving a VM base image or snapshot freezes that timestamp at bake time—so clones booted more than 30 days after baking appear idle for >30 days to macOS and will re-prompt on first capture unless the writable base image is booted in GUI to click **Allow** and re-saved, or the VM fleet is governed by an MDM `com.apple.applicationaccess` `forceBypassScreenCaptureAlert` restriction profile.
+
 ## 1. Universal 5-Step VM Image Baking Workflow (GUI Session)
 
 Follow these five steps whenever preparing or upgrading a reusable macOS VM
@@ -51,6 +59,9 @@ base image (`isolated-vm`):
      requesting to bypass the system private window picker and directly access
      your screen and audio"*), and `doctor` detects that blocking modal and
      exits `15`. Click **Allow** in the VM GUI window.
+
+     > [!WARNING]
+     > Do not shut down or snapshot the VM right after toggling System Settings — always complete Step 4 (`doctor` -> click **Allow** -> `doctor` exits `0`) first.
 4. **Verify readiness and perform a clean 1-frame capture check before sealing:**
    - Re-run the strictly read-only diagnostic check:
      ```bash
