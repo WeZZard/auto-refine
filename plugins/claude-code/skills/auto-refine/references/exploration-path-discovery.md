@@ -12,7 +12,7 @@ Use this reference to discover and track **exploration paths** autonomously—wi
 
 Launch or inspect the running application and read its Accessibility Tree to understand both reachable screens and what actions each control supports:
 
-- **macOS (`cua-driver`)**: Snapshot the Accessibility Tree via `cua-driver` (`get_accessibility_tree` / `snapshot`) to inspect roles (`AXButton`, `AXPopUpButton`, `AXTextField`, `AXTabGroup`, `AXScrollArea`, `AXOutline`, `AXSheet`), titles, enabled states, and value attributes.
+- **macOS (`cua-driver`)**: Snapshot the Accessibility Tree via `cua-driver` (`get_accessibility_tree` / `snapshot`) to inspect visible control roles (`AXButton`, `AXPopUpButton`, `AXTextField`, `AXTabGroup`, `AXScrollArea`, `AXOutline`, `AXTable`, `AXList`, `AXSheet`), titles, enabled states, and value attributes. Also inspect `AXMenuBar` / `AXMenuItem` (`AXMenuItemCmdChar`, `AXMenuItemCmdModifiers`) to discover menu-driven keyboard shortcuts alongside visible buttons, and read window/control focus attributes (`AXMain`, `AXFocused`, `AXFocusedUIElement`) to trace active window state and key-view focus order.
 - **iOS / iPadOS (`XCTest` / Simulator)**: Inspect `XCUIApplication().debugDescription` or accessibility identifiers/labels/traits (`button`, `tab`, `searchField`, `adjustable`, `sheet`) to enumerate interactive controls and navigation destinations.
 - **Web (Playwright / Chrome DevTools)**: Capture the accessibility snapshot (`role`, `name`, `expanded`, `selected`, `checked`, `disabled`, `href`) to trace routes, dialogs, forms, and interactive states.
 
@@ -62,3 +62,17 @@ Check remaining work at any time (especially after context compaction):
 ```bash
 python3 "$SKILL_SCRIPTS/exploration_map.py" summary --map "$session_dir/exploration_map.json"
 ```
+
+## 4. Desktop Keyboard Ergonomics & Focus Traversal Paths (`macos` / `web`)
+
+When targeting desktop applications (`macos` or desktop `web`), do not limit exploration paths to pointer clicks. Seed explicit keyboard-driven exploration paths and steps that exercise:
+
+- **Standard macOS Window & App Shortcuts:**
+  - `Cmd+,`: Open Settings/Preferences (when a Settings menu item or window exists) and verify window presentation and dismissal.
+  - `Cmd+W`: Close the active window or modal sheet and verify clean reopen or state retention afterward.
+  - `Esc`: Dismiss a modal sheet, popover, or menu, or cancel inline editing cleanly without leaving stranded focus rings or half-dismissed chrome.
+  - `Return` / `Enter`: Activate the default button or confirm focused submission/navigation.
+  - `Space`: Toggle focused buttons, checkboxes, disclosures, or segmented controls.
+- **Full Keyboard Focus Loop & Container Navigation:**
+  - `Tab` and `Shift+Tab` key-view traversal across toolbar, sidebar, and main content controls, verifying a predictable loop with zero focus traps and crisp unclipped focus rings.
+  - Arrow keys (`Up` / `Down` / `Left` / `Right`) inside `AXOutline`, `AXTable`, `AXList`, and `AXTabGroup` containers to validate selection tracking, scroll-into-view, and focus continuity.

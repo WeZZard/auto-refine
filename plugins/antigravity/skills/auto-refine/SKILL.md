@@ -84,10 +84,16 @@ If the user did **not** specify a clear stop condition, ask immediately
    - Initialize `$session_dir/exploration_map.json` via
      `$SKILL_SCRIPTS/exploration_map.py init`.
    - Launch or inspect the running application's **Accessibility Tree**
-     (macOS via `cua-driver`, iOS/iPadOS via `XCTest` accessibility hierarchy,
-     Web via Playwright/DevTools accessibility snapshot), supplemented by design
-     specs, navigation source code, and existing tests, to infer reachable
-     screens and valid user actions on each control.
+     (macOS via `cua-driver` including `AXMenuBar` / `AXMenuItem` shortcuts and
+     `AXMain` / `AXFocused` / `AXFocusedUIElement` focus attributes, iOS/iPadOS
+     via `XCTest` accessibility hierarchy, Web via Playwright/DevTools
+     accessibility snapshot), supplemented by design specs, navigation source
+     code, and existing tests, to infer reachable screens and valid user
+     actions on each control.
+   - On `macos`, explicitly seed desktop keyboard-ergonomics paths covering
+     standard shortcuts (`Cmd+,`, `Cmd+W`, `Esc`, `Return`, `Space`) plus
+     `Tab` / `Shift+Tab` focus-loop and arrow-key traversal alongside pointer
+     flows.
    - Seed initial prioritized **exploration paths** (`upsert-screen`, `upsert-path`)
      and begin optimizing the highest-priority path immediately without waiting
      for user confirmation; expand the map incrementally whenever new screens or
@@ -262,6 +268,10 @@ active `path_id` from `$session_dir/exploration_map.json` (preferring
    - Inspect target UI source code for each job in `audit_plan.json` to infer
      what visual states and motion continuity properties must hold (e.g., shared
      bar fade/motion, interactive drag handoff to spring settling).
+   - On `macos`, include explicit desktop **Intentional Design Context** in each
+     auditor prompt—stating whether the main window should be active/key or
+     intentionally dimmed behind a modal sheet or secondary window, and which
+     controls hold keyboard focus during `Tab` / `Shift+Tab` traversal.
    - Dispatch read-only blind `visual-auditor` instances sequentially or in
      parallel across jobs (never passing target source code to the auditor):
 - Invoke the `visual-auditor` subagent via `invoke_subagent` (passing `Model` from `auditor_model` in `.auto-refine/config.json`, default `pro`; `visual-auditor` runs sandboxed and read-only).
