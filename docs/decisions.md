@@ -31,3 +31,13 @@
    chosen option's steps while keeping `doctor == 0` playtest runs
    non-blocking.
    - Refines: decisions 1 and 4.
+6. [Agent, taken under the standing default] Expand macOS accessibility
+   discovery and playtest execution to cover `AXMenuBar` / `AXMenuItem`
+   shortcuts, `AXMain` / `AXFocused` / `AXFocusedUIElement` focus attributes,
+   standard desktop keyboard ergonomics (`Cmd+,`, `Cmd+W`, `Esc`, `Return`,
+   `Space`, `Tab` / `Shift+Tab`, arrow keys), and `visual-auditor` checks for
+   focus ring visibility/clipping and active/inactive desktop window scene
+   context. (2026-12-03)
+   - Refines: `core/references/exploration-path-discovery.md`,
+     `core/prompts/auto-refine.skill.md`, `core/prompts/ui-capture.skill.md`,
+     and `core/prompts/visual-auditor.body.md`.

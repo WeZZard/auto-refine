@@ -2,38 +2,36 @@
 
 This backlog archives lower-level capture, timestamping, pruning, and throughput optimizations identified during extended iPadOS simulator campaigns (for example, the 16-run iPadOS refinement session on `HEAD 547a0a4`). They are tracked separately from the user-facing Exploration Path and Before/After Comparison Report work so they can be prioritized cleanly in follow-up engineering milestones.
 
-## 1. B-Frame Variable Frame Rate Timestamp Alignment (`extract_frames.py`, `prepare_audit_jobs.py`)
+## 1. B-Frame Variable Frame Rate Timestamp Alignment (`extract_frames.py`, `prepare_audit_jobs.py`) [Resolved in v0.2.0]
 
 - **Symptom:** On H.264 recordings produced by `xcrun simctl io ... recordVideo` with B-frames and an initial multi-second static hold, `ffprobe -show_entries frame=best_effort_timestamp_time` falls back to `pkt_dts_time` whenever two consecutive decoded frames share an identical quantized `pts_time`.
 - **Observed Impact:** Occurred in 8 of 16 simulator runs (`run-3`, `run-5`, `run-6`, `run-8`, `run-10`, `run-12`, `run-15`, `run-16`), shifting sliced windows by `2.15s` to `4.57s` and collapsing late windows into single frames, whereas `frame=pts_time` remained monotonic and matched `ffmpeg` `select='between(n,...)'` frame order across all 16 runs.
-- **Planned Follow-Up:**
-  - Prefer `frame=pts_time` in `extract_frames.read_decoded_frame_table` (falling back to `best_effort_timestamp_time` only when `pts_time` is unavailable).
-  - Replace `setpts=N/60/TB` in `extract_frame_slice` with `setpts=N` to eliminate `image2` non-monotonic muxer warnings on 30 fps streams.
-  - Batch frame slicing in a single decode pass inside `prepare_audit_jobs.py` instead of spawning one `ffmpeg` process per window/frame.
-  - Include a per-frame metadata array in `extract_frames.py`'s `frame_map.json`.
+- **Status (`v0.2.0`):**
+  - **Implemented:** `extract_frames.read_decoded_frame_table` reads `frame=pts_time,pict_type` directly without `best_effort_timestamp_time` fallbacks. `extract_frames.extract_fixed_fps_window_slice` and `prepare_audit_jobs.py` map `CLOCK_UPTIME_RAW` intervals onto a 0-based fixed-FPS grid, extract each window `[min_coded .. max_coded]` in one `ffmpeg` pass with hard-linked hold frames (`link_or_copy_file`), and emit per-frame metadata in `audit_plan.json`.
+  - **Remaining Minor Sub-Bullets:** `extract_frame_slice` currently uses `setpts=N/25/TB` (rather than `setpts=N`), `prepare_audit_jobs.py` still invokes `ffmpeg` once per window segment and per settled index (`_extract_settled_grid_frames`) rather than a single decode pass across all windows of a video, and `extract_frames.py`'s `frame_map.json` does not include a per-frame metadata array (per-frame metadata lives in `audit_plan.json`).
 
-## 2. iOS Blinking Caret Filtering (`core/probes/ios/AutoRefineContinuityProbe.m`)
+## 2. iOS Blinking Caret Filtering (`core/probes/ios/AutoRefineContinuityProbe.m`) [Open]
 
 - **Symptom:** While `AutoRefineMacContinuityProbe.m` filters out text insertion indicators and carets (`isIgnoredIndicatorSubtree`), `AutoRefineContinuityProbe.m` currently filters only `UIActivityIndicatorView` (`isActivityIndicatorSubtree`).
 - **Observed Impact:** When a text view is focused during a scenario (e.g., New Comment sheet), the 1 Hz cursor blink emits repeated 1-tick `update` windows (`duration_sec = 0.000`), creating unnecessary 1–2 frame audit jobs.
-- **Planned Follow-Up:** Ignore system text cursor/selection indicator subtrees in `AutoRefineContinuityProbe.m` and add configurable filtering for 1-tick `update`-only micro-windows in `prepare_audit_jobs.py`.
+- **Planned Follow-Up (Still Open):** Ignore system text cursor/selection indicator subtrees in `AutoRefineContinuityProbe.m` (still checks only `UIActivityIndicatorView`) and add configurable filtering for 1-tick `update`-only micro-windows in `prepare_audit_jobs.py`.
 
-## 3. Archive & Pruning Topology Alignment (`core/scripts/archive_wave.py`)
+## 3. Archive & Pruning Topology Alignment (`core/scripts/archive_wave.py`) [Resolved in v0.2.0]
 
 - **Symptom:** `archive_wave.py` expects `<round_dir>/frames/raw`, `<round_dir>/frames/selected`, and `<round_dir>/slices`, flattening archived frames by basename. Modern session captures store outputs under `<session_dir>/run-<N>/cases/<case_id>/` and `<session_dir>/run-<N>/slices/<case_id>/`.
 - **Observed Impact:** Multi-attempt sessions accumulate tens of gigabytes of unpruned PNGs across failed retry runs (`53.2 GB` across 16 runs) when wave archiving skips mismatched directories, and flattening by basename risks collisions across multiple cases.
-- **Planned Follow-Up:**
-  - Teach `archive_wave.py` to traverse `run-<N>/cases/<case_id>/frames/` and `slices/<case_id>/`, preserve `<case_id>/<window>/` subdirectories under `audited/`, and support pruning failed intermediate `run-N` directories while never touching `report/` or `exploration_map.json`.
-  - Auto-create `.auto-refine/.gitignore` (`*`) so target repositories do not need root `.gitignore` edits.
+- **Status (`v0.2.0`):**
+  - **Implemented:** `archive_wave.py` traverses `slices/`, `cases/<case_id>/frames/`, `frames/raw/`, and `frames/selected/`, archives frames into `audited/<case_id>/` subdirectories (without legacy root hard links), and supports `--prune-rounds` and `--prune-videos` while leaving `report/` and `exploration_map.json` untouched.
+  - **Remaining Minor Sub-Bullets:** `audited/<case_id>/` does not yet preserve nested `<window>/` subdirectories, and auto-creating `.auto-refine/.gitignore` (`*`) is not yet automated in Python scripts.
 
-## 4. Controller & Capture CLI Ergonomics + Wall-Clock Timing (`refine_controller.py`, `record_ios_probe.py`)
+## 4. Controller & Capture CLI Ergonomics + Wall-Clock Timing (`refine_controller.py`, `record_ios_probe.py`) [Resolved in v0.2.0]
 
 - **Symptom:** `refine_controller.py` and `record_ios_probe.py` / `record_macos_probe.py` do not share session/config context, and `record-round --duration-sec` is optional/manual, causing `avg_round_sec` to stay at its `180s` default when rounds actually take `60–210` minutes.
-- **Planned Follow-Up:**
-  - Add `start-round` automatic wall-clock timing, `--state-file` alias, active session pointer resolution, and `--audited-frames` path validation in `refine_controller.py`.
-  - Add convenience capture wrappers reading `.auto-refine/config.json` and active session state automatically.
+- **Status (`v0.2.0`):**
+  - **Implemented:** `refine_controller.py` supports `--session-dir` (resolved to `state.json`), `init-config` / `validate-config`, `total_duration_sec` tracking across retries, and wall-clock `avg_round_sec` fallback in `compute_avg_round_sec` from `(max(recorded_at) - created_at) / len(history)` when `--duration-sec` is omitted. `record_ios_probe.py` provides `init-session` and `record-case` with `CLOCK_UPTIME_RAW` alignment.
+  - **Remaining Minor Sub-Bullets:** `refine_controller.py` does not yet add a `start-round` subcommand, `--state-file` alias, active session pointer resolution, or `--audited-frames` path validation, and capture wrappers (`record_ios_probe.py` / `record_macos_probe.py`) do not yet auto-read `.auto-refine/config.json`.
 
-## 5. Long-Horizon Auditor Throughput (`prepare_audit_jobs.py`, `visual-auditor`)
+## 5. Long-Horizon Auditor Throughput (`prepare_audit_jobs.py`, `visual-auditor`) [Open]
 
 - **Symptom:** Continuity windows of 40–119 frames run inside a single sequential 1-frame-per-turn `visual-auditor` instance (`183s–551s` per batch across 79 invocations in 6 hours).
 - **Planned Follow-Up:** Evaluate tighter `hard_max_frames_per_window` splitting (e.g., 45–60 frames with overlap) for parallel auditor fan-out and static-hold frame deduplication inside long windows.
