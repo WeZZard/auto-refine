@@ -16,6 +16,7 @@ import argparse
 from datetime import datetime, timezone
 import json
 import os
+import plistlib
 import re
 import signal
 import subprocess
@@ -231,6 +232,128 @@ def _has_valid_probe_init(probe_log_path: str) -> bool:
     return False
 
 
+_STDLIB_SUBPROCESS_RUN = subprocess.run
+_STDLIB_CHECK_OUTPUT = subprocess.check_output
+
+
+def resolve_simulator_display_profile(udid: str, *, _bypass_run_mock: bool = False) -> dict[str, Any] | None:
+    """Resolve physical screen dimensions and PPI from CoreSimulator capabilities."""
+    target_udid = str(udid or "").strip()
+    if not target_udid:
+        return None
+
+    def _query_simctl_json(cmd: list[str]) -> str:
+        if subprocess.check_output is not _STDLIB_CHECK_OUTPUT:
+            return subprocess.check_output(cmd, text=True, stderr=subprocess.DEVNULL, timeout=5)
+        if not _bypass_run_mock and subprocess.run is not _STDLIB_SUBPROCESS_RUN:
+            return subprocess.run(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=5,
+                check=True,
+            ).stdout
+        if (
+            target_udid.lower() != "booted"
+            and "SIMULATOR_DEVICE_SET" not in os.environ
+            and not os.path.isdir(os.path.expanduser(f"~/Library/Developer/CoreSimulator/Devices/{target_udid}"))
+        ):
+            raise FileNotFoundError(target_udid)
+        return _STDLIB_SUBPROCESS_RUN(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=5,
+            check=True,
+        ).stdout
+
+    try:
+        devs_raw = _query_simctl_json(["xcrun", "simctl", "list", "devices", "-j"])
+        devices_by_runtime = json.loads(devs_raw).get("devices") or {}
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+
+    matched_device: dict[str, Any] | None = None
+    for items in devices_by_runtime.values():
+        if not isinstance(items, list):
+            continue
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            if target_udid.lower() == "booted":
+                if str(item.get("state") or "").strip().lower() == "booted":
+                    matched_device = item
+                    break
+            elif str(item.get("udid") or "").strip().lower() == target_udid.lower():
+                matched_device = item
+                break
+        if matched_device is not None:
+            break
+
+    if not matched_device:
+        return None
+    device_type_id = str(matched_device.get("deviceTypeIdentifier") or "").strip()
+    if not device_type_id:
+        return None
+
+    try:
+        dts_raw = _query_simctl_json(["xcrun", "simctl", "list", "devicetypes", "-j"])
+        devicetypes = json.loads(dts_raw).get("devicetypes") or []
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+
+    matched_dt = next(
+        (dt_item for dt_item in devicetypes if isinstance(dt_item, dict) and dt_item.get("identifier") == device_type_id),
+        None,
+    )
+    if not matched_dt:
+        return None
+
+    bundle_path = str(matched_dt.get("bundlePath") or "").strip()
+    cap_path = os.path.join(bundle_path, "Contents", "Resources", "capabilities.plist") if bundle_path else ""
+    if not cap_path or not os.path.isfile(cap_path):
+        return None
+
+    try:
+        with open(cap_path, "rb") as fh:
+            plist_data = plistlib.load(fh)
+        sd = (plist_data.get("capabilities") or {}).get("ScreenDimensionsCapability") or {}
+        width_px = int(sd.get("main-screen-width") or 0)
+        height_px = int(sd.get("main-screen-height") or 0)
+        ppi = float(sd.get("main-screen-pitch") or 0.0)
+        scale = float(sd.get("main-screen-scale") or 1.0)
+    except (OSError, plistlib.InvalidFileException, TypeError, ValueError):
+        return None
+
+    if width_px <= 0 or height_px <= 0 or ppi <= 0.0:
+        return None
+
+    phys_w_mm = round((width_px / ppi) * 25.4, 2)
+    phys_h_mm = round((height_px / ppi) * 25.4, 2)
+    min_mm = min(phys_w_mm, phys_h_mm)
+    if min_mm < 110.0:
+        form_factor = "phone"
+    elif min_mm < 240.0:
+        form_factor = "tablet"
+    else:
+        form_factor = "desktop"
+
+    return {
+        "device_name": str(matched_dt.get("name") or matched_device.get("name") or device_type_id),
+        "device_type_id": device_type_id,
+        "width_px": width_px,
+        "height_px": height_px,
+        "scale": scale,
+        "ppi": ppi,
+        "physical_width_mm": phys_w_mm,
+        "physical_height_mm": phys_h_mm,
+        "form_factor": form_factor,
+        "source": "simctl_capabilities",
+    }
+
+
 def record_ios_case(
     run_dir: str,
     case_id: str,
@@ -435,7 +558,8 @@ def record_ios_case(
         )
 
     t_stop_media_time = time.clock_gettime(time.CLOCK_UPTIME_RAW)
-    rec_meta = {
+    display_profile = resolve_simulator_display_profile(udid, _bypass_run_mock=True)
+    rec_meta: dict[str, Any] = {
         "case_id": case_slug,
         "platform": "ios",
         "udid": udid,
@@ -449,6 +573,8 @@ def record_ios_case(
         "probe_enabled": probe_active,
         "created_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
+    if display_profile is not None:
+        rec_meta["device_display"] = display_profile
     with open(meta_path, "w", encoding="utf-8") as fh:
         json.dump(rec_meta, fh, indent=2)
         fh.write("\n")

@@ -1,0 +1,27 @@
+# Acceptance Criteria: Report Reviewer
+
+## AC-1: Entrance Overview Diff Gating (Covers US-30)
+
+- **Given** a session with identical or status-bar-only-changed baseline and final overview PNGs on a path, **when** `build_report.py` generates `report/index.html`, **then** the path section renders `Entrance Overview` with a single `.entrance-single-frame` preview image and zero `Wipe Slider` / `Side-by-Side` buttons for the overview, while `Whole-Path Overview` does not appear anywhere in the report.
+- **Given** a path whose baseline and final overview PNGs differ significantly in body content, **when** `build_report.py` generates `report/index.html`, **then** `Entrance Overview` renders Before/After comparison controls and `summary.md` links both snapshots.
+
+## AC-2: Desktop Three-Column Workbench and Auto-Collapse (Covers US-31)
+
+- **Given** a rendered report opened at desktop width (`1440x900`) on a phone capture, **when** viewing a path, **then** `.nav-drawer` (`RG-1`), `.stage-pane` (`RG-2`), and `#steps-drawer` (`RG-4`) sit side by side horizontally without `.steps-trail` inside `#stage-review-content`, and `Fixed Issues` sit closer to the top of the viewport.
+- **Given** the same report resized to narrow desktop width (`1200x800`), **when** layout updates complete, **then** `.app-shell` enters `.steps-overlay-mode`, docking collapses `#steps-drawer` into a slide-over drawer controlled by `#top-steps-btn`.
+
+## AC-3: Step Highlighting in All Issues Mode (Covers US-31)
+
+- **Given** a defect recorded with `step_index = 2`, **when** the reviewer switches to `All Issues` and selects that defect, **then** `#steps-drawer` displays all steps of the defect's parent path and marks Step 2 as active/highlighted.
+
+## AC-4: Mobile Topbar Exploration Steps Drawer (Covers US-32)
+
+- **Given** the report opened at mobile width (`390x844`), **when** inspecting `#mobile-topbar .mobile-topbar-actions`, **then** `#mobile-steps-btn` sits to the right of `#mobile-info-btn` and `#mobile-theme-toggle`, tapping it opens `#steps-drawer.open`, and inline `.steps-trail` is absent from `#stage-review-content`.
+
+## AC-5: Simulator Physical Display Metadata Capture (Covers US-33)
+
+- **Given** an iOS recording or session metadata lookup with a simulator UDID or `1320x2868` phone frame, **when** resolving display metadata, **then** `device_display` records `width_px = 1320`, `height_px = 2868`, `ppi = 460`, `physical_width_mm = 72.89`, `physical_height_mm = 158.36`, and `form_factor = "phone"`.
+
+## AC-6: Dual-Bound Media Sizing and Display Calibration (Covers US-33, US-34)
+
+- **Given** a phone capture viewed on a `2560x1440` desktop viewport and a `13" iPad Pro` (`2064x2752 @ 264 PPI`) capture viewed on a `1280x800` desktop viewport, **when** rendered in `#stage-review-content`, **then** phone single-frame width is bounded near `~288-316px` (`<= physical width`) rather than expanding across the full column, tablet media shrinks to fit within remaining stage width and height without overflowing `contentEl.clientWidth`, and updating calibration in `#calibration-modal` persists in `localStorage` and immediately updates image widths.

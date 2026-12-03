@@ -322,7 +322,7 @@ active `path_id` from `$session_dir/exploration_map.json` (preferring
      intermediate retries, and re-run capture + extraction + audit until the
      path passes cleanly.
    - Once verified passing, attach `after` evidence (`exploration_map.py record-defect --status fixed ...`),
-     record the whole-path `final` overview snapshot (`exploration_map.py record-final`),
+     record the path's `final` entrance snapshot (`exploration_map.py record-final`),
      and mark the path `passed` (`exploration_map.py set-path-status --status passed`).
    - Record the passing round telemetry:
      ```bash

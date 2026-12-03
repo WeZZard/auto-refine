@@ -53,3 +53,54 @@
      `core/scripts/record_ios_probe.py`, `core/scripts/record_macos_probe.py`,
      `core/prompts/auto-refine.skill.md`, `core/references/macos-vm-setup.md`,
      `.github/workflows/release-macos-recorder.yml`, and `docs/engineering-backlog.md`.
+
+8. [User] Replace `Whole-Path Overview` with `Entrance Overview`, move
+   `Exploration Steps` to a rightmost desktop panel, and add an `Exploration
+   Steps` menu button to the right of Session Overview and the theme toggle on
+   the mobile topbar. (2026-12-03)
+   - The user's words (2026-12-03): "Whole Path Overview is not scientific...
+     you only need fixed issues. If you want a global preview, there should
+     only be one frame showing what the entrance of this scene looks like, or a
+     comparison only if entrance optimization changed it — that is Entrance
+     Overview, not Whole Path Overview. Place Exploration Steps in the
+     rightmost panel on desktop, and on mobile add a menu to the right of
+     Session Overview and theme toggle that opens Exploration Steps."
+   - Refines: `core/scripts/build_report.py` and
+     `core/references/comparison-report.md`.
+9. [User] Bound desktop screenshot and video display dimensions by both the
+   recorded device's physical dimensions and the remaining available width and
+   height of the center review stage after subtracting left and right columns.
+   (2026-12-03)
+   - The user's words (2026-12-03): "On desktop, phone screenshots and videos
+     are too big; I want them to match their own physical dimensions if Web
+     techniques plus recording-time metadata can achieve it... Still need to
+     account for viewer display size — for instance, viewing 13-inch /
+     12.9-inch iPad Pro results on a 13-inch MacBook leaves only the remaining
+     space between the left and right panels."
+   - Refines: `core/scripts/record_ios_probe.py`,
+     `core/scripts/build_report.py`, and
+     `core/references/comparison-report.md`.
+10. [Agent, taken by the user on 2026-12-03] Dock all three columns by default
+    on wide desktop viewports (`>= 1280px` when center stage space is
+    sufficient), and auto-collapse the right `Exploration Steps` panel into a
+    topbar-triggered slide-over drawer on narrow desktop viewports (`< 1280px`)
+    or when wide tablet/desktop media would crowd the center stage, with manual
+    collapse and expand available at all desktop widths.
+    - Refines: decisions 8 and 9.
+11. [Agent, taken by the user on 2026-12-03] Compute the desktop physical-size
+    upper bound using a default Apple Retina desktop density (`110 CSS px/in`)
+    paired with a one-time per-display calibration control persisted in
+    `localStorage` (keyed by screen resolution and `devicePixelRatio`) for
+    exact 1:1 physical matching.
+    - Refines: decision 9.
+12. [Agent, taken by the user on 2026-12-03] `Entrance Overview` inspects
+    pixel differences between baseline and final entrance frames: render a
+    single scene-preview image without comparison controls when unchanged or
+    when only one snapshot exists, and render a Before/After comparison only
+    when the entrance screen itself visually changed.
+    - Refines: decision 8.
+13. [Agent, taken under the standing default] In `All Issues` mode on desktop
+    and mobile, populate the `Exploration Steps` panel/drawer with the selected
+    defect's parent exploration path steps and highlight the step matching
+    `defect.step_index`. (2026-12-03)
+    - Refines: decision 8.
