@@ -135,6 +135,7 @@ def build_into(target_root: str) -> None:
                 "SCRIPT_ROOT_NOTE": adapter["script_root_note"],
                 "SCRIPT_PREFIX": adapter["script_prefix"],
                 "ASK_USER_NOTE": adapter["ask_user_note"],
+                "ASK_PICKER_NOTE": adapter["ask_picker_note"],
                 "AUDITOR_DISPATCH_BLOCK": adapter["auditor_dispatch_block"],
             },
             label,

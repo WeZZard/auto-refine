@@ -2,6 +2,7 @@
   "platform": "claude-code",
   "read_image_tool": "`Read`",
   "ask_user_note": "(using `AskUserQuestion` when available)",
+  "ask_picker_note": "(using `AskUserQuestion` when available)",
   "script_root_note": "Resolve `SKILL_SCRIPTS` via Claude Code's plugin root (`SKILL_SCRIPTS=\"${CLAUDE_PLUGIN_ROOT}/skills/auto-refine/scripts\"`), while keeping `.auto-refine/...` paths relative to the target repository root.",
   "script_prefix": "${CLAUDE_PLUGIN_ROOT}/skills/auto-refine/scripts",
   "auditor_frontmatter": {

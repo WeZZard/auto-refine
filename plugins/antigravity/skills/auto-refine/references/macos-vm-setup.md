@@ -12,7 +12,7 @@ well as standalone remote physical test Macs.
 > 1. **UX Pitfall 1 — System Settings Toggle Alone Leaves a Hidden Second Popup:**
 >    Enabling `AutoRefineMacRecorder` in **System Settings > Privacy & Security > Screen & System Audio Recording** only completes step 1 of 2. On macOS 15+, macOS does not display its second confirmation dialog (*"AutoRefineMacRecorder is requesting to bypass the system private window picker and directly access your screen and audio"*) until an actual screen capture runs (`doctor`). Sealing or snapshotting a VM right after toggling System Settings leaves clones blocked by that popup on first capture.
 > 2. **UX Pitfall 2 — Frozen VM Timestamp Triggers a 30-Day Re-Prompt (Unlike Daily-Use Macs):**
->    You rarely encounter this reminder on an actively used personal Mac because routine captures continuously refresh macOS's last-used timestamp. Saving a VM base image or snapshot freezes that timestamp at bake time—so clones booted more than 30 days after baking appear idle for >30 days to macOS and will re-prompt on first capture unless the writable base image is booted in GUI to click **Allow** and re-saved, or the VM fleet is governed by an MDM `com.apple.applicationaccess` `forceBypassScreenCaptureAlert` restriction profile.
+>    You rarely encounter this reminder on an actively used personal Mac because routine captures continuously refresh macOS's last-used timestamp. Saving a VM base image or snapshot freezes that timestamp at bake time—so clones booted more than 30 days after baking appear idle for >30 days to macOS and will re-prompt on first capture. The same happens to any recorder left idle for 30 days. See [Avoiding the 30-Day Re-Prompt](#avoiding-the-30-day-re-prompt) for the options (`RO-1` keep-warm agent, `RO-2` base-image refresh, `RO-3` MDM `com.apple.applicationaccess` `forceBypassScreenCaptureAlert` profile, `RO-4` far-future approval date). Agents only suggest these options; the user runs them.
 
 ## 1. Universal 5-Step VM Image Baking Workflow (GUI Session)
 
@@ -93,26 +93,209 @@ base image (`isolated-vm`):
   image does not advance while the image sits idle—so new clones booted more than
   30 days after the base image was saved will show that dialog again on their
   first capture (which `doctor` catches with exit `15` and `system_consent_modal_present`).
-- **Supported ways to handle this behavior:**
-  - **Refresh the writable base image periodically:** Boot the writable base
-    image in GUI mode, run `record_macos_probe.py doctor`, click **Allow** if
-    macOS prompts, confirm exit `0`, and cleanly shut down to save an updated
-    base image.
-  - **Enterprise / Lab MDM Fleet Suppression (macOS 15.1+):** For MDM-enrolled
-    VM fleets, configure Apple's official Restrictions payload
-    (`com.apple.applicationaccess`) with `forceBypassScreenCaptureAlert` set to
-    `true` via your MDM server. (Self-installed local configuration profiles do
-    not activate this key on unmanaged machines.)
+
+### Avoiding the 30-Day Re-Prompt
+
+Apple's macOS 15.1 beta 6 release notes say: "Users will see fewer dialogs
+if they regularly use apps in which they have already acknowledged and
+accepted the risks." Each option below keeps the timer fresh or turns the
+dialog off. `doctor` exit `15` catches any re-prompt an option did not stop. Agents
+present the options that match the user's mode and copy the steps into their
+message. **Agents MUST NOT run, install, write, or upload any of them.** The
+user chooses and runs them.
+
+| Option | Modes | What the user does | Undo |
+| --- | --- | --- | --- |
+| `RO-1` Keep-warm launchd agent | `local`, `physical-mac` | Installs a per-user LaunchAgent that runs `doctor` once a day. | Unload it and delete the plist. |
+| `RO-2` Base-image refresh | `isolated-vm` | Boots the writable base image, runs `doctor`, and re-saves it at least every 3 weeks. | Stop refreshing. |
+| `RO-3` MDM Restrictions profile | MDM-enrolled Macs or VMs, macOS 15.1+ | Uploads a profile with `forceBypassScreenCaptureAlert = true` to their own MDM server. | Remove the profile in the MDM server. |
+| `RO-4` Far-future approval date | `isolated-vm`; usable in any mode | Writes a far-future date for the recorder into replayd's `ScreenCaptureApprovals.plist` in the base image. | Delete the entry. |
+
+#### `RO-1` Keep-Warm launchd Agent (`local`, `physical-mac`)
+
+A daily `doctor` run launches a separate recorder instance through
+LaunchServices and takes a 1-frame capture, which resets the timer. Pick an
+hour outside the user's usual run window. The
+macOS screen recording indicator appears for about a second. If the screen
+is locked at that moment, `doctor` exits `14` without capturing, so a daily
+schedule leaves many chances within 30 days. If the timer has already expired,
+the dialog appears at the scheduled time instead of during an overnight run, so
+pick an hour when someone is at the Mac. On an unattended `physical-mac`, keep
+the runner account logged in and unlocked (automatic login, no screen lock);
+otherwise every daily run exits `14` and never resets the timer.
+
+1. Write `~/Library/LaunchAgents/com.wezzard-design.auto-refine.recorder-keep-warm.plist`.
+   Replace `<PYTHON3>` with the absolute path of a stable interpreter such as
+   `/usr/bin/python3` or `/opt/homebrew/bin/python3` (not a pyenv shim or a
+   virtualenv), and
+   `<SCRIPT_PREFIX>` with the absolute path of the installed skill's
+   `scripts/` directory. launchd starts jobs with a minimal `PATH`, so keep
+   the Homebrew directories that hold `ffmpeg` and `ffprobe`:
+   ```xml
+   <?xml version="1.0" encoding="UTF-8"?>
+   <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+   <plist version="1.0">
+   <dict>
+     <key>Label</key>
+     <string>com.wezzard-design.auto-refine.recorder-keep-warm</string>
+     <key>ProgramArguments</key>
+     <array>
+       <string><PYTHON3></string>
+       <string><SCRIPT_PREFIX>/record_macos_probe.py</string>
+       <string>doctor</string>
+     </array>
+     <key>EnvironmentVariables</key>
+     <dict>
+       <key>PATH</key>
+       <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+     </dict>
+     <key>StartCalendarInterval</key>
+     <dict>
+       <key>Hour</key>
+       <integer>13</integer>
+       <key>Minute</key>
+       <integer>0</integer>
+     </dict>
+     <key>StandardOutPath</key>
+     <string>/tmp/auto-refine-recorder-keep-warm.log</string>
+     <key>StandardErrorPath</key>
+     <string>/tmp/auto-refine-recorder-keep-warm.log</string>
+   </dict>
+   </plist>
+   ```
+2. Load it into the logged-in GUI session and run it once to check it:
+   ```bash
+   launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.wezzard-design.auto-refine.recorder-keep-warm.plist
+   : > /tmp/auto-refine-recorder-keep-warm.log   # start from an empty log
+   launchctl kickstart gui/$(id -u)/com.wezzard-design.auto-refine.recorder-keep-warm
+   sleep 15   # doctor runs asynchronously; wait for it to finish
+   cat /tmp/auto-refine-recorder-keep-warm.log   # expect "status": "ready"
+   ```
+3. To undo:
+   ```bash
+   launchctl bootout gui/$(id -u)/com.wezzard-design.auto-refine.recorder-keep-warm
+   rm ~/Library/LaunchAgents/com.wezzard-design.auto-refine.recorder-keep-warm.plist
+   ```
+4. After a plugin update moves the skill's `scripts/` directory, update
+   `<SCRIPT_PREFIX>` in the plist, then run the undo and load steps again.
+
+#### `RO-2` Base-Image Refresh Before Day 30 (`isolated-vm`)
+
+A saved image cannot keep itself fresh, and clones are discarded after use, so
+only refreshing the base image helps. An image prepared with `RO-4` does not
+need this refresh.
+
+1. Keep the base image name stable so `env-config --target` and clone
+   commands stay valid. Write the save date in the reminder's notes (or the
+   hypervisor's description field) instead.
+2. Set a repeating reminder (calendar, or a host `launchd`/`cron` job that
+   only notifies) for every 3 weeks.
+3. On each reminder, refresh the image while the timer is still fresh, so no
+   dialog appears:
+   - Boot the **writable base image** (not a clone) in GUI mode and log into
+     the runner account.
+   - Run `python3 <SCRIPT_PREFIX>/record_macos_probe.py doctor` and confirm
+     exit `0`. If it exits `15`, click **Allow** in the VM window and run
+     `doctor` again until it exits `0`.
+   - Shut down cleanly (Section 1, Step 5), save the image under the same
+     name, and update the save date in the reminder's notes.
+
+#### `RO-3` MDM Restrictions Profile (MDM-Enrolled Macs Only, macOS 15.1+)
+
+Apple's device-management schema marks `forceBypassScreenCaptureAlert`
+(`com.apple.applicationaccess`, macOS 15.1+) as not allowed in manually
+installed profiles, so it only takes effect when an MDM server delivers it.
+
+1. Check enrollment on the target Mac: `profiles status -type enrollment`.
+   If it reports no MDM enrollment, use `RO-1`, `RO-2`, or `RO-4` instead.
+2. Upload this payload to the MDM server as a Restrictions profile, replacing
+   both `<UUID>` values with fresh output of `uuidgen`:
+   ```xml
+   <?xml version="1.0" encoding="UTF-8"?>
+   <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+   <plist version="1.0">
+   <dict>
+     <key>PayloadType</key>
+     <string>Configuration</string>
+     <key>PayloadVersion</key>
+     <integer>1</integer>
+     <key>PayloadIdentifier</key>
+     <string>com.wezzard-design.auto-refine.screen-capture-alert</string>
+     <key>PayloadUUID</key>
+     <string><UUID></string>
+     <key>PayloadDisplayName</key>
+     <string>Auto Refine Screen Capture Alert Bypass</string>
+     <key>PayloadContent</key>
+     <array>
+       <dict>
+         <key>PayloadType</key>
+         <string>com.apple.applicationaccess</string>
+         <key>PayloadVersion</key>
+         <integer>1</integer>
+         <key>PayloadIdentifier</key>
+         <string>com.wezzard-design.auto-refine.screen-capture-alert.restrictions</string>
+         <key>PayloadUUID</key>
+         <string><UUID></string>
+         <key>forceBypassScreenCaptureAlert</key>
+         <true/>
+       </dict>
+     </array>
+   </dict>
+   </plist>
+   ```
+3. One Jamf administrator reported that the key did not take effect when the
+   profile was first deployed after a Mac had already upgraded to macOS 15.2.
+   After deploying, run `doctor` on one Mac and confirm exit `0` before
+   relying on it.
+
+#### `RO-4` Far-Future Approval Date (`isolated-vm`; Usable in Any Mode)
+
+macOS records each capture app's approval date in
+`~/Library/Group Containers/group.com.apple.replayd/ScreenCaptureApprovals.plist`.
+Each key is the path of an approved executable and each value is a date. A
+far-future date stops the 30-day re-prompt for that app.
+
+Run these steps inside the **writable base image**, logged into the runner
+account in GUI mode:
+
+1. Complete Section 1, Steps 1–4 first, so the recorder already has both
+   approvals and an entry exists in the file.
+2. The folder is protected. Grant Full Disk Access to the terminal app you
+   use (**System Settings > Privacy & Security > Full Disk Access**).
+3. List the entries and copy the recorder's key exactly as macOS wrote it:
+   ```bash
+   plist="$HOME/Library/Group Containers/group.com.apple.replayd/ScreenCaptureApprovals.plist"
+   defaults read "$plist"
+   ```
+   The recorder's executable is normally
+   `~/Library/Application Support/AutoRefine/AutoRefineMacRecorder.app/Contents/MacOS/AutoRefineMacRecorder`.
+4. Write a far-future date for that key. Repeat for every other capture tool
+   in the image that should not re-prompt (for example `cua-driver`):
+   ```bash
+   defaults write "$plist" "<RECORDER_KEY>" -date "3024-01-01 00:00:00 +0000"
+   defaults read "$plist"   # confirm the new date
+   ```
+5. Run `python3 <SCRIPT_PREFIX>/record_macos_probe.py doctor` and confirm exit
+   `0`. If the dialog still appears, log out and back in, then run `doctor`
+   again.
+6. Remove the terminal's Full Disk Access if you granted it only for this.
+   Shut down cleanly (Section 1, Step 5) and save the image.
+
+To undo, delete the entry; the next capture asks for approval again:
+
+```bash
+defaults delete "$plist" "<RECORDER_KEY>"
+```
 
 ## 2. Automated / Coordinated Image Environments
 
 - `auto-refine` scripts and skills **MUST NOT** modify `TCC.db` or `replayd`
-  approval stores; every target image or host is verified strictly through
+  approval stores, and **MUST NOT** run the `RO` options themselves; every target image or host is verified strictly through
   `record_macos_probe.py doctor` in an unlocked GUI session with zero-credential
   hygiene checks passing before promotion.
-- On MDM-managed macOS 15.1+ fleets, use an MDM Restrictions profile
-  (`com.apple.applicationaccess` with `forceBypassScreenCaptureAlert = true`) to
-  suppress recurring system capture confirmation dialogs across clones.
+- On MDM-managed macOS 15.1+ fleets, suggest `RO-3` (an MDM Restrictions
+  profile with `forceBypassScreenCaptureAlert = true`) to suppress recurring
+  system capture confirmation dialogs across clones.
 - In orchestrated VM fleets (`mcp-relay`), `cua-driver` (accessibility/GUI input
   and optional screenshot gate) and `AutoRefineMacRecorder.app` (60 fps
   `CLOCK_UPTIME_RAW` recording in `~/Library/Application Support/AutoRefine/`)

@@ -2,6 +2,7 @@
   "platform": "antigravity",
   "read_image_tool": "`read_file`",
   "ask_user_note": "(using `ask_question` when available)",
+  "ask_picker_note": "(using `ask_question` when available)",
   "script_root_note": "Resolve `SKILL_SCRIPTS` to the `scripts/` directory adjacent to this `SKILL.md` file (for example, `SKILL_SCRIPTS=\"/path/to/auto-refine/skills/auto-refine/scripts\"`), while keeping `.auto-refine/...` paths relative to the target repository root.",
   "script_prefix": "$SKILL_SCRIPTS",
   "auditor_frontmatter": {
