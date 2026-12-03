@@ -89,6 +89,35 @@ def save_json(path: str, payload: dict[str, Any]) -> None:
     os.replace(tmp_path, path)
 
 
+def ensure_auto_refine_gitignore(path: str) -> str | None:
+    """
+    Locate the `.auto-refine` root directory for `path` and create
+    `<auto_refine_root>/.gitignore` containing `*\\n` only if it does not
+    already exist (never overwriting a custom `.gitignore`).
+    """
+    cur = os.path.abspath(path)
+    auto_refine_root: str | None = None
+    while True:
+        if os.path.basename(cur) == ".auto-refine":
+            auto_refine_root = cur
+            break
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return None
+        cur = parent
+
+    os.makedirs(auto_refine_root, exist_ok=True)
+    gitignore_path = os.path.join(auto_refine_root, ".gitignore")
+    if os.path.lexists(gitignore_path):
+        return gitignore_path
+    try:
+        with open(gitignore_path, "x", encoding="utf-8") as fh:
+            fh.write("*\n")
+    except FileExistsError:
+        pass
+    return gitignore_path
+
+
 def validate_config_dict(cfg: dict[str, Any]) -> list[str]:
     """Return a list of schema validation errors (empty list means valid)."""
     errors: list[str] = []
@@ -313,6 +342,7 @@ def cmd_init_config(args: argparse.Namespace) -> int:
         print(json.dumps({"valid": False, "errors": errors}, indent=2), file=sys.stderr)
         return 1
     save_json(args.config, cfg)
+    ensure_auto_refine_gitignore(args.config)
     print(json.dumps({"valid": True, "config": os.path.abspath(args.config), **cfg}, indent=2))
     return 0
 
@@ -371,6 +401,7 @@ def cmd_init(args: argparse.Namespace) -> int:
         "rounds": [],
     }
     save_json(state_path, state)
+    ensure_auto_refine_gitignore(state_path)
     print(json.dumps(evaluate_state(state, args.now, for_wave=True), indent=2))
     return 0
 

@@ -342,9 +342,36 @@ static double expectedCAAnimationDuration(CAAnimation *anim) {
     return total;
 }
 
-static BOOL isActivityIndicatorSubtree(CALayer *layer) {
+static BOOL matchesIgnoredIndicatorPattern(NSString *value) {
+    if (!value || value.length == 0) return NO;
+    return [value containsString:@"TextInsertionIndicator"] ||
+           [value containsString:@"InsertionIndicator"] ||
+           [value containsString:@"TextCursorView"] ||
+           [value containsString:@"CursorView"] ||
+           [value containsString:@"TextSelectionView"] ||
+           [value containsString:@"UITextRangeView"] ||
+           [value containsString:@"_UITextCursor"] ||
+           [value rangeOfString:@"caret" options:NSCaseInsensitiveSearch].location != NSNotFound;
+}
+
+static BOOL isIgnoredIndicatorSubtree(CALayer *layer) {
+    if (!layer) return NO;
     id delegate = layer.delegate;
-    if (delegate && [delegate isKindOfClass:[UIActivityIndicatorView class]]) {
+    if (delegate) {
+        if ([delegate isKindOfClass:[UIActivityIndicatorView class]]) {
+            return YES;
+        }
+        NSString *delCls = NSStringFromClass([delegate class]);
+        if (matchesIgnoredIndicatorPattern(delCls)) {
+            return YES;
+        }
+    }
+    NSString *layerCls = NSStringFromClass([layer class]);
+    if (matchesIgnoredIndicatorPattern(layerCls)) {
+        return YES;
+    }
+    if (layer.name && ([layer.name containsString:@"InsertionIndicator"] ||
+                       [layer.name rangeOfString:@"caret" options:NSCaseInsensitiveSearch].location != NSNotFound)) {
         return YES;
     }
     return NO;
@@ -354,6 +381,9 @@ static BOOL isLayerEffectivelyVisible(CALayer *layer) {
     CALayer *cur = layer;
     while (cur) {
         if (cur.hidden || cur.opacity <= 0.01f) {
+            return NO;
+        }
+        if (isIgnoredIndicatorSubtree(cur)) {
             return NO;
         }
         if ([cur.delegate isKindOfClass:[UIWindow class]]) {
@@ -384,7 +414,7 @@ static void inspectLayerSubtree(
     [visited addObject:ptrVal];
 
     if (layer.hidden || layer.opacity <= 0.01f) return;
-    if (isActivityIndicatorSubtree(layer)) return;
+    if (isIgnoredIndicatorSubtree(layer)) return;
 
     CALayer *pres = layer.presentationLayer ?: layer;
     if (pres.hidden || pres.opacity <= 0.01f) return;

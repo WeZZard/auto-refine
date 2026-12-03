@@ -52,6 +52,80 @@ def parse_probe_jsonl(log_text: str) -> dict[str, Any]:
     }
 
 
+def _is_micro_update_only_window(
+    w: dict[str, Any],
+    window_signals: list[dict[str, Any]],
+    min_update_window_sec: float = 0.02,
+) -> bool:
+    """
+    Return True only for spurious 1-tick `update`-only micro-windows:
+      - `reasons` is strictly `["update"]`
+      - `max_touches == 0`, `max_gestures == 0`, and `max_scrolls == 0`
+      - zero `signal_changes` belong to `window_id`
+      - `max(0.0, end_media_time - start_media_time) < min_update_window_sec`
+    """
+    reasons = [str(r) for r in (w.get("reasons") or [])]
+    if reasons != ["update"]:
+        return False
+    if int(w.get("max_touches", 0)) != 0:
+        return False
+    if int(w.get("max_gestures", 0)) != 0:
+        return False
+    if int(w.get("max_scrolls", 0)) != 0:
+        return False
+
+    wid = w.get("window_id")
+    matching_signals = [
+        sc
+        for sc in window_signals
+        if ("window_id" not in sc) or (wid is not None and int(sc.get("window_id", -1)) == int(wid))
+    ]
+    if matching_signals:
+        return False
+
+    start_media = float(w.get("start_media_time", 0.0))
+    end_media = float(w.get("end_media_time", start_media))
+    duration = max(0.0, end_media - start_media)
+    return duration < (float(min_update_window_sec) - 1e-9)
+
+
+def deduplicate_static_hold_frames(frames_meta: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """
+    Collapse contiguous runs of `>= 3` frames sharing the exact same `coded_index`
+    down to their first and last boundary frames while annotating the entry boundary
+    frame with `hold_frame_count` and `collapsed_hold_frames`.
+    """
+    if not frames_meta:
+        return []
+
+    runs: list[list[dict[str, Any]]] = []
+    for entry in frames_meta:
+        coded_idx = entry.get("coded_index")
+        if (
+            runs
+            and coded_idx is not None
+            and runs[-1][0].get("coded_index") is not None
+            and runs[-1][0].get("coded_index") == coded_idx
+        ):
+            runs[-1].append(entry)
+        else:
+            runs.append([entry])
+
+    deduped: list[dict[str, Any]] = []
+    for run in runs:
+        run_len = len(run)
+        if run_len >= 3:
+            first = dict(run[0])
+            first["hold_frame_count"] = run_len
+            first["collapsed_hold_frames"] = run_len - 2
+            deduped.append(first)
+            deduped.append(dict(run[-1]))
+        else:
+            for item in run:
+                deduped.append(dict(item))
+    return deduped
+
+
 def round_window_to_frame_indices(
     frame_table: list[dict[str, Any]],
     target_start_pts: float,
@@ -351,8 +425,16 @@ def prepare_audit_jobs(
     hard_max_frames_per_window: int = 120,
     overlap_frames: int = 2,
     skip_extract: bool = False,
+    min_update_window_sec: float = 0.02,
+    filter_micro_update_windows: bool = True,
+    dedup_static_holds: bool = False,
 ) -> dict[str, Any]:
-    """Read disk artifacts under `run_dir`, slice 0-based fixed-FPS grid PNGs, and write `audit_plan.json`."""
+    """
+    Read disk artifacts under `run_dir`, slice 0-based fixed-FPS grid PNGs, and write `audit_plan.json`.
+
+    Defaults preserve `hard_max_frames_per_window=120`; pass `--hard-max-frames-per-window 60`
+    (and optionally `--dedup-static-holds`) for tighter parallel auditor fan-out on long runs.
+    """
     run_abs = os.path.abspath(run_dir)
     manifest_path = os.path.join(run_abs, "run_manifest.json")
     manifest: dict[str, Any] = {}
@@ -362,6 +444,7 @@ def prepare_audit_jobs(
 
     cases = _discover_cases(run_abs)
     items: list[dict[str, Any]] = []
+    filtered_micro_update_windows = 0
 
     for c in cases:
         case_id = str(c["case_id"])
@@ -397,6 +480,15 @@ def prepare_audit_jobs(
 
             for w in parsed["windows"]:
                 wid = int(w["window_id"])
+                win_signals = [sc for sc in signals if int(sc.get("window_id", -1)) == wid]
+                if filter_micro_update_windows and _is_micro_update_only_window(
+                    w,
+                    win_signals,
+                    min_update_window_sec=min_update_window_sec,
+                ):
+                    filtered_micro_update_windows += 1
+                    continue
+
                 target_s = float(w["start_media_time"]) - record_start_media
                 target_e = float(w["end_media_time"]) - record_start_media
                 n_start = min(max_grid_n, extract_frames.map_time_to_frame_index(max(0.0, target_s), target_fps))
@@ -442,13 +534,29 @@ def prepare_audit_jobs(
                             fps=target_fps,
                         )
 
+                    if dedup_static_holds:
+                        frames_meta = deduplicate_static_hold_frames(frames_meta)
+                        if not skip_extract and os.path.isdir(slice_dir):
+                            kept_paths = {os.path.abspath(str(entry["path"])) for entry in frames_meta}
+                            for fn in os.listdir(slice_dir):
+                                if fn.endswith(".png"):
+                                    fp = os.path.abspath(os.path.join(slice_dir, fn))
+                                    if fp not in kept_paths:
+                                        os.remove(fp)
+
+                    kept_grid_indices = [
+                        int(entry["frame_index"])
+                        for entry in frames_meta
+                        if "frame_index" in entry
+                    ]
+
                     win_milestones = []
-                    for sc in signals:
-                        if int(sc.get("window_id", -1)) != wid:
-                            continue
+                    for sc in win_signals:
                         sc_pts = float(sc["media_time"]) - record_start_media
                         m_grid_n = extract_frames.map_time_to_frame_index(max(0.0, sc_pts), target_fps)
                         m_grid_n = max(seg_n_s, min(seg_n_e, m_grid_n))
+                        if kept_grid_indices:
+                            m_grid_n = min(kept_grid_indices, key=lambda idx: abs(idx - m_grid_n))
                         win_milestones.append(
                             {
                                 "category": sc.get("category"),
@@ -523,12 +631,17 @@ def prepare_audit_jobs(
         "job_count": len(jobs),
         "continuity_job_count": sum(1 for j in jobs if j["check_type"] == "continuity_check"),
         "visual_job_count": sum(1 for j in jobs if j["check_type"] == "visual_check"),
+        "filtered_micro_update_windows": filtered_micro_update_windows,
         "scheduling": {
             "target_frames_per_job": target_frames_per_job,
             "max_cases_per_job": max_cases_per_job,
             "heavy_window_frames": heavy_window_frames,
             "hard_max_frames_per_window": hard_max_frames_per_window,
             "overlap_frames": overlap_frames,
+            "min_update_window_sec": min_update_window_sec,
+            "filter_micro_update_windows": filter_micro_update_windows,
+            "filtered_micro_update_windows": filtered_micro_update_windows,
+            "dedup_static_holds": dedup_static_holds,
         },
         "jobs": jobs,
     }
@@ -546,6 +659,7 @@ def prepare_audit_jobs(
         "job_count": plan["job_count"],
         "continuity_job_count": plan["continuity_job_count"],
         "visual_job_count": plan["visual_job_count"],
+        "filtered_micro_update_windows": filtered_micro_update_windows,
     }
 
 
@@ -557,8 +671,32 @@ def main() -> int:
     parser.add_argument("--target-frames-per-job", type=int, default=80)
     parser.add_argument("--max-cases-per-job", type=int, default=10)
     parser.add_argument("--heavy-window-frames", type=int, default=40)
-    parser.add_argument("--hard-max-frames-per-window", type=int, default=120)
+    parser.add_argument(
+        "--hard-max-frames-per-window",
+        type=int,
+        default=120,
+        help="Max frames per continuity segment before overlapping split (default: 120; pass --hard-max-frames-per-window 60 for tighter parallel fan-out).",
+    )
     parser.add_argument("--overlap-frames", type=int, default=2)
+    parser.add_argument(
+        "--min-update-window-sec",
+        type=float,
+        default=0.02,
+        help="Minimum duration (sec) for update-only micro-windows without explicit signals (default: 0.02).",
+    )
+    parser.add_argument(
+        "--no-filter-micro-update-windows",
+        dest="filter_micro_update_windows",
+        action="store_false",
+        default=True,
+        help="Disable filtering of 1-tick update-only micro-windows shorter than --min-update-window-sec.",
+    )
+    parser.add_argument(
+        "--dedup-static-holds",
+        action="store_true",
+        default=False,
+        help="Collapse contiguous runs of >= 3 identical coded_index frames inside continuity windows to entry/exit boundaries.",
+    )
     args = parser.parse_args()
 
     summary = prepare_audit_jobs(
@@ -568,6 +706,9 @@ def main() -> int:
         heavy_window_frames=args.heavy_window_frames,
         hard_max_frames_per_window=args.hard_max_frames_per_window,
         overlap_frames=args.overlap_frames,
+        min_update_window_sec=args.min_update_window_sec,
+        filter_micro_update_windows=args.filter_micro_update_windows,
+        dedup_static_holds=args.dedup_static_holds,
     )
     print(json.dumps(summary, indent=2))
     return 0

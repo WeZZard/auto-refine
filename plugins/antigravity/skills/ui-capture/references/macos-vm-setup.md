@@ -300,6 +300,23 @@ defaults delete "$plist" "<RECORDER_KEY>"
   and optional screenshot gate) and `AutoRefineMacRecorder.app` (60 fps
   `CLOCK_UPTIME_RAW` recording in `~/Library/Application Support/AutoRefine/`)
   serve complementary roles and coexist in the same image.
+- **Cluster Image Ranking (`rank-images`):** When selecting among `mcp-relay`
+  cluster images, pipe `relay_probe` output into:
+  ```bash
+  python3 <SCRIPT_PREFIX>/record_macos_probe.py rank-images --input - [--required-os <ver>]
+  ```
+  Candidates are ordered by `required_os` match first, then full node sync
+  (`synced_nodes == total_nodes` and `synced_ratio`), then newest OS version,
+  and finally highest `acquirable` capacity.
+- **Interactive VNC Console Assistance (`isolated-vm` only):** When `doctor`
+  exits `15` (`system_consent_modal_present`) on a VM guest, offer interactive
+  VNC console assistance (`relay_console_open` / `relay_console_resolve` /
+  `relay_console_cancel`) **ONLY** when `relay_acquisition_capabilities`
+  confirms interactive VNC console support for that VM (so the user clicks
+  **Allow** themselves; agents **MUST NOT** click **Allow** on the user's
+  behalf). Otherwise—such as local hypervisors without relay VNC console,
+  offline/air-gapped VMs, or `physical-mac` hosts—fall back to standard
+  offline VM GUI or local-display instructions.
 
 ## 3. Standalone Remote Physical Test Macs (`physical-mac`)
 
@@ -308,3 +325,44 @@ defaults delete "$plist" "<RECORDER_KEY>"
   console unlocked), run `record_macos_probe.py install-recorder`, run
   `record_macos_probe.py request-permission` on its local display, and verify
   `record_macos_probe.py doctor` exits `0` before dispatching test runs.
+
+## 4. Machine-Local Topology, Probe Compatibility, Updates & Clean Uninstall
+
+- **Per-OS-Version Target Isolation & Declining VM Prompts (`env-config`):**
+  Machine-local preferences in `~/.config/auto-refine/macos-env.json` store
+  independent `"targets"` entries keyed by `<mode>:<provider>:<target>:<os_version>`:
+  ```bash
+  python3 <SCRIPT_PREFIX>/record_macos_probe.py env-config \
+    --mode isolated-vm --provider tart --target pilot-macos27-work --os-version macos27
+  ```
+  Switching between `macos26`, `macos27`, or falling back to `local` keeps each
+  target's `environment_fingerprint`, `os_version`, `last_doctor_status`, and
+  `updated_at_utc` isolated. Users who prefer to stay on `local` without
+  repeated VM prompts can persist `"declined_vm_recommendation": true` via
+  `env-config --decline-vm` (and clear it later with `env-config --clear-vm-decline`).
+- **Probe Injection Compatibility (`check-probe-compat`):** Before attaching
+  `AutoRefineMacContinuityProbe.dylib`, check compiler availability (`xcrun --find clang`),
+  SIP (`csrutil status`), and target `.app` Hardened Runtime entitlements:
+  ```bash
+  python3 <SCRIPT_PREFIX>/record_macos_probe.py check-probe-compat --target-app /path/to/Target.app
+  python3 <SCRIPT_PREFIX>/record_macos_probe.py doctor --check-probe-compat --target-app /path/to/Target.app
+  ```
+  If Hardened Runtime (`flags=...runtime`) is enabled without
+  `com.apple.security.cs.disable-library-validation` or
+  `com.apple.security.get-task-allow` (or `clang` is missing), `check-probe-compat`
+  and `doctor --check-probe-compat` exit `17` (`EXIT_PROBE_COMPAT`) and recommend
+  `relaxed_debug_signing`, testing in an `isolated_vm`, or passing
+  `--probe-mode off` to `record-case`.
+- **Non-Blocking Update Check (`check-update`):** Run
+  `record_macos_probe.py check-update` or pass `--check-update` to `doctor`.
+  Network errors or timeouts (`--timeout-sec 3.0`) return `"checked": false`
+  and never alter `doctor` exit codes or block a run.
+- **Clean Uninstall (`uninstall-recorder`):** Stop any running
+  `AutoRefineMacRecorder` processes (`pkill -x AutoRefineMacRecorder`) and remove
+  the `.app` bundle, empty `AutoRefine/` parent directory, and probe cache
+  (`~/.cache/auto-refine`):
+  ```bash
+  python3 <SCRIPT_PREFIX>/record_macos_probe.py uninstall-recorder [--purge-config] [--dry-run]
+  ```
+  Pass `--dry-run` to preview removals without modifying disk or processes, and
+  `--purge-config` to also delete `~/.config/auto-refine/macos-env.json`.
