@@ -2,6 +2,7 @@
   "platform": "codex",
   "read_image_tool": "`view_image` (with full detail)",
   "ask_user_note": "(asking the user directly before executing Round 1)",
+  "ask_picker_note": "(presenting a concise numbered choice list)",
   "script_root_note": "Resolve `SKILL_SCRIPTS` to the `scripts/` directory adjacent to this `SKILL.md` file (for example, `SKILL_SCRIPTS=\"/path/to/auto-refine/skills/auto-refine/scripts\"`), while keeping `.auto-refine/...` paths relative to the target repository root.",
   "script_prefix": "$SKILL_SCRIPTS",
   "auditor_toml": {

@@ -101,36 +101,74 @@ If the user did **not** specify a clear stop condition, ask immediately
        and proceed immediately to Step 3.
      - **Exit `11`/`12`/`13`/`15` (local mode)**: Activate one-time Setup for the
        specific failure only (`install-recorder` with `--remove-legacy-applications`
-       when `13`; `request-permission` when `15`), then re-run `doctor`.
+       when `13`; `request-permission` when `15` without
+       `system_consent_modal_present`), then re-run `doctor`. When `15` reports
+       `system_consent_modal_present`, ask the user to click **Allow** and wait
+       for them before re-running `doctor`; do not start Step 3 until it exits `0`.
      - **Non-zero in `isolated-vm` or `physical-mac`**: Stop before waves and follow
        [./references/macos-vm-setup.md](./references/macos-vm-setup.md).
 
    > [!IMPORTANT]
-   > **Highlight macOS Virtualization UX Traps When Setting Up VMs (`isolated-vm`):**
-   > Whenever you set up, guide, migrate to, or troubleshoot a user's macOS
-   > virtualization environment (`isolated-vm`) — including right when the user
-   > chooses a VM in Stage A (`CK-1`) for the first time or when `doctor`
-   > returns non-zero (`11`/`12`/`13`/`14`/`15`) on a VM in Stage B (`CK-2`) —
-   > proactively highlight both macOS UX pitfalls so the user is not caught off guard:
+   > **Suggest Ways to Avoid macOS Screen Recording Re-Prompts (Suggest, Never Run):**
+   > macOS 15+ asks twice before unattended capture. It asks again after
+   > `AutoRefineMacRecorder` goes **30 days without a capture**. Brief the
+   > user on both traps, then surface the re-prompt options that fit the
+   > resolved mode. `doctor` exit `15` catches any re-prompt an option did not stop.
    >
-   > 1. **Do NOT snapshot right after toggling System Settings (Two-Step Approval Trap):**
-   >    Turning `AutoRefineMacRecorder` ON in **System Settings > Privacy & Security > Screen & System Audio Recording**
-   >    looks complete, because macOS 15+ waits until the first real capture to
-   >    pop up its second dialog (*"requesting to bypass the system private window picker
-   >    and directly access your screen and audio"*). Tell the user
-   >    explicitly to run `doctor` inside the VM GUI, click **Allow** when that
-   >    second dialog appears, and confirm `doctor` exits `0` **before** shutting
-   >    down and saving the VM image/snapshot.
-   > 2. **Why Frozen VM Images Re-Prompt After 30 Days Even Though Daily Macs Do Not (`vm_image_notice`):**
-   >    Users rarely see macOS's 30-day inactivity reminder on their own
-   >    daily-driver Mac because regular use keeps advancing the last-used
-   >    timestamp. Saving a VM base image or snapshot freezes that timestamp on
-   >    disk, so clones booted more than 30 days after baking will pop up that
-   >    confirmation dialog again (caught by `doctor` exit `15` /
-   >    `system_consent_modal_present`) unless the writable base image is booted
-   >    in GUI to click **Allow** and re-saved cleanly, or the VM fleet uses
-   >    Apple's MDM `com.apple.applicationaccess` `forceBypassScreenCaptureAlert`
-   >    restriction.
+   > - **When to brief:** trigger once whenever:
+   >   1. The user asks to prepare, bake, or configure a macOS VM image
+   >      (`isolated-vm`) or remote test Mac (`physical-mac`);
+   >   2. Stage A (`CK-1`) persists a mode for the first time **or changes
+   >      `macos_execution_mode` or `vm_target`** (such as migrating from
+   >      `local` to `isolated-vm`, or switching to a newly created VM base image);
+   >   3. One-time Setup runs in Stage B (`CK-2`); or
+   >   4. `doctor` exits `15` (including `system_consent_modal_present`) in any mode.
+   >   Brief once per mode/target transition or Setup/consent event; do not
+   >   repeat on subsequent `doctor` exit `0` runs against the same unchanged target.
+   > - **Trap 1 — Two-step approval:** the System Settings toggle is only
+   >   step 1. The second dialog (*"AutoRefineMacRecorder is requesting to bypass the system private window picker and directly access your screen and audio"*)
+   >   appears on the first real capture. Tell the user to run `doctor` in the target GUI,
+   >   click **Allow**, and confirm exit `0` **before** saving any VM base image or
+   >   snapshot.
+   > - **Trap 2 — 30-day re-prompt:** a daily-use Mac rarely sees it, because
+   >   regular captures keep resetting the timer. A recorder left idle for
+   >   30 days, or a VM image saved more than 30 days ago, shows the dialog
+   >   again on its next capture.
+   > - **How to surface re-prompt options (`RO`):**
+   >   - **Interactive Setup / VM Image Baking (`doctor != 0`, or the user is preparing/configuring a VM image or host):**
+   >     explain Trap 1 and Trap 2 in visible text first, then pop up a
+   >     single-select option picker (using `AskUserQuestion` when available) listing the options
+   >     that fit the target mode (for `isolated-vm` VM images: `RO-2`, `RO-3`,
+   >     `RO-4`, plus *Skip for now*; for `local` / `physical-mac`: `RO-1`,
+   >     `RO-3`, `RO-4`, plus *Skip for now*). After the user chooses an option,
+   >     copy **only that selected option's** ready-to-run steps from
+   >     [./references/macos-vm-setup.md](./references/macos-vm-setup.md)
+   >     (*Avoiding the 30-Day Re-Prompt*) into your message.
+   >   - **Already-Ready Target Switch (`doctor` exits `0` right after `CK-1` sets or switches `mode` / `vm_target` during a playtest run):**
+   >     do **not** block Step 3 with a picker; emit a short non-blocking note
+   >     naming the mode-matching `RO-*` options (pointing to
+   >     `./references/macos-vm-setup.md` and offering the steps on request) and
+   >     proceed immediately into Step 3.
+   > - **Re-prompt options (`RO`):**
+   >   - **`RO-1` Keep-warm launchd agent (`local`, `physical-mac`):** a
+   >     per-user LaunchAgent runs `doctor` daily so the recorder never sits
+   >     idle for 30 days.
+   >   - **`RO-2` Base-image refresh before day 30 (`isolated-vm`):** the user
+   >     boots the writable base image, runs `doctor`, and re-saves it at least
+   >     every 3 weeks.
+   >   - **`RO-3` MDM Restrictions profile (MDM-enrolled Macs or VMs, macOS 15.1+):** the user
+   >     uploads a `com.apple.applicationaccess` profile with
+   >     `forceBypassScreenCaptureAlert = true` to their own MDM server. macOS
+   >     does not accept this key from a manually installed profile.
+   >   - **`RO-4` Far-future approval date (`isolated-vm`; usable in any
+   >     mode):** in the base image, the user writes a far-future date for the
+   >     recorder into replayd's `ScreenCaptureApprovals.plist`. It replaces
+   >     `RO-2` for that image.
+   > - **Rules:** you **MUST NOT** execute, install, load, write, or upload anything for
+   >   an `RO` option; the user chooses and runs it. You **MUST NOT** click
+   >   **Allow** on the user's behalf. You **MUST NOT** suggest editing
+   >   `TCC.db`. When `doctor`
+   >   exits `0`, do not wait for the user's choice before Step 3.
 
 ## Step 3: Gated Wave Loop
 
