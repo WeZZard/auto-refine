@@ -104,25 +104,33 @@ If the user did **not** specify a clear stop condition, ask immediately
        when `13`; `request-permission` when `15`), then re-run `doctor`.
      - **Non-zero in `isolated-vm` or `physical-mac`**: Stop before waves and follow
        [./references/macos-vm-setup.md](./references/macos-vm-setup.md).
-     - **Mandatory VM Image Creation & Recovery Disclosure:** Whenever the user
-       is creating, baking, or updating a macOS VM image (`isolated-vm`), or
-       whenever `doctor` reports `checks.virtual_machine.is_vm == true` during
-       setup or exit `15` remediation, explicitly inform the user of:
-       1. Both macOS approval steps: enabling `AutoRefineMacRecorder` in
-          **System Settings > Privacy & Security > Screen & System Audio Recording**
-          (`request-permission`) **and** clicking **Allow** on macOS's system
-          confirmation dialog (*"requesting to bypass the system private window
-          picker and directly access your screen and audio"*) triggered on first
-          capture (`doctor`), verifying `doctor` exits `0` afterwards.
-       2. macOS's 30-day inactivity re-prompt behavior (`vm_image_notice`):
-          macOS re-displays that confirmation dialog if the recorder goes
-          unused for more than 30 days, and saving a reusable VM base image or
-          snapshot freezes that last-used timestamp on disk—so clones booted
-          more than 30 days after baking will prompt again unless you either
-          boot the writable base image in GUI to click **Allow** and re-save
-          cleanly, or enroll the VM fleet in MDM with Apple's
-          `com.apple.applicationaccess` `forceBypassScreenCaptureAlert`
-          restriction enabled.
+
+   > [!IMPORTANT]
+   > **Highlight macOS Virtualization UX Traps When Setting Up VMs (`isolated-vm`):**
+   > Whenever you set up, guide, migrate to, or troubleshoot a user's macOS
+   > virtualization environment (`isolated-vm`) — including right when the user
+   > chooses a VM in Stage A (`CK-1`) for the first time or when `doctor`
+   > returns non-zero (`11`/`12`/`13`/`14`/`15`) on a VM in Stage B (`CK-2`) —
+   > proactively highlight both macOS UX pitfalls so the user is not caught off guard:
+   >
+   > 1. **Do NOT snapshot right after toggling System Settings (Two-Step Approval Trap):**
+   >    Turning `AutoRefineMacRecorder` ON in **System Settings > Privacy & Security > Screen & System Audio Recording**
+   >    looks complete, because macOS 15+ waits until the first real capture to
+   >    pop up its second dialog (*"requesting to bypass the system private window picker
+   >    and directly access your screen and audio"*). Tell the user
+   >    explicitly to run `doctor` inside the VM GUI, click **Allow** when that
+   >    second dialog appears, and confirm `doctor` exits `0` **before** shutting
+   >    down and saving the VM image/snapshot.
+   > 2. **Why Frozen VM Images Re-Prompt After 30 Days Even Though Daily Macs Do Not (`vm_image_notice`):**
+   >    Users rarely see macOS's 30-day inactivity reminder on their own
+   >    daily-driver Mac because regular use keeps advancing the last-used
+   >    timestamp. Saving a VM base image or snapshot freezes that timestamp on
+   >    disk, so clones booted more than 30 days after baking will pop up that
+   >    confirmation dialog again (caught by `doctor` exit `15` /
+   >    `system_consent_modal_present`) unless the writable base image is booted
+   >    in GUI to click **Allow** and re-saved cleanly, or the VM fleet uses
+   >    Apple's MDM `com.apple.applicationaccess` `forceBypassScreenCaptureAlert`
+   >    restriction.
 
 ## Step 3: Gated Wave Loop
 

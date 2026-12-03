@@ -77,15 +77,16 @@ EXIT_PERMISSION_OR_CONSENT = 15
 EXIT_MULTIMEDIA_TOOLS_MISSING = 16
 
 VM_IMAGE_CAPTURE_BEHAVIOR_NOTICE = (
-    "macOS 15+ full-screen ScreenCaptureKit capture requires two separate approvals: "
-    "(1) enabling AutoRefineMacRecorder in System Settings > Privacy & Security > Screen & System Audio Recording, "
-    "and (2) clicking Allow on macOS's system confirmation dialog (\"requesting to bypass the system private window picker "
-    "and directly access your screen and audio\") triggered on first capture. "
-    "macOS re-displays this confirmation dialog if the recorder goes unused for more than 30 days (2592000 seconds). "
-    "Because saving a reusable VM base image or snapshot freezes the last-used capture timestamp on disk, "
-    "clones booted more than 30 days after the base image was saved will show that dialog again unless you boot the "
-    "writable base image in GUI to click Allow and re-save it cleanly, or enroll the VM fleet in MDM with Apple's "
-    "com.apple.applicationaccess `forceBypassScreenCaptureAlert` restriction enabled."
+    "Virtualization UX trap — two approvals & 30-day frozen VM timestamp: "
+    "(1) Toggling AutoRefineMacRecorder ON in System Settings > Privacy & Security > Screen & System Audio Recording only completes step 1 of 2; "
+    "macOS 15+ does not show its second confirmation dialog (\"AutoRefineMacRecorder is requesting to bypass the system private window picker "
+    "and directly access your screen and audio\") until an actual screen capture runs. Sealing or snapshotting a VM right after toggling "
+    "System Settings leaves that second prompt unapproved and blocks clones on first capture—always run `record_macos_probe.py doctor`, "
+    "click Allow on the popup, and re-run `doctor` until it exits 0 before shutting down and saving the VM image. "
+    "(2) On a daily-use personal Mac, routine captures keep advancing macOS's last-used timestamp so users rarely see the 30-day (2592000 seconds) "
+    "inactivity reminder again. Saving a VM base image or snapshot freezes that timestamp on disk, so clones booted more than 30 days after the base image "
+    "was saved appear idle for >30 days to macOS and re-display the confirmation dialog unless you boot the writable base image in GUI to click Allow "
+    "and re-save it cleanly, or enroll the VM fleet in MDM with Apple's com.apple.applicationaccess `forceBypassScreenCaptureAlert` restriction enabled."
 )
 
 
@@ -764,18 +765,33 @@ def request_screen_capture_permission(
         )
         settings_opened = res.returncode == 0
 
+    vm_info = detect_virtual_machine_environment()
+    vm_notice = VM_IMAGE_CAPTURE_BEHAVIOR_NOTICE if vm_info.get("is_vm") else None
+    second_approval_notice = (
+        "Enabling the System Settings toggle is only step 1 of 2 on macOS 15+. "
+        "You MUST run `record_macos_probe.py doctor` next, click Allow if macOS shows the "
+        "'requesting to bypass the system private window picker' dialog, and confirm `doctor` "
+        "exits 0 before running unattended captures or saving a VM snapshot."
+    )
+
     recovery = ""
     if not granted:
         recovery = (
             f"Enable 'AutoRefineMacRecorder' in System Settings > Privacy & Security > Screen & System Audio Recording. "
             f"If the toggle is missing or permission was previously denied/expired, run "
-            f"`tccutil reset ScreenCapture {bundle_id}` and re-run request-permission."
+            f"`tccutil reset ScreenCapture {bundle_id}` and re-run request-permission. "
+            f"{second_approval_notice}"
         )
+        if vm_notice:
+            recovery = f"{recovery} VM image note: {vm_notice}"
     return {
         "granted": granted,
         "recorder_app": app_path,
         "bundle_id": bundle_id,
         "settings_opened": settings_opened,
+        "virtual_machine": vm_info,
+        "second_approval_notice": second_approval_notice,
+        "vm_image_notice": vm_notice,
         "recovery": recovery,
     }
 
