@@ -242,6 +242,19 @@ def _compute_stitched_video_layout(
     }
 
 
+def _safe_video_dimensions(video_path: str | None) -> list[int] | None:
+    """Return `[width, height]` for a video file when ffprobe is available."""
+    if not video_path or not os.path.isfile(video_path) or not shutil.which("ffprobe"):
+        return None
+    try:
+        info = _probe_video_stream(video_path)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    w = int(info.get("width") or 0)
+    h = int(info.get("height") or 0)
+    return [w, h] if (w > 0 and h > 0) else None
+
+
 def _package_snapshot_media(
     snapshot: dict[str, Any] | None,
     dst_dir: str,
@@ -265,9 +278,12 @@ def _package_snapshot_media(
         else:
             shutil.copy2(video_src, cand)
         video_dst = cand
+    frame_dim = _probe_image_dimensions(frame_dst) if frame_dst else None
     return {
         "frame_rel": os.path.relpath(frame_dst, out_dir).replace(os.sep, "/") if frame_dst else None,
+        "frame_size": [frame_dim[0], frame_dim[1]] if frame_dim else None,
         "video_rel": os.path.relpath(video_dst, out_dir).replace(os.sep, "/") if video_dst else None,
+        "video_size": _safe_video_dimensions(video_dst),
         "note": str(snapshot.get("note") or ""),
         "case_id": str(snapshot.get("case_id") or ""),
         "run_dir": str(snapshot.get("run_dir") or ""),
@@ -317,6 +333,232 @@ def _probe_image_dimensions(path: str) -> tuple[int, int] | None:
     return None
 
 
+def _decode_rgb_grid(img_path: str, w: int, h: int) -> bytes | None:
+    """Decode an image into a `w x h` RGB24 buffer via ffmpeg."""
+    expected_bytes = w * h * 3
+    try:
+        raw = subprocess.check_output(
+            [
+                "ffmpeg",
+                "-v",
+                "error",
+                "-i",
+                img_path,
+                "-vf",
+                f"scale={w}:{h}",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "rgb24",
+                "-",
+            ]
+        )
+        return raw if len(raw) >= expected_bytes else None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _frames_visually_differ(before_path: str | None, after_path: str | None) -> bool:
+    """Return True when baseline and final entrance images show real content changes."""
+    if not before_path or not after_path:
+        return False
+    if not (os.path.isfile(before_path) and os.path.isfile(after_path)):
+        return False
+    try:
+        if os.path.getsize(before_path) == os.path.getsize(after_path):
+            with open(before_path, "rb") as fb, open(after_path, "rb") as fa:
+                if fb.read() == fa.read():
+                    return False
+    except OSError:
+        return False
+
+    dim_b = _probe_image_dimensions(before_path)
+    dim_a = _probe_image_dimensions(after_path)
+    if not dim_b or not dim_a:
+        return True
+    iw_b, ih_b = dim_b
+    iw_a, ih_a = dim_a
+    ar_b = iw_b / max(1, ih_b)
+    ar_a = iw_a / max(1, ih_a)
+    if abs(ar_b - ar_a) / max(ar_b, 1e-6) > 0.05:
+        return True
+    if not shutil.which("ffmpeg"):
+        return dim_b != dim_a or True
+
+    w = 120
+    h = max(32, min(160, int(round(120 * ih_b / max(1, iw_b)))))
+    rgb_b = _decode_rgb_grid(before_path, w, h)
+    rgb_a = _decode_rgb_grid(after_path, w, h)
+    if not rgb_b or not rgb_a:
+        return True
+
+    status_rows = max(1, int(h * 0.04))
+    status_changed = 0
+    body_changed = 0
+    for y in range(h):
+        row_off = y * w * 3
+        for x in range(w):
+            idx = row_off + x * 3
+            diff = (
+                abs(rgb_b[idx] - rgb_a[idx])
+                + abs(rgb_b[idx + 1] - rgb_a[idx + 1])
+                + abs(rgb_b[idx + 2] - rgb_a[idx + 2])
+            )
+            if diff > 36:
+                if y < status_rows:
+                    status_changed += 1
+                else:
+                    body_changed += 1
+
+    if body_changed == 0:
+        return False
+    return ((body_changed + status_changed) / float(w * h)) >= 0.005
+
+
+_KNOWN_DISPLAY_SPECS: dict[tuple[int, int], tuple[str, float, float, str]] = {
+    (1320, 2868): ("iPhone Pro Max", 460.0, 3.0, "phone"),
+    (1290, 2796): ("iPhone Pro Max", 460.0, 3.0, "phone"),
+    (1284, 2778): ("iPhone Plus / Pro Max", 458.0, 3.0, "phone"),
+    (1260, 2736): ("iPhone Air", 460.0, 3.0, "phone"),
+    (1206, 2622): ("iPhone Pro", 460.0, 3.0, "phone"),
+    (1179, 2556): ("iPhone", 460.0, 3.0, "phone"),
+    (1170, 2532): ("iPhone", 460.0, 3.0, "phone"),
+    (1080, 2340): ("iPhone mini", 476.0, 3.0, "phone"),
+    (1242, 2688): ("iPhone Max", 458.0, 3.0, "phone"),
+    (1125, 2436): ("iPhone X / XS", 458.0, 3.0, "phone"),
+    (828, 1792): ("iPhone 11 / XR", 326.0, 2.0, "phone"),
+    (750, 1334): ("iPhone SE", 326.0, 2.0, "phone"),
+    (2064, 2752): ("iPad Pro 13-inch", 264.0, 2.0, "tablet"),
+    (2048, 2732): ("iPad Pro 12.9-inch", 264.0, 2.0, "tablet"),
+    (1668, 2420): ("iPad Pro 11-inch", 264.0, 2.0, "tablet"),
+    (1668, 2388): ("iPad Pro 11-inch", 264.0, 2.0, "tablet"),
+    (1640, 2360): ("iPad Air", 264.0, 2.0, "tablet"),
+    (1620, 2160): ("iPad", 264.0, 2.0, "tablet"),
+    (1488, 2266): ("iPad mini", 326.0, 2.0, "tablet"),
+}
+
+
+def _infer_display_profile_from_dimensions(
+    width_px: int,
+    height_px: int,
+    platform: str = "",
+) -> dict[str, Any]:
+    """Infer physical screen size and PPI from pixel dimensions and platform."""
+    w = max(1, int(width_px))
+    h = max(1, int(height_px))
+    short_px, long_px = (w, h) if w <= h else (h, w)
+    plat_lower = str(platform or "").strip().lower()
+
+    if (short_px, long_px) in _KNOWN_DISPLAY_SPECS:
+        name, ppi, scale, form_factor = _KNOWN_DISPLAY_SPECS[(short_px, long_px)]
+        source = "pixel_table"
+    elif "ios" in plat_lower or "ipados" in plat_lower:
+        aspect = long_px / float(max(1, short_px))
+        if short_px >= 1400 or aspect < 1.6:
+            name, ppi, scale, form_factor = ("iPad", 264.0, 2.0, "tablet")
+        elif short_px < 500:
+            name, ppi, scale, form_factor = ("iPhone Compact", 163.0, 1.0, "phone")
+        else:
+            name, ppi, scale, form_factor = ("iPhone", 460.0, 3.0, "phone")
+        source = "platform_heuristic"
+    else:
+        if max(w, h) >= 1600:
+            name, ppi, scale, form_factor = ("macOS Display", 220.0, 2.0, "desktop")
+        else:
+            name, ppi, scale, form_factor = ("Desktop Window", 110.0, 1.0, "desktop")
+        source = "platform_heuristic"
+
+    return {
+        "device_name": name,
+        "width_px": w,
+        "height_px": h,
+        "scale": scale,
+        "ppi": ppi,
+        "physical_width_mm": round((w / ppi) * 25.4, 2),
+        "physical_height_mm": round((h / ppi) * 25.4, 2),
+        "form_factor": form_factor,
+        "source": source,
+    }
+
+
+def _resolve_session_display_profile(
+    session_dir: str,
+    raw_map: dict[str, Any],
+    packaged_paths: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    """Resolve physical device display metadata from recordings or captured frame sizes."""
+    candidate_metas: list[str] = []
+    seen_metas: set[str] = set()
+
+    def _collect_from_run_dir(run_dir_raw: str | None) -> None:
+        if not run_dir_raw:
+            return
+        run_abs = run_dir_raw if os.path.isabs(run_dir_raw) else os.path.abspath(os.path.join(session_dir, run_dir_raw))
+        cases_dir = os.path.join(run_abs, "cases")
+        if not os.path.isdir(cases_dir):
+            return
+        for entry in sorted(os.listdir(cases_dir)):
+            mpath = os.path.join(cases_dir, entry, "recording_meta.json")
+            if os.path.isfile(mpath) and mpath not in seen_metas:
+                seen_metas.add(mpath)
+                candidate_metas.append(mpath)
+
+    for p in raw_map.get("paths", []):
+        for key in ("baseline", "final"):
+            snap = p.get(key) or {}
+            _collect_from_run_dir(snap.get("run_dir"))
+        for d in p.get("defects", []):
+            for key in ("before", "after"):
+                ev = d.get(key) or {}
+                _collect_from_run_dir(ev.get("run_dir"))
+
+    if os.path.isdir(session_dir):
+        for entry in sorted(os.listdir(session_dir)):
+            if entry.startswith("run-"):
+                _collect_from_run_dir(os.path.join(session_dir, entry))
+
+    fallback_udid: str | None = None
+    for mpath in candidate_metas:
+        try:
+            with open(mpath, "r", encoding="utf-8") as fh:
+                meta = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        disp = meta.get("device_display")
+        if isinstance(disp, dict) and disp.get("physical_width_mm") and disp.get("physical_height_mm"):
+            return disp
+        if not fallback_udid and isinstance(meta.get("udid"), str) and meta["udid"].strip():
+            fallback_udid = meta["udid"].strip()
+
+    if fallback_udid:
+        try:
+            import record_ios_probe  # noqa: E402
+
+            resolved = record_ios_probe.resolve_simulator_display_profile(fallback_udid)
+            if resolved is not None:
+                return resolved
+        except Exception:
+            pass
+
+    for p in packaged_paths:
+        for key in ("final", "baseline"):
+            snap = p.get(key) or {}
+            dim = snap.get("frame_size") or snap.get("video_size")
+            if isinstance(dim, list) and len(dim) == 2 and dim[0] > 0 and dim[1] > 0:
+                return _infer_display_profile_from_dimensions(
+                    dim[0], dim[1], str(raw_map.get("platform") or "")
+                )
+        for d in p.get("defects", []):
+            for key in ("after", "before"):
+                ev = d.get(key) or {}
+                dim = ev.get("frame_size") or ev.get("video_size")
+                if isinstance(dim, list) and len(dim) == 2 and dim[0] > 0 and dim[1] > 0:
+                    return _infer_display_profile_from_dimensions(
+                        dim[0], dim[1], str(raw_map.get("platform") or "")
+                    )
+    return None
+
+
 def _detect_diff_annotations(before_path: str, after_path: str) -> list[dict[str, Any]]:
     """Detect localized pixel-diff bounding boxes between matching Before/After images."""
     if not before_path or not after_path or not shutil.which("ffmpeg"):
@@ -336,32 +578,9 @@ def _detect_diff_annotations(before_path: str, after_path: str) -> list[dict[str
 
     w = 120
     h = max(32, min(160, int(round(120 * ih_b / max(1, iw_b)))))
-    expected_bytes = w * h * 3
 
-    def _decode_rgb(img_path: str) -> bytes | None:
-        try:
-            raw = subprocess.check_output(
-                [
-                    "ffmpeg",
-                    "-v",
-                    "error",
-                    "-i",
-                    img_path,
-                    "-vf",
-                    f"scale={w}:{h}",
-                    "-f",
-                    "rawvideo",
-                    "-pix_fmt",
-                    "rgb24",
-                    "-",
-                ]
-            )
-            return raw if len(raw) >= expected_bytes else None
-        except (OSError, subprocess.SubprocessError):
-            return None
-
-    rgb_b = _decode_rgb(before_path)
-    rgb_a = _decode_rgb(after_path)
+    rgb_b = _decode_rgb_grid(before_path, w, h)
+    rgb_a = _decode_rgb_grid(after_path, w, h)
     if not rgb_b or not rgb_a:
         return []
 
@@ -511,6 +730,8 @@ def _package_defect_media(
         diff_annotations = _detect_diff_annotations(b_frame_dst, a_frame_dst)
     packaged_annotations = audit_annotations + diff_annotations
 
+    b_frame_dim = _probe_image_dimensions(b_frame_dst) if b_frame_dst else None
+    a_frame_dim = _probe_image_dimensions(a_frame_dst) if a_frame_dst else None
     return {
         "defect_id": defect_id,
         "path_id": path_id,
@@ -525,17 +746,22 @@ def _package_defect_media(
         "annotations": packaged_annotations,
         "before": {
             "frame_rel": _rel(b_frame_dst),
+            "frame_size": [b_frame_dim[0], b_frame_dim[1]] if b_frame_dim else None,
             "video_rel": _rel(b_vid_dst),
+            "video_size": _safe_video_dimensions(b_vid_dst),
             "note": str(before_obj.get("note") or ""),
             "run_dir": str(before_obj.get("run_dir") or ""),
         },
         "after": {
             "frame_rel": _rel(a_frame_dst),
+            "frame_size": [a_frame_dim[0], a_frame_dim[1]] if a_frame_dim else None,
             "video_rel": _rel(a_vid_dst),
+            "video_size": _safe_video_dimensions(a_vid_dst),
             "note": str(after_obj.get("note") or ""),
             "run_dir": str(after_obj.get("run_dir") or ""),
         },
         "compare_video_rel": _rel(cmp_vid_dst),
+        "compare_video_size": _safe_video_dimensions(cmp_vid_dst),
         "compare_video_layout": cmp_vid_layout,
     }
 
@@ -564,17 +790,20 @@ def _render_summary_markdown(model: dict[str, Any]) -> str:
     lines.append("")
     lines.append("## Exploration Path Coverage")
     lines.append("")
-    lines.append("| Path | Priority | Status | Fixed Issues | Baseline vs Final |")
+    lines.append("| Path | Priority | Status | Fixed Issues | Entrance Overview |")
     lines.append("| --- | --- | --- | --- | --- |")
     for p in model["paths"]:
         fixed_cnt = sum(1 for d in p["defects"] if d["status"] == "fixed")
         total_cnt = len(p["defects"])
-        base_ok = "Baseline" if (p.get("baseline") and p["baseline"].get("frame_rel")) else "—"
-        fin_ok = "Final" if (p.get("final") and p["final"].get("frame_rel")) else "—"
-        pair = f"{base_ok} -> {fin_ok}"
-        if p.get("baseline") and p["baseline"].get("frame_rel") and p.get("final") and p["final"].get("frame_rel"):
-            pair = f"[Before]({p['baseline']['frame_rel']}) / [After]({p['final']['frame_rel']})"
-        lines.append(f"| {p['title']} (`{p['path_id']}`) | {p['priority']} | {p['status']} | {fixed_cnt}/{total_cnt} | {pair} |")
+        base_rel = p["baseline"].get("frame_rel") if p.get("baseline") else None
+        fin_rel = p["final"].get("frame_rel") if p.get("final") else None
+        if p.get("entrance_changed") and base_rel and fin_rel:
+            entrance_cell = f"[Before]({base_rel}) / [After]({fin_rel})"
+        elif fin_rel or base_rel:
+            entrance_cell = f"[Scene]({fin_rel or base_rel})"
+        else:
+            entrance_cell = "—"
+        lines.append(f"| {p['title']} (`{p['path_id']}`) | {p['priority']} | {p['status']} | {fixed_cnt}/{total_cnt} | {entrance_cell} |")
 
     lines.append("")
     lines.append("## All Fixed & Tracked Issues")
@@ -996,6 +1225,7 @@ def _render_offline_html(model: dict[str, Any]) -> str:
   :root {{
     color-scheme: light dark;
     --sidebar-w: 300px;
+    --steps-w: 310px;
     --content-max: 1080px;
     --bg: #fafaf9;
     --surface: #ffffff;
@@ -1248,10 +1478,13 @@ def _render_offline_html(model: dict[str, Any]) -> str:
   /* Full-Viewport Desktop Workbench */
   .app-shell {{
     display: grid;
-    grid-template-columns: var(--sidebar-w) minmax(0, 1fr);
+    grid-template-columns: var(--sidebar-w) minmax(0, 1fr) var(--steps-w);
     height: 100vh;
     width: 100vw;
     overflow: hidden;
+  }}
+  .app-shell.steps-overlay-mode {{
+    grid-template-columns: var(--sidebar-w) minmax(0, 1fr);
   }}
   .nav-drawer {{
     height: 100vh;
@@ -1261,6 +1494,102 @@ def _render_offline_html(model: dict[str, Any]) -> str:
     background: var(--surface-subtle);
     min-width: 0;
     overflow: hidden;
+  }}
+  .steps-drawer {{
+    height: 100vh;
+    display: flex;
+    flex-direction: column;
+    border-left: 1px solid var(--hairline);
+    background: var(--surface-subtle);
+    min-width: 0;
+    overflow: hidden;
+  }}
+  .app-shell.steps-overlay-mode .steps-drawer {{
+    display: none;
+    position: fixed;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    width: min(360px, 92vw);
+    height: 100vh;
+    z-index: 520;
+    background: var(--bg);
+    box-shadow: -12px 0 32px rgba(0, 0, 0, 0.28);
+  }}
+  .app-shell.steps-overlay-mode .steps-drawer.open {{
+    display: flex;
+  }}
+  .steps-head {{
+    padding: 16px 14px 12px;
+    border-bottom: 1px solid var(--hairline);
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 10px;
+  }}
+  .steps-head-meta {{
+    font-size: 12px;
+    color: var(--ink-secondary);
+    margin-top: 2px;
+    overflow-wrap: anywhere;
+  }}
+  .steps-scroll {{
+    flex: 1;
+    overflow-y: auto;
+    padding: 12px 14px 20px;
+  }}
+  .steps-panel-list {{
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }}
+  .step-card {{
+    border: 1px solid var(--hairline);
+    background: var(--surface);
+    border-radius: 10px;
+    padding: 10px 11px;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    min-width: 0;
+  }}
+  .step-card.active {{
+    border-color: var(--route);
+    box-shadow: 0 0 0 1px var(--route);
+  }}
+  .step-card-top {{
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 8px;
+  }}
+  .step-card-title {{
+    display: flex;
+    align-items: baseline;
+    gap: 7px;
+    font-size: 13px;
+    font-weight: 500;
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }}
+  .step-issue-tag {{
+    font-size: 10.5px;
+    font-weight: 600;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--route) 16%, transparent);
+    color: var(--route);
+    white-space: nowrap;
+    flex: 0 0 auto;
+  }}
+  .step-card-sub {{
+    font-size: 11.5px;
+    color: var(--ink-secondary);
+    padding-left: 25px;
+    overflow-wrap: anywhere;
   }}
   .sheet-grab {{ display: none; }}
   .sidebar-head {{
@@ -1452,10 +1781,14 @@ def _render_offline_html(model: dict[str, Any]) -> str:
   .stage-inner {{
     width: 100%;
     max-width: var(--content-max);
-    margin-left: max(0px, calc(50vw - (var(--content-max) / 2) - var(--sidebar-w)));
+    margin-left: auto;
     margin-right: auto;
     padding: 24px 36px 64px;
     min-width: 0;
+  }}
+  .app-shell.steps-overlay-mode .stage-inner {{
+    margin-left: max(0px, calc(50vw - (var(--content-max) / 2) - var(--sidebar-w)));
+    margin-right: auto;
   }}
   .stage-topbar {{
     display: flex;
@@ -1845,6 +2178,28 @@ def _render_offline_html(model: dict[str, Any]) -> str:
     grid-template-columns: repeat(auto-fit, minmax(min(260px, 100%), 1fr));
     gap: 14px;
   }}
+  .side-grid.phys-bounded {{
+    grid-template-columns: repeat(2, minmax(0, var(--side-col-max, 1fr)));
+    justify-content: center;
+  }}
+  .entrance-single-wrap {{
+    width: 100%;
+    max-width: 920px;
+    margin: 0 auto;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 6px;
+  }}
+  .entrance-single-frame {{
+    display: block;
+    width: 100%;
+    max-width: 100%;
+    height: auto;
+    border-radius: 10px;
+    border: 1px solid var(--hairline);
+    cursor: zoom-in;
+  }}
   .media-frame {{
     min-width: 0;
     overflow-wrap: anywhere;
@@ -2199,6 +2554,47 @@ def _render_offline_html(model: dict[str, Any]) -> str:
     font-size: 12.5px;
     color: var(--ink-secondary);
   }}
+  .cal-section {{
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }}
+  .cal-presets {{
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }}
+  .cal-presets .btn.active {{
+    background: var(--thumb-bg);
+    border-color: var(--route);
+    box-shadow: 0 0 0 1px var(--route);
+    font-weight: 600;
+  }}
+  .cal-card-ruler {{
+    height: 44px;
+    max-width: 100%;
+    border-radius: 8px;
+    border: 2px solid var(--route);
+    background: var(--surface);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 10px;
+    font-size: 11.5px;
+    font-variant-numeric: tabular-nums;
+  }}
+  .cal-slider {{
+    width: 100%;
+    accent-color: var(--route);
+  }}
+  .cal-actions {{
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding-top: 6px;
+    border-top: 1px solid var(--hairline);
+  }}
 
   body.lightbox-open {{
     overflow: hidden;
@@ -2520,6 +2916,30 @@ def _render_offline_html(model: dict[str, Any]) -> str:
     .nav-drawer.open {{
       display: flex;
     }}
+    .steps-drawer,
+    .app-shell.steps-overlay-mode .steps-drawer {{
+      display: none;
+      position: fixed;
+      top: 0;
+      right: 0;
+      bottom: 0;
+      left: auto;
+      width: min(360px, 88vw);
+      height: auto;
+      z-index: 550;
+      border-left: 1px solid var(--hairline-strong);
+      background: var(--bg);
+      box-shadow: -12px 0 36px rgba(0, 0, 0, 0.32);
+      padding-top: env(safe-area-inset-top);
+      padding-bottom: calc(64px + env(safe-area-inset-bottom));
+    }}
+    .steps-drawer.open,
+    .app-shell.steps-overlay-mode .steps-drawer.open {{
+      display: flex;
+    }}
+    .side-grid.phys-bounded {{
+      grid-template-columns: minmax(0, 1fr);
+    }}
     .sheet-grab {{
       display: flex;
       align-items: center;
@@ -2707,6 +3127,18 @@ def _render_offline_html(model: dict[str, Any]) -> str:
         </div>
       </section>
     </main>
+
+    <aside class="steps-drawer" id="steps-drawer" aria-label="Exploration Steps">
+      <div class="steps-head">
+        <div>
+          <div class="micro-label">Navigation Flow</div>
+          <h3 style="margin-top:2px;">Exploration Steps</h3>
+          <div class="steps-head-meta" id="steps-panel-subtitle"></div>
+        </div>
+        <button id="steps-close-btn" class="btn icon-btn" type="button" aria-label="Toggle exploration steps panel" title="Hide or dock Exploration Steps">&times;</button>
+      </div>
+      <div class="steps-scroll" id="steps-panel-body"></div>
+    </aside>
   </div>
 
   <nav class="mobile-dock" id="mobile-dock" aria-label="Mobile Quick Navigation">
@@ -2736,6 +3168,51 @@ def _render_offline_html(model: dict[str, Any]) -> str:
         <button id="info-close-btn" class="btn icon-btn" type="button" aria-label="Close session info">&times;</button>
       </div>
       <div id="info-modal-body"></div>
+    </div>
+  </div>
+
+  <div id="calibration-modal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-label="Display Physical Size Calibration">
+    <div class="modal-dialog">
+      <div class="modal-head">
+        <div>
+          <div class="micro-label">Per-Display Calibration</div>
+          <h3 style="margin-top:2px;">Physical Device Sizing</h3>
+        </div>
+        <button id="cal-close-btn" class="btn icon-btn" type="button" aria-label="Close calibration">&times;</button>
+      </div>
+      <div id="cal-device-summary" class="muted"></div>
+      <div class="cal-section">
+        <div class="micro-label">Sizing Mode</div>
+        <div class="segmented segmented-sm" role="group" aria-label="Media Sizing Mode">
+          <button id="cal-mode-physical" class="seg-btn active" type="button" data-cal-mode="physical">Physical Bounded</button>
+          <button id="cal-mode-fit" class="seg-btn" type="button" data-cal-mode="fit">Fit Stage Width</button>
+        </div>
+      </div>
+      <div class="cal-section">
+        <div class="micro-label">Display Density Preset</div>
+        <div class="cal-presets" id="cal-presets">
+          <button class="btn" type="button" data-cal-pxpin="127.2">14&Prime;/16&Prime; MBP (127 px/in)</button>
+          <button class="btn" type="button" data-cal-pxpin="110.0">Default Retina (110 px/in)</button>
+          <button class="btn" type="button" data-cal-pxpin="108.8">27&Prime; Studio (109 px/in)</button>
+          <button class="btn" type="button" data-cal-pxpin="81.5">27&Prime; 4K @1080p (82 px/in)</button>
+          <button class="btn" type="button" data-cal-pxpin="112.0">32&Prime; 6K XDR (112 px/in)</button>
+        </div>
+      </div>
+      <div class="cal-section">
+        <div style="display:flex; justify-content:space-between; font-size:12px;">
+          <span>Match card ruler (85.60 mm):</span>
+          <span id="cal-pxpin-readout" class="mono">110.0 px/in</span>
+        </div>
+        <input id="cal-pxpin-slider" class="cal-slider" type="range" min="65" max="155" step="0.5" value="110" aria-label="Calibrate CSS pixels per inch" />
+        <div id="cal-card-ruler" class="cal-card-ruler">
+          <span>85.60 mm card width</span>
+          <span id="cal-card-px">371 px</span>
+        </div>
+      </div>
+      <div class="cal-actions">
+        <button id="cal-reset-btn" class="btn" type="button">Reset Default</button>
+        <button id="cal-done-btn" class="btn" type="button">Done</button>
+      </div>
     </div>
   </div>
 
@@ -2801,10 +3278,53 @@ def _render_offline_html(model: dict[str, Any]) -> str:
     pipSize: {{ width: null, height: null }},
     theme: null,
     drawerOpen: false,
+    stepsDrawerOpen: false,
+    stepsOverlay: false,
+    stepsDockPref: 'auto',
+    displayCal: null,
     mapTransform: {{ scale: 1, tx: 24, ty: 24 }}
   }};
   let lightboxAnnScope = null;
   window.__annRegistry = {{}};
+
+  const DEFAULT_DESKTOP_PX_PER_IN = 110.0;
+  function calStorageKey() {{
+    const sw = (typeof screen !== 'undefined' && screen.width) ? screen.width : 1440;
+    const sh = (typeof screen !== 'undefined' && screen.height) ? screen.height : 900;
+    const dpr = (typeof window !== 'undefined' && window.devicePixelRatio) ? window.devicePixelRatio : 1;
+    return `autorefine.displayCalibration.v1::${{sw}}x${{sh}}@${{dpr}}`;
+  }}
+  function loadDisplayCalibration() {{
+    const fallback = {{ mode: 'physical', pxPerIn: DEFAULT_DESKTOP_PX_PER_IN, calibrated: false }};
+    try {{
+      const raw = localStorage.getItem(calStorageKey());
+      if (!raw) return fallback;
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object') return fallback;
+      const px = Number(parsed.pxPerIn);
+      return {{
+        mode: parsed.mode === 'fit' ? 'fit' : 'physical',
+        pxPerIn: (px >= 50 && px <= 220) ? px : DEFAULT_DESKTOP_PX_PER_IN,
+        calibrated: Boolean(parsed.calibrated),
+      }};
+    }} catch (_err) {{
+      return fallback;
+    }}
+  }}
+  function saveDisplayCalibration(nextCal) {{
+    state.displayCal = nextCal;
+    try {{
+      localStorage.setItem(calStorageKey(), JSON.stringify(nextCal));
+    }} catch (_err) {{}}
+  }}
+  state.displayCal = loadDisplayCalibration();
+
+  function stepsIconSvg() {{
+    return '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><circle cx="4" cy="6" r="1" fill="currentColor"/><circle cx="4" cy="12" r="1" fill="currentColor"/><circle cx="4" cy="18" r="1" fill="currentColor"/></svg>';
+  }}
+  function rulerIconSvg() {{
+    return '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="7" width="18" height="10" rx="2"/><line x1="7" y1="7" x2="7" y2="11"/><line x1="11" y1="7" x2="11" y2="10"/><line x1="15" y1="7" x2="15" y2="11"/><line x1="19" y1="7" x2="19" y2="10"/></svg>';
+  }}
 
   function issueKeyOf(d) {{
     return `${{d.path_id}}::${{d.defect_id}}`;
@@ -3319,11 +3839,16 @@ def _render_offline_html(model: dict[str, Any]) -> str:
     requestAnimationFrame(fitLightboxImage);
   }}
 
+  function syncBackdrop() {{
+    const anyOpen = state.drawerOpen || (state.stepsDrawerOpen && (state.stepsOverlay || isMobileLayout()));
+    document.getElementById('drawer-backdrop').classList.toggle('hidden', !anyOpen);
+  }}
   function openDrawer(opts = {{}}) {{
+    if (state.stepsDrawerOpen) closeStepsDrawer({{ fromPopstate: true }});
     if (!state.drawerOpen) {{
       state.drawerOpen = true;
       document.getElementById('nav-drawer').classList.add('open');
-      document.getElementById('drawer-backdrop').classList.remove('hidden');
+      syncBackdrop();
       if (!opts.fromPopstate && !isDesktop()) pushOverlayHistory();
     }}
   }}
@@ -3331,16 +3856,182 @@ def _render_offline_html(model: dict[str, Any]) -> str:
     if (state.drawerOpen) {{
       state.drawerOpen = false;
       document.getElementById('nav-drawer').classList.remove('open');
-      document.getElementById('drawer-backdrop').classList.add('hidden');
+      syncBackdrop();
       if (!opts.fromPopstate && !isDesktop()) popOverlayHistoryIfNeeded();
     }}
   }}
-  document.getElementById('drawer-backdrop').addEventListener('click', () => closeDrawer());
+  function openStepsDrawer(opts = {{}}) {{
+    if (state.drawerOpen) closeDrawer({{ fromPopstate: true }});
+    if (!state.stepsDrawerOpen) {{
+      state.stepsDrawerOpen = true;
+      document.getElementById('steps-drawer').classList.add('open');
+      syncBackdrop();
+      if (!opts.fromPopstate && !isDesktop()) pushOverlayHistory();
+    }}
+  }}
+  function closeStepsDrawer(opts = {{}}) {{
+    if (state.stepsDrawerOpen) {{
+      state.stepsDrawerOpen = false;
+      document.getElementById('steps-drawer').classList.remove('open');
+      syncBackdrop();
+      if (!opts.fromPopstate && !isDesktop()) popOverlayHistoryIfNeeded();
+    }}
+  }}
+  function updateStepsControlsUi() {{
+    const topBtn = document.getElementById('top-steps-btn');
+    const closeBtn = document.getElementById('steps-close-btn');
+    if (topBtn) {{
+      const p = activeStepsContext().path;
+      const cnt = (p && p.steps) ? p.steps.length : 0;
+      if (state.stepsOverlay) topBtn.textContent = cnt > 0 ? `Steps (${{cnt}})` : 'Steps';
+      else topBtn.textContent = 'Hide Steps';
+    }}
+    if (closeBtn) {{
+      closeBtn.innerHTML = state.stepsOverlay ? '&times;' : '&rsaquo;';
+      closeBtn.title = state.stepsOverlay ? 'Close Exploration Steps' : 'Collapse Exploration Steps panel';
+    }}
+  }}
+  function syncResponsiveStepsLayout() {{
+    const appShell = document.querySelector('.app-shell');
+    if (!appShell) return;
+    if (isMobileLayout()) {{
+      state.stepsOverlay = true;
+      appShell.classList.add('steps-overlay-mode');
+      updateStepsControlsUi();
+      syncBackdrop();
+      return;
+    }}
+    const dd = MODEL.device_display || {{}};
+    const ff = String(dd.form_factor || '').toLowerCase();
+    const wideMedia = (ff === 'tablet' || ff === 'desktop');
+    const autoThresh = wideMedia ? 1440 : 1280;
+    let shouldOverlay = false;
+    if (state.stepsDockPref === 'collapsed') shouldOverlay = true;
+    else if (state.stepsDockPref === 'docked') shouldOverlay = window.innerWidth < 1020;
+    else shouldOverlay = window.innerWidth < autoThresh;
+
+    state.stepsOverlay = shouldOverlay;
+    appShell.classList.toggle('steps-overlay-mode', shouldOverlay);
+    if (!shouldOverlay && state.stepsDrawerOpen) {{
+      state.stepsDrawerOpen = false;
+      document.getElementById('steps-drawer').classList.remove('open');
+    }}
+    updateStepsControlsUi();
+    syncBackdrop();
+  }}
+  function toggleDesktopSteps() {{
+    const dd = MODEL.device_display || {{}};
+    const ff = String(dd.form_factor || '').toLowerCase();
+    const autoThresh = (ff === 'tablet' || ff === 'desktop') ? 1440 : 1280;
+    if (state.stepsOverlay) {{
+      if (!isMobileLayout() && window.innerWidth >= autoThresh && state.stepsDockPref === 'collapsed') {{
+        state.stepsDockPref = 'auto';
+        closeStepsDrawer({{ fromPopstate: true }});
+        syncResponsiveStepsLayout();
+        applyPhysicalMediaBounds();
+        return;
+      }}
+      if (state.stepsDrawerOpen) closeStepsDrawer();
+      else openStepsDrawer();
+      return;
+    }}
+    state.stepsDockPref = 'collapsed';
+    syncResponsiveStepsLayout();
+    applyPhysicalMediaBounds();
+  }}
+  document.getElementById('drawer-backdrop').addEventListener('click', () => {{
+    closeDrawer();
+    closeStepsDrawer();
+  }});
   document.getElementById('sheet-close-btn').addEventListener('click', () => closeDrawer());
+  document.getElementById('steps-close-btn').addEventListener('click', () => {{
+    if (state.stepsOverlay) {{
+      closeStepsDrawer();
+    }} else {{
+      state.stepsDockPref = 'collapsed';
+      syncResponsiveStepsLayout();
+      applyPhysicalMediaBounds();
+    }}
+  }});
+
+  const calModal = document.getElementById('calibration-modal');
+  function syncCalibrationModalUi() {{
+    const cal = state.displayCal || loadDisplayCalibration();
+    const dd = MODEL.device_display || {{}};
+    const sumEl = document.getElementById('cal-device-summary');
+    if (sumEl) {{
+      if (dd.physical_width_mm && dd.physical_height_mm) {{
+        sumEl.textContent = `Target: ${{dd.device_name || 'Captured Device'}} (${{dd.physical_width_mm}} × ${{dd.physical_height_mm}} mm @ ${{dd.ppi || 0}} PPI). Bounded automatically to remaining stage space.`;
+      }} else {{
+        sumEl.textContent = 'Calibrate your viewer monitor density so screenshots match physical dimensions when stage space allows.';
+      }}
+    }}
+    document.querySelectorAll('[data-cal-mode]').forEach(btn => {{
+      btn.classList.toggle('active', btn.getAttribute('data-cal-mode') === cal.mode);
+    }});
+    const slider = document.getElementById('cal-pxpin-slider');
+    if (slider) slider.value = String(cal.pxPerIn);
+    const readout = document.getElementById('cal-pxpin-readout');
+    if (readout) readout.textContent = `${{Number(cal.pxPerIn).toFixed(1)}} px/in${{cal.calibrated ? ' (saved)' : ' (default)'}}`;
+    const cardPx = Math.round((85.6 / 25.4) * Number(cal.pxPerIn));
+    const cardRuler = document.getElementById('cal-card-ruler');
+    const cardPxEl = document.getElementById('cal-card-px');
+    if (cardRuler) cardRuler.style.width = `${{cardPx}}px`;
+    if (cardPxEl) cardPxEl.textContent = `${{cardPx}} px`;
+    document.querySelectorAll('#cal-presets [data-cal-pxpin]').forEach(btn => {{
+      const v = parseFloat(btn.getAttribute('data-cal-pxpin') || '0');
+      btn.classList.toggle('active', Math.abs(v - Number(cal.pxPerIn)) < 0.6);
+    }});
+  }}
+  function openCalibrationModal(opts = {{}}) {{
+    syncCalibrationModalUi();
+    if (calModal.classList.contains('hidden')) {{
+      calModal.classList.remove('hidden');
+      if (!opts.fromPopstate && !isDesktop()) pushOverlayHistory();
+    }}
+  }}
+  function closeCalibrationModal(opts = {{}}) {{
+    if (!calModal.classList.contains('hidden')) {{
+      calModal.classList.add('hidden');
+      if (!opts.fromPopstate && !isDesktop()) popOverlayHistoryIfNeeded();
+    }}
+  }}
+  document.getElementById('cal-close-btn').addEventListener('click', () => closeCalibrationModal());
+  document.getElementById('cal-done-btn').addEventListener('click', () => closeCalibrationModal());
+  calModal.addEventListener('click', (e) => {{ if (e.target === calModal) closeCalibrationModal(); }});
+  document.querySelectorAll('[data-cal-mode]').forEach(btn => {{
+    btn.addEventListener('click', () => {{
+      const cal = state.displayCal || loadDisplayCalibration();
+      saveDisplayCalibration({{ ...cal, mode: btn.getAttribute('data-cal-mode') === 'fit' ? 'fit' : 'physical' }});
+      syncCalibrationModalUi();
+      applyPhysicalMediaBounds();
+    }});
+  }});
+  document.querySelectorAll('#cal-presets [data-cal-pxpin]').forEach(btn => {{
+    btn.addEventListener('click', () => {{
+      const px = parseFloat(btn.getAttribute('data-cal-pxpin') || '110');
+      saveDisplayCalibration({{ mode: 'physical', pxPerIn: px, calibrated: true }});
+      syncCalibrationModalUi();
+      applyPhysicalMediaBounds();
+    }});
+  }});
+  document.getElementById('cal-pxpin-slider').addEventListener('input', (e) => {{
+    const px = parseFloat(e.target.value || '110');
+    saveDisplayCalibration({{ mode: 'physical', pxPerIn: px, calibrated: true }});
+    syncCalibrationModalUi();
+    applyPhysicalMediaBounds();
+  }});
+  document.getElementById('cal-reset-btn').addEventListener('click', () => {{
+    saveDisplayCalibration({{ mode: 'physical', pxPerIn: DEFAULT_DESKTOP_PX_PER_IN, calibrated: false }});
+    syncCalibrationModalUi();
+    applyPhysicalMediaBounds();
+  }});
 
   window.addEventListener('popstate', () => {{
     if (!lightbox.classList.contains('hidden')) closeZoom({{ fromPopstate: true }});
+    else if (!calModal.classList.contains('hidden')) closeCalibrationModal({{ fromPopstate: true }});
     else if (!infoModal.classList.contains('hidden')) closeInfoModal({{ fromPopstate: true }});
+    else if (state.stepsDrawerOpen) closeStepsDrawer({{ fromPopstate: true }});
     else if (state.drawerOpen) closeDrawer({{ fromPopstate: true }});
     else if (!isDesktop() && state.mapMode === 'fullscreen') setMapMode('hidden', {{ fromPopstate: true }});
   }});
@@ -3348,7 +4039,9 @@ def _render_offline_html(model: dict[str, Any]) -> str:
   document.addEventListener('keydown', (e) => {{
     if (e.key === 'Escape') {{
       if (!lightbox.classList.contains('hidden')) closeZoom();
+      else if (!calModal.classList.contains('hidden')) closeCalibrationModal();
       else if (!infoModal.classList.contains('hidden')) closeInfoModal();
+      else if (state.stepsDrawerOpen) closeStepsDrawer();
       else if (state.drawerOpen) closeDrawer();
       else if (state.mapMode === 'fullscreen') setMapMode(isDesktop() ? 'pip' : 'hidden');
     }}
@@ -3367,6 +4060,8 @@ def _render_offline_html(model: dict[str, Any]) -> str:
     }});
   }}
   window.addEventListener('resize', () => {{
+    syncResponsiveStepsLayout();
+    applyPhysicalMediaBounds();
     syncAllWipeStages();
     if (isDesktop() && state.drawerOpen) closeDrawer({{ fromPopstate: true }});
     if (!isDesktop() && state.mapMode === 'pip') setMapMode('hidden', {{ fromPopstate: true }});
@@ -3377,6 +4072,8 @@ def _render_offline_html(model: dict[str, Any]) -> str:
     if (!lightbox.classList.contains('hidden')) fitLightboxImage();
   }});
   window.addEventListener('orientationchange', () => {{
+    syncResponsiveStepsLayout();
+    applyPhysicalMediaBounds();
     syncAllWipeStages();
     if (state.mapMode !== 'hidden') setTimeout(fitMapToViewport, 120);
     if (!lightbox.classList.contains('hidden')) setTimeout(fitLightboxImage, 120);
@@ -3420,6 +4117,7 @@ def _render_offline_html(model: dict[str, Any]) -> str:
           <h1>${{esc(MODEL.app_name || 'Comparison Report')}}</h1>
         </div>
         <div style="display:flex; gap:6px;">
+          <button id="display-cal-btn" class="btn icon-btn" type="button" aria-label="Physical size calibration" title="Physical size calibration">${{rulerIconSvg()}}</button>
           <button id="info-btn" class="btn icon-btn" type="button" aria-label="Session info" title="Session info">${{infoIconSvg()}}</button>
           <button id="theme-toggle" class="btn icon-btn" type="button" aria-label="Toggle theme" title="Toggle theme">${{themeIconSvg(effectiveTheme())}}</button>
         </div>
@@ -3439,13 +4137,19 @@ def _render_offline_html(model: dict[str, Any]) -> str:
       <div class="mobile-topbar-actions">
         <button id="mobile-info-btn" class="btn icon-btn" type="button" aria-label="Session info">${{infoIconSvg()}}</button>
         <button id="mobile-theme-toggle" class="btn icon-btn" type="button" aria-label="Toggle theme">${{themeIconSvg(effectiveTheme())}}</button>
+        <button id="mobile-steps-btn" class="btn icon-btn" type="button" aria-label="Exploration steps" title="Exploration steps">${{stepsIconSvg()}}</button>
       </div>
     `;
 
+    document.getElementById('display-cal-btn').addEventListener('click', openCalibrationModal);
     document.getElementById('info-btn').addEventListener('click', openInfoModal);
     document.getElementById('mobile-info-btn').addEventListener('click', openInfoModal);
     document.getElementById('theme-toggle').addEventListener('click', toggleTheme);
     document.getElementById('mobile-theme-toggle').addEventListener('click', toggleTheme);
+    document.getElementById('mobile-steps-btn').addEventListener('click', () => {{
+      if (state.stepsDrawerOpen) closeStepsDrawer();
+      else openStepsDrawer();
+    }});
   }}
 
   function buildEdgeSvgPath(points, reversed) {{
@@ -3903,9 +4607,135 @@ def _render_offline_html(model: dict[str, Any]) -> str:
     return `<div class="ann-legend ${{legendCls}}" aria-label="Annotated Regions">${{chipsHtml}}</div>`;
   }}
 
-  function renderImageComparisonHtml(key, beforeRel, afterRel, beforeLabel, afterLabel, annotations = []) {{
+  function resolveMediaPhysicalCssSize(wPx, hPx) {{
+    const cal = state.displayCal || loadDisplayCalibration();
+    const pxPerIn = Number(cal.pxPerIn) || DEFAULT_DESKTOP_PX_PER_IN;
+    const dd = MODEL.device_display;
+    const iw = Number(wPx) || (dd ? Number(dd.width_px) : 0) || 1206;
+    const ih = Number(hPx) || (dd ? Number(dd.height_px) : 0) || 2622;
+    let wIn = 0;
+    let hIn = 0;
+    if (dd && dd.physical_width_mm && dd.physical_height_mm) {{
+      const baseWIn = Number(dd.physical_width_mm) / 25.4;
+      const baseHIn = Number(dd.physical_height_mm) / 25.4;
+      const mediaLandscape = iw > ih;
+      const devLandscape = baseWIn > baseHIn;
+      const physWIn = (mediaLandscape !== devLandscape) ? baseHIn : baseWIn;
+      const physHIn = (mediaLandscape !== devLandscape) ? baseWIn : baseHIn;
+      wIn = physWIn;
+      hIn = physWIn * (ih / Math.max(1, iw));
+      if (Math.abs((iw / Math.max(1, ih)) - (physWIn / Math.max(0.1, physHIn))) < 0.08) {{
+        hIn = physHIn;
+      }}
+    }} else if (dd && dd.ppi) {{
+      wIn = iw / Number(dd.ppi);
+      hIn = ih / Number(dd.ppi);
+    }} else {{
+      const fallbackPpi = String(MODEL.platform || '').toLowerCase().includes('ios') ? 460.0 : 220.0;
+      wIn = iw / fallbackPpi;
+      hIn = ih / fallbackPpi;
+    }}
+    return {{
+      wCss: Math.max(120, wIn * pxPerIn),
+      hCss: Math.max(120, hIn * pxPerIn),
+      aspect: iw / Math.max(1, ih)
+    }};
+  }}
+
+  function applyPhysicalMediaBounds() {{
+    const stagePane = document.getElementById('stage-pane');
+    const contentEl = document.getElementById('stage-review-content');
+    if (!contentEl) return;
+    const cal = state.displayCal || loadDisplayCalibration();
+    const boxes = contentEl.querySelectorAll('[data-media-box]');
+    if (isMobileLayout() || cal.mode === 'fit') {{
+      boxes.forEach(box => {{
+        const kind = box.getAttribute('data-media-kind');
+        if (kind === 'side') {{
+          box.classList.remove('phys-bounded');
+          box.style.removeProperty('--side-col-max');
+        }} else {{
+          box.style.maxWidth = '';
+          box.style.width = '';
+        }}
+        const wrap = box.closest('.compare-section');
+        if (wrap) {{
+          wrap.querySelectorAll('.wipe-range, .wipe-captions, .video-controls').forEach(el => {{
+            el.style.maxWidth = '';
+          }});
+        }}
+      }});
+      syncAllWipeStages();
+      return;
+    }}
+
+    const availW = Math.max(260, contentEl.clientWidth - 4);
+    const paneH = stagePane ? stagePane.clientHeight : window.innerHeight;
+    const availH = Math.max(260, paneH - 180);
+
+    boxes.forEach(box => {{
+      const kind = box.getAttribute('data-media-kind');
+      const wPx = Number(box.getAttribute('data-media-w') || 0);
+      const hPx = Number(box.getAttribute('data-media-h') || 0);
+      const phys = resolveMediaPhysicalCssSize(wPx, hPx);
+
+      if (kind === 'side') {{
+        const colAvailW = Math.max(160, (availW - 14) / 2);
+        const s = Math.min(1.0, colAvailW / phys.wCss, availH / phys.hCss);
+        const targetColW = Math.max(150, Math.round(phys.wCss * s));
+        box.classList.add('phys-bounded');
+        box.style.setProperty('--side-col-max', `${{targetColW}}px`);
+      }} else if (kind === 'stitched') {{
+        const bw = Math.max(0.2, Math.min(0.8, Number(box.getAttribute('data-before-w') || 0.496)));
+        const oneWPx = wPx > 0 ? Math.round(wPx * bw) : 0;
+        const onePhys = resolveMediaPhysicalCssSize(oneWPx, hPx);
+        const totalPhysW = onePhys.wCss / bw;
+        const totalPhysH = (wPx > 0 && hPx > 0) ? (totalPhysW * (hPx / wPx)) : onePhys.hCss;
+        const oneScale = Math.min(1.0, availW / totalPhysW, availH / totalPhysH);
+        const targetTotalW = Math.max(220, Math.round(totalPhysW * oneScale));
+        box.style.maxWidth = `${{targetTotalW}}px`;
+        const wrap = box.closest('.compare-section');
+        if (wrap) {{
+          wrap.querySelectorAll('.video-controls').forEach(el => {{
+            el.style.maxWidth = `${{targetTotalW}}px`;
+          }});
+        }}
+      }} else {{
+        const s = Math.min(1.0, availW / phys.wCss, availH / phys.hCss);
+        const targetW = Math.max(160, Math.round(phys.wCss * s));
+        box.style.maxWidth = `${{targetW}}px`;
+        const wrap = box.closest('.compare-section, .entrance-single-wrap');
+        if (wrap) {{
+          wrap.querySelectorAll('.wipe-range, .wipe-captions, .video-controls').forEach(el => {{
+            el.style.maxWidth = `${{targetW}}px`;
+          }});
+        }}
+      }}
+    }});
+    syncAllWipeStages();
+  }}
+
+  function renderSingleEntranceHtml(key, imgRel, imgSize) {{
+    const iw = (Array.isArray(imgSize) && imgSize[0]) ? imgSize[0] : '';
+    const ih = (Array.isArray(imgSize) && imgSize[1]) ? imgSize[1] : '';
+    return `
+      <div class="entrance-single-wrap">
+        <div class="media-img-wrap" data-media-box="1" data-media-kind="single" data-media-w="${{esc(iw)}}" data-media-h="${{esc(ih)}}">
+          <img class="entrance-single-frame" src="${{esc(imgRel)}}" alt="Entrance overview preview" data-zoom-src="${{esc(imgRel)}}" data-ann-key="${{esc(key)}}" data-ann-side="after" />
+        </div>
+        <div class="muted" style="text-align:center;">Unchanged across campaign &mdash; showing representative entrance frame.</div>
+      </div>
+    `;
+  }}
+
+  function renderImageComparisonHtml(key, beforeRel, afterRel, beforeLabel, afterLabel, annotations = [], beforeSize = null, afterSize = null) {{
     const anns = Array.isArray(annotations) ? annotations : [];
     window.__annRegistry[key] = anns;
+    const refSize = (Array.isArray(afterSize) && afterSize[0] && afterSize[1])
+      ? afterSize
+      : ((Array.isArray(beforeSize) && beforeSize[0] && beforeSize[1]) ? beforeSize : null);
+    const mw = refSize ? refSize[0] : '';
+    const mh = refSize ? refSize[1] : '';
     const mode = state.compareModes[key] || 'wipe';
     const hasBoth = Boolean(beforeRel && afterRel);
     const hasAudit = anns.some(a => (a.source || 'audit') === 'audit');
@@ -3937,7 +4767,7 @@ def _render_offline_html(model: dict[str, Any]) -> str:
       return `
         <div class="compare-section ${{scopeCls}}" data-ann-scope="${{esc(key)}}">
           ${{controls}}
-          <div class="wipe-stage" data-wipe-stage="${{esc(key)}}" data-before-src="${{esc(beforeRel)}}" data-after-src="${{esc(afterRel)}}" data-before-label="${{esc(beforeLabel)}}" data-after-label="${{esc(afterLabel)}}" data-ann-key="${{esc(key)}}">
+          <div class="wipe-stage" data-media-box="1" data-media-kind="wipe" data-media-w="${{esc(mw)}}" data-media-h="${{esc(mh)}}" data-wipe-stage="${{esc(key)}}" data-before-src="${{esc(beforeRel)}}" data-after-src="${{esc(afterRel)}}" data-before-label="${{esc(beforeLabel)}}" data-after-label="${{esc(afterLabel)}}" data-ann-key="${{esc(key)}}">
             <img class="base-img" src="${{esc(afterRel)}}" alt="${{esc(afterLabel)}}" />
             ${{wipeAfterAnns ? `<div class="ann-layer">${{wipeAfterAnns}}</div>` : ''}}
             <div class="wipe-overlay" style="width:50%;">
@@ -3961,7 +4791,7 @@ def _render_offline_html(model: dict[str, Any]) -> str:
     return `
       <div class="compare-section ${{scopeCls}}" data-ann-scope="${{esc(key)}}">
         ${{controls}}
-        <div class="side-grid">
+        <div class="side-grid" data-media-box="1" data-media-kind="side" data-media-w="${{esc(mw)}}" data-media-h="${{esc(mh)}}">
           <div class="media-frame">
             <div class="media-frame-label">${{esc(beforeLabel)}}</div>
             ${{beforeRel ? `<div class="media-img-wrap"><img src="${{esc(beforeRel)}}" alt="${{esc(beforeLabel)}}" data-zoom-src="${{esc(beforeRel)}}" data-ann-key="${{esc(key)}}" data-ann-side="before" />${{sideBeforeAnns ? `<div class="ann-layer">${{sideBeforeAnns}}</div>` : ''}}</div>` : '<div class="muted">No image recorded</div>'}}
@@ -3989,6 +4819,7 @@ def _render_offline_html(model: dict[str, Any]) -> str:
     if (d.category === 'motion') {{
       if (d.compare_video_rel) {{
         const vl = d.compare_video_layout || {{ before_x: 0.0, before_w: 0.496, after_x: 0.504, after_w: 0.496 }};
+        const cvSize = Array.isArray(d.compare_video_size) ? d.compare_video_size : [];
         const vidBeforeBoxes = renderAnnotationBoxesHtml(anns, 'before', {{ xScale: vl.before_w, xOffset: vl.before_x, isAfterVariant: false }});
         const vidAfterBoxes = renderAnnotationBoxesHtml(anns, 'after', {{ xScale: vl.after_w, xOffset: vl.after_x, isAfterVariant: true }});
         const vidBoxes = vidBeforeBoxes + vidAfterBoxes;
@@ -3998,7 +4829,7 @@ def _render_offline_html(model: dict[str, Any]) -> str:
               <span class="micro-label">Motion Comparison &middot; Left: Before &middot; Right: After</span>
               ${{annControls ? `<div class="compare-toolbar-right">${{annControls}}</div>` : ''}}
             </div>
-            <div class="video-canvas-wrap">
+            <div class="video-canvas-wrap" data-media-box="1" data-media-kind="stitched" data-media-w="${{esc(cvSize[0] || '')}}" data-media-h="${{esc(cvSize[1] || '')}}" data-before-w="${{esc(vl.before_w)}}">
               <video id="${{esc(vidKey)}}" src="${{esc(d.compare_video_rel)}}" controls loop playsinline webkit-playsinline muted preload="metadata"></video>
               ${{vidBoxes ? `<div class="ann-layer">${{vidBoxes}}</div>` : ''}}
             </div>
@@ -4016,10 +4847,13 @@ def _render_offline_html(model: dict[str, Any]) -> str:
       }} else if (d.before.video_rel || d.after.video_rel) {{
         const vidB = renderAnnotationBoxesHtml(anns, 'before', {{ isAfterVariant: false }});
         const vidA = renderAnnotationBoxesHtml(anns, 'after', {{ isAfterVariant: true }});
+        const vSize = (Array.isArray(d.after.video_size) && d.after.video_size[0])
+          ? d.after.video_size
+          : (Array.isArray(d.before.video_size) ? d.before.video_size : []);
         motionHtml = `
           <div class="compare-section video-stage ${{scopeCls}}" data-ann-scope="${{esc(cmpKey)}}">
             ${{annControls ? `<div class="compare-toolbar"><span class="micro-label">Motion Clips</span><div class="compare-toolbar-right">${{annControls}}</div></div>` : ''}}
-            <div class="side-grid">
+            <div class="side-grid" data-media-box="1" data-media-kind="side" data-media-w="${{esc(vSize[0] || '')}}" data-media-h="${{esc(vSize[1] || '')}}">
               <div class="media-frame">
                 <div class="media-frame-label">Before Clip</div>
                 ${{d.before.video_rel ? `<div class="media-img-wrap"><video src="${{esc(d.before.video_rel)}}" controls loop playsinline webkit-playsinline muted preload="metadata"></video>${{vidB ? `<div class="ann-layer">${{vidB}}</div>` : ''}}</div>` : '<div class="muted">No clip</div>'}}
@@ -4045,7 +4879,9 @@ def _render_offline_html(model: dict[str, Any]) -> str:
           d.after.frame_rel,
           'Before',
           'After',
-          anns
+          anns,
+          d.before.frame_size,
+          d.after.frame_size
         )
       : '';
 
@@ -4369,6 +5205,61 @@ def _render_offline_html(model: dict[str, Any]) -> str:
     }}
   }}
 
+  function activeStepsContext() {{
+    const paths = MODEL.paths || [];
+    if (state.mode === 'exploration_path') {{
+      const p = paths.find(item => item.path_id === state.selectedPathId) || paths[0] || null;
+      return {{ path: p, highlightStep: null, fromIssuesMode: false }};
+    }}
+    const issues = filteredDefects();
+    const activeDefect = issues.find(d => issueKeyOf(d) === state.selectedIssueKey) || issues[0] || null;
+    if (!activeDefect) return {{ path: null, highlightStep: null, fromIssuesMode: true }};
+    const parentPath = paths.find(item => item.path_id === activeDefect.path_id) || null;
+    const hi = activeDefect.step_index != null ? Number(activeDefect.step_index) : null;
+    return {{ path: parentPath, highlightStep: hi, fromIssuesMode: true }};
+  }}
+
+  function renderStepsPanel() {{
+    const subEl = document.getElementById('steps-panel-subtitle');
+    const bodyEl = document.getElementById('steps-panel-body');
+    if (!bodyEl) return;
+    const ctx = activeStepsContext();
+    const p = ctx.path;
+    if (subEl) {{
+      if (!p) subEl.textContent = 'No active path';
+      else if (ctx.fromIssuesMode) subEl.textContent = `Path: ${{p.title}}`;
+      else subEl.textContent = `${{(p.steps || []).length}} steps · Entry: ${{p.entry_screen || 'app_launch'}}`;
+    }}
+    if (!p || !(p.steps || []).length) {{
+      bodyEl.innerHTML = '<div class="muted">No exploration steps recorded.</div>';
+      updateStepsControlsUi();
+      return;
+    }}
+    const listHtml = p.steps.map((st, idx) => {{
+      const stepNum = st.step_index != null ? Number(st.step_index) : (idx + 1);
+      const isHighlight = ctx.highlightStep !== null && stepNum === ctx.highlightStep;
+      const routeParts = [];
+      if (st.from_screen) routeParts.push(st.from_screen);
+      if (st.to_screen) routeParts.push(st.to_screen);
+      return `
+        <li class="step-card ${{isHighlight ? 'active' : ''}}" data-step-index="${{stepNum}}">
+          <div class="step-card-top">
+            <div class="step-card-title">
+              <span class="step-num">${{stepNum}}</span>
+              <span>${{esc(st.action || 'Step')}}</span>
+            </div>
+            ${{isHighlight ? '<span class="step-issue-tag">Issue Step</span>' : ''}}
+          </div>
+          ${{routeParts.length ? `<div class="step-card-sub mono">${{esc(routeParts.join(' -> '))}}</div>` : ''}}
+          ${{st.accessibility_target ? `<div class="step-card-sub mono">${{esc(st.accessibility_target)}}</div>` : ''}}
+          ${{st.expected_outcome ? `<div class="step-card-sub">${{esc(st.expected_outcome)}}</div>` : ''}}
+        </li>
+      `;
+    }}).join('');
+    bodyEl.innerHTML = `<ol class="steps-panel-list">${{listHtml}}</ol>`;
+    updateStepsControlsUi();
+  }}
+
   function renderStageTopbarAndDock(idx, total, label) {{
     const topEl = document.getElementById('stage-topbar');
     const canPrev = total > 0 && idx > 0;
@@ -4382,17 +5273,20 @@ def _render_offline_html(model: dict[str, Any]) -> str:
       <div class="stage-topbar-actions">
         <button class="btn" type="button" id="top-prev-btn" ${{canPrev ? '' : 'disabled'}}>&larr; Prev</button>
         <button class="btn" type="button" id="top-next-btn" ${{canNext ? '' : 'disabled'}}>Next &rarr;</button>
+        <button class="btn" type="button" id="top-steps-btn">Steps</button>
         <button class="btn" type="button" id="top-map-btn">Map</button>
       </div>
     `;
     document.getElementById('top-prev-btn').addEventListener('click', () => stepNavigation(-1));
     document.getElementById('top-next-btn').addEventListener('click', () => stepNavigation(1));
+    document.getElementById('top-steps-btn').addEventListener('click', toggleDesktopSteps);
     document.getElementById('top-map-btn').addEventListener('click', () => {{
       if (state.mapMode === 'hidden') setMapMode(isDesktop() ? 'pip' : 'fullscreen');
       else if (state.mapMode === 'fullscreen') setMapMode(isDesktop() ? 'pip' : 'hidden');
       else setMapMode('hidden');
     }});
     updateTopMapButtonLabel();
+    updateStepsControlsUi();
 
     const dockPrev = document.getElementById('dock-prev');
     const dockNext = document.getElementById('dock-next');
@@ -4411,29 +5305,32 @@ def _render_offline_html(model: dict[str, Any]) -> str:
       if (!p) {{
         renderStageTopbarAndDock(0, 0, 'No Exploration Paths');
         contentEl.innerHTML = '<div class="empty-state">No exploration paths recorded yet.</div>';
+        renderStepsPanel();
         return;
       }}
       state.selectedPathId = p.path_id;
       renderStageTopbarAndDock(Math.max(0, curIdx), paths.length, p.title);
 
-      const stepsHtml = (p.steps || []).length > 0
-        ? p.steps.map((st, idx) => `
-            <div class="step-chip">
-              <div class="step-chip-line">
-                <span class="step-num">${{idx + 1}}</span>
-                <span>${{esc(st.action || 'Step')}}</span>
-              </div>
-              ${{st.accessibility_target ? `<div class="step-sub mono">${{esc(st.accessibility_target)}}</div>` : ''}}
-              ${{st.to_screen ? `<div class="step-sub">&rarr; ${{esc(st.to_screen)}}</div>` : ''}}
-            </div>
-          `).join('<span class="step-arrow" aria-hidden="true">&rarr;</span>')
-        : '<div class="muted">No navigation steps recorded.</div>';
-
       const baseFrame = p.baseline ? p.baseline.frame_rel : null;
       const finFrame = p.final ? p.final.frame_rel : null;
-      const overviewHtml = (baseFrame || finFrame)
-        ? renderImageComparisonHtml(`overview-${{p.path_id}}`, baseFrame, finFrame, 'Before Campaign (Baseline)', 'After Campaign (Final)')
-        : '<div class="muted">Whole-path overview baseline/final frames were not attached for this path.</div>';
+      const baseSize = p.baseline ? p.baseline.frame_size : null;
+      const finSize = p.final ? p.final.frame_size : null;
+      let entranceSectionHtml = '';
+      if (p.entrance_changed && baseFrame && finFrame) {{
+        entranceSectionHtml = `
+          <div>
+            <div class="section-heading">Entrance Overview</div>
+            ${{renderImageComparisonHtml(`overview-${{p.path_id}}`, baseFrame, finFrame, 'Entrance Before (Baseline)', 'Entrance After (Final)', p.entrance_annotations || [], baseSize, finSize)}}
+          </div>
+        `;
+      }} else if (finFrame || baseFrame) {{
+        entranceSectionHtml = `
+          <div>
+            <div class="section-heading">Entrance Overview</div>
+            ${{renderSingleEntranceHtml(`overview-${{p.path_id}}`, finFrame || baseFrame, finFrame ? finSize : baseSize)}}
+          </div>
+        `;
+      }}
 
       const defectsHtml = (p.defects || []).length > 0
         ? p.defects.map(d => renderDefectCardHtml({{ ...d, path_title: p.title }}, false)).join('')
@@ -4454,15 +5351,7 @@ def _render_offline_html(model: dict[str, Any]) -> str:
             </div>
           </div>
 
-          <div>
-            <div class="section-heading">Exploration Steps</div>
-            <div class="steps-trail">${{stepsHtml}}</div>
-          </div>
-
-          <div>
-            <div class="section-heading">Whole-Path Overview</div>
-            ${{overviewHtml}}
-          </div>
+          ${{entranceSectionHtml}}
 
           <div>
             <div class="section-heading">Fixed Issues (${{(p.defects || []).length}})</div>
@@ -4471,6 +5360,8 @@ def _render_offline_html(model: dict[str, Any]) -> str:
         </div>
       `;
       wireInteractiveControls(contentEl);
+      renderStepsPanel();
+      applyPhysicalMediaBounds();
     }} else {{
       const issues = filteredDefects();
       if (issues.length === 0) {{
@@ -4491,6 +5382,7 @@ def _render_offline_html(model: dict[str, Any]) -> str:
             renderApp();
           }});
         }}
+        renderStepsPanel();
         return;
       }}
       let curIdx = issues.findIndex(d => issueKeyOf(d) === state.selectedIssueKey);
@@ -4502,6 +5394,8 @@ def _render_offline_html(model: dict[str, Any]) -> str:
       renderStageTopbarAndDock(curIdx, issues.length, d.title);
       contentEl.innerHTML = `<div class="detail-panel">${{renderDefectCardHtml(d, true)}}</div>`;
       wireInteractiveControls(contentEl);
+      renderStepsPanel();
+      applyPhysicalMediaBounds();
     }}
   }}
 
@@ -4605,8 +5499,26 @@ def _render_offline_html(model: dict[str, Any]) -> str:
   wirePipResize();
   wireLightboxViewport();
   renderChromeHeaders();
+  syncCalibrationModalUi();
+  syncResponsiveStepsLayout();
+  if (typeof ResizeObserver === 'function') {{
+    const stagePaneEl = document.querySelector('.stage-pane');
+    if (stagePaneEl) {{
+      const ro = new ResizeObserver(() => {{
+        syncResponsiveStepsLayout();
+        applyPhysicalMediaBounds();
+      }});
+      ro.observe(stagePaneEl);
+    }}
+  }}
+  window.addEventListener('resize', () => {{
+    syncResponsiveStepsLayout();
+    applyPhysicalMediaBounds();
+  }});
   setMapMode(state.mapMode, {{ fromPopstate: true }});
   renderApp();
+  syncResponsiveStepsLayout();
+  applyPhysicalMediaBounds();
   </script>
 </body>
 </html>
@@ -4710,6 +5622,15 @@ def build_report(
             else:
                 static_defects += 1
 
+        base_file = os.path.join(resolved_out, base_pkg["frame_rel"]) if (base_pkg and base_pkg.get("frame_rel")) else None
+        fin_file = os.path.join(resolved_out, fin_pkg["frame_rel"]) if (fin_pkg and fin_pkg.get("frame_rel")) else None
+        entrance_changed = _frames_visually_differ(base_file, fin_file)
+        entrance_annotations = (
+            _detect_diff_annotations(base_file, fin_file)
+            if (entrance_changed and base_file and fin_file)
+            else []
+        )
+
         packaged_paths.append(
             {
                 "path_id": pid,
@@ -4721,6 +5642,8 @@ def build_report(
                 "steps": list(p.get("steps") or []),
                 "baseline": base_pkg,
                 "final": fin_pkg,
+                "entrance_changed": entrance_changed,
+                "entrance_annotations": entrance_annotations,
                 "defects": pkg_defects,
             }
         )
@@ -4730,12 +5653,15 @@ def build_report(
     for _, _, files in os.walk(media_root):
         packaged_media_files += len(files)
 
+    display_profile = _resolve_session_display_profile(session_abs, raw_map, packaged_paths)
+
     model: dict[str, Any] = {
         "session_id": raw_map.get("session_id") or os.path.basename(session_abs),
         "app_name": raw_map.get("app_name") or "Application",
         "platform": raw_map.get("platform") or "",
         "discovery_sources": list(raw_map.get("discovery_sources") or []),
         "generated_at": exploration_map.utc_now_iso(),
+        "device_display": display_profile,
         "screens": list(raw_map.get("screens") or []),
         "paths": packaged_paths,
         "graph_layout": _compute_layered_graph_layout(
