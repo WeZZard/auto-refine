@@ -41,3 +41,15 @@
    - Refines: `core/references/exploration-path-discovery.md`,
      `core/prompts/auto-refine.skill.md`, `core/prompts/ui-capture.skill.md`,
      and `core/prompts/visual-auditor.body.md`.
+7. [Agent, taken under the standing default] Resolved engineering backlog items 2
+   and 5 alongside auto-creating `.auto-refine/.gitignore` (`*`), and shipped
+   `RL-2` macOS recorder lifecycle and setup capabilities (`US-7` VM decline
+   persistence, `US-8` per-OS target isolation, `US-9` `uninstall-recorder`,
+   `US-10` non-blocking `check-update`, `US-17` VNC console guidance boundary,
+   `US-22` `check-probe-compat`, `US-23` `rank-images`, and `US-28` tagged
+   signing/notarization release workflow). (2026-12-03)
+   - Refines: `core/probes/ios/AutoRefineContinuityProbe.m`,
+     `core/scripts/prepare_audit_jobs.py`, `core/scripts/refine_controller.py`,
+     `core/scripts/record_ios_probe.py`, `core/scripts/record_macos_probe.py`,
+     `core/prompts/auto-refine.skill.md`, `core/references/macos-vm-setup.md`,
+     `.github/workflows/release-macos-recorder.yml`, and `docs/engineering-backlog.md`.

@@ -109,19 +109,43 @@ If the user did **not** specify a clear stop condition, ask immediately
      instructions and machine-local preferences at `~/.config/auto-refine/macos-env.json`
      (`python3 {{SCRIPT_PREFIX}}/record_macos_probe.py env-config --show`) — NEVER
      store personal VM paths or host-local topology inside shared `.auto-refine/config.json`.
-     Proactively detect available macOS virtualization (local hypervisors such as
-     Tart/UTM/Parallels/VMware/VirtualBuddy/Lume, or `mcp-relay` via read-only
-     `relay_probe(scope="host")` and `relay_acquisition_capabilities`). Do NOT use
-     `relay_search` to assume `~/Library/Application Support/AutoRefine/AutoRefineMacRecorder.app`
-     is missing (image scanners only catalog `/Applications`). Persist any confirmed
-     mode (`local`, `isolated-vm`, `physical-mac`) with `env-config --mode ...`.
-   - **Stage B (`CK-2` — Target-Scoped Read-Only Doctor):** Execute inside the
-     resolved target environment (local Mac, acquired VM guest, or physical Mac):
+     - Check `declined_vm_recommendation`: if `true`, do NOT re-prompt or
+       recommend switching to an isolated VM unless the user explicitly asks to
+       revisit VM setup (clearing with `env-config --clear-vm-decline`). If the
+       user declines a VM recommendation during `CK-1`, persist
+       `python3 {{SCRIPT_PREFIX}}/record_macos_probe.py env-config --decline-vm`.
+     - Proactively detect available macOS virtualization (local hypervisors such as
+       Tart/UTM/Parallels/VMware/VirtualBuddy/Lume, or `mcp-relay` via read-only
+       `relay_probe(scope="host")` and `relay_acquisition_capabilities`). Do NOT use
+       `relay_search` to assume `~/Library/Application Support/AutoRefine/AutoRefineMacRecorder.app`
+       is missing (image scanners only catalog `/Applications`). When ranking
+       `mcp-relay` cluster images, pipe candidates through
+       `python3 {{SCRIPT_PREFIX}}/record_macos_probe.py rank-images --input - [--required-os <ver>]`
+       to prefer `required_os` matches, full node sync (`synced_nodes == total_nodes`
+       and `synced_ratio`), newest OS version, and highest `acquirable` capacity.
+     - Persist any confirmed mode (`local`, `isolated-vm`, `physical-mac`),
+       `--provider`, `--target`, and `--os-version` (e.g., `macos26`, `macos27`)
+       via `env-config --mode ... [--os-version ...]`. `macos-env.json` maintains
+       independent `"targets"` records keyed by `<mode>:<provider>:<target>:<os_version>`,
+       so switching OS versions or falling back to `local` preserves per-target
+       verification state cleanly.
+   - **Stage B (`CK-2` — Target-Scoped Read-Only Doctor & Probe Compatibility):**
+     Execute inside the resolved target environment (local Mac, acquired VM guest,
+     or physical Mac):
      ```bash
-     python3 {{SCRIPT_PREFIX}}/record_macos_probe.py doctor
+     python3 {{SCRIPT_PREFIX}}/record_macos_probe.py doctor [--check-update] [--check-probe-compat --target-app <path>]
      ```
+     - `--check-update` (or `record_macos_probe.py check-update`) is strictly
+       non-blocking: network errors or timeouts return `"checked": false` and
+       NEVER alter `doctor`'s exit code.
      - **Exit `0` (`ready`)**: Skip Setup completely with zero file writes or installs
        and proceed immediately to Step 3.
+     - **Exit `17` (`probe_compat_failed` from `--check-probe-compat` or `check-probe-compat`)**:
+       Compiler (`xcrun --find clang`) is unavailable or the target `.app` enables
+       Hardened Runtime without `com.apple.security.cs.disable-library-validation`
+       or `com.apple.security.get-task-allow`. Either rebuild with
+       `relaxed_debug_signing`, execute inside an `isolated_vm`, or fall back to
+       `--probe-mode off` for visual-only capture.
      - **Exit `11`/`12`/`13`/`15` (local mode)**: Activate one-time Setup for the
        specific failure only (`install-recorder` with `--remove-legacy-applications`
        when `13`; `request-permission` when `15` without
@@ -129,7 +153,16 @@ If the user did **not** specify a clear stop condition, ask immediately
        `system_consent_modal_present`, ask the user to click **Allow** and wait
        for them before re-running `doctor`; do not start Step 3 until it exits `0`.
      - **Non-zero in `isolated-vm` or `physical-mac`**: Stop before waves and follow
-       [./references/macos-vm-setup.md](./references/macos-vm-setup.md).
+       [./references/macos-vm-setup.md](./references/macos-vm-setup.md). For
+       `isolated-vm` exit `15` consent modals, offer interactive VNC console
+       assistance (`relay_console_open` / `relay_console_resolve`) **ONLY** when
+       `relay_acquisition_capabilities` confirms interactive VNC console support
+       on a VM guest (where the user clicks **Allow**); otherwise fall back to
+       standard offline VM or physical-display instructions.
+     - **Clean uninstall**: When retiring a host or VM recorder setup, run
+       `python3 {{SCRIPT_PREFIX}}/record_macos_probe.py uninstall-recorder [--purge-config] [--dry-run]`
+       to stop running `AutoRefineMacRecorder` processes and remove the `.app`
+       bundle, `~/.cache/auto-refine`, and optionally `macos-env.json`.
 
    > [!IMPORTANT]
    > **Suggest Ways to Avoid macOS Screen Recording Re-Prompts (Suggest, Never Run):**

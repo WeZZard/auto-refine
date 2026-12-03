@@ -84,6 +84,35 @@ def allocate_next_run_dir(session_dir: str) -> tuple[int, str]:
             continue
 
 
+def ensure_auto_refine_gitignore(path: str) -> str | None:
+    """
+    Locate the `.auto-refine` root directory for `path` and create
+    `<auto_refine_root>/.gitignore` containing `*\\n` only if it does not
+    already exist (never overwriting a custom `.gitignore`).
+    """
+    cur = os.path.abspath(path)
+    auto_refine_root: str | None = None
+    while True:
+        if os.path.basename(cur) == ".auto-refine":
+            auto_refine_root = cur
+            break
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return None
+        cur = parent
+
+    os.makedirs(auto_refine_root, exist_ok=True)
+    gitignore_path = os.path.join(auto_refine_root, ".gitignore")
+    if os.path.lexists(gitignore_path):
+        return gitignore_path
+    try:
+        with open(gitignore_path, "x", encoding="utf-8") as fh:
+            fh.write("*\n")
+    except FileExistsError:
+        pass
+    return gitignore_path
+
+
 def init_session_and_run(
     runs_root: str,
     task: str,
@@ -101,6 +130,7 @@ def init_session_and_run(
         session_id = format_session_id(task=task, product=product, platform=platform, tz_name=tz_name)
         resolved_session = os.path.abspath(os.path.join(runs_root, session_id))
 
+    ensure_auto_refine_gitignore(resolved_session)
     run_index, run_dir = allocate_next_run_dir(resolved_session)
     manifest_path = os.path.join(run_dir, "run_manifest.json")
     manifest = {

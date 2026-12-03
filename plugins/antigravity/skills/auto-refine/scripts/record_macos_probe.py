@@ -23,6 +23,7 @@ import hashlib
 import json
 import os
 import plistlib
+import re
 import shutil
 import signal
 import socket
@@ -61,8 +62,12 @@ DEFAULT_RELEASE_ARCHIVE_URL = (
 DEFAULT_RELEASE_SHA256SUMS_URL = (
     "https://github.com/WeZZard/auto-refine/releases/latest/download/SHA256SUMS"
 )
+DEFAULT_RELEASE_API_URL = (
+    "https://api.github.com/repos/WeZZard/auto-refine/releases/latest"
+)
 RELEASE_URL_ENV = "AUTO_REFINE_MAC_RECORDER_URL"
 RELEASE_SHA256SUMS_URL_ENV = "AUTO_REFINE_MAC_RECORDER_SHA256SUMS_URL"
+RELEASE_API_URL_ENV = "AUTO_REFINE_MAC_RECORDER_RELEASE_API_URL"
 
 LOCAL_ENV_CONFIG_PATH = os.path.join("~", ".config", "auto-refine", "macos-env.json")
 LOCAL_ENV_CONFIG_ENV = "AUTO_REFINE_LOCAL_CONFIG"
@@ -75,6 +80,7 @@ EXIT_DUPLICATE_LEGACY_APP = 13
 EXIT_DESKTOP_SESSION_LOCKED = 14
 EXIT_PERMISSION_OR_CONSENT = 15
 EXIT_MULTIMEDIA_TOOLS_MISSING = 16
+EXIT_PROBE_COMPAT = 17
 
 VM_IMAGE_CAPTURE_BEHAVIOR_NOTICE = (
     "Virtualization UX trap — two approvals & 30-day frozen VM timestamp: "
@@ -448,10 +454,241 @@ def detect_virtual_machine_environment() -> dict[str, Any]:
     return {"is_vm": is_vm}
 
 
+_SEMVER_RE = re.compile(r"^[vV]?(\d+(?:\.\d+)*)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$")
+
+
+def _read_version_from_app(app_path: str) -> tuple[str | None, str | None]:
+    plist_path = os.path.join(app_path, "Contents", "Info.plist")
+    if not os.path.isfile(plist_path):
+        return None, None
+    try:
+        with open(plist_path, "rb") as pfh:
+            plist_data = plistlib.load(pfh)
+        short_ver = str(plist_data.get("CFBundleShortVersionString") or "").strip() or None
+        bundle_ver = str(plist_data.get("CFBundleVersion") or "").strip() or None
+        return short_ver, bundle_ver
+    except Exception:
+        return None, None
+
+
+def _parse_semver(raw: str | None) -> tuple[tuple[int, ...], int, str] | None:
+    if not raw:
+        return None
+    m = _SEMVER_RE.match(raw.strip())
+    if not m:
+        return None
+    nums = [int(p) for p in m.group(1).split(".")]
+    while len(nums) < 3:
+        nums.append(0)
+    pre = m.group(2)
+    is_final = 1 if pre is None else 0
+    return (tuple(nums), is_final, pre or "")
+
+
+def check_recorder_update(
+    app_path: str | None = None,
+    release_api_url: str | None = None,
+    timeout_sec: float = 3.0,
+    opener: Any = None,
+) -> dict[str, Any]:
+    """Non-blocking check comparing installed recorder version against latest GitHub Release."""
+    resolved_app = resolve_expected_recorder_app_path(app_path)
+    exec_path = os.path.join(resolved_app, "Contents", "MacOS", "AutoRefineMacRecorder")
+    installed = os.path.isdir(resolved_app) and os.path.isfile(exec_path)
+    short_ver, bundle_ver = _read_version_from_app(resolved_app)
+    installed_version = short_ver or bundle_ver
+    api_url = (
+        (release_api_url or "").strip()
+        or os.environ.get(RELEASE_API_URL_ENV, "").strip()
+        or DEFAULT_RELEASE_API_URL
+    )
+    bounded_timeout = max(0.1, float(timeout_sec))
+
+    try:
+        if opener is not None:
+            resp = opener(api_url, timeout=bounded_timeout)
+        else:
+            req = urllib.request.Request(
+                api_url,
+                headers={
+                    "Accept": "application/vnd.github+json",
+                    "User-Agent": "auto-refine",
+                },
+            )
+            resp = urllib.request.urlopen(req, timeout=bounded_timeout)
+        with resp:
+            raw_bytes = resp.read()
+        payload = json.loads(raw_bytes.decode("utf-8", errors="replace"))
+        if not isinstance(payload, dict):
+            raise ValueError("Unexpected release API payload type")
+        tag_name = str(payload.get("tag_name") or payload.get("version") or payload.get("name") or "").strip() or None
+        latest_parsed = _parse_semver(tag_name)
+        if latest_parsed is None:
+            raise ValueError(f"Unable to parse release version from tag {tag_name!r}")
+        latest_version = ".".join(str(x) for x in latest_parsed[0])
+        if latest_parsed[2]:
+            latest_version = f"{latest_version}-{latest_parsed[2]}"
+        installed_parsed = _parse_semver(short_ver) or _parse_semver(bundle_ver)
+        update_available = bool(installed_parsed is not None and latest_parsed > installed_parsed)
+        return {
+            "checked": True,
+            "update_available": update_available,
+            "installed": installed,
+            "installed_version": installed_version,
+            "bundle_version": bundle_ver,
+            "latest_version": latest_version,
+            "tag_name": tag_name,
+            "release_url": payload.get("html_url"),
+            "error": None,
+        }
+    except Exception as exc:
+        return {
+            "checked": False,
+            "update_available": False,
+            "installed": installed,
+            "installed_version": installed_version,
+            "bundle_version": bundle_ver,
+            "latest_version": None,
+            "tag_name": None,
+            "release_url": None,
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+
+
+def _parse_entitlements_output(raw_text: str) -> dict[str, Any]:
+    start = raw_text.find("<?xml")
+    if start == -1:
+        start = raw_text.find("<plist")
+    if start != -1:
+        end = raw_text.rfind("</plist>")
+        snippet = raw_text[start : end + len("</plist>")] if end != -1 else raw_text[start:]
+        try:
+            data = plistlib.loads(snippet.encode("utf-8"))
+            if isinstance(data, dict):
+                return data
+        except Exception:
+            pass
+    entitlements: dict[str, Any] = {}
+    for key in (
+        "com.apple.security.cs.disable-library-validation",
+        "com.apple.security.get-task-allow",
+    ):
+        if re.search(rf"{re.escape(key)}\s*[:=]\s*true", raw_text, re.IGNORECASE):
+            entitlements[key] = True
+    return entitlements
+
+
+def check_probe_compatibility(target_app: str | None = None) -> dict[str, Any]:
+    """Check compiler availability, SIP status, and optional target app hardened-runtime injection compatibility."""
+    clang_res = subprocess.run(
+        ["xcrun", "--find", "clang"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    clang_path = (clang_res.stdout or "").strip() or None
+    clang_available = clang_res.returncode == 0 and bool(clang_path)
+
+    sip_res = subprocess.run(
+        ["csrutil", "status"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    sip_out = "\n".join(p for p in (sip_res.stdout, sip_res.stderr) if p).strip()
+    sip_lower = sip_out.lower()
+    sip_enabled: bool | None
+    if "disabled" in sip_lower:
+        sip_enabled = False
+    elif "enabled" in sip_lower:
+        sip_enabled = True
+    else:
+        sip_enabled = None
+
+    resolved_target = os.path.abspath(os.path.expanduser(target_app)) if target_app else None
+    target_exists: bool | None = os.path.exists(resolved_target) if resolved_target else None
+    hardened_runtime = False
+    has_disable_library_validation = False
+    has_get_task_allow = False
+    hardened_runtime_blocks_injection = False
+
+    if resolved_target and target_exists:
+        dvv_res = subprocess.run(
+            ["codesign", "-dvv", resolved_target],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        dvv_out = "\n".join(p for p in (dvv_res.stdout, dvv_res.stderr) if p).strip()
+        hardened_runtime = bool(re.search(r"flags=[^\n]*\bruntime\b", dvv_out, re.IGNORECASE))
+
+        ent_res = subprocess.run(
+            ["codesign", "-d", "--entitlements", ":-", resolved_target],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        ent_out = "\n".join(p for p in (ent_res.stdout, ent_res.stderr) if p).strip()
+        ent_dict = _parse_entitlements_output(ent_out)
+        has_disable_library_validation = bool(ent_dict.get("com.apple.security.cs.disable-library-validation"))
+        has_get_task_allow = bool(ent_dict.get("com.apple.security.get-task-allow"))
+        hardened_runtime_blocks_injection = bool(
+            hardened_runtime and not (has_disable_library_validation or has_get_task_allow)
+        )
+
+    compatible = bool(
+        clang_available and (resolved_target is None or (target_exists and not hardened_runtime_blocks_injection))
+    )
+
+    if compatible:
+        recommended_fallback: str | None = None
+        guidance = (
+            "Probe injection prerequisites are satisfied (clang available; no blocking hardened runtime detected). "
+            "If targeting a hardened binary later, use relaxed_debug_signing, isolated_vm, or --probe-mode off."
+        )
+    else:
+        recommended_fallback = "--probe-mode off"
+        reasons: list[str] = []
+        if not clang_available:
+            reasons.append("`xcrun --find clang` did not find a working C/Objective-C compiler")
+        if resolved_target is not None and not target_exists:
+            reasons.append(f"target app '{resolved_target}' does not exist")
+        if hardened_runtime_blocks_injection:
+            reasons.append(
+                "target app enables Hardened Runtime (`flags=...runtime`) without "
+                "`com.apple.security.cs.disable-library-validation` or `com.apple.security.get-task-allow`"
+            )
+        reason_text = "; ".join(reasons) if reasons else "probe injection prerequisites not met"
+        guidance = (
+            f"Probe injection incompatible ({reason_text}). "
+            "Options: rebuild with `relaxed_debug_signing` (Debug signing with `get-task-allow` or "
+            "`disable-library-validation`), run inside an `isolated_vm`, or fall back to `--probe-mode off`."
+        )
+
+    return {
+        "compatible": compatible,
+        "clang_available": clang_available,
+        "clang_path": clang_path,
+        "sip_enabled": sip_enabled,
+        "sip_status": sip_out or None,
+        "target_app": resolved_target,
+        "target_exists": target_exists,
+        "hardened_runtime": hardened_runtime,
+        "has_disable_library_validation": has_disable_library_validation,
+        "has_get_task_allow": has_get_task_allow,
+        "hardened_runtime_blocks_injection": hardened_runtime_blocks_injection,
+        "recommended_fallback": recommended_fallback,
+        "guidance": guidance,
+    }
+
+
 def run_doctor(
     recorder_app: str | None = None,
     require_release_signature: bool = False,
     smoke_timeout_sec: float = 2.5,
+    check_update: bool = False,
+    check_probe_compat: bool = False,
+    target_app: str | None = None,
 ) -> dict[str, Any]:
     """Strictly read-only diagnostic check for macOS Screen Recording readiness."""
     t_start = time.monotonic()
@@ -477,7 +714,12 @@ def run_doctor(
         "smoke_frame": None,
     }
 
+    if check_probe_compat:
+        checks["probe_compat"] = check_probe_compatibility(target_app=target_app)
+
     def _finish(status: str, exit_code: int, remediation: str) -> dict[str, Any]:
+        if check_update and "update" not in checks:
+            checks["update"] = check_recorder_update(app_path=resolved_app, timeout_sec=3.0)
         final_remediation = remediation
         if vm_notice and exit_code == EXIT_PERMISSION_OR_CONSENT:
             final_remediation = (
@@ -571,6 +813,15 @@ def run_doctor(
             EXIT_PERMISSION_OR_CONSENT,
             remediation_msg,
         )
+
+    if check_probe_compat:
+        compat_info = checks.get("probe_compat") or {}
+        if not compat_info.get("compatible"):
+            return _finish(
+                "probe_compat_failed",
+                EXIT_PROBE_COMPAT,
+                str(compat_info.get("guidance") or "macOS probe compatibility check failed."),
+            )
 
     return _finish("ready", EXIT_READY, "")
 
@@ -724,6 +975,89 @@ def install_recorder_app(
     }
 
 
+def uninstall_recorder_app(
+    app_path: str | None = None,
+    config_path: str | None = None,
+    cache_dir: str | None = None,
+    purge_config: bool = False,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Stop running recorder processes and remove `.app` bundle, probe cache, and optional config."""
+    resolved_app = resolve_expected_recorder_app_path(app_path)
+    resolved_config = resolve_local_env_config_path(config_path)
+    resolved_cache = (
+        os.path.abspath(os.path.expanduser(cache_dir))
+        if cache_dir
+        else os.path.abspath(os.path.expanduser(os.path.join("~", ".cache", "auto-refine")))
+    )
+
+    stopped_processes = False
+    if not dry_run:
+        pkill_res = subprocess.run(
+            ["pkill", "-x", "AutoRefineMacRecorder"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        stopped_processes = pkill_res.returncode == 0
+
+    removed_paths: list[str] = []
+    kept_paths: list[str] = []
+    app_removed = False
+
+    if os.path.lexists(resolved_app):
+        if not dry_run:
+            if os.path.isdir(resolved_app) and not os.path.islink(resolved_app):
+                shutil.rmtree(resolved_app)
+            else:
+                os.unlink(resolved_app)
+        removed_paths.append(resolved_app)
+        app_removed = True
+
+    if os.path.lexists(resolved_cache):
+        if not dry_run:
+            if os.path.isdir(resolved_cache) and not os.path.islink(resolved_cache):
+                shutil.rmtree(resolved_cache)
+            else:
+                os.unlink(resolved_cache)
+        removed_paths.append(resolved_cache)
+
+    config_removed = False
+    if os.path.lexists(resolved_config):
+        if purge_config:
+            if not dry_run:
+                os.remove(resolved_config)
+            removed_paths.append(resolved_config)
+            config_removed = True
+        else:
+            kept_paths.append(resolved_config)
+
+    if app_removed:
+        parent_dir = os.path.dirname(resolved_app)
+        if os.path.basename(parent_dir) == "AutoRefine" and os.path.isdir(parent_dir):
+            if not dry_run:
+                if not os.listdir(parent_dir):
+                    os.rmdir(parent_dir)
+                    removed_paths.append(parent_dir)
+            else:
+                removed_children = {os.path.basename(resolved_app)}
+                if config_removed and os.path.dirname(resolved_config) == parent_dir:
+                    removed_children.add(os.path.basename(resolved_config))
+                remaining = [entry for entry in os.listdir(parent_dir) if entry not in removed_children]
+                if not remaining:
+                    removed_paths.append(parent_dir)
+
+    return {
+        "dry_run": bool(dry_run),
+        "stopped_processes": stopped_processes,
+        "app_path": resolved_app,
+        "cache_dir": resolved_cache,
+        "config_path": resolved_config,
+        "removed_paths": removed_paths,
+        "kept_paths": kept_paths,
+    }
+
+
 def request_screen_capture_permission(
     recorder_app: str | None = None,
     open_settings: bool = True,
@@ -812,29 +1146,229 @@ def load_local_env_config(config_path: str | None = None) -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
-def save_local_env_config(
+def _build_target_key(
     mode: str,
+    vm_provider: str | None = None,
+    vm_target: str | None = None,
+    os_version: str | None = None,
+) -> str:
+    return f"{mode}:{vm_provider or ''}:{vm_target or ''}:{os_version or ''}"
+
+
+def save_local_env_config(
+    mode: str | None = None,
     vm_provider: str | None = None,
     vm_target: str | None = None,
     environment_fingerprint: str | None = None,
     config_path: str | None = None,
+    os_version: str | None = None,
+    decline_vm: bool = False,
+    clear_vm_decline: bool = False,
+    last_doctor_status: str | None = None,
 ) -> dict[str, Any]:
     """Persist machine-local macOS execution topology preferences outside the project repo."""
-    if mode not in ("local", "isolated-vm", "physical-mac"):
-        raise ValueError(f"Unsupported macOS execution mode: {mode!r}")
+    if decline_vm and clear_vm_decline:
+        raise ValueError("Cannot specify both decline_vm and clear_vm_decline.")
+
     path = resolve_local_env_config_path(config_path)
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    payload: dict[str, Any] = {
-        "macos_execution_mode": mode,
-        "vm_provider": vm_provider,
-        "vm_target": vm_target,
-        "environment_fingerprint": environment_fingerprint or f"{mode}:{vm_provider or ''}:{vm_target or ''}",
-        "updated_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    existing = load_local_env_config(path)
+
+    if mode is not None:
+        if mode not in ("local", "isolated-vm", "physical-mac"):
+            raise ValueError(f"Unsupported macOS execution mode: {mode!r}")
+        resolved_mode = mode
+        resolved_provider = vm_provider
+        resolved_target = vm_target
+        resolved_os_version = (os_version.strip() or None) if isinstance(os_version, str) else os_version
+    else:
+        has_mutation = any(
+            (
+                decline_vm,
+                clear_vm_decline,
+                os_version is not None,
+                vm_provider is not None,
+                vm_target is not None,
+                environment_fingerprint is not None,
+                last_doctor_status is not None,
+            )
+        )
+        if not has_mutation:
+            raise ValueError(f"Unsupported macOS execution mode: {mode!r}")
+        raw_existing_mode = existing.get("macos_execution_mode")
+        resolved_mode = (
+            raw_existing_mode
+            if raw_existing_mode in ("local", "isolated-vm", "physical-mac")
+            else "local"
+        )
+        resolved_provider = vm_provider if vm_provider is not None else existing.get("vm_provider")
+        resolved_target = vm_target if vm_target is not None else existing.get("vm_target")
+        if os_version is not None:
+            resolved_os_version = (os_version.strip() or None) if isinstance(os_version, str) else os_version
+        else:
+            resolved_os_version = existing.get("os_version")
+
+    now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    target_key = _build_target_key(resolved_mode, resolved_provider, resolved_target, resolved_os_version)
+    resolved_fp = (
+        environment_fingerprint
+        or (existing.get("environment_fingerprint") if mode is None and os_version is None and vm_provider is None and vm_target is None else None)
+        or target_key
+    )
+
+    existing_targets = existing.get("targets")
+    targets: dict[str, Any] = dict(existing_targets) if isinstance(existing_targets, dict) else {}
+    prev_target = targets.get(target_key) if isinstance(targets.get(target_key), dict) else {}
+    resolved_doctor_status = (
+        last_doctor_status if last_doctor_status is not None else prev_target.get("last_doctor_status")
+    )
+    targets[target_key] = {
+        "macos_execution_mode": resolved_mode,
+        "vm_provider": resolved_provider,
+        "vm_target": resolved_target,
+        "os_version": resolved_os_version,
+        "environment_fingerprint": resolved_fp,
+        "last_doctor_status": resolved_doctor_status,
+        "updated_at_utc": now_utc,
     }
+
+    payload: dict[str, Any] = dict(existing)
+    payload.update(
+        {
+            "macos_execution_mode": resolved_mode,
+            "vm_provider": resolved_provider,
+            "vm_target": resolved_target,
+            "os_version": resolved_os_version,
+            "environment_fingerprint": resolved_fp,
+            "updated_at_utc": now_utc,
+            "targets": targets,
+        }
+    )
+
+    if decline_vm:
+        payload["declined_vm_recommendation"] = True
+        payload["declined_vm_at_utc"] = now_utc
+    elif clear_vm_decline:
+        payload["declined_vm_recommendation"] = False
+        payload.pop("declined_vm_at_utc", None)
+
+    os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w", encoding="utf-8") as fh:
         json.dump(payload, fh, indent=2)
         fh.write("\n")
     return {"config_path": path, **payload}
+
+
+def _extract_os_version_tuple(raw: Any) -> tuple[int, ...]:
+    if raw is None:
+        return (0, 0, 0)
+    m = re.search(r"(\d+(?:\.\d+)*)", str(raw))
+    if not m:
+        return (0, 0, 0)
+    nums = [int(part) for part in m.group(1).split(".")]
+    while len(nums) < 3:
+        nums.append(0)
+    return tuple(nums)
+
+
+def _extract_raw_os_parts(raw: Any) -> tuple[int, ...]:
+    if raw is None:
+        return ()
+    m = re.search(r"(\d+(?:\.\d+)*)", str(raw))
+    if not m:
+        return ()
+    return tuple(int(part) for part in m.group(1).split("."))
+
+
+def _matches_required_os(candidate_os: Any, required_os: str) -> bool:
+    req_norm = required_os.strip().lower()
+    cand_norm = str(candidate_os or "").strip().lower()
+    if not req_norm:
+        return True
+    if cand_norm == req_norm:
+        return True
+    req_parts = _extract_raw_os_parts(req_norm)
+    cand_parts = _extract_raw_os_parts(cand_norm)
+    if req_parts and cand_parts:
+        return len(cand_parts) >= len(req_parts) and cand_parts[: len(req_parts)] == req_parts
+    return req_norm in cand_norm
+
+
+def rank_cluster_images(
+    candidates: list[dict[str, Any]] | dict[str, Any],
+    required_os: str | None = None,
+) -> list[dict[str, Any]]:
+    """Rank cluster VM image candidates by OS match, node sync completeness, OS version, and capacity."""
+    if isinstance(candidates, dict):
+        raw_items = candidates.get("images")
+        if raw_items is None:
+            raw_items = []
+    else:
+        raw_items = candidates
+
+    if not isinstance(raw_items, list):
+        raise ValueError("candidates must be a list of image dicts or a dict containing an 'images' list.")
+
+    req_clean = required_os.strip() if isinstance(required_os, str) and required_os.strip() else None
+
+    scored: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+    for idx, item in enumerate(raw_items):
+        if not isinstance(item, dict):
+            raise ValueError(f"Candidate at index {idx} must be a dict, got {type(item).__name__}")
+        entry = dict(item)
+        os_raw = (
+            entry.get("os_version")
+            or entry.get("macos_version")
+            or entry.get("os")
+            or entry.get("image")
+            or entry.get("name")
+        )
+        os_tuple = _extract_os_version_tuple(os_raw)
+        os_match = _matches_required_os(os_raw, req_clean) if req_clean else True
+
+        synced_nodes = int(entry.get("synced_nodes") or 0)
+        total_nodes = int(entry.get("total_nodes") or 0)
+        fully_synced = bool(total_nodes > 0 and synced_nodes == total_nodes)
+        if "synced_ratio" in entry and entry["synced_ratio"] is not None:
+            synced_ratio = float(entry["synced_ratio"])
+        else:
+            synced_ratio = (synced_nodes / total_nodes) if total_nodes > 0 else 0.0
+        acquirable = int(entry.get("acquirable") or 0)
+
+        os_label = str(os_raw or "unknown")
+        if req_clean:
+            os_desc = (
+                f"matches required_os={req_clean}"
+                if os_match
+                else f"os_mismatch(required={req_clean}, got={os_label})"
+            )
+        else:
+            os_desc = f"os={os_label}"
+        sync_desc = (
+            f"full_sync({synced_nodes}/{total_nodes})"
+            if fully_synced
+            else f"partial_sync({synced_nodes}/{total_nodes}, ratio={synced_ratio:.2f})"
+        )
+        entry["os_match"] = os_match
+        entry["fully_synced"] = fully_synced
+        entry["synced_ratio"] = synced_ratio
+        entry["rank_reason"] = f"{os_desc}; {sync_desc}; acquirable={acquirable}"
+
+        sort_key = (
+            1 if os_match else 0,
+            1 if fully_synced else 0,
+            synced_ratio,
+            os_tuple,
+            acquirable,
+            -idx,
+        )
+        scored.append((sort_key, entry))
+
+    scored.sort(key=lambda pair: pair[0], reverse=True)
+    ranked: list[dict[str, Any]] = []
+    for rank_idx, (_, entry) in enumerate(scored, start=1):
+        entry["rank"] = rank_idx
+        ranked.append(entry)
+    return ranked
 
 
 def _create_control_socket() -> tuple[socket.socket, str]:
@@ -1185,6 +1719,21 @@ def main() -> int:
         default=2.5,
         help="Seconds to wait for non-blocking 1-frame capture verification (default: 2.5).",
     )
+    p_doc.add_argument(
+        "--check-update",
+        action="store_true",
+        help="Include a non-blocking latest-release check without changing doctor exit codes.",
+    )
+    p_doc.add_argument(
+        "--check-probe-compat",
+        action="store_true",
+        help="Check clang availability, SIP status, and optional target app probe injection compatibility.",
+    )
+    p_doc.add_argument(
+        "--target-app",
+        default=None,
+        help="Optional target .app path inspected when --check-probe-compat is enabled.",
+    )
 
     p_inst = sub.add_parser(
         "install-recorder",
@@ -1207,6 +1756,36 @@ def main() -> int:
         help="Remove legacy /Applications/AutoRefineMacRecorder.app copy if present.",
     )
 
+    p_uninst = sub.add_parser(
+        "uninstall-recorder",
+        help="Stop AutoRefineMacRecorder processes and remove recorder bundle, cache, and optional config.",
+    )
+    p_uninst.add_argument("--app-path", default=None, help="Override recorder .app path.")
+    p_uninst.add_argument("--config", default=None, help=f"Override config path (env: {LOCAL_ENV_CONFIG_ENV}).")
+    p_uninst.add_argument("--cache-dir", default=None, help="Override probe/recorder cache directory.")
+    p_uninst.add_argument("--purge-config", action="store_true", help="Also remove macos-env.json.")
+    p_uninst.add_argument("--dry-run", action="store_true", help="Preview removals without modifying disk or processes.")
+
+    p_upd = sub.add_parser(
+        "check-update",
+        help="Perform a non-blocking check for newer AutoRefineMacRecorder releases.",
+    )
+    p_upd.add_argument("--recorder-app", default=None, help="Optional override path to AutoRefineMacRecorder.app.")
+    p_upd.add_argument("--timeout-sec", type=float, default=3.0, help="HTTP timeout in seconds (default: 3.0).")
+
+    p_compat = sub.add_parser(
+        "check-probe-compat",
+        help="Check clang, SIP status, and optional target app Hardened Runtime compatibility for probe injection.",
+    )
+    p_compat.add_argument("--target-app", default=None, help="Optional path to target .app bundle.")
+
+    p_rank = sub.add_parser(
+        "rank-images",
+        help="Rank cluster VM image candidates by OS match, node sync completeness, OS version, and capacity.",
+    )
+    p_rank.add_argument("--input", required=True, help="Path to JSON file or '-' for stdin.")
+    p_rank.add_argument("--required-os", default=None, help="Optional required macOS version label.")
+
     p_req = sub.add_parser(
         "request-permission",
         help="Register AutoRefineMacRecorder.app in Screen Recording settings and open Privacy settings.",
@@ -1228,6 +1807,19 @@ def main() -> int:
     )
     p_env.add_argument("--provider", default=None, help="Optional VM/orchestrator provider name.")
     p_env.add_argument("--target", default=None, help="Optional VM/image/host target identifier.")
+    p_env.add_argument("--os-version", default=None, help="Optional macOS version label (e.g. macos26, macos27).")
+    p_env.add_argument("--doctor-status", default=None, help="Optional last doctor status for this target entry.")
+    p_env_decline = p_env.add_mutually_exclusive_group()
+    p_env_decline.add_argument(
+        "--decline-vm",
+        action="store_true",
+        help="Persist declined_vm_recommendation=true so VM prompts are not repeated.",
+    )
+    p_env_decline.add_argument(
+        "--clear-vm-decline",
+        action="store_true",
+        help="Clear declined_vm_recommendation back to false.",
+    )
 
     args = parser.parse_args()
     if args.cmd == "init-session":
@@ -1248,6 +1840,9 @@ def main() -> int:
             recorder_app=args.recorder_app,
             require_release_signature=args.require_release_signature,
             smoke_timeout_sec=args.smoke_timeout_sec,
+            check_update=args.check_update,
+            check_probe_compat=args.check_probe_compat,
+            target_app=args.target_app,
         )
         print(json.dumps(report, indent=2))
         return int(report["exit_code"])
@@ -1266,6 +1861,50 @@ def main() -> int:
         print(json.dumps(info, indent=2))
         return 0
 
+    if args.cmd == "uninstall-recorder":
+        info = uninstall_recorder_app(
+            app_path=args.app_path,
+            config_path=args.config,
+            cache_dir=args.cache_dir,
+            purge_config=args.purge_config,
+            dry_run=args.dry_run,
+        )
+        print(json.dumps(info, indent=2))
+        return 0
+
+    if args.cmd == "check-update":
+        info = check_recorder_update(
+            app_path=args.recorder_app,
+            timeout_sec=args.timeout_sec,
+        )
+        print(json.dumps(info, indent=2))
+        return 0
+
+    if args.cmd == "check-probe-compat":
+        info = check_probe_compatibility(target_app=args.target_app)
+        print(json.dumps(info, indent=2))
+        return 0 if info["compatible"] else EXIT_PROBE_COMPAT
+
+    if args.cmd == "rank-images":
+        if args.input == "-":
+            raw_json = sys.stdin.read()
+        else:
+            with open(args.input, "r", encoding="utf-8") as fh:
+                raw_json = fh.read()
+        candidates = json.loads(raw_json)
+        ranked = rank_cluster_images(candidates, required_os=args.required_os)
+        print(
+            json.dumps(
+                {
+                    "required_os": args.required_os,
+                    "count": len(ranked),
+                    "images": ranked,
+                },
+                indent=2,
+            )
+        )
+        return 0
+
     if args.cmd == "request-permission":
         info = request_screen_capture_permission(
             recorder_app=args.recorder_app,
@@ -1275,12 +1914,26 @@ def main() -> int:
         return 0 if info["granted"] else EXIT_PERMISSION_OR_CONSENT
 
     if args.cmd == "env-config":
-        if args.mode:
+        if any(
+            (
+                args.mode is not None,
+                args.decline_vm,
+                args.clear_vm_decline,
+                args.os_version is not None,
+                args.provider is not None,
+                args.target is not None,
+                args.doctor_status is not None,
+            )
+        ):
             out = save_local_env_config(
                 mode=args.mode,
                 vm_provider=args.provider,
                 vm_target=args.target,
                 config_path=args.config,
+                os_version=args.os_version,
+                decline_vm=args.decline_vm,
+                clear_vm_decline=args.clear_vm_decline,
+                last_doctor_status=args.doctor_status,
             )
         else:
             out = {

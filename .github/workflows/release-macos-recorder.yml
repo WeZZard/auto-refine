@@ -1,0 +1,245 @@
+name: Release macOS Recorder
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: "Optional existing tag to upload verified release assets to (leave empty for dry-run verification)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-sign-notarize-release:
+    name: Build, Sign, Notarize & Verify AutoRefineMacRecorder
+    runs-on: macos-15
+    timeout-minutes: 25
+    env:
+      RECORDER_BUNDLE_ID: com.wezzard-design.auto-refine.mac.recorder
+      ARCHIVE_NAME: AutoRefineMacRecorder-macos-arm64.zip
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify arm64 runner and required signing/notary secrets
+        shell: bash
+        env:
+          MACOS_SIGN_CERT_P12: ${{ secrets.MACOS_SIGN_CERT_P12 }}
+          MACOS_SIGN_CERT_PASSWORD: ${{ secrets.MACOS_SIGN_CERT_PASSWORD }}
+          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+          APPLE_NOTARY_APPLE_ID: ${{ secrets.APPLE_NOTARY_APPLE_ID }}
+          APPLE_NOTARY_TEAM_ID: ${{ secrets.APPLE_NOTARY_TEAM_ID }}
+          APPLE_NOTARY_APP_PASSWORD: ${{ secrets.APPLE_NOTARY_APP_PASSWORD }}
+        run: |
+          set -euo pipefail
+          ARCH="$(uname -m)"
+          if [[ "$ARCH" != "arm64" ]]; then
+            echo "Expected arm64 macOS runner, got: $ARCH" >&2
+            exit 1
+          fi
+          for var in \
+            MACOS_SIGN_CERT_P12 \
+            MACOS_SIGN_CERT_PASSWORD \
+            MACOS_SIGN_IDENTITY \
+            APPLE_NOTARY_APPLE_ID \
+            APPLE_NOTARY_TEAM_ID \
+            APPLE_NOTARY_APP_PASSWORD; do
+            if [[ -z "${!var:-}" ]]; then
+              echo "Missing required GitHub Actions secret: $var" >&2
+              exit 1
+            fi
+          done
+
+      - name: Create isolated temporary keychain and store notary credentials
+        shell: bash
+        env:
+          MACOS_SIGN_CERT_P12: ${{ secrets.MACOS_SIGN_CERT_P12 }}
+          MACOS_SIGN_CERT_PASSWORD: ${{ secrets.MACOS_SIGN_CERT_PASSWORD }}
+          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+          APPLE_NOTARY_APPLE_ID: ${{ secrets.APPLE_NOTARY_APPLE_ID }}
+          APPLE_NOTARY_TEAM_ID: ${{ secrets.APPLE_NOTARY_TEAM_ID }}
+          APPLE_NOTARY_APP_PASSWORD: ${{ secrets.APPLE_NOTARY_APP_PASSWORD }}
+        run: |
+          set -euo pipefail
+          KEYCHAIN_PATH="${RUNNER_TEMP}/ar-signing-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.keychain-db"
+          KEYCHAIN_PASS="$(openssl rand -hex 24)"
+          CERT_P12_PATH="${RUNNER_TEMP}/signing-cert.p12"
+          NOTARY_PROFILE="ar-notary-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+
+          ORIG_DEFAULT_KEYCHAIN="$(security default-keychain -d user | tr -d ' \"')"
+          echo "TEMP_KEYCHAIN_PATH=${KEYCHAIN_PATH}" >> "$GITHUB_ENV"
+          echo "ORIG_DEFAULT_KEYCHAIN=${ORIG_DEFAULT_KEYCHAIN}" >> "$GITHUB_ENV"
+          echo "NOTARY_PROFILE=${NOTARY_PROFILE}" >> "$GITHUB_ENV"
+
+          printf '%s' "$MACOS_SIGN_CERT_P12" | base64 --decode > "$CERT_P12_PATH"
+          chmod 600 "$CERT_P12_PATH"
+
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+
+          EXISTING_KEYCHAINS=()
+          while IFS= read -r line; do
+            trimmed="$(echo "$line" | xargs)"
+            if [[ -n "$trimmed" ]]; then
+              EXISTING_KEYCHAINS+=("$trimmed")
+            fi
+          done < <(security list-keychains -d user)
+          security list-keychains -d user -s "$KEYCHAIN_PATH" "${EXISTING_KEYCHAINS[@]}"
+          security default-keychain -d user -s "$KEYCHAIN_PATH"
+
+          security import "$CERT_P12_PATH" \
+            -k "$KEYCHAIN_PATH" \
+            -P "$MACOS_SIGN_CERT_PASSWORD" \
+            -T /usr/bin/codesign \
+            -T /usr/bin/security
+          rm -f "$CERT_P12_PATH"
+
+          security set-key-partition-list \
+            -S apple-tool:,apple:,codesign: \
+            -s \
+            -k "$KEYCHAIN_PASS" \
+            "$KEYCHAIN_PATH"
+
+          security find-identity -v -p codesigning "$KEYCHAIN_PATH"
+
+          xcrun notarytool store-credentials "$NOTARY_PROFILE" \
+            --keychain "$KEYCHAIN_PATH" \
+            --apple-id "$APPLE_NOTARY_APPLE_ID" \
+            --team-id "$APPLE_NOTARY_TEAM_ID" \
+            --password "$APPLE_NOTARY_APP_PASSWORD"
+
+      - name: Build, sign, notarize, and package AutoRefineMacRecorder.app
+        shell: bash
+        env:
+          AUTO_REFINE_MAC_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+          AUTO_REFINE_MAC_NOTARY_PROFILE: ${{ env.NOTARY_PROFILE }}
+          AUTO_REFINE_MAC_RECORDER_BUNDLE_ID: ${{ env.RECORDER_BUNDLE_ID }}
+          AUTO_REFINE_MAC_RECORDER_APP: ${{ runner.temp }}/stage/AutoRefineMacRecorder.app
+        run: |
+          set -euo pipefail
+          python3 core/scripts/build_macos_probe.py \
+            --target recorder \
+            --package-dir dist \
+            --bundle-version "${GITHUB_RUN_NUMBER:-1}" \
+            --arch arm64 \
+            --force
+
+      - name: Verify checksums, code signature, team/bundle ID, and notarization (fail-closed)
+        shell: bash
+        env:
+          APPLE_NOTARY_TEAM_ID: ${{ secrets.APPLE_NOTARY_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          test -f "dist/${ARCHIVE_NAME}"
+          test -f "dist/SHA256SUMS"
+
+          (cd dist && shasum -a 256 -c SHA256SUMS)
+
+          VERIFY_DIR="${RUNNER_TEMP}/verify-extracted"
+          rm -rf "$VERIFY_DIR"
+          mkdir -p "$VERIFY_DIR"
+          ditto -x -k "dist/${ARCHIVE_NAME}" "$VERIFY_DIR"
+
+          VERIFIED_APP="${VERIFY_DIR}/AutoRefineMacRecorder.app"
+          test -d "$VERIFIED_APP"
+
+          codesign --verify --deep --strict "$VERIFIED_APP"
+
+          DR_OUT="$(codesign -dr - "$VERIFIED_APP" 2>&1)"
+          echo "$DR_OUT"
+          if echo "$DR_OUT" | grep -qi "cdhash"; then
+            echo "Designated requirement must not rely on cdhash" >&2
+            exit 1
+          fi
+          if ! echo "$DR_OUT" | grep -q "identifier \"${RECORDER_BUNDLE_ID}\""; then
+            echo "Designated requirement missing expected bundle identifier ${RECORDER_BUNDLE_ID}" >&2
+            exit 1
+          fi
+          if ! echo "$DR_OUT" | grep -q "${APPLE_NOTARY_TEAM_ID}"; then
+            echo "Designated requirement missing expected Apple team identifier" >&2
+            exit 1
+          fi
+
+          DVV_OUT="$(codesign -dvv "$VERIFIED_APP" 2>&1)"
+          echo "$DVV_OUT"
+          if ! echo "$DVV_OUT" | grep -q "Identifier=${RECORDER_BUNDLE_ID}"; then
+            echo "codesign -dvv Identifier mismatch" >&2
+            exit 1
+          fi
+          if ! echo "$DVV_OUT" | grep -q "TeamIdentifier=${APPLE_NOTARY_TEAM_ID}"; then
+            echo "codesign -dvv TeamIdentifier mismatch" >&2
+            exit 1
+          fi
+
+          xcrun stapler validate "$VERIFIED_APP"
+          spctl --assess --type execute -vv "$VERIFIED_APP"
+
+          python3 - "$VERIFIED_APP" "$RECORDER_BUNDLE_ID" <<'PY'
+          import json
+          import sys
+          sys.path.insert(0, "core/scripts")
+          import record_macos_probe
+
+          info = record_macos_probe.verify_recorder_app_signature(
+              sys.argv[1],
+              bundle_id=sys.argv[2],
+              require_release=True,
+          )
+          print(json.dumps(info, indent=2))
+          if not info.get("valid"):
+              raise SystemExit(1)
+          PY
+
+      - name: Run macOS recorder setup and contract tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m unittest \
+            tests.test_macos_ergonomics_and_backlog_contracts \
+            tests.test_pipeline_contracts.MacosSetupLifecycleTests
+
+      - name: Upload verified release assets
+        if: ${{ success() && (startsWith(github.ref, 'refs/tags/v') || inputs.tag_name != '') }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DISPATCH_TAG: ${{ inputs.tag_name }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TARGET_TAG="${GITHUB_REF#refs/tags/}"
+          else
+            TARGET_TAG="${DISPATCH_TAG}"
+          fi
+          if [[ -z "$TARGET_TAG" ]]; then
+            echo "No release tag resolved; skipping upload."
+            exit 0
+          fi
+          if ! gh release view "$TARGET_TAG" >/dev/null 2>&1; then
+            gh release create "$TARGET_TAG" --title "$TARGET_TAG" --generate-notes
+          fi
+          gh release upload "$TARGET_TAG" \
+            "dist/${ARCHIVE_NAME}" \
+            "dist/SHA256SUMS" \
+            --clobber
+
+      - name: Delete temporary isolated keychain and staging files
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -f "${RUNNER_TEMP}/signing-cert.p12"
+          rm -rf "${RUNNER_TEMP}/verify-extracted" "${RUNNER_TEMP}/stage"
+          if [[ -n "${ORIG_DEFAULT_KEYCHAIN:-}" && -f "${ORIG_DEFAULT_KEYCHAIN}" ]]; then
+            security default-keychain -d user -s "${ORIG_DEFAULT_KEYCHAIN}" || true
+          fi
+          if [[ -n "${TEMP_KEYCHAIN_PATH:-}" && -f "${TEMP_KEYCHAIN_PATH}" ]]; then
+            security delete-keychain "${TEMP_KEYCHAIN_PATH}" || true
+          fi
