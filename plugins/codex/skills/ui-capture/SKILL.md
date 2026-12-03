@@ -91,7 +91,8 @@ Every capture run MUST populate `.auto-refine/runs/<session_id>/run-<N>/`:
        -- <test_command...>
      ```
      Pass `--probe-mode harness` when `<test_command...>` is a Python/UI driver script that spawns the `.app` with `DYLD_INSERT_LIBRARIES=$AUTO_REFINE_PROBE_DYLIB` and `AUTO_REFINE_PROBE_LOG`.
+     - **Relay extraction contract (`mcp-relay v0.23+`)**: Prefer declaring `run-<N>` directly as a directory extraction on `relay_acquire` rather than wrapping it in a tarball. `mcp-relay v0.23+` writes declared outputs under `extractions/<YYYYMMDDTHHMMSSZ>-<seq>/<relative-path>` preserving original filenames, reuses unchanged prior extractions on `relay_finish`, and returns every delivered entry in `relay_finish.extractions` with its exact host `destination` path.
    - **Other platforms** (e.g., Web via Playwright/OBS): write the same `cases/<case_id>/` files (`video.mp4`, `recording_meta.json`, `test.log`, and optional `probe.jsonl`) and register them in `run_manifest.json`.
 
 4. **Return Compact Handoff**
-   - Report ONLY `session_id`, `run_index`, `run_dir`, `run_manifest.json` path, recorded `case_id` list, and pass/fail exit codes to the parent agent. Keep noisy build/xcodebuild logs in `test.log`.
+   - Report ONLY `session_id`, `run_index`, `run_dir`, `run_manifest.json` path, every delivered extraction's exact host `destination` path returned by `relay_finish` (when running via `relay-operator`, never omit `destination` or leave the parent agent to guess paths with `find -name`), recorded `case_id` list, and pass/fail exit codes to the parent agent. Keep noisy build/xcodebuild logs in `test.log`.
