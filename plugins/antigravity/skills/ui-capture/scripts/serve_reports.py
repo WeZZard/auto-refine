@@ -265,10 +265,21 @@ def discover_runs(runs_root: str) -> List[Dict[str, Any]]:
             or updated_at
         )
 
-        # Fallback counters when manifest was minimal
+        # Fallback counters when manifest was minimal (tolerant across legacy and v1 maps)
         paths = emap.get("paths") if isinstance(emap.get("paths"), list) else []
-        defects = emap.get("defects") if isinstance(emap.get("defects"), list) else []
-        screens = emap.get("screens") if isinstance(emap.get("screens"), dict) else {}
+        raw_defects = emap.get("defects")
+        if isinstance(raw_defects, list):
+            defects = [d for d in raw_defects if isinstance(d, dict)]
+        else:
+            defects = [
+                d
+                for p in paths
+                if isinstance(p, dict)
+                for d in (p.get("defects") if isinstance(p.get("defects"), list) else [])
+                if isinstance(d, dict)
+            ]
+        raw_screens = emap.get("screens")
+        screens_len = len(raw_screens) if isinstance(raw_screens, (list, dict)) else 0
 
         paths_total = int(stats.get("paths_total", len(paths)) or 0)
         paths_passed = int(
@@ -282,13 +293,25 @@ def discover_runs(runs_root: str) -> List[Dict[str, Any]]:
         defects_fixed = int(
             stats.get(
                 "defects_fixed",
-                sum(1 for d in defects if isinstance(d, dict) and d.get("status") == "fixed"),
+                sum(1 for d in defects if d.get("status") == "fixed"),
             )
             or 0
         )
-        defects_static = int(stats.get("defects_static", 0) or 0)
-        defects_motion = int(stats.get("defects_motion", 0) or 0)
-        screens_total = int(stats.get("screens_total", len(screens)) or 0)
+        defects_static = int(
+            stats.get(
+                "defects_static",
+                sum(1 for d in defects if (d.get("category") or "static") == "static"),
+            )
+            or 0
+        )
+        defects_motion = int(
+            stats.get(
+                "defects_motion",
+                sum(1 for d in defects if d.get("category") == "motion"),
+            )
+            or 0
+        )
+        screens_total = int(stats.get("screens_total", screens_len) or 0)
 
         sort_timestamp = updated_at or created_at or ""
         discovered.append(

@@ -741,6 +741,7 @@ def _package_defect_media(
         "category": str(defect.get("category") or "static"),
         "severity": str(defect.get("severity") or "medium"),
         "status": str(defect.get("status") or "open"),
+        "what_changed": list(defect.get("what_changed") or []),
         "fix_summary": str(defect.get("fix_summary") or ""),
         "changed_files": list(defect.get("changed_files") or []),
         "annotations": packaged_annotations,
@@ -778,6 +779,8 @@ def _render_summary_markdown(model: dict[str, Any]) -> str:
     lines.append(f"- **Session:** `{session_id}`")
     if platform:
         lines.append(f"- **Platform:** {platform}")
+    if model.get("root_screen"):
+        lines.append(f"- **Root Screen:** `{model['root_screen']}`")
     lines.append(f"- **Interactive Offline Report:** [index.html](index.html)")
     lines.append(
         f"- **Exploration Path Coverage:** {stats['paths_passed']} / {stats['paths_total']} passed "
@@ -820,12 +823,17 @@ def _render_summary_markdown(model: dict[str, Any]) -> str:
             if d["scene_screen"]:
                 lines.append(f"- **Scene:** `{d['scene_screen']}`")
             lines.append(f"- **Category / Severity:** {cat_label} / {d['severity']}")
-            if d["before"]["note"]:
-                lines.append(f"- **Before:** {d['before']['note']}")
-            if d["after"]["note"]:
-                lines.append(f"- **After:** {d['after']['note']}")
+            if d.get("what_changed"):
+                lines.append("- **What Changed:**")
+                for bullet in d["what_changed"]:
+                    lines.append(f"  - {bullet}")
+            else:
+                if d["before"]["note"]:
+                    lines.append(f"- **Before:** {d['before']['note']}")
+                if d["after"]["note"]:
+                    lines.append(f"- **After:** {d['after']['note']}")
             if d["fix_summary"]:
-                lines.append(f"- **Fix Summary:** {d['fix_summary']}")
+                lines.append(f"- **Technical Change:** {d['fix_summary']}")
             if d["changed_files"]:
                 files_str = ", ".join(f"`{f}`" for f in d["changed_files"])
                 lines.append(f"- **Changed Files:** {files_str}")
@@ -852,17 +860,60 @@ def _render_summary_markdown(model: dict[str, Any]) -> str:
     return "\n".join(lines).rstrip() + "\n"
 
 
+def _tarjan_sccs(nodes: list[str], adj: dict[str, list[str]]) -> list[list[str]]:
+    """Compute strongly connected components deterministically in Tarjan order."""
+    node_set = set(nodes)
+    index_counter = 0
+    indices: dict[str, int] = {}
+    lowlink: dict[str, int] = {}
+    stack: list[str] = []
+    on_stack: set[str] = set()
+    sccs: list[list[str]] = []
+
+    def strongconnect(v: str) -> None:
+        nonlocal index_counter
+        indices[v] = index_counter
+        lowlink[v] = index_counter
+        index_counter += 1
+        stack.append(v)
+        on_stack.add(v)
+        for w in adj.get(v, ()):
+            if w not in node_set:
+                continue
+            if w not in indices:
+                strongconnect(w)
+                lowlink[v] = min(lowlink[v], lowlink[w])
+            elif w in on_stack:
+                lowlink[v] = min(lowlink[v], indices[w])
+        if lowlink[v] == indices[v]:
+            comp: list[str] = []
+            while True:
+                w = stack.pop()
+                on_stack.remove(w)
+                comp.append(w)
+                if w == v:
+                    break
+            sccs.append(comp)
+
+    for sid in nodes:
+        if sid not in indices:
+            strongconnect(sid)
+    return sccs
+
+
 def _compute_layered_graph_layout(
     screens: list[dict[str, Any]],
     paths: list[dict[str, Any]],
+    root_screen: str | None = None,
 ) -> dict[str, Any]:
-    """Compute a 4-stage Sugiyama layered directed graph layout offline.
+    """Compute a 4-stage Sugiyama layered directed graph layout anchored at `root_screen`.
 
     Stages:
-      1. DFS cycle breaking (mark/reverse back-edges for DAG layering).
-      2. Longest-path topological layering (+ root compaction toward children).
+      0. Inject minimal `direct_entry` dashed bridges only for non-solid source SCCs.
+      1. Solid-first DFS cycle breaking seeded from `root_screen`.
+      2. Longest-path topological layering with `root_screen` pinned at Layer 0.
       3. Virtual routing nodes for multi-layer edges + multi-pass barycenter ordering.
-      4. Straight-chain alignment + vertical overlap resolution + routed waypoints.
+      4. Straight-chain alignment, deduplicated self-loops, and ranked node path lists.
     """
     node_w = 196
     node_h = 58
@@ -893,13 +944,23 @@ def _compute_layered_graph_layout(
     defect_counts: dict[str, int] = {}
     topo_map: dict[tuple[str, str], dict[str, Any]] = {}
     topo_order: list[tuple[str, str]] = []
-    self_loops: list[dict[str, Any]] = []
+    self_loop_map: dict[str, dict[str, Any]] = {}
+    direct_entry_paths_by_entry: dict[str, list[str]] = {}
+    direct_entry_order: list[str] = []
 
     for p in paths:
         pid = str(p.get("path_id") or "")
         entry = str(p.get("entry_screen") or "")
+        focus = str(p.get("focus_screen") or "")
         if entry:
             ensure_screen(entry)
+        if p.get("direct_entry") and entry:
+            if entry not in direct_entry_paths_by_entry:
+                direct_entry_paths_by_entry[entry] = []
+                direct_entry_order.append(entry)
+            if pid and pid not in direct_entry_paths_by_entry[entry]:
+                direct_entry_paths_by_entry[entry].append(pid)
+
         for st in p.get("steps") or []:
             u = str(st.get("from_screen") or "")
             v = str(st.get("to_screen") or "")
@@ -910,40 +971,116 @@ def _compute_layered_graph_layout(
                 ensure_screen(v)
             if u and v:
                 if u == v:
-                    self_loops.append({"from": u, "to": v, "path_id": pid, "action": act})
+                    if u not in self_loop_map:
+                        self_loop_map[u] = {"from": u, "to": u, "path_ids": [], "actions": []}
+                    if pid and pid not in self_loop_map[u]["path_ids"]:
+                        self_loop_map[u]["path_ids"].append(pid)
+                    if act and act not in self_loop_map[u]["actions"]:
+                        self_loop_map[u]["actions"].append(act)
                 else:
                     pair = (u, v)
                     if pair not in topo_map:
-                        topo_map[pair] = {"from": u, "to": v, "path_ids": [], "actions": []}
+                        topo_map[pair] = {
+                            "from": u,
+                            "to": v,
+                            "edge_kind": "transition",
+                            "path_ids": [],
+                            "actions": [],
+                        }
                         topo_order.append(pair)
                     if pid and pid not in topo_map[pair]["path_ids"]:
                         topo_map[pair]["path_ids"].append(pid)
                     if act and act not in topo_map[pair]["actions"]:
                         topo_map[pair]["actions"].append(act)
+
         for d in p.get("defects") or []:
-            sc = str(d.get("scene_screen") or entry or "")
-            if sc:
-                ensure_screen(sc)
-                defect_counts[sc] = defect_counts.get(sc, 0) + 1
+            sc = str(d.get("scene_screen") or "").strip()
+            target_sc = sc if sc in screen_meta else (focus if focus in screen_meta else entry)
+            if target_sc in screen_meta:
+                defect_counts[target_sc] = defect_counts.get(target_sc, 0) + 1
 
     if not appearance_order:
         return {"nodes": [], "edges": [], "width": 560, "height": 240}
 
-    # Stage 1: Cycle breaking via DFS (back-edges reversed in DAG, kept marked as reversed)
+    resolved_root = str(root_screen or "").strip()
+    if resolved_root and resolved_root in screen_meta:
+        effective_root = resolved_root
+    elif paths and str(paths[0].get("entry_screen") or "") in screen_meta:
+        effective_root = str(paths[0]["entry_screen"])
+    else:
+        effective_root = appearance_order[0]
+
+    # Stage 0: Compute solid-only reachability from `effective_root` and inject minimal dashed bridges
+    solid_adj: dict[str, list[str]] = {sid: [] for sid in appearance_order}
+    for u, v in topo_order:
+        solid_adj[u].append(v)
+
+    solid_reachable: set[str] = {effective_root}
+    rq: list[str] = [effective_root]
+    while rq:
+        cur = rq.pop(0)
+        for nxt in solid_adj[cur]:
+            if nxt not in solid_reachable:
+                solid_reachable.add(nxt)
+                rq.append(nxt)
+
+    non_solid = [sid for sid in appearance_order if sid not in solid_reachable]
+    direct_order: list[tuple[str, str]] = []
+    if non_solid:
+        sccs = _tarjan_sccs(non_solid, solid_adj)
+        comp_of: dict[str, int] = {}
+        for cid, comp in enumerate(sccs):
+            for sid in comp:
+                comp_of[sid] = cid
+        comp_indeg = {cid: 0 for cid in range(len(sccs))}
+        non_solid_set = set(non_solid)
+        for u, v in topo_order:
+            if u in non_solid_set and v in non_solid_set:
+                cu, cv = comp_of[u], comp_of[v]
+                if cu != cv:
+                    comp_indeg[cv] += 1
+
+        app_rank_map = {sid: idx for idx, sid in enumerate(appearance_order)}
+        direct_rank_map = {sid: idx for idx, sid in enumerate(direct_entry_order)}
+        for cid, comp in enumerate(sccs):
+            if comp_indeg[cid] != 0:
+                continue
+            direct_candidates = [sid for sid in comp if sid in direct_entry_paths_by_entry]
+            if direct_candidates:
+                target_sid = min(direct_candidates, key=lambda s: direct_rank_map[s])
+            else:
+                target_sid = min(comp, key=lambda s: app_rank_map[s])
+            pair = (effective_root, target_sid)
+            if pair not in topo_map:
+                topo_map[pair] = {
+                    "from": effective_root,
+                    "to": target_sid,
+                    "edge_kind": "direct_entry",
+                    "path_ids": list(direct_entry_paths_by_entry.get(target_sid) or []),
+                    "actions": ["Direct entry (skipped launch flow)"],
+                }
+                direct_order.append(pair)
+
+    all_edge_pairs = topo_order + direct_order
+
+    # Stage 1: Solid-first cycle breaking via DFS seeded at `effective_root`
     raw_adj: dict[str, list[str]] = {sid: [] for sid in appearance_order}
     raw_indeg: dict[str, int] = {sid: 0 for sid in appearance_order}
     for u, v in topo_order:
         raw_adj[u].append(v)
         raw_indeg[v] += 1
+    for u, v in direct_order:
+        raw_adj[u].append(v)
+        raw_indeg[v] += 1
 
-    dfs_seeds: list[str] = []
-    for p in paths:
-        e = str(p.get("entry_screen") or "")
-        if e and e not in dfs_seeds:
-            dfs_seeds.append(e)
+    dfs_seeds: list[str] = [effective_root]
     for sid in appearance_order:
         if raw_indeg[sid] == 0 and sid not in dfs_seeds:
             dfs_seeds.append(sid)
+    for p in paths:
+        e = str(p.get("entry_screen") or "")
+        if e and e in screen_meta and e not in dfs_seeds:
+            dfs_seeds.append(e)
     for sid in appearance_order:
         if sid not in dfs_seeds:
             dfs_seeds.append(sid)
@@ -967,7 +1104,7 @@ def _compute_layered_graph_layout(
     dag_edges: list[tuple[str, str, tuple[str, str], bool]] = []
     dag_succs: dict[str, list[str]] = {sid: [] for sid in appearance_order}
     dag_preds: dict[str, list[str]] = {sid: [] for sid in appearance_order}
-    for pair in topo_order:
+    for pair in all_edge_pairs:
         u, v = pair
         is_rev = pair in reversed_pairs
         du, dv = (v, u) if is_rev else (u, v)
@@ -978,7 +1115,7 @@ def _compute_layered_graph_layout(
             dag_succs[du].append(dv)
             dag_preds[dv].append(du)
 
-    # Stage 2: Longest-path topological layering
+    # Stage 2: Longest-path topological layering anchored at `effective_root`
     indeg: dict[str, int] = {sid: len(dag_preds[sid]) for sid in appearance_order}
     topo_seq: list[str] = []
     zero_q: list[str] = [sid for sid in dfs_seeds if indeg[sid] == 0]
@@ -996,9 +1133,9 @@ def _compute_layered_graph_layout(
             if layer_of[v] < layer_of[u] + 1:
                 layer_of[v] = layer_of[u] + 1
 
-    # Compact root nodes toward their earliest child so chains sit tightly together
+    # Compact non-root source nodes toward their earliest child while keeping `effective_root` pinned at Layer 0
     for u in reversed(topo_seq):
-        if not dag_preds[u] and dag_succs[u]:
+        if u != effective_root and not dag_preds[u] and dag_succs[u]:
             target_l = min(layer_of[c] for c in dag_succs[u]) - 1
             if target_l > layer_of[u]:
                 layer_of[u] = target_l
@@ -1024,7 +1161,7 @@ def _compute_layered_graph_layout(
         lu = layer_of[du]
         lv = layer_of[dv]
         if lv <= lu:
-            continue
+            raise AssertionError(f"DAG edge {du} -> {dv} violated topological layer order ({lu} -> {lv})")
         chain: list[str] = [du]
         for l in range(lu + 1, lv):
             vid = f"__v_{e_idx}_{l}"
@@ -1039,6 +1176,8 @@ def _compute_layered_graph_layout(
             seg_next[a].append(b)
             seg_prev[b].append(a)
         edge_chains.append({"orig": orig_pair, "reversed": is_rev, "chain": chain})
+
+    assert len(edge_chains) == len(dag_edges), "No DAG edges may be dropped during layout."
 
     for _ in range(6):
         # Forward sweep (left -> right)
@@ -1116,6 +1255,37 @@ def _compute_layered_graph_layout(
     if max_y_bottom > canvas_h:
         canvas_h = int(round(max_y_bottom))
 
+    def _ranked_path_ids_for_screen(sid: str) -> list[str]:
+        candidates: list[tuple[tuple[int, int, int, int, int], str]] = []
+        for p_idx, p in enumerate(paths):
+            pid = str(p.get("path_id") or "")
+            if not pid:
+                continue
+            p_entry = str(p.get("entry_screen") or "")
+            p_focus = str(p.get("focus_screen") or "")
+            p_steps = list(p.get("steps") or [])
+            touches_step = any(
+                str(st.get("from_screen") or "") == sid or str(st.get("to_screen") or "") == sid
+                for st in p_steps
+            )
+            defect_on_sid = any(
+                (str(d.get("scene_screen") or "").strip() or (p_focus if p_focus else p_entry)) == sid
+                for d in (p.get("defects") or [])
+            )
+            if not (p_entry == sid or p_focus == sid or touches_step or defect_on_sid):
+                continue
+            last_to = str(p_steps[-1].get("to_screen") or "") if p_steps else ""
+            rank = (
+                0 if defect_on_sid else 1,
+                0 if p_focus == sid else 1,
+                0 if last_to == sid else 1,
+                0 if p_entry == sid else 1,
+                p_idx,
+            )
+            candidates.append((rank, pid))
+        candidates.sort(key=lambda item: item[0])
+        return [pid for _, pid in candidates]
+
     nodes_out: list[dict[str, Any]] = []
     for l in range(max_layer + 1):
         for nid in layer_items[l]:
@@ -1132,7 +1302,9 @@ def _compute_layered_graph_layout(
                     "y": round(y, 1),
                     "w": node_w,
                     "h": node_h,
+                    "is_root": nid == effective_root,
                     "defect_count": defect_counts.get(nid, 0),
+                    "path_ids": _ranked_path_ids_for_screen(nid),
                 }
             )
 
@@ -1168,6 +1340,7 @@ def _compute_layered_graph_layout(
             {
                 "from": orig_u,
                 "to": orig_v,
+                "edge_kind": str(info.get("edge_kind") or "transition"),
                 "path_ids": list(info["path_ids"]),
                 "action": action,
                 "reversed": is_rev,
@@ -1175,15 +1348,18 @@ def _compute_layered_graph_layout(
             }
         )
 
-    for loop in self_loops:
-        u = loop["from"]
+    for u in appearance_order:
+        if u not in self_loop_map:
+            continue
+        loop = self_loop_map[u]
         ux, uy = coords[u]
         edges_out.append(
             {
                 "from": u,
                 "to": u,
-                "path_ids": [loop["path_id"]] if loop["path_id"] else [],
-                "action": loop["action"],
+                "edge_kind": "self_loop",
+                "path_ids": list(loop["path_ids"]),
+                "action": loop["actions"][0] if loop["actions"] else "inspect",
                 "reversed": True,
                 "points": [
                     [round(ux + node_w * 0.72, 1), round(uy, 1)],
@@ -1210,6 +1386,7 @@ def _render_offline_html(model: dict[str, Any]) -> str:
             "graph_layout": _compute_layered_graph_layout(
                 list(model.get("screens") or []),
                 list(model.get("paths") or []),
+                root_screen=str(model.get("root_screen") or "") or None,
             ),
         }
     title_escaped = html.escape(f"{model.get('app_name') or 'Auto Refine'} — Before / After Comparison Report")
@@ -1242,6 +1419,7 @@ def _render_offline_html(model: dict[str, Any]) -> str:
     --thumb-shadow: 0 1px 3px rgba(24, 24, 27, 0.12), 0 0 0 0.5px rgba(24, 24, 27, 0.08);
     --track-shadow: inset 0 1px 2px rgba(24, 24, 27, 0.06);
     --route: #2563eb;
+    --return-edge: #d97706;
     --dot-pass: #16a34a;
     --dot-warn: #d97706;
     --dot-open: #dc2626;
@@ -1263,6 +1441,7 @@ def _render_offline_html(model: dict[str, Any]) -> str:
       --thumb-shadow: 0 1px 3px rgba(0, 0, 0, 0.5), inset 0 1px 0 rgba(255, 255, 255, 0.10);
       --track-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.45);
       --route: #93c5fd;
+      --return-edge: #fbbf24;
       --dot-pass: #4ade80;
       --dot-warn: #fbbf24;
       --dot-open: #f87171;
@@ -1288,6 +1467,7 @@ def _render_offline_html(model: dict[str, Any]) -> str:
     --thumb-shadow: 0 1px 3px rgba(0, 0, 0, 0.5), inset 0 1px 0 rgba(255, 255, 255, 0.10);
     --track-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.45);
     --route: #93c5fd;
+    --return-edge: #fbbf24;
     --dot-pass: #4ade80;
     --dot-warn: #fbbf24;
     --dot-open: #f87171;
@@ -1425,6 +1605,18 @@ def _render_offline_html(model: dict[str, Any]) -> str:
     opacity: 0.38;
     cursor: default;
     transform: none;
+  }}
+  .btn-ink {{
+    background: var(--ink);
+    color: var(--bg);
+    border-color: var(--ink);
+    box-shadow: none;
+    font-weight: 600;
+  }}
+  .btn-ink:hover {{
+    background: var(--ink);
+    border-color: var(--ink);
+    opacity: 0.9;
   }}
   .icon-btn {{
     width: 34px;
@@ -2331,8 +2523,51 @@ def _render_offline_html(model: dict[str, Any]) -> str:
     font-size: 13.5px;
     color: var(--ink-secondary);
   }}
+  .what-changed-block {{
+    border-left: 3px solid var(--route);
+    background: var(--surface-subtle);
+    border-radius: 0 8px 8px 0;
+    padding: 12px 14px;
+    min-width: 0;
+  }}
+  .what-changed-list {{
+    margin: 6px 0 0 0;
+    padding-left: 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    font-size: 13.5px;
+    line-height: 1.55;
+    color: var(--ink);
+  }}
+  .observed-issue-copy {{
+    margin-top: 6px;
+    font-size: 13.5px;
+    line-height: 1.55;
+    color: var(--ink-secondary);
+  }}
+  .impl-details {{
+    border: 1px solid var(--hairline);
+    border-radius: 8px;
+    padding: 8px 12px;
+    background: var(--surface-subtle);
+  }}
+  .impl-details summary {{
+    font-weight: 500;
+    user-select: none;
+  }}
+  .impl-details-body {{
+    margin-top: 8px;
+    padding-top: 8px;
+    border-top: 1px solid var(--hairline);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    font-size: 12.5px;
+    color: var(--ink-secondary);
+  }}
   .fix-summary {{
-    font-size: 13px;
+    font-size: 12.5px;
     color: var(--ink-secondary);
   }}
   .fix-summary strong {{ color: var(--ink); font-weight: 600; }}
@@ -2438,7 +2673,8 @@ def _render_offline_html(model: dict[str, Any]) -> str:
   .map-view.pip #map-zoom-out,
   .map-view.pip #map-zoom-in,
   .map-view.pip #map-pip-btn,
-  .map-view.pip .map-hint-float {{
+  .map-view.pip .map-hint-float,
+  .map-view.pip .map-legend-float {{
     display: none;
   }}
   .map-view.pip.pip-wide #map-zoom-out,
@@ -2520,6 +2756,9 @@ def _render_offline_html(model: dict[str, Any]) -> str:
     touch-action: none;
     user-select: none;
     -webkit-user-select: none;
+    background-color: var(--surface-subtle);
+    background-image: radial-gradient(circle, var(--hairline-strong) 1px, transparent 1px);
+    background-size: 24px 24px;
   }}
   .map-viewport.dragging {{ cursor: grabbing; }}
   .map-stage-transform {{
@@ -2527,8 +2766,35 @@ def _render_offline_html(model: dict[str, Any]) -> str:
     left: 0;
     top: 0;
     transform-origin: 0 0;
+    will-change: transform;
+  }}
+  .map-mobile-meta,
+  .map-mobile-actions,
+  .map-mobile-legend-popover,
+  .map-node-sheet {{
+    display: none;
   }}
   #exploration-svg {{ display: block; }}
+  .map-node.map-node-pressing rect {{
+    opacity: 0.82;
+  }}
+  .map-view,
+  .map-viewport,
+  .map-stage-transform,
+  #exploration-svg,
+  #exploration-svg * {{
+    touch-action: none;
+  }}
+  .map-toolbar,
+  .map-toolbar *,
+  .mobile-dock,
+  .mobile-dock *,
+  .map-node-sheet,
+  .map-node-sheet *,
+  .map-mobile-legend-popover,
+  .map-mobile-legend-popover * {{
+    touch-action: manipulation;
+  }}
   .map-hint-float {{
     position: absolute;
     left: 16px;
@@ -2540,6 +2806,46 @@ def _render_offline_html(model: dict[str, Any]) -> str:
     font-size: 11.5px;
     color: var(--ink-secondary);
     pointer-events: none;
+  }}
+  .map-legend-float {{
+    position: absolute;
+    right: 16px;
+    bottom: 16px;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 5px 11px;
+    border-radius: 8px;
+    background: color-mix(in srgb, var(--bg) 90%, transparent);
+    border: 1px solid var(--hairline);
+    font-size: 11px;
+    color: var(--ink-secondary);
+    pointer-events: none;
+  }}
+  .map-legend-item {{
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    white-space: nowrap;
+  }}
+  .map-legend-swatch {{
+    width: 18px;
+    height: 2px;
+    display: inline-block;
+  }}
+  .map-legend-swatch.solid {{
+    background: var(--ink-secondary);
+  }}
+  .map-legend-swatch.direct {{
+    background: repeating-linear-gradient(90deg, var(--ink-secondary) 0 5px, transparent 5px 8px);
+  }}
+  .map-legend-swatch.ret {{
+    background: repeating-linear-gradient(90deg, var(--return-edge) 0 2.5px, transparent 2.5px 5px);
+  }}
+  @media (max-width: 520px) {{
+    .map-legend-float {{
+      display: none;
+    }}
   }}
 
   /* Mobile Topbar & Thumb Dock (Hidden on Desktop) */
@@ -2639,7 +2945,8 @@ def _render_offline_html(model: dict[str, Any]) -> str:
     border-top: 1px solid var(--hairline);
   }}
 
-  body.lightbox-open {{
+  body.lightbox-open,
+  body.map-fullscreen-open {{
     overflow: hidden;
     overscroll-behavior: none;
   }}
@@ -3119,10 +3426,18 @@ def _render_offline_html(model: dict[str, Any]) -> str:
       padding-bottom: calc(57px + env(safe-area-inset-bottom));
     }}
     .map-view .map-toolbar {{
-      padding: 10px 14px;
+      height: 50px;
+      padding: 0 max(14px, env(safe-area-inset-left)) 0 max(14px, env(safe-area-inset-right));
       flex-wrap: nowrap;
+      border-bottom: 1px solid var(--hairline);
+      background: color-mix(in srgb, var(--bg) 88%, transparent);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
     }}
     .map-view .map-toolbar .section-heading {{
+      font-size: 15px;
+      font-weight: 650;
+      letter-spacing: -0.02em;
       white-space: nowrap;
       flex: 0 0 auto;
     }}
@@ -3130,17 +3445,139 @@ def _render_offline_html(model: dict[str, Any]) -> str:
       flex: 1 1 auto;
       min-width: 0;
       flex-wrap: nowrap;
+      gap: 8px;
+      overflow: hidden;
     }}
     .map-view .map-toolbar-right {{
       display: none;
     }}
     .map-view #map-path-select {{
-      display: block;
-      min-height: 36px;
-      font-size: 16px;
-      max-width: 100%;
-      flex: 1 1 auto;
+      display: none;
+    }}
+    .map-view .map-mobile-meta {{
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      color: var(--ink-secondary);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      font-variant-numeric: tabular-nums;
+    }}
+    .map-view .map-mobile-actions {{
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex: 0 0 auto;
+    }}
+    .map-view .map-mobile-actions .icon-btn {{
+      width: 30px;
+      height: 30px;
+      border-radius: 8px;
+    }}
+    .map-view .map-mobile-legend-popover {{
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      position: absolute;
+      top: 10px;
+      right: max(12px, env(safe-area-inset-right));
+      z-index: 35;
+      width: min(272px, calc(100% - 24px));
+      padding: 12px 14px;
+      border-radius: 12px;
+      border: 1px solid var(--hairline-strong);
+      background: color-mix(in srgb, var(--bg) 94%, transparent);
+      backdrop-filter: blur(16px);
+      -webkit-backdrop-filter: blur(16px);
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.24);
+      font-size: 12px;
+      color: var(--ink-secondary);
+    }}
+    .map-view .map-mobile-legend-gestures {{
+      padding-top: 8px;
+      border-top: 1px solid var(--hairline);
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      font-size: 11.5px;
+      color: var(--ink-tertiary);
+    }}
+    .map-view .map-node-sheet {{
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      position: absolute;
+      left: max(12px, env(safe-area-inset-left));
+      right: max(12px, env(safe-area-inset-right));
+      bottom: 12px;
+      z-index: 30;
+      padding: 12px 14px;
+      border-radius: 12px;
+      border: 1px solid var(--hairline-strong);
+      background: color-mix(in srgb, var(--surface) 94%, transparent);
+      backdrop-filter: blur(16px);
+      -webkit-backdrop-filter: blur(16px);
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.24);
+      transition: transform 200ms cubic-bezier(0.2, 0.9, 0.25, 1), opacity 160ms ease;
+    }}
+    .map-view .map-node-sheet.sheet-hidden {{
+      transform: translateY(14px);
+      opacity: 0;
+      pointer-events: none;
+    }}
+    .map-sheet-head {{
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 10px;
+    }}
+    .map-sheet-head-main {{
       min-width: 0;
+      flex: 1 1 auto;
+    }}
+    .map-sheet-title {{
+      margin: 2px 0 0;
+      font-size: 15px;
+      font-weight: 600;
+      letter-spacing: -0.015em;
+      color: var(--ink);
+      line-height: 1.3;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }}
+    .map-sheet-close {{
+      width: 28px;
+      height: 28px;
+      border-radius: 7px;
+    }}
+    .map-sheet-route {{
+      border-left: 2px solid var(--route);
+      background: var(--surface-subtle);
+      border-radius: 0 7px 7px 0;
+      padding: 7px 10px;
+      font-size: 12.5px;
+      font-weight: 500;
+      color: var(--ink);
+      line-height: 1.35;
+      overflow: hidden;
+      display: -webkit-box;
+      -webkit-line-clamp: 2;
+      -webkit-box-orient: vertical;
+    }}
+    .map-sheet-actions {{
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }}
+    .map-sheet-actions .btn {{
+      min-height: 36px;
+      padding: 6px 12px;
+    }}
+    .map-sheet-actions .btn-ink {{
+      flex: 1 1 auto;
     }}
     .map-view .pip-resize-handle {{
       display: none !important;
@@ -3247,7 +3684,13 @@ def _render_offline_html(model: dict[str, Any]) -> str:
         <div class="map-toolbar">
           <div class="map-toolbar-left">
             <span class="section-heading" style="margin:0;">Exploration Map</span>
+            <span class="map-mobile-meta" id="map-mobile-meta"></span>
             <select id="map-path-select" aria-label="Highlight exploration path"></select>
+          </div>
+          <div class="map-mobile-actions">
+            <button id="map-mobile-legend-btn" class="btn icon-btn" type="button" aria-label="Toggle map legend and gesture guide" title="Map legend">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" y1="7" x2="10" y2="7"/><line x1="14" y1="7" x2="20" y2="7"/><line x1="4" y1="12" x2="10" y2="12" stroke-dasharray="2 2"/><line x1="14" y1="12" x2="20" y2="12"/><line x1="4" y1="17" x2="10" y2="17" stroke-dasharray="1 2"/><line x1="14" y1="17" x2="20" y2="17"/></svg>
+            </button>
           </div>
           <div class="map-toolbar-right">
             <button id="map-zoom-out" class="btn" type="button" aria-label="Zoom out">&minus;</button>
@@ -3265,7 +3708,38 @@ def _render_offline_html(model: dict[str, Any]) -> str:
           <div class="map-stage-transform" id="map-stage-transform">
             <svg id="exploration-svg" width="900" height="300" aria-label="Visual Exploration Map"></svg>
           </div>
-          <div class="map-hint-float">Drag to pan &middot; Scroll or +/&minus; to zoom &middot; Click any node to review</div>
+          <div id="map-mobile-legend-popover" class="map-mobile-legend-popover hidden" aria-label="Mobile map legend and gestures">
+            <div class="micro-label">Edge Legend</div>
+            <span class="map-legend-item"><span class="map-legend-swatch solid"></span>Transition</span>
+            <span class="map-legend-item"><span class="map-legend-swatch direct"></span>Direct Entry</span>
+            <span class="map-legend-item"><span class="map-legend-swatch ret"></span>Return / Loop</span>
+            <div class="map-mobile-legend-gestures">
+              <span>Tap node to inspect &middot; Double-tap to focus</span>
+              <span>Double-tap canvas to zoom &middot; Hold &amp; drag on 2nd tap</span>
+            </div>
+          </div>
+          <div id="map-node-sheet" class="map-node-sheet sheet-hidden" aria-label="Selected Screen Inspector">
+            <div class="map-sheet-head">
+              <div class="map-sheet-head-main">
+                <div class="micro-label" id="map-sheet-kicker">Screen</div>
+                <h4 class="map-sheet-title" id="map-sheet-title"></h4>
+                <div class="meta-row" id="map-sheet-meta" style="margin-top:3px;font-size:12px;"></div>
+              </div>
+              <button id="map-sheet-close" class="btn icon-btn map-sheet-close" type="button" aria-label="Dismiss screen card">&times;</button>
+            </div>
+            <div class="map-sheet-route" id="map-sheet-path-title"></div>
+            <div class="map-sheet-actions">
+              <button id="map-sheet-focus" class="btn" type="button">Focus</button>
+              <button id="map-sheet-cycle" class="btn" type="button">Next Path</button>
+              <button id="map-sheet-open" class="btn btn-ink" type="button">Open Path &rarr;</button>
+            </div>
+          </div>
+          <div class="map-hint-float">Drag to pan &middot; Scroll or +/&minus; to zoom &middot; Click node to cycle paths</div>
+          <div class="map-legend-float" aria-label="Exploration map edge legend">
+            <span class="map-legend-item"><span class="map-legend-swatch solid"></span>Transition</span>
+            <span class="map-legend-item"><span class="map-legend-swatch direct"></span>Direct Entry</span>
+            <span class="map-legend-item"><span class="map-legend-swatch ret"></span>Return / Loop</span>
+          </div>
         </div>
       </section>
     </main>
@@ -3432,8 +3906,14 @@ def _render_offline_html(model: dict[str, Any]) -> str:
     stepsOverlay: false,
     stepsDockPref: 'auto',
     displayCal: null,
+    mapSelectedScreenId: null,
+    mapFocusedScreenId: null,
+    mapFitScale: 1,
     mapTransform: {{ scale: 1, tx: 24, ty: 24 }}
   }};
+  let mapAnimRaf = 0;
+  let mapInertiaRaf = 0;
+  let clearPendingMapTap = () => {{}};
   let lightboxAnnScope = null;
   window.__annRegistry = {{}};
 
@@ -4389,6 +4869,7 @@ def _render_offline_html(model: dict[str, Any]) -> str:
       applyPipSize();
       if (state.mapMode !== 'hidden') fitMapToViewport();
     }}
+    document.body.classList.toggle('map-fullscreen-open', !isDesktop() && state.mapMode === 'fullscreen');
     if (!lightbox.classList.contains('hidden')) fitLightboxImage();
   }});
   window.addEventListener('orientationchange', () => {{
@@ -4488,47 +4969,276 @@ def _render_offline_html(model: dict[str, Any]) -> str:
     return d;
   }}
 
+  function stopMapAnimations() {{
+    if (mapAnimRaf) {{
+      cancelAnimationFrame(mapAnimRaf);
+      mapAnimRaf = 0;
+    }}
+    if (mapInertiaRaf) {{
+      cancelAnimationFrame(mapInertiaRaf);
+      mapInertiaRaf = 0;
+    }}
+  }}
+
+  function clampMapTransform(scale, tx, ty) {{
+    const vp = document.getElementById('map-viewport');
+    const layout = MODEL.graph_layout || {{ width: 640, height: 280 }};
+    const vw = (vp && vp.clientWidth) ? vp.clientWidth : 640;
+    const vh = (vp && vp.clientHeight) ? vp.clientHeight : 320;
+    const minScale = Math.min(0.18, (state.mapFitScale || 0.25) * 0.75);
+    const s = Math.min(3.0, Math.max(minScale, scale));
+    const gw = (layout.width || 640) * s;
+    const gh = (layout.height || 280) * s;
+    const marginX = Math.min(vw * 0.48, 180);
+    const marginY = Math.min(vh * 0.44, 180);
+    const minTx = Math.min(vw - gw - 20, marginX - gw);
+    const maxTx = Math.max(20, vw - marginX);
+    const minTy = Math.min(vh - gh - 20, marginY - gh);
+    const maxTy = Math.max(20, vh - marginY);
+    return {{
+      scale: s,
+      tx: Math.min(maxTx, Math.max(minTx, tx)),
+      ty: Math.min(maxTy, Math.max(minTy, ty))
+    }};
+  }}
+
   function applyMapTransform() {{
     const el = document.getElementById('map-stage-transform');
+    const vp = document.getElementById('map-viewport');
+    const {{ scale, tx, ty }} = state.mapTransform;
     if (el) {{
-      const {{ scale, tx, ty }} = state.mapTransform;
-      el.style.transform = `translate(${{tx}}px, ${{ty}}px) scale(${{scale}})`;
+      el.style.transform = `translate3d(${{tx}}px, ${{ty}}px, 0) scale(${{scale}})`;
     }}
-    const pctText = Math.round(state.mapTransform.scale * 100) + '%';
+    if (vp) {{
+      vp.style.backgroundPosition = `${{Math.round(tx)}}px ${{Math.round(ty)}}px`;
+    }}
+    const pctText = Math.round(scale * 100) + '%';
     const fitBtn = document.getElementById('map-zoom-fit');
     const dockScaleBtn = document.getElementById('dock-scale-fit');
     if (fitBtn) fitBtn.textContent = pctText;
     if (dockScaleBtn) dockScaleBtn.textContent = pctText;
   }}
 
-  function fitMapToViewport() {{
+  function animateMapTransformTo(target, durationMs = 250) {{
+    stopMapAnimations();
+    const clamped = clampMapTransform(target.scale, target.tx, target.ty);
+    const start = {{ ...state.mapTransform }};
+    const t0 = performance.now();
+    const tick = (now) => {{
+      const u = Math.min(1, (now - t0) / Math.max(16, durationMs));
+      const ease = 1 - Math.pow(1 - u, 3);
+      state.mapTransform = {{
+        scale: start.scale + (clamped.scale - start.scale) * ease,
+        tx: start.tx + (clamped.tx - start.tx) * ease,
+        ty: start.ty + (clamped.ty - start.ty) * ease
+      }};
+      applyMapTransform();
+      if (u < 1) {{
+        mapAnimRaf = requestAnimationFrame(tick);
+      }} else {{
+        mapAnimRaf = 0;
+      }}
+    }};
+    mapAnimRaf = requestAnimationFrame(tick);
+  }}
+
+  function computeMapFitTransform() {{
     const vp = document.getElementById('map-viewport');
     const layout = MODEL.graph_layout;
-    if (!vp || !layout || !vp.clientWidth || !vp.clientHeight) return;
+    if (!vp || !layout || !vp.clientWidth || !vp.clientHeight) return null;
     const gw = layout.width || 600;
     const gh = layout.height || 300;
     const pad = state.mapMode === 'pip' ? 16 : 28;
-    const scale = Math.min(1.18, Math.max(0.18, Math.min((vp.clientWidth - pad) / gw, (vp.clientHeight - pad) / gh)));
+    const sheetEl = document.getElementById('map-node-sheet');
+    const bottomReserve = (!isDesktop() && sheetEl && !sheetEl.classList.contains('sheet-hidden'))
+      ? ((sheetEl.offsetHeight || 168) + 20)
+      : 0;
+    const availW = Math.max(100, vp.clientWidth - pad);
+    const availH = Math.max(100, vp.clientHeight - pad - bottomReserve);
+    const scale = Math.min(1.18, Math.max(0.18, Math.min(availW / gw, availH / gh)));
+    state.mapFitScale = scale;
     const tx = (vp.clientWidth - gw * scale) / 2;
-    const ty = (vp.clientHeight - gh * scale) / 2;
-    state.mapTransform = {{ scale, tx, ty }};
-    applyMapTransform();
+    const ty = (availH + pad - gh * scale) / 2;
+    return {{ scale, tx, ty }};
+  }}
+
+  function fitMapToViewport(opts = {{}}) {{
+    const target = computeMapFitTransform();
+    if (!target) return;
+    state.mapFocusedScreenId = null;
+    if (opts && opts.animated) {{
+      animateMapTransformTo(target, 250);
+    }} else {{
+      stopMapAnimations();
+      state.mapTransform = target;
+      applyMapTransform();
+    }}
+    renderMapNodeSheet();
   }}
 
   function zoomMapBy(factor, anchorX, anchorY) {{
     const vp = document.getElementById('map-viewport');
     if (!vp) return;
+    stopMapAnimations();
+    state.mapFocusedScreenId = null;
     const cx = typeof anchorX === 'number' ? anchorX : vp.clientWidth / 2;
     const cy = typeof anchorY === 'number' ? anchorY : vp.clientHeight / 2;
     const oldScale = state.mapTransform.scale;
     const nextScale = Math.min(3.0, Math.max(0.18, oldScale * factor));
     const ratio = nextScale / oldScale;
-    state.mapTransform = {{
-      scale: nextScale,
-      tx: cx - (cx - state.mapTransform.tx) * ratio,
-      ty: cy - (cy - state.mapTransform.ty) * ratio
-    }};
+    state.mapTransform = clampMapTransform(
+      nextScale,
+      cx - (cx - state.mapTransform.tx) * ratio,
+      cy - (cy - state.mapTransform.ty) * ratio
+    );
     applyMapTransform();
+    renderMapNodeSheet();
+  }}
+
+  function getRankedPathsForScreen(sid) {{
+    const layout = MODEL.graph_layout || {{ nodes: [] }};
+    const np = (layout.nodes || []).find(item => item.screen_id === sid);
+    if (np && Array.isArray(np.path_ids) && np.path_ids.length > 0) return np.path_ids;
+    return (MODEL.paths || []).filter(p =>
+      p.entry_screen === sid ||
+      p.focus_screen === sid ||
+      (p.steps || []).some(st => st.from_screen === sid || st.to_screen === sid)
+    ).map(p => p.path_id);
+  }}
+
+  function focusMapNode(sid) {{
+    const vp = document.getElementById('map-viewport');
+    const layout = MODEL.graph_layout || {{ nodes: [] }};
+    const np = (layout.nodes || []).find(item => item.screen_id === sid);
+    if (!vp || !np || !vp.clientWidth || !vp.clientHeight) return;
+    const vw = vp.clientWidth;
+    const vh = vp.clientHeight;
+    const sheetEl = document.getElementById('map-node-sheet');
+    const bottomSafe = (!isDesktop() && sheetEl && !sheetEl.classList.contains('sheet-hidden'))
+      ? ((sheetEl.offsetHeight || 168) + 20)
+      : 28;
+    const availH = Math.max(140, vh - bottomSafe - 24);
+    const focusScale = Math.min(1.5, Math.max(1.22, (vw - 72) / (np.w || 196)));
+    const alreadyFocused = state.mapFocusedScreenId === sid && state.mapTransform.scale >= focusScale * 0.85;
+    if (alreadyFocused) {{
+      fitMapToViewport({{ animated: true }});
+      return;
+    }}
+    state.mapFocusedScreenId = sid;
+    const nodeCx = np.x + np.w / 2;
+    const nodeCy = np.y + np.h / 2;
+    const targetTx = vw / 2 - nodeCx * focusScale;
+    const targetTy = 12 + availH / 2 - nodeCy * focusScale;
+    animateMapTransformTo({{ scale: focusScale, tx: targetTx, ty: targetTy }}, 260);
+    renderMapNodeSheet();
+  }}
+
+  function doubleTapMapCanvas(localX, localY) {{
+    const fit = computeMapFitTransform();
+    if (!fit) return;
+    state.mapFocusedScreenId = null;
+    if (state.mapTransform.scale > fit.scale * 1.35) {{
+      animateMapTransformTo(fit, 240);
+      renderMapNodeSheet();
+      return;
+    }}
+    const nextScale = Math.min(2.2, Math.max(fit.scale * 2.1, 0.95));
+    const ratio = nextScale / state.mapTransform.scale;
+    const nextTx = localX - (localX - state.mapTransform.tx) * ratio;
+    const nextTy = localY - (localY - state.mapTransform.ty) * ratio;
+    animateMapTransformTo({{ scale: nextScale, tx: nextTx, ty: nextTy }}, 240);
+    renderMapNodeSheet();
+  }}
+
+  function renderMapNodeSheet() {{
+    const sheet = document.getElementById('map-node-sheet');
+    if (!sheet) return;
+    if (isDesktop() || state.mapMode !== 'fullscreen' || !state.mapSelectedScreenId) {{
+      sheet.classList.add('sheet-hidden');
+      return;
+    }}
+    const layout = MODEL.graph_layout || {{ nodes: [] }};
+    const np = (layout.nodes || []).find(item => item.screen_id === state.mapSelectedScreenId);
+    if (!np) {{
+      sheet.classList.add('sheet-hidden');
+      return;
+    }}
+    const ranked = getRankedPathsForScreen(np.screen_id);
+    if (ranked.length > 0 && !ranked.includes(state.selectedPathId)) {{
+      state.selectedPathId = ranked[0];
+    }}
+    const idx = Math.max(0, ranked.indexOf(state.selectedPathId));
+    const activePid = ranked[idx] || state.selectedPathId;
+    const activePath = (MODEL.paths || []).find(p => p.path_id === activePid);
+    const isRoot = Boolean(np.is_root || (MODEL.root_screen && np.screen_id === MODEL.root_screen));
+    const dCnt = np.defect_count || 0;
+    const dLabel = dCnt === 0 ? 'No issues' : (dCnt === 1 ? '1 fix' : `${{dCnt}} fixes`);
+    const pLabel = `${{ranked.length}} ${{ranked.length === 1 ? 'path' : 'paths'}}`;
+
+    const kickerEl = document.getElementById('map-sheet-kicker');
+    const titleEl = document.getElementById('map-sheet-title');
+    const metaEl = document.getElementById('map-sheet-meta');
+    const pathEl = document.getElementById('map-sheet-path-title');
+    const focusBtn = document.getElementById('map-sheet-focus');
+    const cycleBtn = document.getElementById('map-sheet-cycle');
+
+    if (kickerEl) {{
+      const baseKicker = isRoot ? 'Root Screen' : 'Screen';
+      kickerEl.textContent = ranked.length > 0 ? `${{baseKicker}} \u00b7 Path ${{idx + 1}} of ${{ranked.length}}` : baseKicker;
+    }}
+    if (titleEl) titleEl.textContent = String(np.title || np.screen_id);
+    if (metaEl) {{
+      const dotCls = dCnt > 0 ? 'passed' : '';
+      const directMeta = (activePath && activePath.direct_entry)
+        ? '<span class="meta-sep">&middot;</span><span>Direct Entry</span>'
+        : '';
+      metaEl.innerHTML = `<span class="status-pill"><span class="status-dot ${{dotCls}}"></span>${{esc(dLabel)}}</span><span class="meta-sep">&middot;</span><span>${{esc(pLabel)}}</span>${{directMeta}}`;
+    }}
+    if (pathEl) {{
+      pathEl.textContent = activePath ? (activePath.title || activePath.path_id) : (activePid || 'No associated path');
+    }}
+    if (focusBtn) {{
+      focusBtn.textContent = (state.mapFocusedScreenId === np.screen_id) ? 'Reset Fit' : 'Focus';
+    }}
+    if (cycleBtn) {{
+      cycleBtn.classList.toggle('hidden', ranked.length <= 1);
+      cycleBtn.textContent = `Next (${{idx + 1}}/${{ranked.length}})`;
+    }}
+    sheet.classList.remove('sheet-hidden');
+  }}
+
+  function selectMobileMapNode(sid, allowCycle) {{
+    const ranked = getRankedPathsForScreen(sid);
+    if (ranked.length === 0) return;
+    if (allowCycle && state.mapSelectedScreenId === sid && ranked.length > 1) {{
+      const curIdx = ranked.indexOf(state.selectedPathId);
+      state.selectedPathId = ranked[(curIdx + 1) % ranked.length];
+    }} else {{
+      state.mapSelectedScreenId = sid;
+      if (!ranked.includes(state.selectedPathId)) {{
+        state.selectedPathId = ranked[0];
+      }}
+    }}
+    state.selectedScreenId = sid;
+    const legendPop = document.getElementById('map-mobile-legend-popover');
+    if (legendPop) legendPop.classList.add('hidden');
+    renderExplorationMap();
+    renderSidebarLists();
+  }}
+
+  function activateDesktopMapNode(sid) {{
+    const ranked = getRankedPathsForScreen(sid);
+    if (ranked.length === 0) return;
+    const curIdx = ranked.indexOf(state.selectedPathId);
+    const nextId = curIdx >= 0 ? ranked[(curIdx + 1) % ranked.length] : ranked[0];
+    state.selectedPathId = nextId;
+    state.selectedScreenId = sid;
+    state.mode = 'exploration_path';
+    if (state.mapMode === 'fullscreen') {{
+      setMapMode('pip');
+    }}
+    renderApp();
+    scrollReviewToTop();
   }}
 
   function renderExplorationMap() {{
@@ -4540,14 +5250,24 @@ def _render_offline_html(model: dict[str, Any]) -> str:
     svg.setAttribute('height', String(height));
     svg.setAttribute('viewBox', `0 0 ${{width}} ${{height}}`);
 
+    const mobMeta = document.getElementById('map-mobile-meta');
+    if (mobMeta) {{
+      mobMeta.textContent = `${{MODEL.stats.screens_total}} screens \u00b7 ${{MODEL.stats.paths_total}} paths`;
+    }}
+
     const activeScreens = new Set();
     const selPath = (MODEL.paths || []).find(p => p.path_id === state.selectedPathId);
     if (selPath) {{
       if (selPath.entry_screen) activeScreens.add(selPath.entry_screen);
+      if (selPath.focus_screen) activeScreens.add(selPath.focus_screen);
       (selPath.steps || []).forEach(st => {{
         if (st.from_screen) activeScreens.add(st.from_screen);
         if (st.to_screen) activeScreens.add(st.to_screen);
       }});
+      const hasVisibleBridge = (layout.edges || []).some(e =>
+        e.edge_kind === 'direct_entry' && (e.path_ids || []).includes(selPath.path_id)
+      );
+      if (hasVisibleBridge && MODEL.root_screen) activeScreens.add(MODEL.root_screen);
     }}
 
     let inner = `
@@ -4556,6 +5276,18 @@ def _render_offline_html(model: dict[str, Any]) -> str:
           <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--ink-tertiary)" />
         </marker>
         <marker id="map-arrow-active" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--route)" />
+        </marker>
+        <marker id="map-arrow-direct" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="var(--surface)" stroke="var(--ink-tertiary)" stroke-width="1.3" />
+        </marker>
+        <marker id="map-arrow-direct-active" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+          <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="var(--surface)" stroke="var(--route)" stroke-width="1.5" />
+        </marker>
+        <marker id="map-arrow-return" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--return-edge)" />
+        </marker>
+        <marker id="map-arrow-return-active" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
           <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--route)" />
         </marker>
       </defs>
@@ -4572,12 +5304,22 @@ def _render_offline_html(model: dict[str, Any]) -> str:
     const drawEdge = (e, isAct) => {{
       const d = buildEdgeSvgPath(e.points, e.reversed);
       if (!d) return '';
-      const stroke = isAct ? 'var(--route)' : 'var(--hairline-strong)';
-      const sw = isAct ? '2' : '1.2';
-      const dash = e.reversed ? ' stroke-dasharray="4 4"' : '';
-      const marker = isAct ? 'url(#map-arrow-active)' : 'url(#map-arrow)';
+      const kind = e.edge_kind || (e.reversed ? 'return' : 'transition');
+      let stroke = isAct ? 'var(--route)' : 'var(--hairline-strong)';
+      let dash = '';
+      let marker = isAct ? 'url(#map-arrow-active)' : 'url(#map-arrow)';
+      if (e.reversed || kind === 'self_loop') {{
+        stroke = isAct ? 'var(--route)' : 'var(--return-edge)';
+        dash = ' stroke-dasharray="2.5 3.5"';
+        marker = isAct ? 'url(#map-arrow-return-active)' : 'url(#map-arrow-return)';
+      }} else if (kind === 'direct_entry') {{
+        stroke = isAct ? 'var(--route)' : 'var(--ink-tertiary)';
+        dash = ' stroke-dasharray="7 4"';
+        marker = isAct ? 'url(#map-arrow-direct-active)' : 'url(#map-arrow-direct)';
+      }}
+      const sw = isAct ? '2' : (kind === 'direct_entry' ? '1.35' : '1.2');
       const titleTag = e.action ? `<title>${{esc(e.action)}}</title>` : '';
-      return `<path d="${{d}}" fill="none" stroke="${{stroke}}" stroke-width="${{sw}}"${{dash}} marker-end="${{marker}}">${{titleTag}}</path>`;
+      return `<path class="map-edge map-edge-${{esc(kind)}}" data-edge-kind="${{esc(kind)}}" d="${{d}}" fill="none" stroke="${{stroke}}" stroke-width="${{sw}}"${{dash}} marker-end="${{marker}}">${{titleTag}}</path>`;
     }};
 
     inactiveEdges.forEach(e => {{ inner += drawEdge(e, false); }});
@@ -4586,17 +5328,35 @@ def _render_offline_html(model: dict[str, Any]) -> str:
     (layout.nodes || []).forEach(np => {{
       const sid = np.screen_id;
       const isAct = activeScreens.has(sid);
+      const isSel = Boolean(!isDesktop() && state.mapSelectedScreenId === sid);
+      const isRoot = Boolean(np.is_root || (MODEL.root_screen && sid === MODEL.root_screen));
       const dCnt = np.defect_count || 0;
       const countText = dCnt === 0 ? 'No issues' : (dCnt === 1 ? '1 fix' : `${{dCnt}} fixes`);
-      const stroke = isAct ? 'var(--ink)' : 'var(--hairline-strong)';
-      const sw = isAct ? '1.6' : '1';
+      const pCnt = (np.path_ids || []).length;
+      const subText = pCnt > 0 ? `${{countText}} \u00b7 ${{pCnt}} ${{pCnt === 1 ? 'path' : 'paths'}}` : countText;
+      const rawTitle = String(np.title || sid);
+      const dispTitle = rawTitle.length > 19 ? (rawTitle.slice(0, 18) + '\u2026') : rawTitle;
+      const fill = isSel ? 'var(--thumb-bg)' : 'var(--surface)';
+      const stroke = isSel ? 'var(--ink)' : (isAct ? 'var(--ink)' : (isRoot ? 'var(--route)' : 'var(--hairline-strong)'));
+      const sw = isSel ? '1.8' : (isAct ? '1.6' : (isRoot ? '1.3' : '1'));
+      const selFrame = isSel
+        ? `<rect class="map-node-sel-frame" x="${{np.x - 3.5}}" y="${{np.y - 3.5}}" width="${{np.w + 7}}" height="${{np.h + 7}}" rx="11" fill="none" stroke="var(--ink)" stroke-width="1" stroke-opacity="0.45" />`
+        : '';
+      const rootAccent = isRoot
+        ? `<rect x="${{np.x}}" y="${{np.y}}" width="4" height="${{np.h}}" rx="2" fill="var(--route)" /><text class="map-root-badge" x="${{np.x + 12}}" y="${{np.y + 13}}" fill="var(--route)" font-size="9" font-weight="700" letter-spacing="0.06em">ROOT</text>`
+        : '';
+      const titleY = isRoot ? (np.y + 30) : (np.y + 24);
+      const subY = isRoot ? (np.y + 46) : (np.y + 42);
       const dot = isAct ? `<circle cx="${{np.x + np.w - 13}}" cy="${{np.y + 17}}" r="3.2" fill="var(--route)" />` : '';
       inner += `
-        <g class="map-node" data-screen="${{esc(sid)}}" style="cursor:pointer;">
-          <rect x="${{np.x}}" y="${{np.y}}" width="${{np.w}}" height="${{np.h}}" rx="8" fill="var(--surface)" stroke="${{stroke}}" stroke-width="${{sw}}" />
+        <g class="map-node${{isRoot ? ' map-node-root' : ''}}${{isSel ? ' map-node-selected' : ''}}" data-screen="${{esc(sid)}}" data-is-root="${{isRoot ? 'true' : 'false'}}" style="cursor:pointer;">
+          <title>${{esc(rawTitle)}}</title>
+          ${{selFrame}}
+          <rect x="${{np.x}}" y="${{np.y}}" width="${{np.w}}" height="${{np.h}}" rx="8" fill="${{fill}}" stroke="${{stroke}}" stroke-width="${{sw}}" />
+          ${{rootAccent}}
           ${{dot}}
-          <text x="${{np.x + 12}}" y="${{np.y + 24}}" fill="var(--ink)" font-size="12.5" font-weight="${{isAct ? '600' : '500'}}">${{esc((np.title || sid).slice(0, 21))}}</text>
-          <text x="${{np.x + 12}}" y="${{np.y + 42}}" fill="var(--ink-tertiary)" font-size="11">${{esc(countText)}}</text>
+          <text x="${{np.x + 12}}" y="${{titleY}}" fill="var(--ink)" font-size="12.5" font-weight="${{isSel || isAct ? '600' : '500'}}">${{esc(dispTitle)}}</text>
+          <text x="${{np.x + 12}}" y="${{subY}}" fill="var(--ink-tertiary)" font-size="11">${{esc(subText)}}</text>
         </g>
       `;
     }});
@@ -4604,22 +5364,13 @@ def _render_offline_html(model: dict[str, Any]) -> str:
     svg.innerHTML = inner;
     svg.querySelectorAll('.map-node').forEach(node => {{
       node.addEventListener('click', () => {{
-        if (window.__mapJustDragged) return;
+        if (window.__mapJustDragged || window.__mapHandledByPointerTap) return;
         const sid = node.getAttribute('data-screen');
-        const match = (MODEL.paths || []).find(p =>
-          p.entry_screen === sid ||
-          (p.steps || []).some(st => st.from_screen === sid || st.to_screen === sid)
-        );
-        if (match) {{
-          state.selectedPathId = match.path_id;
-          state.selectedScreenId = sid;
-          state.mode = 'exploration_path';
-          if (state.mapMode === 'fullscreen') {{
-            setMapMode(isDesktop() ? 'pip' : 'hidden');
-          }}
-          renderApp();
-          scrollReviewToTop();
+        if (!isDesktop()) {{
+          selectMobileMapNode(sid, true);
+          return;
         }}
+        activateDesktopMapNode(sid);
       }});
     }});
 
@@ -4633,14 +5384,20 @@ def _render_offline_html(model: dict[str, Any]) -> str:
       }});
     }}
     if (mapSelect && state.selectedPathId) mapSelect.value = state.selectedPathId;
+    renderMapNodeSheet();
   }}
 
   function wireMapViewport() {{
     const vp = document.getElementById('map-viewport');
     if (!vp) return;
     const activePointers = new Map();
+    const capturedPointers = new Set();
+    const DRAG_THRESHOLD_PX = 6;
+    const DBL_TAP_MS = 240;
+    const DBL_TAP_PX = 32;
     let gesture = {{
       mode: 'none',
+      pointerType: 'mouse',
       startX: 0,
       startY: 0,
       origTx: 0,
@@ -4649,22 +5406,82 @@ def _render_offline_html(model: dict[str, Any]) -> str:
       startScale: 1,
       startMidX: 0,
       startMidY: 0,
-      movedDist: 0
+      movedDist: 0,
+      downScreenId: null,
+      downWasSecondTap: false,
+      zoomAnchorX: 0,
+      zoomAnchorY: 0
     }};
+    let pendingTap = null;
+    let velocitySamples = [];
     window.__mapJustDragged = false;
+    window.__mapHandledByPointerTap = false;
 
+    const clearPressingNode = () => {{
+      vp.querySelectorAll('.map-node.map-node-pressing').forEach(el => el.classList.remove('map-node-pressing'));
+    }};
+    const clearPendingTap = () => {{
+      if (pendingTap && pendingTap.timerId) {{
+        clearTimeout(pendingTap.timerId);
+      }}
+      pendingTap = null;
+    }};
+    clearPendingMapTap = clearPendingTap;
+
+    const commitSingleTap = (tap) => {{
+      if (!tap || state.mapMode === 'hidden') return;
+      if (tap.isMobile) {{
+        if (tap.screenId) {{
+          selectMobileMapNode(tap.screenId, true);
+        }} else {{
+          const legendPop = document.getElementById('map-mobile-legend-popover');
+          if (legendPop) legendPop.classList.add('hidden');
+          if (state.mapSelectedScreenId) {{
+            state.mapSelectedScreenId = null;
+            renderExplorationMap();
+          }}
+        }}
+      }} else if (tap.screenId) {{
+        activateDesktopMapNode(tap.screenId);
+      }}
+    }};
+
+    const capturePointer = (pointerId) => {{
+      if (capturedPointers.has(pointerId)) return;
+      try {{
+        if (!vp.hasPointerCapture || !vp.hasPointerCapture(pointerId)) {{
+          vp.setPointerCapture(pointerId);
+        }}
+        capturedPointers.add(pointerId);
+      }} catch (_err) {{}}
+    }};
+    const releasePointer = (pointerId) => {{
+      if (!capturedPointers.has(pointerId)) return;
+      capturedPointers.delete(pointerId);
+      try {{
+        if (!vp.hasPointerCapture || vp.hasPointerCapture(pointerId)) {{
+          vp.releasePointerCapture(pointerId);
+        }}
+      }} catch (_err) {{}}
+    }};
     const getTwoPointers = () => Array.from(activePointers.values()).slice(0, 2);
     const beginPinch = () => {{
+      clearPendingTap();
+      clearPressingNode();
       const [p1, p2] = getTwoPointers();
       const rect = vp.getBoundingClientRect();
       gesture.mode = 'pinch';
+      gesture.downWasSecondTap = false;
       gesture.startDist = Math.max(10, Math.hypot(p2.x - p1.x, p2.y - p1.y));
       gesture.startScale = state.mapTransform.scale;
       gesture.origTx = state.mapTransform.tx;
       gesture.origTy = state.mapTransform.ty;
       gesture.startMidX = (p1.x + p2.x) / 2 - rect.left;
       gesture.startMidY = (p1.y + p2.y) / 2 - rect.top;
-      gesture.movedDist = 10;
+      gesture.movedDist = DRAG_THRESHOLD_PX;
+      state.mapFocusedScreenId = null;
+      vp.classList.add('dragging');
+      for (const pid of activePointers.keys()) capturePointer(pid);
     }};
     const beginPan = (pt) => {{
       gesture.mode = 'pan';
@@ -4672,72 +5489,239 @@ def _render_offline_html(model: dict[str, Any]) -> str:
       gesture.startY = pt.y;
       gesture.origTx = state.mapTransform.tx;
       gesture.origTy = state.mapTransform.ty;
+      gesture.startScale = state.mapTransform.scale;
+    }};
+
+    const startMapInertia = (vx, vy) => {{
+      const speed = Math.hypot(vx, vy);
+      if (speed < 0.14) return;
+      let curVx = Math.max(-2.4, Math.min(2.4, vx));
+      let curVy = Math.max(-2.4, Math.min(2.4, vy));
+      let lastT = performance.now();
+      const tick = (now) => {{
+        const dt = Math.min(32, Math.max(4, now - lastT));
+        lastT = now;
+        const decay = Math.pow(0.92, dt / 16);
+        curVx *= decay;
+        curVy *= decay;
+        const next = clampMapTransform(
+          state.mapTransform.scale,
+          state.mapTransform.tx + curVx * dt,
+          state.mapTransform.ty + curVy * dt
+        );
+        if (Math.abs(next.tx - state.mapTransform.tx) < 0.04) curVx = 0;
+        if (Math.abs(next.ty - state.mapTransform.ty) < 0.04) curVy = 0;
+        state.mapTransform = next;
+        applyMapTransform();
+        if (Math.hypot(curVx, curVy) > 0.03) {{
+          mapInertiaRaf = requestAnimationFrame(tick);
+        }} else {{
+          mapInertiaRaf = 0;
+        }}
+      }};
+      mapInertiaRaf = requestAnimationFrame(tick);
     }};
 
     vp.addEventListener('pointerdown', (e) => {{
+      if (e.target && e.target.closest && e.target.closest('#map-node-sheet, #map-mobile-legend-popover, button')) return;
       if (e.button !== 0 && e.pointerType === 'mouse') return;
+      stopMapAnimations();
       activePointers.set(e.pointerId, {{ x: e.clientX, y: e.clientY }});
-      try {{ vp.setPointerCapture(e.pointerId); }} catch (_err) {{}}
-      vp.classList.add('dragging');
       if (activePointers.size === 1) {{
+        const now = performance.now();
+        const rect = vp.getBoundingClientRect();
+        const lx = e.clientX - rect.left;
+        const ly = e.clientY - rect.top;
+        const nodeEl = (e.target && e.target.closest) ? e.target.closest('.map-node') : null;
+        gesture.pointerType = e.pointerType || 'mouse';
+        gesture.downScreenId = nodeEl ? nodeEl.getAttribute('data-screen') : null;
         gesture.movedDist = 0;
+        velocitySamples = [{{ t: now, x: e.clientX, y: e.clientY }}];
+        const useDeferredTap = !isDesktop() || gesture.pointerType === 'touch';
+        if (pendingTap) {{
+          const dtTap = now - pendingTap.time;
+          const distTap = Math.hypot(lx - pendingTap.x, ly - pendingTap.y);
+          const sameTarget = pendingTap.screenId === gesture.downScreenId;
+          if (useDeferredTap && dtTap <= DBL_TAP_MS && distTap <= DBL_TAP_PX && sameTarget) {{
+            clearPendingTap();
+            gesture.downWasSecondTap = true;
+            gesture.zoomAnchorX = lx;
+            gesture.zoomAnchorY = ly;
+          }} else {{
+            const prev = pendingTap;
+            clearPendingTap();
+            commitSingleTap(prev);
+            gesture.downWasSecondTap = false;
+          }}
+        }} else {{
+          gesture.downWasSecondTap = false;
+        }}
+        clearPressingNode();
+        if (useDeferredTap && gesture.downScreenId) {{
+          const activeNode = vp.querySelector(`.map-node[data-screen="${{gesture.downScreenId}}"]`);
+          if (activeNode) activeNode.classList.add('map-node-pressing');
+        }}
         beginPan({{ x: e.clientX, y: e.clientY }});
       }} else if (activePointers.size >= 2) {{
         beginPinch();
       }}
     }});
 
-    vp.addEventListener('pointermove', (e) => {{
+    window.addEventListener('pointermove', (e) => {{
       if (!activePointers.has(e.pointerId)) return;
       activePointers.set(e.pointerId, {{ x: e.clientX, y: e.clientY }});
       if (activePointers.size >= 2) {{
         if (gesture.mode !== 'pinch') beginPinch();
+        else {{
+          vp.classList.add('dragging');
+          for (const pid of activePointers.keys()) capturePointer(pid);
+        }}
         const [p1, p2] = getTwoPointers();
         const rect = vp.getBoundingClientRect();
         const curDist = Math.max(10, Math.hypot(p2.x - p1.x, p2.y - p1.y));
         const curMidX = (p1.x + p2.x) / 2 - rect.left;
         const curMidY = (p1.y + p2.y) / 2 - rect.top;
-        const nextScale = Math.min(3.0, Math.max(0.18, gesture.startScale * (curDist / gesture.startDist)));
+        const nextScale = gesture.startScale * (curDist / gesture.startDist);
         const ratio = nextScale / gesture.startScale;
-        state.mapTransform = {{
-          scale: nextScale,
-          tx: curMidX - (gesture.startMidX - gesture.origTx) * ratio,
-          ty: curMidY - (gesture.startMidY - gesture.origTy) * ratio
-        }};
-        gesture.movedDist = Math.max(gesture.movedDist, 10);
+        state.mapTransform = clampMapTransform(
+          nextScale,
+          curMidX - (gesture.startMidX - gesture.origTx) * ratio,
+          curMidY - (gesture.startMidY - gesture.origTy) * ratio
+        );
+        gesture.movedDist = Math.max(gesture.movedDist, DRAG_THRESHOLD_PX);
         applyMapTransform();
-      }} else if (activePointers.size === 1 && gesture.mode === 'pan') {{
+      }} else if (activePointers.size === 1 && (gesture.mode === 'pan' || gesture.mode === 'one_thumb_zoom')) {{
         const dx = e.clientX - gesture.startX;
         const dy = e.clientY - gesture.startY;
         gesture.movedDist = Math.max(gesture.movedDist, Math.hypot(dx, dy));
-        state.mapTransform.tx = gesture.origTx + dx;
-        state.mapTransform.ty = gesture.origTy + dy;
-        applyMapTransform();
+        if (gesture.movedDist >= DRAG_THRESHOLD_PX) {{
+          clearPressingNode();
+          capturePointer(e.pointerId);
+          vp.classList.add('dragging');
+          state.mapFocusedScreenId = null;
+          if (gesture.downWasSecondTap && (!isDesktop() || gesture.pointerType === 'touch')) {{
+            gesture.mode = 'one_thumb_zoom';
+            const factor = Math.exp(dy * 0.0085);
+            const nextScale = gesture.startScale * factor;
+            const ratio = nextScale / gesture.startScale;
+            state.mapTransform = clampMapTransform(
+              nextScale,
+              gesture.zoomAnchorX - (gesture.zoomAnchorX - gesture.origTx) * ratio,
+              gesture.zoomAnchorY - (gesture.zoomAnchorY - gesture.origTy) * ratio
+            );
+            applyMapTransform();
+          }} else {{
+            const now = performance.now();
+            velocitySamples.push({{ t: now, x: e.clientX, y: e.clientY }});
+            while (velocitySamples.length > 2 && now - velocitySamples[0].t > 85) {{
+              velocitySamples.shift();
+            }}
+            state.mapTransform = clampMapTransform(
+              state.mapTransform.scale,
+              gesture.origTx + dx,
+              gesture.origTy + dy
+            );
+            applyMapTransform();
+          }}
+        }}
       }}
     }});
 
-    const endPointer = (e) => {{
+    const endPointer = (e, isCancel) => {{
       if (!activePointers.has(e.pointerId)) return;
       activePointers.delete(e.pointerId);
-      try {{ vp.releasePointerCapture(e.pointerId); }} catch (_err) {{}}
+      releasePointer(e.pointerId);
+      if (isCancel) {{
+        clearPendingTap();
+        clearPressingNode();
+        if (activePointers.size === 0) {{
+          gesture.mode = 'none';
+          gesture.downWasSecondTap = false;
+          vp.classList.remove('dragging');
+        }}
+        return;
+      }}
       if (activePointers.size >= 2) {{
         beginPinch();
       }} else if (activePointers.size === 1) {{
         const remaining = Array.from(activePointers.values())[0];
+        gesture.downWasSecondTap = false;
         beginPan(remaining);
       }} else {{
+        const endedMode = gesture.mode;
+        const moved = gesture.movedDist;
+        const sid = gesture.downScreenId;
+        const wasSecondTap = gesture.downWasSecondTap;
+        const pType = gesture.pointerType;
         gesture.mode = 'none';
+        gesture.downWasSecondTap = false;
         vp.classList.remove('dragging');
-        if (gesture.movedDist >= 6) {{
+        clearPressingNode();
+        if (moved >= DRAG_THRESHOLD_PX) {{
           window.__mapJustDragged = true;
           setTimeout(() => {{ window.__mapJustDragged = false; }}, 80);
+          clearPendingTap();
+          if (endedMode === 'pan' && velocitySamples.length >= 2) {{
+            const first = velocitySamples[0];
+            const last = velocitySamples[velocitySamples.length - 1];
+            const dt = Math.max(8, last.t - first.t);
+            startMapInertia((last.x - first.x) / dt, (last.y - first.y) / dt);
+          }}
+        }} else if (!isDesktop() || pType === 'touch') {{
+          window.__mapHandledByPointerTap = true;
+          setTimeout(() => {{ window.__mapHandledByPointerTap = false; }}, 40);
+          const rect = vp.getBoundingClientRect();
+          const lx = e.clientX - rect.left;
+          const ly = e.clientY - rect.top;
+          if (wasSecondTap) {{
+            clearPendingTap();
+            if (sid) focusMapNode(sid);
+            else doubleTapMapCanvas(lx, ly);
+          }} else {{
+            clearPendingTap();
+            const tapRecord = {{
+              timerId: 0,
+              time: performance.now(),
+              x: lx,
+              y: ly,
+              screenId: sid,
+              isMobile: !isDesktop()
+            }};
+            tapRecord.timerId = setTimeout(() => {{
+              if (pendingTap === tapRecord) {{
+                pendingTap = null;
+                commitSingleTap(tapRecord);
+              }}
+            }}, DBL_TAP_MS);
+            pendingTap = tapRecord;
+          }}
         }}
       }}
     }};
-    vp.addEventListener('pointerup', endPointer);
-    vp.addEventListener('pointercancel', endPointer);
-    ['gesturestart', 'gesturechange', 'gestureend'].forEach(evtName => {{
-      vp.addEventListener(evtName, (e) => e.preventDefault(), {{ passive: false }});
+    window.addEventListener('pointerup', (e) => endPointer(e, false));
+    window.addEventListener('pointercancel', (e) => endPointer(e, true));
+    vp.addEventListener('dblclick', (e) => {{
+      e.preventDefault();
+      if (!isDesktop()) return;
+      if (e.target && e.target.closest && e.target.closest('.map-node, button, #map-node-sheet, #map-mobile-legend-popover')) return;
+      const rect = vp.getBoundingClientRect();
+      doubleTapMapCanvas(e.clientX - rect.left, e.clientY - rect.top);
+    }});
+    [document.getElementById('map-view'), document.getElementById('mobile-dock')].forEach(root => {{
+      if (!root) return;
+      root.addEventListener('touchmove', (e) => {{
+        if (state.mapMode === 'fullscreen' && !isDesktop()) e.preventDefault();
+      }}, {{ passive: false }});
+      root.addEventListener('touchend', (e) => {{
+        if (e.target && e.target.closest && e.target.closest('button, select, a, input, label, summary')) return;
+        e.preventDefault();
+      }}, {{ passive: false }});
+      root.addEventListener('dblclick', (e) => {{
+        e.preventDefault();
+      }}, {{ passive: false }});
+      ['gesturestart', 'gesturechange', 'gestureend'].forEach(evtName => {{
+        root.addEventListener(evtName, (e) => e.preventDefault(), {{ passive: false }});
+      }});
     }});
     vp.addEventListener('wheel', (e) => {{
       e.preventDefault();
@@ -4822,6 +5806,13 @@ def _render_offline_html(model: dict[str, Any]) -> str:
     appShell.classList.toggle('has-pip', resolved === 'pip');
 
     if (resolved === 'hidden') {{
+      stopMapAnimations();
+      clearPendingMapTap();
+      state.mapSelectedScreenId = null;
+      state.mapFocusedScreenId = null;
+      const legendPop = document.getElementById('map-mobile-legend-popover');
+      if (legendPop) legendPop.classList.add('hidden');
+      renderMapNodeSheet();
       mapView.classList.add('hidden');
       reviewView.classList.remove('hidden');
       navMapBtn.classList.remove('active');
@@ -4853,6 +5844,7 @@ def _render_offline_html(model: dict[str, Any]) -> str:
       requestAnimationFrame(fitMapToViewport);
     }}
     if (resolved === 'hidden') applyPipSize();
+    document.body.classList.toggle('map-fullscreen-open', !isDesktop() && resolved === 'fullscreen');
     updateTopMapButtonLabel();
   }}
 
@@ -4901,30 +5893,18 @@ def _render_offline_html(model: dict[str, Any]) -> str:
 
   function renderAnnotationLegendHtml(annotations) {{
     const list = Array.isArray(annotations) ? annotations : [];
-    if (list.length === 0) return '';
-    let hasAudit = false;
-    let hasDiff = false;
-    let auditNum = 0;
-    let diffNum = 0;
-    const chipsHtml = list.map((ann) => {{
-      const isDiff = ann.source === 'diff';
-      if (isDiff) hasDiff = true;
-      else hasAudit = true;
-      const numIdx = isDiff ? diffNum++ : auditNum++;
-      const isAfter = !isDiff && ann.side === 'after';
-      const srcCls = isDiff ? 'ann-src-diff' : 'ann-src-audit';
+    const auditItems = list.filter((ann) => ann && ann.source !== 'diff');
+    if (auditItems.length === 0) return '';
+    const chipsHtml = auditItems.map((ann, numIdx) => {{
+      const isAfter = ann.side === 'after';
       const sideCls = isAfter ? 'ann-after' : '';
-      const annKey = isDiff ? `diff-${{numIdx}}` : `audit-${{numIdx}}`;
-      const badgeText = isDiff ? `\u0394${{numIdx + 1}}` : `${{numIdx + 1}}`;
+      const annKey = `audit-${{numIdx}}`;
+      const badgeText = `${{numIdx + 1}}`;
       const tag = ann.side === 'before' ? 'Before: ' : (ann.side === 'after' ? 'After: ' : '');
-      const label = ann.label || (isDiff ? `Pixel diff #${{numIdx + 1}}` : `Region #${{numIdx + 1}}`);
-      const srcTag = isDiff ? 'Diff' : 'AI';
-      return `<button class="ann-chip ${{srcCls}} ${{sideCls}}" type="button" data-ann-chip-idx="${{annKey}}"><span class="ann-chip-num">${{badgeText}}</span><span>${{esc(tag + label)}}</span><span class="ann-src-tag">${{srcTag}}</span></button>`;
+      const label = ann.label || `Region #${{numIdx + 1}}`;
+      return `<button class="ann-chip ann-src-audit ${{sideCls}}" type="button" data-ann-chip-idx="${{annKey}}"><span class="ann-chip-num">${{badgeText}}</span><span>${{esc(tag + label)}}</span><span class="ann-src-tag">AI</span></button>`;
     }}).join('');
-    const legendCls = (hasAudit && !hasDiff)
-      ? 'ann-legend-audit-only'
-      : ((hasDiff && !hasAudit) ? 'ann-legend-diff-only' : '');
-    return `<div class="ann-legend ${{legendCls}}" aria-label="Annotated Regions">${{chipsHtml}}</div>`;
+    return `<div class="ann-legend ann-legend-audit-only" aria-label="Annotated Regions">${{chipsHtml}}</div>`;
   }}
 
   function resolveMediaPhysicalCssSize(wPx, hPx) {{
@@ -5205,15 +6185,66 @@ def _render_offline_html(model: dict[str, Any]) -> str:
         )
       : '';
 
-    const filesHtml = (d.changed_files && d.changed_files.length > 0)
-      ? `<details class="changed-files"><summary>Changed Files (${{d.changed_files.length}})</summary><ul class="mono changed-files-list">${{d.changed_files.map(f => `<li>${{esc(f)}}</li>`).join('')}}</ul></details>`
+    const cleanLegacyVisualText = (raw) => {{
+      let s = String(raw || '').trim();
+      if (!s) return '';
+      s = s.replace(/^Verified\\s+PASS(?:\\s+in\\s+run-\\d+)?(?:\\s+frame_\\d+(?:\\.png)?)?\\s*:\\s*/i, '');
+      const dtMap = {{
+        XXXL: 'Extra Extra Extra Large',
+        XXL: 'Extra Extra Large',
+        XL: 'Extra Large',
+        L: 'Large',
+        M: 'Medium'
+      }};
+      s = s.replace(/\\b(?:UICTContentSizeCategory)?Accessibility(XXXL|XXL|XL|L|M)\\b/g, (_m, code) => `Accessibility ${{dtMap[code] || code}}`);
+      return s.trim();
+    }};
+
+    const rawWhatChanged = Array.isArray(d.what_changed)
+      ? d.what_changed.map(item => String(item || '').trim()).filter(Boolean)
+      : [];
+    let narrativeHtml = '';
+    if (rawWhatChanged.length > 0) {{
+      narrativeHtml = `
+        <div class="what-changed-block">
+          <div class="micro-label">What Changed</div>
+          <ul class="what-changed-list">${{rawWhatChanged.map(item => `<li>${{esc(item)}}</li>`).join('')}}</ul>
+        </div>
+      `;
+    }} else if (d.status === 'fixed') {{
+      const fallbackBullets = [];
+      const cleanedAfter = cleanLegacyVisualText(d.after && d.after.note);
+      const cleanedBefore = cleanLegacyVisualText(d.before && d.before.note);
+      if (cleanedAfter) fallbackBullets.push(cleanedAfter);
+      else if (cleanedBefore) fallbackBullets.push(cleanedBefore);
+      else fallbackBullets.push('Visual issue resolved and verified in the updated capture.');
+      narrativeHtml = `
+        <div class="what-changed-block">
+          <div class="micro-label">What Changed</div>
+          <ul class="what-changed-list">${{fallbackBullets.map(item => `<li>${{esc(item)}}</li>`).join('')}}</ul>
+        </div>
+      `;
+    }} else {{
+      const observed = cleanLegacyVisualText(d.before && d.before.note) || 'Visual issue observed prior to fix.';
+      narrativeHtml = `
+        <div class="what-changed-block">
+          <div class="micro-label">Observed Issue</div>
+          <div class="observed-issue-copy">${{esc(observed)}}</div>
+        </div>
+      `;
+    }}
+
+    const hasFixSummary = Boolean(d.fix_summary && String(d.fix_summary).trim());
+    const changedFiles = Array.isArray(d.changed_files) ? d.changed_files.filter(Boolean) : [];
+    const implHtml = (hasFixSummary || changedFiles.length > 0)
+      ? `<details class="impl-details changed-files"><summary>Implementation Details${{changedFiles.length > 0 ? ` &middot; ${{changedFiles.length}} ${{changedFiles.length === 1 ? 'file' : 'files'}}` : ''}}</summary><div class="impl-details-body">${{hasFixSummary ? `<div class="fix-summary"><strong>Technical Change:</strong> ${{esc(d.fix_summary)}}</div>` : ''}}${{changedFiles.length > 0 ? `<div><strong>Changed Files:</strong><ul class="mono changed-files-list">${{changedFiles.map(f => `<li>${{esc(f)}}</li>`).join('')}}</ul></div>` : ''}}</div></details>`
       : '';
 
     return `
       <article class="defect-entry" id="card-${{esc(d.path_id)}}-${{esc(d.defect_id)}}">
         <div class="defect-header">
           <div class="defect-header-main">
-            <h3>${{esc(d.title)}}</h3>
+            <h3>${{esc(cleanLegacyVisualText(d.title))}}</h3>
             <div class="meta-row" style="margin-top:4px;">
               <span class="status-pill"><span class="status-dot ${{esc(d.status)}}"></span>${{esc(statusLabel(d.status))}}</span>
               <span class="meta-sep">&middot;</span>
@@ -5228,18 +6259,8 @@ def _render_offline_html(model: dict[str, Any]) -> str:
         </div>
         ${{motionHtml}}
         ${{imgHtml}}
-        <div class="notes-grid">
-          <div class="note-block">
-            <div class="micro-label" style="margin-bottom:4px;">Before</div>
-            <div>${{esc(d.before.note || 'Issue observed prior to fix.')}}</div>
-          </div>
-          <div class="note-block">
-            <div class="micro-label" style="margin-bottom:4px;">After</div>
-            <div>${{esc(d.after.note || d.fix_summary || 'Verified resolved after fix.')}}</div>
-          </div>
-        </div>
-        ${{d.fix_summary ? `<div class="fix-summary"><strong>Fix Summary:</strong> ${{esc(d.fix_summary)}}</div>` : ''}}
-        ${{filesHtml}}
+        ${{narrativeHtml}}
+        ${{implHtml}}
       </article>
     `;
   }}
@@ -5587,7 +6608,10 @@ def _render_offline_html(model: dict[str, Any]) -> str:
     if (subEl) {{
       if (!p) subEl.textContent = 'No active path';
       else if (ctx.fromIssuesMode) subEl.textContent = `Path: ${{p.title}}`;
-      else subEl.textContent = `${{(p.steps || []).length}} steps · Entry: ${{p.entry_screen || 'app_launch'}}`;
+      else {{
+        const prefix = p.direct_entry ? 'Direct Entry · ' : '';
+        subEl.textContent = `${{prefix}}${{(p.steps || []).length}} steps · Entry: ${{p.entry_screen || MODEL.root_screen || 'root'}}`;
+      }}
     }}
     if (!p || !(p.steps || []).length) {{
       bodyEl.innerHTML = '<div class="muted">No exploration steps recorded.</div>';
@@ -5706,7 +6730,9 @@ def _render_offline_html(model: dict[str, Any]) -> str:
               <span class="meta-sep">&middot;</span>
               <span class="mono">${{esc(p.path_id)}}</span>
               <span class="meta-sep">&middot;</span>
-              <span>Entry: <span class="mono">${{esc(p.entry_screen || 'app_launch')}}</span></span>
+              <span>Entry: <span class="mono">${{esc(p.entry_screen || MODEL.root_screen || 'root')}}</span></span>
+              ${{p.focus_screen && p.focus_screen !== p.entry_screen ? `<span class="meta-sep">&middot;</span><span>Scene: <span class="mono">${{esc(p.focus_screen)}}</span></span>` : ''}}
+              ${{p.direct_entry ? `<span class="meta-sep">&middot;</span><span class="status-pill">Direct Entry</span>` : ''}}
             </div>
           </div>
 
@@ -5810,12 +6836,49 @@ def _render_offline_html(model: dict[str, Any]) -> str:
   document.getElementById('map-hide-btn').addEventListener('click', () => setMapMode('hidden'));
   document.getElementById('map-zoom-in').addEventListener('click', () => zoomMapBy(1.25));
   document.getElementById('map-zoom-out').addEventListener('click', () => zoomMapBy(1 / 1.25));
-  document.getElementById('map-zoom-fit').addEventListener('click', fitMapToViewport);
+  document.getElementById('map-zoom-fit').addEventListener('click', () => fitMapToViewport({{ animated: true }}));
   document.getElementById('map-path-select').addEventListener('change', (e) => {{
     state.selectedPathId = e.target.value;
     renderExplorationMap();
     renderSidebarLists();
   }});
+  const mobileLegendBtn = document.getElementById('map-mobile-legend-btn');
+  if (mobileLegendBtn) {{
+    mobileLegendBtn.addEventListener('click', () => {{
+      const pop = document.getElementById('map-mobile-legend-popover');
+      if (pop) pop.classList.toggle('hidden');
+    }});
+  }}
+  const sheetCloseBtn = document.getElementById('map-sheet-close');
+  if (sheetCloseBtn) {{
+    sheetCloseBtn.addEventListener('click', () => {{
+      state.mapSelectedScreenId = null;
+      state.mapFocusedScreenId = null;
+      renderExplorationMap();
+    }});
+  }}
+  const sheetFocusBtn = document.getElementById('map-sheet-focus');
+  if (sheetFocusBtn) {{
+    sheetFocusBtn.addEventListener('click', () => {{
+      if (state.mapSelectedScreenId) focusMapNode(state.mapSelectedScreenId);
+    }});
+  }}
+  const sheetCycleBtn = document.getElementById('map-sheet-cycle');
+  if (sheetCycleBtn) {{
+    sheetCycleBtn.addEventListener('click', () => {{
+      if (!state.mapSelectedScreenId) return;
+      selectMobileMapNode(state.mapSelectedScreenId, true);
+    }});
+  }}
+  const sheetOpenBtn = document.getElementById('map-sheet-open');
+  if (sheetOpenBtn) {{
+    sheetOpenBtn.addEventListener('click', () => {{
+      state.mode = 'exploration_path';
+      setMapMode('hidden');
+      renderApp();
+      scrollReviewToTop();
+    }});
+  }}
 
   document.getElementById('dock-prev').addEventListener('click', () => stepNavigation(-1));
   document.getElementById('dock-next').addEventListener('click', () => stepNavigation(1));
@@ -5826,7 +6889,7 @@ def _render_offline_html(model: dict[str, Any]) -> str:
   document.getElementById('dock-map').addEventListener('click', () => setMapMode('fullscreen'));
   document.getElementById('dock-zoom-in').addEventListener('click', () => zoomMapBy(1.25));
   document.getElementById('dock-zoom-out').addEventListener('click', () => zoomMapBy(1 / 1.25));
-  document.getElementById('dock-scale-fit').addEventListener('click', fitMapToViewport);
+  document.getElementById('dock-scale-fit').addEventListener('click', () => fitMapToViewport({{ animated: true }}));
   document.getElementById('dock-map-back').addEventListener('click', () => setMapMode('hidden'));
 
   const pathSelect = document.getElementById('filter-path');
@@ -5930,6 +6993,12 @@ def build_report(
     os.makedirs(os.path.join(resolved_out, "media"), exist_ok=True)
 
     raw_map = exploration_map.load_map(resolved_map)
+    diag = exploration_map.validate_map_data(raw_map)
+    if not diag["valid"]:
+        raise ValueError(
+            "Invalid exploration_map.json (single-root validation failed): " + "; ".join(diag["errors"])
+        )
+    root_screen = str(diag["root_screen"] or "")
     repo_root = _find_repo_root(session_abs)
 
     packaged_paths: list[dict[str, Any]] = []
@@ -5998,6 +7067,10 @@ def build_report(
                 "priority": str(p.get("priority") or "P1"),
                 "status": str(p.get("status") or "pending"),
                 "entry_screen": str(p.get("entry_screen") or ""),
+                "focus_screen": str(p.get("focus_screen") or ""),
+                "direct_entry": bool(p.get("direct_entry", False)),
+                "conditions": dict(p.get("conditions") or {}),
+                "tags": list(p.get("tags") or []),
                 "discovery_source": str(p.get("discovery_source") or "accessibility_tree"),
                 "steps": list(p.get("steps") or []),
                 "baseline": base_pkg,
@@ -6014,22 +7087,30 @@ def build_report(
         packaged_media_files += len(files)
 
     display_profile = _resolve_session_display_profile(session_abs, raw_map, packaged_paths)
+    graph_layout = _compute_layered_graph_layout(
+        list(raw_map.get("screens") or []),
+        packaged_paths,
+        root_screen=root_screen or None,
+    )
+    screens_total = len(raw_map.get("screens") or [])
+    if len(graph_layout["nodes"]) != screens_total:
+        raise AssertionError(
+            f"Graph layout node count ({len(graph_layout['nodes'])}) != screens_total ({screens_total})."
+        )
 
     model: dict[str, Any] = {
         "session_id": raw_map.get("session_id") or os.path.basename(session_abs),
         "app_name": raw_map.get("app_name") or "Application",
         "platform": raw_map.get("platform") or "",
+        "root_screen": root_screen,
         "discovery_sources": list(raw_map.get("discovery_sources") or []),
         "generated_at": exploration_map.utc_now_iso(),
         "device_display": display_profile,
         "screens": list(raw_map.get("screens") or []),
         "paths": packaged_paths,
-        "graph_layout": _compute_layered_graph_layout(
-            list(raw_map.get("screens") or []),
-            packaged_paths,
-        ),
+        "graph_layout": graph_layout,
         "stats": {
-            "screens_total": len(raw_map.get("screens") or []),
+            "screens_total": screens_total,
             "paths_total": len(packaged_paths),
             "paths_passed": passed_paths,
             "defects_total": total_defects,

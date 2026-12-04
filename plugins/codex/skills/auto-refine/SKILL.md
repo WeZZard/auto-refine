@@ -81,8 +81,8 @@ If the user did **not** specify a clear stop condition, ask immediately
 3. **Autonomously Discover Exploration Paths (`exploration_map.json`):**
    - Follow [./references/exploration-path-discovery.md](./references/exploration-path-discovery.md)
      and [./references/comparison-report.md](./references/comparison-report.md).
-   - Initialize `$session_dir/exploration_map.json` via
-     `$SKILL_SCRIPTS/exploration_map.py init`.
+   - Initialize `$session_dir/exploration_map.json` with the application's single launch screen via
+     `$SKILL_SCRIPTS/exploration_map.py init --root-screen <root_screen>`.
    - Launch or inspect the running application's **Accessibility Tree**
      (macOS via `cua-driver` including `AXMenuBar` / `AXMenuItem` shortcuts and
      `AXMain` / `AXFocused` / `AXFocusedUIElement` focus attributes, iOS/iPadOS
@@ -94,10 +94,16 @@ If the user did **not** specify a clear stop condition, ask immediately
      standard shortcuts (`Cmd+,`, `Cmd+W`, `Esc`, `Return`, `Space`) plus
      `Tab` / `Shift+Tab` focus-loop and arrow-key traversal alongside pointer
      flows.
-   - Seed initial prioritized **exploration paths** (`upsert-screen`, `upsert-path`)
+   - Seed initial prioritized **exploration paths** (`upsert-path` with canonical
+     snake_case `screen_id` slugs and non-empty `steps`; use `--conditions-json` /
+     `--tags` for device, orientation, Dark Mode, or Dynamic Type variants,
+     `--focus-screen` for `Entrance Overview`, and `--direct-entry` only when
+     launching directly into a non-root screen without prior solid steps), run
+     `$SKILL_SCRIPTS/exploration_map.py validate --map "$session_dir/exploration_map.json"`,
      and begin optimizing the highest-priority path immediately without waiting
-     for user confirmation; expand the map incrementally whenever new screens or
-     flows are discovered mid-campaign.
+     for user confirmation; never pre-register unlinked `upsert-screen` entries
+     without steps, and expand the map incrementally with connected paths whenever
+     new screens or flows are discovered mid-campaign.
 4. **Initialize the playtest ledger (`ledger_path`).**
    - Create or resume `playtest-ledger.md` using
      [./references/ledger-template.md](./references/ledger-template.md), recording
@@ -320,7 +326,8 @@ active `path_id` from `$session_dir/exploration_map.json` (preferring
    - Whenever the auditor uncovers a genuine visual, layout, contrast, flicker,
      clipping, motion, or state defect, **immediately** call
      `exploration_map.py record-defect` (`--status open`, `--category static|motion`,
-     attaching `--before-frame`, **`--annotations-json`** with normalized defect
+     referencing a canonical `--scene-screen` traversed by `path_id` and valid
+     `--step-index`, attaching `--before-frame`, **`--annotations-json`** with normalized defect
      regions—preferring normalized Accessibility Tree element bounds when
      available, otherwise the `visual-auditor` bounding boxes—and, for `motion`
      defects, `--before-video` + `--before-start`/`--before-end`) **before**
@@ -328,9 +335,18 @@ active `path_id` from `$session_dir/exploration_map.json` (preferring
    - Fix the defect, record any failed retry (`--status fail`) if tracking
      intermediate retries, and re-run capture + extraction + audit until the
      path passes cleanly.
-   - Once verified passing, attach `after` evidence (`exploration_map.py record-defect --status fixed ...`),
-     record the path's `final` entrance snapshot (`exploration_map.py record-final`),
-     and mark the path `passed` (`exploration_map.py set-path-status --status passed`).
+   - Once verified passing, attach `after` evidence and `1–3` structured
+     `--what-changed` bullets (`exploration_map.py record-defect --status fixed ...`),
+     writing each bullet as a concise, grammatically complete, plain-language
+     sentence using standard UI terminology in **Change-First, Condition-After**
+     order (opening with the UI element and concrete visual change, placing any
+     triggering condition afterward, and keeping `Verified PASS`, `run-N`,
+     `frame_NNNNN.png`, raw enum suffixes like `AccessibilityL`, and source
+     symbols out of `--title` / `--what-changed`—putting code details into
+     `--fix-summary` and `--changed-files` for the collapsed `Implementation Details`
+     disclosure), record the path's `final` entrance snapshot
+     (`exploration_map.py record-final`), and mark the path `passed`
+     (`exploration_map.py set-path-status --status passed`).
    - Record the passing round telemetry:
      ```bash
      python3 $SKILL_SCRIPTS/refine_controller.py record-round \
@@ -341,10 +357,12 @@ active `path_id` from `$session_dir/exploration_map.json` (preferring
      ```
 
 5. **Bank Each Passed Wave & Refresh Comparison Report**
-   - Build or refresh the offline Before/After comparison report **before**
+   - Validate single-root map integrity (`exploration_map.py validate`) and build
+     or refresh the offline Before/After comparison report **before**
      pruning raw dumps so all referenced frames and motion clips are safely
      copied into `$session_dir/report/media/`:
      ```bash
+     python3 $SKILL_SCRIPTS/exploration_map.py validate --map "$session_dir/exploration_map.json"
      python3 $SKILL_SCRIPTS/build_report.py --session-dir "$session_dir"
      ```
    - Archive verified frames into `audited/` and prune raw PNG dumps (never
