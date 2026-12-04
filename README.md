@@ -48,7 +48,6 @@ After editing anything under `core/`, rebuild and validate:
 ```bash
 python3 tools/build_plugins.py
 python3 tools/build_plugins.py --check
-python3 -m unittest discover -s tests -v
 agy plugin validate --strict plugins/antigravity
 claude plugin validate --json plugins/claude-code
 claude plugin validate --json .claude-plugin/marketplace.json

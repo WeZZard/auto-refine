@@ -139,3 +139,10 @@
       `docs/ux/comparison-report/physical-media-stage.md`,
       `docs/arch/report-pipeline.md`, and
       `docs/acceptance/report-reviewer.acceptance`.
+16. [User] Extract `tests/` out of the public `auto-refine` repository into a
+    standalone private companion repository at
+    `/Users/wezzard/Artifacts/Repositories/com.github/WeZZard/auto-refine-tests`
+    (`WeZZard/auto-refine-tests`). (2026-12-03)
+    - The user's words (2026-12-03): "Process AutoRefine by stripping out its test cases into a private repository under `/Users/wezzard/Artifacts/Repositories/com.github/WeZZard/auto-refine-tests`, and make it a private GitHub repository."
+    - Refines: `README.md`, `.github/workflows/release-macos-recorder.yml`,
+      and `tests/`.
