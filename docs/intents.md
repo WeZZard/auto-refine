@@ -27,6 +27,43 @@ overrides `docs/decisions.md`.
      right columns... place Exploration Steps on the rightmost panel on
      desktop, and add a menu button to the right of Session Overview and theme
      toggle on mobile to open Exploration Steps."
+4. The Exploration Map is strictly single-rooted at one declared launch screen
+   (`root_screen`), reuses canonical screen nodes across test variants and
+   conditions, and connects non-root test launches via dashed `direct_entry`
+   edges from `root_screen` until solid steps reach them (see decisions 18 and 19).
+   - The user's words (2026-12-03): "In principle it should be a single-rooted
+     graph, because our app has only one launch screen." / "Overall, the effect I
+     want is single-rooted. However, sometimes our test does not start from this
+     root scene... it can be expressed with a dashed line in between." / "Accept
+     this recommendation."
+5. Defect comparison cards replace disconnected `Before` / `After` text dumps
+   with a bullet-point `What Changed` summary written in simple, plain,
+   grammatically complete sentences using standard terminology in Change-First,
+   Condition-After clause order, fold code details into `Implementation Details`,
+   and hide unlabelled `Pixel diff #N` chips beneath media (see decision 20).
+   - The user's words (2026-12-04): "The note should be the description of the
+     modification, right?" / "It must use bullet points, and the description
+     must be concise, grammatically complete, use standard terminology. Simple
+     and plain language." / "The first clause states what actually changed, and
+     the condition comes afterward." / "OK, go ahead with this design. I prefer
+     Option 1."
+6. On mobile, the Exploration Map feels like a native map and photo canvas
+   (in-map single-tap screen inspector sheet, failure-dependency
+   `require(toFail:)` single-tap vs. double-tap disambiguation, double-tap node
+   focus/reset and canvas zoom/reset, one-thumb double-tap-drag zoom, and
+   interruptible inertial panning) while matching the report page's quiet
+   stone/zinc visual craft and isolating browser visual-viewport zoom so
+   double-tapping zooms only the map canvas content without scaling the outer
+   map navigation bar (see decisions 21, 22, and 23).
+   - The user's words (2026-12-04): "Model the mobile exploration map
+     experience after Photos, Google Maps, or Apple Maps." / "I think the
+     interaction design is great, go ahead with this... match the original
+     report page's UI design style." / "When I first enter and the whole page
+     zoom is 1.0, double tapping should only zoom the map content itself, not
+     the outer map navigation bar." / "If you want to handle the conflict
+     resolution between double tap and single tap, you need to delay the
+     trigger time of the single tap and use the max duration of the double tap
+     as the delayed time of the single tap." / "Yep, go on."
 
 ## Standing Defaults
 

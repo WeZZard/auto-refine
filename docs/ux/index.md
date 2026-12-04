@@ -15,6 +15,8 @@ Cluster Sync Monitor
 6. UX-1: Three-column desktop workbench shell and mobile topbar drawer specification.
 7. UX-2: Single-vs-comparison `Entrance Overview` component specification.
 8. UX-3: Dual-bound physical media stage and per-display calibration modal specification.
+9. UX-5: Single-rooted Exploration Map node badges, orthogonal edge styles, fullscreen legend, and click cycling.
+10. UX-6: Defect comparison card `What Changed` bullet narrative, collapsible `Implementation Details`, and diff-chip suppression.
 
 ## Cluster Sync Monitor
 

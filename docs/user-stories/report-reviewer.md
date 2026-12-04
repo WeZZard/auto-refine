@@ -35,3 +35,35 @@
 - **Rules**:
   - Default uncalibrated desktop CSS pixel density to `110.0 CSS px/in` so phone screenshots render near natural handheld proportions without requiring user action.
   - Provide monitor diagonal presets and an ISO ID-1 card (`85.60 mm`) ruler slider stored in `localStorage` keyed by screen width, height, and `devicePixelRatio`.
+
+## US-35: Single-Rooted Exploration Map and Multi-Path Node Navigation
+
+- **Story**: As a report reviewer, I want the Exploration Map to be anchored at the application's single launch screen (`root_screen`) with canonical screen nodes reused across test variants, dashed `direct_entry` bridges for non-root launches when no solid path exists yet, and click cycling across paths sharing a screen node.
+- **Rules**:
+  - Every `exploration_map.json` session declares a single `root_screen` rendered at Layer 0 with a non-overlapping `ROOT` indicator.
+  - Non-root test launches marked `direct_entry=true` connect via a dashed forward edge from `root_screen` to `entry_screen` only when `entry_screen` is not already reachable via solid `transition` steps from `root_screen` (minimized across non-solid source strongly connected components).
+  - Clicking a screen node prioritizes defect-bearing and `focus_screen`-matching paths for that screen and cycles through all matching paths on repeated clicks.
+  - Fullscreen mode renders a compact edge legend distinguishing solid transitions, dashed `direct_entry` bridges, and dotted top-arch return/self-loop edges; Picture-in-Picture mode hides the legend to keep the viewport unobstructed.
+
+## US-36: Decoupled Path Entry and Focus Scene Overview
+
+- **Story**: As a report reviewer, I want `Entrance Overview` (`RG-3`) to display the path's `focus_screen` while `entry_screen` strictly tracks where the path's recorded steps start so multi-step paths from `feed_inbox` still show their target scene context.
+- **Rules**:
+  - When `steps` is non-empty, `entry_screen` matches `steps[0].from_screen` for topological integrity while `focus_screen` identifies the primary scene represented in `Entrance Overview`.
+  - When `focus_screen` differs from `entry_screen`, the path header displays both `Entry: <entry_screen>` and `Scene: <focus_screen>`.
+
+## US-37: Review Cohesive Change-First Defect Modification Bullets Without Log or Code Clutter
+
+- **Story**: As a report reviewer inspecting Before/After screenshots and clips, I want a concise bullet-point `What Changed` summary that states what visually changed before any triggering condition, with source-level implementation details tucked into a collapsible disclosure and unlabelled pixel-diff chips kept out of the bottom caption area.
+- **Rules**:
+  - Each `What Changed` bullet is a concise, grammatically complete, plain-language sentence using standard UI terminology that opens with the UI element and concrete visual change before stating any triggering condition.
+  - Code-level fix notes (`fix_summary`) and modified file paths (`changed_files`) sit inside a single collapsed-by-default `Implementation Details` disclosure panel rather than cluttering the primary visual review area.
+  - Unlabelled auto-generated pixel-diff chips (`Pixel diff #1`, `Pixel diff #2`) are omitted beneath the media stage while the toolbar `Pixel Diff` overlay toggle remains available, leaving the bottom chip row exclusively for semantic `AI Audit` callouts.
+
+## US-38: Navigate Mobile Exploration Map with Native Map Gestures and Report-Aligned Screen Inspector
+
+- **Story**: As a mobile report reviewer exploring a multi-screen graph on a phone or tablet, I want the Exploration Map to support native map and photo gestures (single-tap in-map selection card, double-tap node focus/reset, double-tap canvas zoom/reset, one-thumb double-tap-drag zoom, pinch-to-zoom, and interruptible inertial panning) styled seamlessly in the report page's quiet stone/zinc design language.
+- **Rules**:
+  - Single-tapping a screen node on mobile selects and highlights the node in-place and opens a docked bottom inspector sheet without closing the map; navigating to the Review stage happens explicitly when tapping `Open Path`.
+  - Double-tapping a screen node focuses and centers it at readable detail scale (or resets to Fit when already focused) without leaving the map or double-advancing ranked path cycling.
+  - Double-tapping empty map space zooms in around the tap coordinate (or resets to Fit when already zoomed in), holding and dragging vertically on the second tap performs continuous one-thumb zoom, and flick panning coasts smoothly with immediately interruptible inertia.

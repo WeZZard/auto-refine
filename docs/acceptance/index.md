@@ -16,6 +16,13 @@ VM Maintainer
 7. AC-11: Desktop Wipe Slider center handle receives `ew-resize` pointer input cleanly without triggering native image drag or opening the Lightbox.
 8. AC-12: Lightbox renders frosted translucent chrome, supports Before/After switching, and animates cleanly from/to clicked source media.
 9. AC-13: Mobile `Exploration Steps` drawer locks underlying page scroll on open and restores prior scroll offset on close.
+10. AC-15: `exploration_map.py` and `build_report.py` enforce the unconditional single-root schema, lifecycle commands, and path-scoped defect validation.
+11. AC-16: `build_report.py` lays out a root-anchored single-component graph with solid-supersedes-dashed bridging, distinct edge/root visuals, fullscreen-only legend, `focus_screen` headers, and multi-path node click cycling.
+12. AC-17: `serve_reports.py` tolerates legacy `exploration_map.json` runs without `root_screen` and computes accurate fallback screen and defect counts.
+13. AC-18: `exploration_map.py` and `build_report.py` enforce Change-First `What Changed` bullets, copy hygiene guardrails, collapsible `Implementation Details`, and semantic-only bottom callout chips.
+14. AC-19: Mobile Exploration Map provides native map/photo gestures (in-map inspector sheet, double-tap node focus/reset, canvas zoom/reset, one-thumb drag zoom, inertial pan) styled in the report page's quiet stone/zinc visual system.
+15. AC-20: Mobile Exploration Map isolates browser visual-viewport zoom on double-tap and touch interactions so only `#map-stage-transform` scales while `.map-toolbar`, `.mobile-dock`, and `visualViewport.scale` remain locked at `1.0`.
+16. AC-21: Exploration Map resolves single-tap vs. double-tap conflicts via a `240ms` `require(toFail:)` deferred single-tap state machine with zero Tap-1 side effects on double-tap or one-thumb drag zoom while preserving `0ms` button latency.
 
 ## VM Maintainer
 

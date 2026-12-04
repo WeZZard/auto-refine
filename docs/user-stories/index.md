@@ -12,6 +12,10 @@ VM Maintainer
 3. US-32: Add an Exploration Steps menu button to the mobile topbar next to Session Overview and theme toggle.
 4. US-33: Bound desktop screenshot and video sizes by physical device dimensions and remaining stage space.
 5. US-34: Provide one-time per-display 1:1 physical size calibration saved in browser storage.
+6. US-35: View a single-rooted Exploration Map anchored at `root_screen`, with dashed `direct_entry` bridges for non-root launches, auto-omitted once solid paths reach `entry_screen`, and cycle through all paths referencing a shared screen node.
+7. US-36: View each path's `Entrance Overview` for its `focus_screen` while preserving strict single-root `entry_screen` topology.
+8. US-37: Review a cohesive bullet-point `What Changed` summary in Change-First, Condition-After order with collapsible `Implementation Details` and semantic-only bottom callout chips.
+9. US-38: Navigate the mobile Exploration Map with native map/photo gestures and a report-aligned docked screen inspector sheet.
 
 ## VM Maintainer
 

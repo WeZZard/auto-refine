@@ -19,7 +19,8 @@
 ## Exploration Steps Content Rules
 
 - Inline `.steps-trail` inside `#stage-review-content` is removed in all desktop and mobile views so `Entrance Overview` and `Fixed Issues` appear immediately beneath the path header.
-- In `By Path` mode, `#steps-drawer` renders all ordered steps of the selected exploration path.
+- Path headers in `RG-2` display `Entry: <entry_screen>`, append `Scene: <focus_screen>` whenever `focus_screen` differs from `entry_screen`, and surface a `Direct Entry` badge when `direct_entry` is `true`.
+- In `By Path` mode, `#steps-drawer` renders all ordered steps of the selected exploration path, prefixing `#steps-panel-subtitle` with `Direct Entry ·` when `direct_entry` is `true` even when the graph bridge is omitted by solid-reachability suppression.
 - In `All Issues` mode, `#steps-drawer` renders the selected defect's parent exploration path steps and highlights the active step matching `defect.step_index`.
 
 ## Mobile Header and Drawer (`<= 700px`)

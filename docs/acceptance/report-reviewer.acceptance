@@ -37,3 +37,59 @@
 ## AC-13: Mobile Exploration Steps Drawer Background Scroll Lock
 
 - **Given** a mobile viewport (`390x844`) scrolled down (`scrollY > 150`), **when** tapping `#mobile-steps-btn` to open `#steps-drawer.open`, **then** `body.drawer-scroll-lock` prevents underlying page scrolling, cancelable `touchmove` events on `#drawer-backdrop` and a short non-overflowing `#steps-drawer` have `defaultPrevented === true` while `#steps-panel-body` (`.steps-drawer-list`) still scrolls internally when overflowing, and closing `#steps-drawer` restores the exact prior `window.scrollY`.
+
+## AC-15: Single-Root Schema and Write-Time Guardrails (Covers US-35, US-36, AR-7)
+
+- **Given** `exploration_map.py` CLI or Python API, **when** `init` is called without `--root-screen`, or `upsert-screen` / `upsert-path` / `record-defect` receives a non-slug identifier (spaces, parentheses, arrows, or slashes), or `upsert-path` receives empty steps or disconnected mid-path steps or an unreachable non-`direct_entry` start screen, or `record-defect` references an out-of-path `scene_screen` or out-of-range `step_index`, **then** the operation fails with a clear error without mutating the map file.
+- **Given** an existing valid path, **when** `upsert-path` updates only `title`, `status`, `conditions`, or `tags` without `--steps-json`, **then** existing `steps` are preserved; **when** `delete-screen`, `delete-path`, or `set-root-screen` is invoked, orphan/connectivity invariants are enforced cleanly; and **when** `validate` runs on the fragmented 23-component reproducer map, **then** validation exits non-zero reporting `connected_components`, `unreachable_screens`, `orphan_screens`, and `empty_step_paths`.
+
+## AC-16: Root-Anchored Graph Layout, Minimal Dashed Bridging, and Interactive Report UX (Covers US-35, US-36, UX-5, AR-8)
+
+- **Given** a multi-path session with `root_screen`, a `direct_entry` sub-flow (including chained or cyclic non-solid screens and a `child -> root_screen` return step), repeated `u -> u` self-loops, and a solid path subsequently reaching the `direct_entry` screen, **when** `build_report.py` generates `report/index.html`, **then**:
+  - `graph_layout.nodes` has `WCC == 1`, `root_screen` is the sole Layer-0 node (`is_root: true`), zero DAG edges are dropped (`child -> root_screen` renders as `reversed: true`), solid transitions take DFS precedence over dashed bridges so parent-child layers never invert, `self_loops` deduplicate one per screen, and `direct_entry` bridges are automatically omitted once `entry_screen` is solid-reachable from `root_screen`.
+  - In Chromium E2E, `root_screen` renders the `ROOT` accent/badge cleanly without overlapping the active dot, `.map-legend-float` is hidden in `.map-view.pip` and visible in fullscreen mode, clicking a shared node with real mouse/touch pointer events (not only synthetic DOM `.click()`) selects and cycles across ranked `node.path_ids` in both PiP and fullscreen modes while drags starting on a node pan the viewport without triggering node clicks, and `RG-2` / `RG-4` surface `Scene: <focus_screen>` and `Direct Entry` metadata cleanly.
+
+## AC-17: Tolerant Legacy Run Discovery and Fallback Counters (Covers AR-9)
+
+- **Given** a `.auto-refine/runs/` root containing both legacy sessions lacking `root_screen` and single-root sessions with minimal `manifest.json`, **when** `serve_reports.py` (`discover_runs` / `/api/runs`) inspects the directory, **then** all runs load without validation errors and fallback counters accurately count list-based `screens` and nested `paths[*].defects` (total, fixed, static, and motion).
+
+## AC-18: Change-First `What Changed` Bullets, Copy Hygiene Validation, Collapsible Implementation Details, and Diff-Chip Suppression (Covers US-37, UX-6, AR-10)
+
+- **Given** defect updates submitted through `exploration_map.py record-defect` (CLI `--what-changed` / `--what-changed-json` or Python API `record_defect`) and map validation (`validate_map_data`), **when** valid Change-First, complete-sentence bullets are supplied, **then** `exploration_map.py` normalizes optional leading bullet markers, persists `what_changed` across partial updates, and returns valid JSON (including `prior_context` when closing an existing defect to `fixed`).
+- **Given** defect submissions containing condition-first `what_changed` bullets (`"At Accessibility Large, ..."`, `"When comments wrap, ..."`, `"Previously, ..."`), unpunctuated sentence fragments, or forbidden log/enum tokens (`Verified PASS`, `run-32`, `frame_00664.png`, `UICTContentSizeCategoryAccessibilityL`, `AccessibilityL`) in `title`, `what_changed`, `before_note`, or `after_note`, **when** `record_defect` or `validate_map_data` runs, **then** it rejects the input with an actionable error without mutating valid map state.
+- **Given** a generated offline report built by `build_report.py` containing defects with `what_changed`, `fix_summary`, `changed_files`, diff-only automatic annotations, and semantic `AI Audit` annotations, **when** rendered in headless Chromium, **then**:
+  - `.what-changed-block .what-changed-list li` renders the exact `what_changed` bullets (and open defects without `what_changed` render an `Observed Issue` block).
+  - `<details class="impl-details">` is closed by default (`open === false`) and reveals `Technical Change` (`fix_summary`) and `Changed Files` when clicked.
+  - Defects with only automatic `source == "diff"` boxes render zero `.ann-legend` bottom chips while keeping the `.compare-toolbar` `Pixel Diff` toggle button functional (toggling `.ann-diff-off`), whereas defects with semantic `source == "audit"` annotations render clickable `.ann-legend` AI Audit chips that highlight their corresponding callout boxes.
+
+## AC-19: Mobile Native-Map Gestures, Double-Tap Node Focus, One-Thumb Drag Zoom, Inertial Pan, and Report-Aligned Inspector Sheet (Covers US-38, UX-5, AR-11)
+
+- **Given** an offline comparison report opened in headless Chromium at mobile viewport (`390x844`) with the fullscreen Exploration Map active, **when** exercising real pointer gestures on `.map-node` and `#map-viewport`, **then**:
+  - Single-tapping a `.map-node` keeps `#map-view` visible in `fullscreen` mode, marks the node selected (`.map-node-selected`), and reveals `#map-node-sheet` with screen metadata, active path route, `#map-sheet-cycle` (for multi-path nodes), `#map-sheet-focus`, and `#map-sheet-open`; clicking `#map-sheet-open` navigates to that path in Review and hides `#map-view`, while tapping empty map space dismisses `#map-node-sheet`.
+  - Double-tapping (`< 250ms`) a `.map-node` keeps `#map-view` open without double-advancing path cycling and smoothly zooms to focus/center the node; double-tapping the focused node again resets zoom back to Fit.
+  - Double-tapping empty `#map-viewport` zooms in around the tap anchor (`~2x`), and a second double-tap resets back to Fit.
+  - Performing a one-thumb double-tap + vertical drag (`tap` followed immediately by `pointerdown` + downward `pointermove` + `pointerup` within `250ms`) continuously increases `#map-viewport` scale without requiring two fingers.
+  - Performing a rapid flick pan continues coasting via inertial frames after `pointerup` and stops immediately upon a subsequent `pointerdown`.
+  - Visual chrome aligns with the report's quiet stone/zinc design language (`#map-sheet-open` uses high-contrast `--ink` fill rather than bright blue accent fill, `#map-path-select` is hidden on mobile while `.map-toolbar` matches `.mobile-topbar`), and desktop (`1440x900`) PiP / fullscreen node click contracts remain unchanged.
+
+## AC-20: Mobile Exploration Map Browser Visual-Viewport Zoom Isolation (Covers US-38, UX-5, AR-11)
+
+- **Given** an offline comparison report loaded from fresh initial page scale (`visualViewport.scale === 1.0`) in iOS WebKit (`WKWebView` with `ignoresViewportScaleLimits = true`), **when** tapping `#dock-map` to open the fullscreen Exploration Map and performing real touch double-taps on `#map-viewport` center immediately on first entry, on a `.map-node`, on `.map-toolbar`, and on `#map-node-sheet`, **then**:
+  - `WKScrollView.zoomScale` and `window.visualViewport.scale` remain `1.0` (tolerance `0.01`) across every target.
+  - The outer `.map-toolbar` keeps its exact unscaled viewport origin (`left === 0`, `top === 0`) without zooming or clipping.
+  - Only the internal `#map-stage-transform` scales upward on canvas and node double-taps.
+- **Given** the same generated report opened in headless Chromium at mobile (`390x844`) and wide touch (`820x1180`) viewports, **when** inspecting computed styles, event default prevention, scrolled-entry behavior, and touch taps, **then**:
+  - Computed `touch-action` is `none` on `#map-view`, `#map-viewport`, `#exploration-svg`, and `.map-node rect`, and `manipulation` on `.map-toolbar`, `#mobile-dock`, and `#map-node-sheet`.
+  - Cancelable `touchend`, `dblclick`, and `gesturestart` events dispatched on `#map-viewport` and `.map-toolbar` report `defaultPrevented === true`, whereas cancelable `touchend` events on native `<button>` controls (`#dock-zoom-in`, `#map-sheet-cycle`, `#map-mobile-legend-btn`) report `defaultPrevented === false` so toolbar, sheet, and dock buttons continue clicking normally.
+  - Opening `#dock-map` after scrolling `#review-view` (`window.scrollY > 120`) applies `body.map-fullscreen-open` while keeping `.map-toolbar` anchored at `top === 0`.
+  - Touch taps and double-taps (`pointerType: "touch"`) on a wide touch viewport (`820x1180`) activate nodes (once the `240ms` double-tap failure window elapses) and zoom the map canvas cleanly without relying on browser `dblclick` zoom.
+
+## AC-21: Failure-Dependency (`require(toFail:)`) Single-Tap vs. Double-Tap Disambiguation (Covers US-38, UX-5, AR-11)
+
+- **Given** an offline comparison report opened in headless Chromium at mobile viewport (`390x844`) with the fullscreen Exploration Map active, **when** exercising single-tap, double-tap, one-thumb drag zoom, rapid cross-node taps, pinch interruption, and dedicated button clicks, **then**:
+  - After a single tap on an unselected `.map-node`, an already-selected multi-path `.map-node`, or empty `#map-viewport` while `#map-node-sheet` is open, single-tap state changes do NOT commit during the active `240ms` double-tap window (`~40ms` after `pointerup`) and commit cleanly after `240ms` elapses (`~280ms`).
+  - Double-tapping (`60ms` gap) empty `#map-viewport` while `#map-node-sheet` is open zooms `#map-stage-transform` cleanly while keeping `#map-node-sheet` open both immediately and after `350ms` (Tap 1 never dismisses the sheet).
+  - Double-tapping (`60ms` gap) an unselected `.map-node` while `#map-node-sheet` is closed focuses and centers that node via `focusMapNode` while keeping `#map-node-sheet` closed after `350ms` (Tap 1 never opens the sheet).
+  - Performing one-thumb double-tap + vertical drag zoom on empty `#map-viewport` while `#map-node-sheet` is open continuously increases map scale while keeping `#map-node-sheet` open throughout and after `350ms`.
+  - Tapping one `.map-node` and `60ms` later tapping a distant `.map-node` fails double-tap early (does not falsely double-tap focus the first node and selects the second node cleanly after its window), and starting a two-finger pinch `60ms` after tapping an unselected `.map-node` cancels the pending single-tap so `#map-node-sheet` never opens.
+  - Clicking dedicated UI buttons (`#map-sheet-cycle` and `#dock-zoom-in`) executes immediately (`< 40ms`) without waiting for the `240ms` disambiguation timer.

@@ -161,3 +161,100 @@
     - Refines: `.github/workflows/release-macos-recorder.yml`,
       `core/scripts/build_macos_probe.py`, and
       `tools/setup_release_secrets.py`.
+18. [User] Enforce an unconditional single-rooted Exploration Map contract
+    anchored at an explicit `root_screen` across `exploration_map.py`,
+    `build_report.py`, skill prompts, and companion test fixtures; represent
+    non-root test launches with dashed `direct_entry` links from `root_screen`
+    to `entry_screen` and automatically omit those dashed links once a solid
+    navigation path from `root_screen` reaches `entry_screen`. (2026-12-03)
+    - The user's words (2026-12-03): "Why isn't this exploration map a
+      single-rooted graph? In principle it should be a single-rooted graph,
+      because our app has only one launch screen." / "Overall, the effect I
+      want is single-rooted. However, sometimes our test does not start from
+      this root scene. In that case, from the root scene to the parent scene
+      of the scene under test, it can be expressed with a dashed line in
+      between." / "Option B: unconditional strict validation (error directly in
+      init, upsert-path, build_report) and adapt existing synthetic fixtures in
+      auto-refine-tests." / "Accept this recommendation."
+    - Refines: `core/scripts/exploration_map.py`,
+      `core/scripts/build_report.py`, `core/scripts/serve_reports.py`,
+      `core/references/exploration-path-discovery.md`,
+      `core/references/comparison-report.md`,
+      `core/prompts/auto-refine.skill.md`, `docs/intents.md`, `docs/glossory.md`,
+      `docs/ux/`, `docs/arch/`, and `docs/acceptance/`.
+19. [Agent, taken by the user on 2026-12-03] Adopt all six architecture review
+    refinements (`F-01` through `F-13`): decouple `entry_screen` from
+    `focus_screen` for `Entrance Overview`, allow partial path metadata updates
+    and mid-path closure validation, add `delete-screen` and `delete-path`,
+    preserve solid-before-dashed DFS ordering and `self_loops` deduplication,
+    cycle map node clicks across ranked paths with fullscreen-only edge legends,
+    and keep `serve_reports.py` tolerant read-only with fixed fallback counters.
+    (2026-12-03)
+    - The user's words (2026-12-03): "Accept this recommendation."
+    - Refines: `core/scripts/exploration_map.py`,
+      `core/scripts/build_report.py`, `core/scripts/serve_reports.py`,
+      `core/references/exploration-path-discovery.md`,
+      `core/references/comparison-report.md`, and
+      `core/prompts/auto-refine.skill.md`.
+20. [User] Replace the dual-column `Before` / `After` defect text blocks and
+    inline `Fix Summary` with a single bullet-point `What Changed` section
+    authored by the LLM in concise, grammatically complete, plain-language
+    sentences using standard UI terminology in Change-First, Condition-After
+    clause order; move `Fix Summary` and `Changed Files` into a collapsed-by-default
+    `Implementation Details` disclosure; enforce CLI write-time copy hygiene
+    guardrails; and hide unlabelled auto-generated `Pixel diff #N` chips
+    beneath the media stage while keeping the toolbar `Pixel Diff` overlay
+    toggle. (2026-12-04)
+    - The user's words (2026-12-04): "When the agent is checking pieces of
+      materials, which one is before the modification and which one is after
+      the modification, then what should the note be? The note should be the
+      description of the modification, right?" / "(Recommended) Hide the
+      unlabelled 'Pixel diff #1 / #2' bottom chip row and keep only the Pixel
+      Diff toggle in the toolbar (show only AI Audit callouts with real
+      semantic labels in the bottom row)." / "We can give instructions that it
+      must use bullet points, and the description must be concise,
+      grammatically complete, use standard terminology. Simple and plain
+      language." / "There should be a standard for writing What Changed: the
+      first clause states what actually changed, and the condition comes
+      afterward." / "OK, go ahead with this design. I prefer Option 1."
+    - Refines: `core/scripts/exploration_map.py`,
+      `core/scripts/build_report.py`,
+      `core/references/comparison-report.md`,
+      `core/prompts/auto-refine.skill.md`, `docs/intents.md`,
+      `docs/glossory.md`, `docs/user-stories/`, `docs/ux/`, `docs/arch/`, and
+      `docs/acceptance/`.
+21. [User] Redesign the mobile Exploration Map interaction model and visual
+    chrome to behave like a native mobile map and photo canvas (single-tap
+    in-map screen selection with a docked inspector sheet, double-tap node
+    focus/reset and canvas zoom/reset, one-thumb double-tap-drag zoom, and
+    interruptible inertial panning) while matching the report page's quiet
+    stone/zinc visual language (`--bg`, `--surface`, `--hairline-strong`,
+    tactile `.btn` bevels, `.micro-label`, `.status-dot`, and `--ink` primary
+    action styling rather than generic accent pills). (2026-12-04)
+    - The user's words (2026-12-04): "The exploration map still has issues on
+      mobile. Its experience does not feel like a real map. For example, double
+      tap does not focus; if you double tap an item on the map, it navigates
+      directly to that item without giving you a chance to double tap. Model
+      the mobile exploration map experience after Photos, Google Maps, or Apple
+      Maps." / "I think the interaction design is great, go ahead with this.
+      However, the overall visual design feels sloppy; redesign it using the
+      be-creative skill so it matches the original report page's UI design
+      style."
+    - Refines: `core/scripts/build_report.py`,
+      `core/references/comparison-report.md`, `docs/intents.md`,
+      `docs/glossory.md`, `docs/user-stories/`, `docs/ux/`, `docs/arch/`, and
+      `docs/acceptance/`.
+22. [User] Isolate browser visual-viewport zoom on the Exploration Map so double-tapping the map canvas, screen nodes, inspector sheet, or map chrome at initial page scale `1.0` zooms only the map canvas content (`#map-stage-transform`) and never zooms or shifts the outer map navigation bar (`.map-toolbar`), bottom dock (`.mobile-dock`), or page `visualViewport`. (2026-12-04)
+    - The user's words (2026-12-04, translated from Chinese): "I found a bug: when I first enter and the whole page zoom is 1.0, when I double tap this map, the outer navigation bar (the navigation bar of the whole map) also zooms. That is a bug. Double tapping should only zoom the map content itself."
+    - Refines: `core/scripts/build_report.py`,
+      `core/references/comparison-report.md`, `docs/intents.md`,
+      `docs/ux/comparison-report/exploration-map.md`,
+      `docs/arch/report-pipeline.md`, and
+      `docs/acceptance/report-reviewer.acceptance`.
+23. [User] Use iOS UIKit-style failure-dependency gesture disambiguation (`require(toFail:)`) on the Exploration Map so touch single-tap actions are deferred by the double-tap recognition window (`240ms`) and cancelled immediately when a second tap, one-thumb drag zoom, or two-finger pinch begins, while dedicated UI buttons keep `0ms` click latency. (2026-12-04)
+    - The user's words (2026-12-04): "I think you didn't handle the conflicts between double tap and single tap correctly. If you want to handle the conflict resolution between double tap and single tap, you need to delay the trigger time of the single tap and use the max duration of the double tap as the delayed time of the single tap. That is how iOS implements the resolution mechanism between single tap and double tap..." / "Yep, go on."
+    - Refines: `core/scripts/build_report.py`,
+      `core/references/comparison-report.md`, `docs/intents.md`,
+      `docs/ux/comparison-report/exploration-map.md`,
+      `docs/arch/report-pipeline.md`, and
+      `docs/acceptance/report-reviewer.acceptance`.

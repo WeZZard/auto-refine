@@ -10,6 +10,11 @@ Cluster & Pipeline Refinements
 1. AR-1: Device display profile capture and fallback inference pipeline.
 2. AR-2: Entrance frame visual difference classifier in `build_report.py`.
 3. AR-3: Offline HTML responsive three-column and dual-bound sizing runtime.
+4. AR-7: Single-root `exploration_map.json` schema and write-time guardrails (`exploration_map.py`).
+5. AR-8: Root-anchored Sugiyama graph layout, minimal dashed bridging, and self-loop deduplication (`build_report.py`).
+6. AR-9: Tolerant legacy run discovery and fallback counter aggregation (`serve_reports.py`).
+7. AR-10: Structured `what_changed` defect schema, write-time copy hygiene guardrails, and defect card rendering (`exploration_map.py`, `build_report.py`).
+8. AR-11: Mobile native-map gesture engine, inertial viewport physics, and report-aligned screen inspector sheet (`build_report.py`).
 
 ## Cluster & Pipeline Refinements
 

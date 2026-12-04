@@ -7,6 +7,14 @@
 - **Physical Size Bound**: The natural CSS pixel width and height corresponding to a captured device's real millimeter screen dimensions under the viewer display's CSS pixel density.
 - **Dual-Bound Media Scaling**: The sizing rule that scales screenshots and comparison videos by `min(1.0, W_avail / W_phys, H_avail / H_phys)` so media never exceeds its physical size or the remaining available stage dimensions.
 - **Display Calibration**: A one-time per-display browser setting stored in `localStorage` under screen geometry keys to map CSS pixels to real millimeters on the reviewer's monitor.
+- **Root Screen**: The single canonical launch screen (`root_screen`) declared for an `exploration_map.json` session, pinned to Layer 0 of the Exploration Map graph.
+- **Canonical Screen Slug**: A normalized ASCII identifier (`^[a-z][a-z0-9_-]*$`) representing one logical UI destination or modal surface rather than a device, orientation, appearance, or prose defect description.
+- **Direct-Entry Edge**: A dashed forward graph edge from `root_screen` to a path's `entry_screen` representing a test that launched directly into a non-root screen, automatically omitted in the graph once a solid step path from `root_screen` reaches `entry_screen`.
+- **Focus Screen**: The primary target screen (`focus_screen`) showcased in a path's `Entrance Overview`, decoupled from the path's topological starting screen (`entry_screen`).
+- **What Changed Bullets**: A structured list (`what_changed`) of concise, grammatically complete, plain-language sentences using standard UI terminology in Change-First, Condition-After order to explain what visually improved on a defect card.
+- **Implementation Details Disclosure**: A collapsed-by-default disclosure panel (`<details class="impl-details">`) on a defect card that groups source-level technical change notes (`fix_summary`) and modified source file paths (`changed_files`).
+- **Mobile Map Inspector Sheet**: A compact docked inspector surface (`#map-node-sheet`) resting above `.mobile-dock` inside the mobile Exploration Map that displays the selected screen's metadata, active path strip, `Focus`, `Next Path`, and `Open Path` actions without closing the map on tap.
+- **One-Thumb Drag Zoom**: A single-handed mobile map gesture where holding and dragging vertically on the second tap of a double-tap smoothly zooms in (downward) or out (upward) around the tap anchor.
 
 ## Identifier Prefixes
 

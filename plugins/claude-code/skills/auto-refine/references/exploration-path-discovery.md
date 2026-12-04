@@ -23,7 +23,7 @@ Supplement the live Accessibility Tree with:
 
 ## 3. Managing `<session_dir>/exploration_map.json`
 
-Initialize the map once per session:
+Initialize the map once per session with the application's single launch screen (`--root-screen`):
 
 ```bash
 python3 "$SKILL_SCRIPTS/exploration_map.py" init \
@@ -31,25 +31,29 @@ python3 "$SKILL_SCRIPTS/exploration_map.py" init \
   --session-id "$session_id" \
   --app-name "<AppName>" \
   --platform "<Platform>" \
+  --root-screen "inbox_feed" \
   --discovery-source accessibility_tree \
   --discovery-source source_code
 ```
 
-Register screens and exploration paths (any screen referenced in `entry_screen` or `steps` is auto-registered if not yet present):
+### Canonical Ontology Rules (Screens vs. Paths vs. Defects)
+
+- **Canonical Screens (`screen_id`)**: Must match `^[a-z][a-z0-9_-]*$` and represent one logical UI destination or modal surface (`inbox_feed`, `image_detail`, `settings_sheet`). Never encode devices, orientations, Dark Mode, Dynamic Type sizes, test names, or prose descriptions into `screen_id`, `--entry-screen`, or `--scene-screen`.
+- **Do Not Pre-Register Unlinked Screens**: Only register screens via `upsert-path` steps (or immediately link any `upsert-screen` call in a path's `steps`) so `validate` and `build_report.py` never encounter orphan nodes. Use `delete-screen` or `delete-path` if you need to prune unused entries.
+- **Paths, Variants, and Direct Entry**: Every path MUST contain at least one step in `--steps-json` (use a self-step `root -> root` for root-only checks) with `entry_screen == steps[0].from_screen`. Represent device/orientation/appearance/Dynamic Type matrix runs via `--conditions-json` / `--tags` while reusing canonical screen IDs, and pass `--focus-screen` to showcase a destination scene in `Entrance Overview` without distorting `entry_screen`. If a test launches directly into a non-root screen not yet reached from `root_screen` by solid steps, pass `--direct-entry` so the graph draws a dashed bridge until solid steps connect it.
+- **Defect Scene Attribution**: `record-defect --scene-screen` never creates new screens; it MUST reference a canonical screen traversed by that `path_id` (and `--step-index` within `1..len(steps)`). Put orientation/state details in `--title` or `--before-note`.
+
+Register exploration paths (any screen referenced in `steps` is auto-registered if not yet present):
 
 ```bash
-python3 "$SKILL_SCRIPTS/exploration_map.py" upsert-screen \
-  --map "$session_dir/exploration_map.json" \
-  --screen-id "inbox_feed" \
-  --title "Inbox Feed" \
-  --accessibility-summary "Split-view sidebar + artifact feed list + compose toolbar button"
-
 python3 "$SKILL_SCRIPTS/exploration_map.py" upsert-path \
   --map "$session_dir/exploration_map.json" \
   --path-id "open_detail_and_comment" \
   --title "Open Artifact Detail & Add Comment" \
   --priority P0 \
   --entry-screen "inbox_feed" \
+  --focus-screen "artifact_detail" \
+  --conditions-json '{"device":"iPhone 18 Pro","orientation":"portrait","appearance":"light"}' \
   --discovery-source accessibility_tree \
   --steps-json '[
     {"from_screen":"inbox_feed","to_screen":"artifact_detail","action":"Select artifact row","accessibility_target":"button: Artifact Row","expected_outcome":"Detail canvas opens"},
@@ -57,9 +61,10 @@ python3 "$SKILL_SCRIPTS/exploration_map.py" upsert-path \
   ]'
 ```
 
-Check remaining work at any time (especially after context compaction):
+Validate single-root connectivity and check remaining work at any time (especially after initial seeding, before `build_report.py`, and after context compaction):
 
 ```bash
+python3 "$SKILL_SCRIPTS/exploration_map.py" validate --map "$session_dir/exploration_map.json"
 python3 "$SKILL_SCRIPTS/exploration_map.py" summary --map "$session_dir/exploration_map.json"
 ```
 
