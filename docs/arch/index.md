@@ -21,3 +21,4 @@ Cluster & Pipeline Refinements
 1. AR-4: Provider scope isolation and multi-node cluster sync auditing (`record_macos_probe.py`).
 2. AR-5: Single-pass coded frame pool extraction, window directory archiving, and controller session ergonomics.
 3. AR-6: Isolated-keychain PKCS#12 auto-extraction and bundled release secret provisioning (`tools/setup_release_secrets.py`, `core/scripts/build_macos_probe.py`, `.github/workflows/release-macos-recorder.yml`).
+4. AR-12: Exception-safe Core Animation `presentationLayer`, time-conversion, and layer-property inspection across iOS and macOS continuity probes (`AutoRefineContinuityProbe.m`, `AutoRefineMacContinuityProbe.m`).

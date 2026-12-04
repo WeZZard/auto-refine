@@ -251,6 +251,17 @@
       `docs/ux/comparison-report/exploration-map.md`,
       `docs/arch/report-pipeline.md`, and
       `docs/acceptance/report-reviewer.acceptance`.
+24. [Agent, taken under the standing default] Guard Core Animation
+    `presentationLayer`, `convertTime:toLayer:`, layer-property hashing, and
+    `CAGradientLayer.locations` inspections with Objective-C `@try/@catch`
+    and element type checks across both `AutoRefineContinuityProbe.m` and
+    `AutoRefineMacContinuityProbe.m` after confirming a pre-fix reproducer on
+    both macOS and iOS Simulator (`AR-12`, `AC-22`). (2026-12-04)
+    - The user's words (2026-12-04, translated from Chinese): "You can focus directly on the Auto Refine tool itself." / "The fix plan should include how to verify your fix succeeds, which means the reproducer should already be out before the fix." (approved `probe-presentation-layer-fix-plan.md`).
+    - Refines: `core/probes/ios/AutoRefineContinuityProbe.m`,
+      `core/probes/macos/AutoRefineMacContinuityProbe.m`,
+      `docs/arch/cluster-and-pipeline.md`, and
+      `docs/acceptance/vm-maintainer.acceptance`.
 23. [User] Use iOS UIKit-style failure-dependency gesture disambiguation (`require(toFail:)`) on the Exploration Map so touch single-tap actions are deferred by the double-tap recognition window (`240ms`) and cancelled immediately when a second tap, one-thumb drag zoom, or two-finger pinch begins, while dedicated UI buttons keep `0ms` click latency. (2026-12-04)
     - The user's words (2026-12-04): "I think you didn't handle the conflicts between double tap and single tap correctly. If you want to handle the conflict resolution between double tap and single tap, you need to delay the trigger time of the single tap and use the max duration of the double tap as the delayed time of the single tap. That is how iOS implements the resolution mechanism between single tap and double tap..." / "Yep, go on."
     - Refines: `core/scripts/build_report.py`,
@@ -258,3 +269,14 @@
       `docs/ux/comparison-report/exploration-map.md`,
       `docs/arch/report-pipeline.md`, and
       `docs/acceptance/report-reviewer.acceptance`.
+24. [Agent, taken under the standing default] Guard Core Animation
+    `presentationLayer`, `convertTime:toLayer:`, layer-property hashing, and
+    `CAGradientLayer.locations` inspections with Objective-C `@try/@catch`
+    and element type checks across both `AutoRefineContinuityProbe.m` and
+    `AutoRefineMacContinuityProbe.m` after confirming a pre-fix reproducer on
+    both macOS and iOS Simulator (`AR-12`, `AC-22`). (2026-12-04)
+    - The user's words (2026-12-04, translated from Chinese): "You can focus directly on the Auto Refine tool itself." / "The fix plan should include how to verify your fix succeeds, which means the reproducer should already be out before the fix." (approved `probe-presentation-layer-fix-plan.md`).
+    - Refines: `core/probes/ios/AutoRefineContinuityProbe.m`,
+      `core/probes/macos/AutoRefineMacContinuityProbe.m`,
+      `docs/arch/cluster-and-pipeline.md`, and
+      `docs/acceptance/vm-maintainer.acceptance`.

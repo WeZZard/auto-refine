@@ -33,3 +33,8 @@ flowchart TD
   - `prepare_ci_keychain(keychain_path, keychain_password, notary_profile, environ, validate_notary=False)` imports the `.p12`, configures `set-key-partition-list`, extracts `sign_identity` and `team_id`, stores notary credentials into the isolated keychain via `xcrun notarytool store-credentials`, and emits `RESOLVED_SIGN_IDENTITY` and `RESOLVED_TEAM_ID` for CI steps.
   - `build_bundle_payload(...)` and interactive CLI mode validate `.p12` and notary credentials locally inside an isolated temporary keychain (auto-inferring `key_id` from `AuthKey_<KEYID>.p8` when omitted) before writing `0600` JSON (`--dry-run-json`) or uploading `APPLE_RELEASE_CREDENTIALS` via `gh secret set`.
 - `core/scripts/build_macos_probe.py` honors `AUTO_REFINE_MAC_NOTARY_KEYCHAIN` (and `--notary-keychain`) so `xcrun notarytool submit` reads credentials directly from the isolated temporary CI keychain via `--keychain`.
+
+## AR-12: Exception-Safe Core Animation Inspection in iOS and macOS Continuity Probes (`core/probes/ios/AutoRefineContinuityProbe.m`, `core/probes/macos/AutoRefineMacContinuityProbe.m`)
+
+- Both `inspectLayerSubtree` and `caAddAnimation` wrap `layer.presentationLayer` (`safePresentationLayer`), `[layer convertTime:toLayer:nil]` (`safeLayerConvertTimeToRoot`), `pres` visibility checks, and `hashLayer` property hashing inside Objective-C `@try/@catch (NSException *)`, falling back cleanly to model-layer traversal without aborting mask/sublayer recursion or the host process.
+- `CAGradientLayer.locations` inspection validates `[loc isKindOfClass:[NSNumber class]]` before invoking `.doubleValue`.
