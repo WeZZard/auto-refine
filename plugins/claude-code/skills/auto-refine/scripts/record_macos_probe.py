@@ -1146,13 +1146,27 @@ def load_local_env_config(config_path: str | None = None) -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
+CLUSTER_PROVIDERS = frozenset({"mcp-relay", "relay", "cluster", "machctl", "machine-service"})
+
+
+def _infer_provider_scope(mode: str, vm_provider: str | None = None) -> str:
+    """Classify target topology scope so standalone VMs and orchestrated clusters never share verification."""
+    if mode in ("local", "physical-mac"):
+        return mode
+    norm = (vm_provider or "").strip().lower()
+    if norm in CLUSTER_PROVIDERS or norm.startswith(("cluster", "relay", "mcp-relay")):
+        return "cluster"
+    return "single-host-vm"
+
+
 def _build_target_key(
     mode: str,
     vm_provider: str | None = None,
     vm_target: str | None = None,
     os_version: str | None = None,
 ) -> str:
-    return f"{mode}:{vm_provider or ''}:{vm_target or ''}:{os_version or ''}"
+    scope = _infer_provider_scope(mode, vm_provider)
+    return f"{mode}:{scope}:{vm_provider or ''}:{vm_target or ''}:{os_version or ''}"
 
 
 def save_local_env_config(
@@ -1208,6 +1222,11 @@ def save_local_env_config(
             resolved_os_version = existing.get("os_version")
 
     now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    provider_scope = _infer_provider_scope(resolved_mode, resolved_provider)
+    prev_scope = existing.get("provider_scope") or _infer_provider_scope(
+        str(existing.get("macos_execution_mode") or "local"),
+        existing.get("vm_provider"),
+    )
     target_key = _build_target_key(resolved_mode, resolved_provider, resolved_target, resolved_os_version)
     resolved_fp = (
         environment_fingerprint
@@ -1218,16 +1237,33 @@ def save_local_env_config(
     existing_targets = existing.get("targets")
     targets: dict[str, Any] = dict(existing_targets) if isinstance(existing_targets, dict) else {}
     prev_target = targets.get(target_key) if isinstance(targets.get(target_key), dict) else {}
-    resolved_doctor_status = (
-        last_doctor_status if last_doctor_status is not None else prev_target.get("last_doctor_status")
+    scope_migrated = bool(
+        resolved_mode == "isolated-vm"
+        and existing
+        and prev_scope != provider_scope
+        and target_key not in targets
     )
+    resolved_doctor_status = (
+        last_doctor_status
+        if last_doctor_status is not None
+        else (None if scope_migrated else prev_target.get("last_doctor_status"))
+    )
+    if last_doctor_status is not None:
+        migration_recheck_required = False
+    elif scope_migrated:
+        migration_recheck_required = True
+    else:
+        migration_recheck_required = bool(prev_target.get("migration_recheck_required", False))
+
     targets[target_key] = {
         "macos_execution_mode": resolved_mode,
+        "provider_scope": provider_scope,
         "vm_provider": resolved_provider,
         "vm_target": resolved_target,
         "os_version": resolved_os_version,
         "environment_fingerprint": resolved_fp,
         "last_doctor_status": resolved_doctor_status,
+        "migration_recheck_required": migration_recheck_required,
         "updated_at_utc": now_utc,
     }
 
@@ -1235,10 +1271,13 @@ def save_local_env_config(
     payload.update(
         {
             "macos_execution_mode": resolved_mode,
+            "provider_scope": provider_scope,
             "vm_provider": resolved_provider,
             "vm_target": resolved_target,
             "os_version": resolved_os_version,
             "environment_fingerprint": resolved_fp,
+            "last_doctor_status": resolved_doctor_status,
+            "migration_recheck_required": migration_recheck_required,
             "updated_at_utc": now_utc,
             "targets": targets,
         }
@@ -1293,6 +1332,349 @@ def _matches_required_os(candidate_os: Any, required_os: str) -> bool:
     return req_norm in cand_norm
 
 
+def _parse_utc_timestamp(raw: Any) -> datetime | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    s = raw.strip().replace("Z", "+00:00")
+    try:
+        dt = datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _node_revision(node: dict[str, Any]) -> str | None:
+    for key in ("evidence_id", "evidenceId", "raw_sha256", "rawSha256", "sha256", "revision", "version"):
+        val = node.get(key)
+        if val is not None and str(val).strip():
+            return str(val).strip()
+    return None
+
+
+def audit_cluster_sync(
+    catalog: dict[str, Any] | list[dict[str, Any]],
+    image: str | None = None,
+    stale_hours: float = 24.0,
+    now_utc: str | None = None,
+) -> dict[str, Any]:
+    """Audit multi-node cluster image sync parity, flag lagging/stale hosts, and filter eligible lease hosts."""
+    ref_now = _parse_utc_timestamp(now_utc) if now_utc else datetime.now(timezone.utc)
+    if ref_now is None:
+        ref_now = datetime.now(timezone.utc)
+
+    top_instances: dict[str, dict[str, Any]] = {}
+    image_specs: list[dict[str, Any]] = []
+
+    if isinstance(catalog, dict):
+        raw_top = catalog.get("instances")
+        if isinstance(raw_top, list):
+            for item in raw_top:
+                if isinstance(item, dict):
+                    name = str(item.get("instance") or item.get("host") or item.get("name") or "").strip()
+                    if name:
+                        top_instances[name] = dict(item)
+
+        if isinstance(catalog.get("images"), list):
+            for entry in catalog["images"]:
+                if isinstance(entry, dict):
+                    image_specs.append(dict(entry))
+        elif isinstance(catalog.get("applications"), list):
+            by_img: dict[str, dict[str, Any]] = {}
+            for app in catalog["applications"]:
+                if not isinstance(app, dict):
+                    continue
+                for inst in app.get("installations") or []:
+                    if not isinstance(inst, dict):
+                        continue
+                    img_name = str(inst.get("image") or inst.get("name") or "").strip()
+                    if not img_name:
+                        continue
+                    bucket = by_img.setdefault(img_name, {"image": img_name, "nodes": []})
+                    inst_ver = inst.get("version")
+                    for n in inst.get("instances") or []:
+                        if not isinstance(n, dict):
+                            continue
+                        merged = dict(n)
+                        if inst_ver is not None and "version" not in merged:
+                            merged["version"] = inst_ver
+                        bucket["nodes"].append(merged)
+            image_specs.extend(by_img.values())
+        elif any(k in catalog for k in ("image", "nodes", "instances")):
+            image_specs.append(dict(catalog))
+    elif isinstance(catalog, list):
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        for item in catalog:
+            if not isinstance(item, dict):
+                continue
+            img_name = str(item.get("image") or item.get("line") or "default").strip()
+            grouped.setdefault(img_name, []).append(dict(item))
+        for img_name, nodes in grouped.items():
+            image_specs.append({"image": img_name, "nodes": nodes})
+    else:
+        raise ValueError("catalog must be a dict or list of node dicts")
+
+    img_filter = image.strip() if isinstance(image, str) and image.strip() else None
+    audited_images: list[dict[str, Any]] = []
+    all_alerts: list[str] = []
+
+    for spec in image_specs:
+        img_name = str(spec.get("image") or spec.get("line") or spec.get("name") or "default").strip()
+        if img_filter and img_name != img_filter:
+            continue
+
+        raw_nodes = spec.get("nodes")
+        if not isinstance(raw_nodes, list):
+            raw_nodes = spec.get("instances") if isinstance(spec.get("instances"), list) else []
+
+        node_map: dict[str, dict[str, Any]] = {}
+        for inst_name, base_info in top_instances.items():
+            rec = dict(base_info)
+            rec["instance"] = inst_name
+            rec.setdefault("_from_image_list", False)
+            node_map[inst_name] = rec
+
+        for n in raw_nodes:
+            if not isinstance(n, dict):
+                continue
+            inst_name = str(n.get("instance") or n.get("host") or n.get("name") or "").strip()
+            if not inst_name:
+                continue
+            rec = dict(top_instances.get(inst_name) or {})
+            rec.update(n)
+            rec["instance"] = inst_name
+            rec["_from_image_list"] = True
+            node_map[inst_name] = rec
+
+        target_gen = spec.get("target_generation")
+        explicit_rev = (
+            spec.get("expected_evidence_id")
+            or spec.get("expected_sha256")
+            or spec.get("target_version")
+        )
+        explicit_rev_str = str(explicit_rev).strip() if explicit_rev is not None and str(explicit_rev).strip() else None
+
+        reachable_present = [
+            rec
+            for rec in node_map.values()
+            if rec.get("reachable", True) is not False
+            and str(rec.get("status") or "").lower() != "unreachable"
+            and rec.get("present", True) is not False
+            and (rec.get("_from_image_list", True) or rec.get("present") is True)
+        ]
+
+        if target_gen is None:
+            gens = [
+                int(rec["generation"])
+                for rec in reachable_present
+                if rec.get("generation") is not None and not isinstance(rec.get("generation"), bool)
+            ]
+            target_gen = max(gens) if gens else None
+        else:
+            target_gen = int(target_gen)
+
+        target_rev = explicit_rev_str
+        if target_rev is None and reachable_present:
+            top_nodes = [
+                rec
+                for rec in reachable_present
+                if target_gen is None or rec.get("generation") == target_gen
+            ]
+            revs = [r for r in (_node_revision(rec) for rec in top_nodes) if r]
+            if revs:
+                target_rev = max(set(revs), key=lambda r: (revs.count(r), r))
+
+        ref_timestamps = [
+            ts
+            for ts in (
+                _parse_utc_timestamp(
+                    rec.get("collected_at") or rec.get("collectedAt") or rec.get("updated_at")
+                )
+                for rec in reachable_present
+                if (target_gen is None or rec.get("generation") == target_gen)
+            )
+            if ts is not None
+        ]
+        compare_now = ref_now or (max(ref_timestamps) if ref_timestamps else None)
+
+        evaluated_nodes: list[dict[str, Any]] = []
+        eligible: list[str] = []
+        lagging: list[str] = []
+        missing: list[str] = []
+        unreachable: list[str] = []
+        img_alerts: list[str] = []
+
+        for inst_name, rec in node_map.items():
+            is_reachable = (
+                rec.get("reachable", True) is not False
+                and str(rec.get("status") or "").lower() != "unreachable"
+            )
+            is_present = bool(
+                rec.get("present", True) is not False
+                and (rec.get("_from_image_list", True) or rec.get("present") is True)
+            )
+            node_gen_raw = rec.get("generation")
+            node_gen = int(node_gen_raw) if node_gen_raw is not None and not isinstance(node_gen_raw, bool) else None
+            node_rev = _node_revision(rec)
+
+            explicit_lag = rec.get("lag_hours") if rec.get("lag_hours") is not None else rec.get("lag_age_hours")
+            lag_age_hours: float | None = None
+            if explicit_lag is not None:
+                lag_age_hours = max(0.0, round(float(explicit_lag), 2))
+            else:
+                node_ts = _parse_utc_timestamp(
+                    rec.get("updated_at")
+                    or rec.get("collected_at")
+                    or rec.get("collectedAt")
+                    or rec.get("last_synced_at")
+                )
+                if node_ts is not None and compare_now is not None:
+                    lag_age_hours = max(0.0, round((compare_now - node_ts).total_seconds() / 3600.0, 2))
+
+            if not is_reachable:
+                sync_status = "unreachable"
+                unreachable.append(inst_name)
+            elif not is_present:
+                sync_status = "missing"
+                missing.append(inst_name)
+            else:
+                gen_lag = target_gen is not None and (node_gen is None or node_gen < int(target_gen))
+                rev_lag = target_rev is not None and node_rev is not None and node_rev != target_rev
+                rev_missing = target_rev is not None and node_rev is None
+                explicit_unsynced = rec.get("synced") is False or str(rec.get("sync_status") or "").lower() in ("lagging", "stale")
+                if gen_lag or rev_lag or rev_missing or explicit_unsynced:
+                    sync_status = "lagging"
+                    lagging.append(inst_name)
+                else:
+                    sync_status = "synced"
+                    eligible.append(inst_name)
+
+            is_stale = bool(
+                sync_status != "synced"
+                and lag_age_hours is not None
+                and lag_age_hours >= float(stale_hours)
+            )
+
+            evaluated_nodes.append(
+                {
+                    "instance": inst_name,
+                    "reachable": is_reachable,
+                    "generation": node_gen,
+                    "revision": node_rev,
+                    "sync_status": sync_status,
+                    "lag_age_hours": lag_age_hours,
+                    "stale": is_stale,
+                }
+            )
+
+        out_of_sync_parts: list[str] = []
+        if lagging:
+            out_of_sync_parts.append(f"lagging={','.join(lagging)}")
+        if missing:
+            out_of_sync_parts.append(f"missing={','.join(missing)}")
+        if unreachable:
+            out_of_sync_parts.append(f"unreachable={','.join(unreachable)}")
+        if out_of_sync_parts:
+            msg = (
+                f"[DRIFT] {img_name} has out-of-sync nodes ({'; '.join(out_of_sync_parts)}). "
+                "Complete image sync on lagging nodes before opening general cluster scheduling."
+            )
+            img_alerts.append(msg)
+            all_alerts.append(msg)
+
+        for ev_node in evaluated_nodes:
+            if ev_node["stale"]:
+                s_msg = (
+                    f"[STALE] {img_name} node {ev_node['instance']} has lagged for "
+                    f"{ev_node['lag_age_hours']}h (>= {float(stale_hours)}h)."
+                )
+                img_alerts.append(s_msg)
+                all_alerts.append(s_msg)
+
+        total_nodes = len(evaluated_nodes)
+        synced_count = len(eligible)
+        fully_synced = bool(total_nodes > 0 and synced_count == total_nodes)
+        audited_images.append(
+            {
+                "image": img_name,
+                "target_generation": target_gen,
+                "target_revision": target_rev,
+                "synced_nodes": synced_count,
+                "total_nodes": total_nodes,
+                "fully_synced": fully_synced,
+                "eligible_lease_instances": eligible,
+                "lagging_nodes": lagging,
+                "missing_nodes": missing,
+                "unreachable_nodes": unreachable,
+                "alerts": img_alerts,
+                "nodes": evaluated_nodes,
+            }
+        )
+
+    if audited_images:
+        eligible_sets = [set(img["eligible_lease_instances"]) for img in audited_images]
+        common_eligible = [
+            inst
+            for inst in audited_images[0]["eligible_lease_instances"]
+            if all(inst in s for s in eligible_sets)
+        ]
+    else:
+        common_eligible = []
+
+    return {
+        "image_count": len(audited_images),
+        "stale_hours": float(stale_hours),
+        "fully_synced": bool(audited_images) and all(img["fully_synced"] for img in audited_images),
+        "eligible_lease_instances": common_eligible,
+        "lagging_nodes": sorted({n for img in audited_images for n in img["lagging_nodes"]}),
+        "missing_nodes": sorted({n for img in audited_images for n in img["missing_nodes"]}),
+        "unreachable_nodes": sorted({n for img in audited_images for n in img["unreachable_nodes"]}),
+        "alerts": all_alerts,
+        "images": audited_images,
+    }
+
+
+def format_cluster_sync_table(report: dict[str, Any]) -> str:
+    """Format `audit_cluster_sync` output as an ASCII status table with alerts and lease hosts."""
+    rows: list[tuple[str, str, str, str, str, str]] = [
+        ("IMAGE", "INSTANCE", "GENERATION", "REVISION", "SYNC_STATUS", "STALE")
+    ]
+    for img in report.get("images") or []:
+        img_name = str(img.get("image") or "")
+        for node in img.get("nodes") or []:
+            stale_str = (
+                f"yes ({node.get('lag_age_hours')}h)"
+                if node.get("stale")
+                else "no"
+            )
+            gen_str = str(node.get("generation")) if node.get("generation") is not None else "-"
+            rev_str = str(node.get("revision") or "-")
+            rows.append(
+                (
+                    img_name,
+                    str(node.get("instance") or ""),
+                    gen_str,
+                    rev_str,
+                    str(node.get("sync_status") or ""),
+                    stale_str,
+                )
+            )
+    widths = [max(len(r[col]) for r in rows) for col in range(6)]
+    lines = ["  ".join(r[col].ljust(widths[col]) for col in range(6)).rstrip() for r in rows]
+    eligible = report.get("eligible_lease_instances") or []
+    lines.append("")
+    lines.append("ELIGIBLE_LEASE_INSTANCES: " + (", ".join(eligible) if eligible else "none"))
+    alerts = report.get("alerts") or []
+    lines.append("ALERTS:")
+    if alerts:
+        for alert in alerts:
+            lines.append(f"- {alert}")
+    else:
+        lines.append("- none")
+    return "\n".join(lines)
+
+
 def rank_cluster_images(
     candidates: list[dict[str, Any]] | dict[str, Any],
     required_os: str | None = None,
@@ -1315,6 +1697,18 @@ def rank_cluster_images(
         if not isinstance(item, dict):
             raise ValueError(f"Candidate at index {idx} must be a dict, got {type(item).__name__}")
         entry = dict(item)
+        if ("nodes" in entry or "instances" in entry) and (
+            entry.get("synced_nodes") is None or entry.get("total_nodes") is None
+        ):
+            sync_audit = audit_cluster_sync(entry)
+            if sync_audit["images"]:
+                img_audit = sync_audit["images"][0]
+                entry["synced_nodes"] = img_audit["synced_nodes"]
+                entry["total_nodes"] = img_audit["total_nodes"]
+                entry["eligible_lease_instances"] = img_audit["eligible_lease_instances"]
+                entry["lagging_nodes"] = img_audit["lagging_nodes"]
+                entry["sync_alerts"] = img_audit["alerts"]
+
         os_raw = (
             entry.get("os_version")
             or entry.get("macos_version")
@@ -1674,11 +2068,12 @@ def main() -> int:
     p_init = sub.add_parser("init-session", help="Initialize or advance a session directory to run-N.")
     p_init.add_argument("--runs-root", default=os.path.join(".auto-refine", "runs"))
     p_init.add_argument("--session-dir", default=None, help="Existing session dir to allocate next run-N in.")
+    p_init.add_argument("--project-config", default=None, help="Optional path to .auto-refine/config.json.")
     p_init.add_argument("--task", required=True, help="Task name slug source.")
-    p_init.add_argument("--product", required=True, help="Product or target name.")
-    p_init.add_argument("--platform", default="macos", help="Target platform (default: macos).")
+    p_init.add_argument("--product", default=None, help="Product or target name (defaults from .auto-refine/config.json).")
+    p_init.add_argument("--platform", default=None, help="Target platform (defaults from .auto-refine/config.json).")
     p_init.add_argument("--tz", default="UTC", help="Timezone for session ID timestamp (default: UTC).")
-    p_init.add_argument("--device", default="pilot-macos27", help="Optional host/VM device label.")
+    p_init.add_argument("--device", default="", help="Optional host/VM device label.")
 
     p_rec = sub.add_parser("record-case", help="Record one macOS UI case into run-N/cases/<case_id>/.")
     p_rec.add_argument("--run-dir", required=True, help="Target run-N directory path.")
@@ -1786,6 +2181,21 @@ def main() -> int:
     p_rank.add_argument("--input", required=True, help="Path to JSON file or '-' for stdin.")
     p_rank.add_argument("--required-os", default=None, help="Optional required macOS version label.")
 
+    p_sync = sub.add_parser(
+        "audit-cluster-sync",
+        help="Audit multi-node cluster image sync parity, stale lag alerts, and eligible lease instances.",
+    )
+    p_sync.add_argument("--input", required=True, help="Path to cluster catalog/node JSON file or '-' for stdin.")
+    p_sync.add_argument("--image", default=None, help="Optional single image/line filter.")
+    p_sync.add_argument("--stale-hours", type=float, default=24.0, help="Lag threshold in hours to emit stale alert.")
+    p_sync.add_argument("--format", choices=["json", "table"], default="json", help="Output format (default: json).")
+    p_sync.add_argument("--now", default=None, help="Optional ISO-8601 UTC timestamp for deterministic staleness checks.")
+    p_sync.add_argument(
+        "--strict",
+        action="store_true",
+        help="Exit with code 1 when any audited image has lagging, missing, or unreachable nodes.",
+    )
+
     p_req = sub.add_parser(
         "request-permission",
         help="Register AutoRefineMacRecorder.app in Screen Recording settings and open Privacy settings.",
@@ -1823,14 +2233,26 @@ def main() -> int:
 
     args = parser.parse_args()
     if args.cmd == "init-session":
+        proj_cfg = record_ios_probe.load_project_config_defaults(args.project_config)
+        product = args.product or proj_cfg.get("app_name")
+        platform = args.platform or proj_cfg.get("platform") or "macos"
+        device = args.device
+        if not device:
+            td = proj_cfg.get("target_devices")
+            if isinstance(td, list) and td:
+                device = str(td[0])
+            else:
+                device = "pilot-macos27"
+        if not product:
+            parser.error("init-session requires --product (or app_name in .auto-refine/config.json).")
         manifest = record_ios_probe.init_session_and_run(
             runs_root=args.runs_root,
             task=args.task,
-            product=args.product,
-            platform=args.platform,
+            product=str(product),
+            platform=str(platform),
             tz_name=args.tz,
             session_dir=args.session_dir,
-            device=args.device,
+            device=device,
         )
         print(json.dumps(manifest, indent=2))
         return 0
@@ -1903,6 +2325,27 @@ def main() -> int:
                 indent=2,
             )
         )
+        return 0
+
+    if args.cmd == "audit-cluster-sync":
+        if args.input == "-":
+            raw_json = sys.stdin.read()
+        else:
+            with open(args.input, "r", encoding="utf-8") as fh:
+                raw_json = fh.read()
+        catalog = json.loads(raw_json)
+        sync_report = audit_cluster_sync(
+            catalog,
+            image=args.image,
+            stale_hours=args.stale_hours,
+            now_utc=args.now,
+        )
+        if args.format == "table":
+            print(format_cluster_sync_table(sync_report))
+        else:
+            print(json.dumps(sync_report, indent=2))
+        if args.strict and not sync_report["fully_synced"]:
+            return 1
         return 0
 
     if args.cmd == "request-permission":

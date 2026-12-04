@@ -85,6 +85,32 @@ def allocate_next_run_dir(session_dir: str) -> tuple[int, str]:
             continue
 
 
+def load_project_config_defaults(config_path: str | None = None, start_dir: str | None = None) -> dict[str, Any]:
+    """Load project defaults from `--project-config` or `.auto-refine/config.json` walking upward from CWD."""
+    candidates: list[str] = []
+    if config_path:
+        candidates.append(os.path.abspath(os.path.expanduser(config_path)))
+    else:
+        cur = os.path.abspath(start_dir or os.getcwd())
+        while True:
+            candidates.append(os.path.join(cur, ".auto-refine", "config.json"))
+            parent = os.path.dirname(cur)
+            if parent == cur:
+                break
+            cur = parent
+
+    for cand in candidates:
+        if os.path.isfile(cand):
+            try:
+                with open(cand, "r", encoding="utf-8") as fh:
+                    data = json.load(fh)
+                if isinstance(data, dict):
+                    return {"config_path": cand, **data}
+            except (OSError, ValueError):
+                return {}
+    return {}
+
+
 def ensure_auto_refine_gitignore(path: str) -> str | None:
     """
     Locate the `.auto-refine` root directory for `path` and create
@@ -616,9 +642,10 @@ def main() -> int:
     p_init = sub.add_parser("init-session", help="Initialize or advance a session directory to run-N.")
     p_init.add_argument("--runs-root", default=os.path.join(".auto-refine", "runs"))
     p_init.add_argument("--session-dir", default=None, help="Existing session dir to allocate next run-N in.")
+    p_init.add_argument("--project-config", default=None, help="Optional path to .auto-refine/config.json.")
     p_init.add_argument("--task", required=True, help="Task name slug source (e.g. sheet-polish).")
-    p_init.add_argument("--product", required=True, help="Product or target name (e.g. artifactsdrop).")
-    p_init.add_argument("--platform", required=True, help="Target platform (e.g. ios, ipados, macos).")
+    p_init.add_argument("--product", default=None, help="Product or target name (defaults from .auto-refine/config.json).")
+    p_init.add_argument("--platform", default=None, help="Target platform (defaults from .auto-refine/config.json).")
     p_init.add_argument("--tz", default="UTC", help="Timezone for session ID timestamp (default: UTC).")
     p_init.add_argument("--device", default="", help="Optional device name or UDID metadata.")
 
@@ -640,14 +667,24 @@ def main() -> int:
 
     args = parser.parse_args()
     if args.cmd == "init-session":
+        proj_cfg = load_project_config_defaults(args.project_config)
+        product = args.product or proj_cfg.get("app_name")
+        platform = args.platform or proj_cfg.get("platform")
+        device = args.device
+        if not device:
+            td = proj_cfg.get("target_devices")
+            if isinstance(td, list) and td:
+                device = str(td[0])
+        if not product or not platform:
+            parser.error("init-session requires --product and --platform (or .auto-refine/config.json defaults).")
         manifest = init_session_and_run(
             runs_root=args.runs_root,
             task=args.task,
-            product=args.product,
-            platform=args.platform,
+            product=str(product),
+            platform=str(platform),
             tz_name=args.tz,
             session_dir=args.session_dir,
-            device=args.device,
+            device=device,
         )
         print(json.dumps(manifest, indent=2))
         return 0

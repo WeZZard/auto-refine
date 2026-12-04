@@ -220,6 +220,68 @@ def extract_fixed_fps_window_slice(
     return frames_meta
 
 
+def extract_coded_frame_set(
+    video_path: str,
+    out_dir: str,
+    coded_indices: list[int] | set[int],
+) -> dict[int, str]:
+    """
+    Decode an arbitrary set of 0-based coded frame indices in a single `ffmpeg`
+    pass with `setpts=N` and return `{coded_index: extracted_png_path}`.
+    """
+    sorted_idx = sorted({int(idx) for idx in coded_indices if int(idx) >= 0})
+    if not sorted_idx:
+        return {}
+    if os.path.exists(out_dir):
+        shutil.rmtree(out_dir)
+    os.makedirs(out_dir, exist_ok=True)
+
+    runs: list[tuple[int, int]] = []
+    run_start = sorted_idx[0]
+    run_prev = sorted_idx[0]
+    for idx in sorted_idx[1:]:
+        if idx == run_prev + 1:
+            run_prev = idx
+        else:
+            runs.append((run_start, run_prev))
+            run_start = idx
+            run_prev = idx
+    runs.append((run_start, run_prev))
+
+    select_expr = "+".join(
+        f"eq(n\\,{a})" if a == b else f"between(n\\,{a}\\,{b})"
+        for a, b in runs
+    )
+    vf_expr = f"select='{select_expr}',setpts=N"
+    pattern = os.path.join(out_dir, "pool_%05d.png")
+    subprocess.check_call(
+        [
+            "ffmpeg",
+            "-y",
+            "-v",
+            "error",
+            "-i",
+            video_path,
+            "-vf",
+            vf_expr,
+            "-fps_mode",
+            "passthrough",
+            "-start_number",
+            "1",
+            pattern,
+        ]
+    )
+    extracted = sorted(
+        f for f in os.listdir(out_dir) if f.startswith("pool_") and f.endswith(".png")
+    )
+    if len(extracted) != len(sorted_idx):
+        raise RuntimeError(
+            f"Coded frame pool count mismatch for {video_path}: "
+            f"expected {len(sorted_idx)}, got {len(extracted)}"
+        )
+    return {coded_idx: os.path.join(out_dir, extracted[pos]) for pos, coded_idx in enumerate(sorted_idx)}
+
+
 def extract_frame_slice(
     video_path: str,
     out_dir: str,
@@ -238,7 +300,7 @@ def extract_frame_slice(
 
     expected_count = end_idx - start_idx + 1
     pattern = os.path.join(out_dir, "frame_%05d.png")
-    vf_expr = f"select='between(n\\,{start_idx}\\,{end_idx})',setpts=N/25/TB"
+    vf_expr = f"select='between(n\\,{start_idx}\\,{end_idx})',setpts=N"
     subprocess.check_call(
         [
             "ffmpeg",
@@ -700,6 +762,26 @@ def main() -> int:
     analysis = analyze_timeline(aligned_pts, diffs=diffs, min_hold_sec=args.min_hold)
     sorted_pts = analysis.pop("sorted_pts")
 
+    try:
+        decoded_table = read_decoded_frame_table(args.video)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        decoded_table = []
+    sorted_decoded = sorted(decoded_table, key=lambda r: float(r.get("pts_sec") or 0.0)) if decoded_table else []
+    frames_meta: list[dict[str, Any]] = []
+    for pos, pts_val in enumerate(sorted_pts):
+        f_num = pos + 1
+        row_dec = sorted_decoded[pos] if pos < len(sorted_decoded) else {}
+        entry: dict[str, Any] = {
+            "frame_index": f_num,
+            "filename": f"frame_{f_num:05d}.png",
+            "coded_index": int(row_dec.get("index", pos)),
+            "pts_sec": round(float(pts_val), 6),
+            "pict_type": str(row_dec.get("pict_type", "?")),
+        }
+        if diffs is not None and pos < len(diffs):
+            entry["diff_l1"] = round(float(diffs[pos]), 4)
+        frames_meta.append(entry)
+
     event_map = None
     if args.test_log and os.path.exists(args.test_log):
         with open(args.test_log, "r", encoding="utf-8", errors="replace") as fh:
@@ -712,6 +794,7 @@ def main() -> int:
         "raw_frame_files": extracted,
         "pts_packets": len(raw_pts),
         **analysis,
+        "frames": frames_meta,
         "event_map": event_map,
     }
     if alignment_warning:

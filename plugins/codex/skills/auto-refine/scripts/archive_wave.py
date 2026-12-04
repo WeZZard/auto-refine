@@ -40,6 +40,15 @@ def _infer_case_id(round_dir: str, src_path: str) -> str | None:
     return None
 
 
+def _infer_window_subdir(round_dir: str, src_path: str) -> str | None:
+    """Extract `<window>` subdirectory when `src_path` resides under `slices/<case_id>/<window>/...`."""
+    rel = os.path.relpath(os.path.abspath(src_path), os.path.abspath(round_dir))
+    parts = rel.split(os.sep)
+    if len(parts) >= 4 and parts[0] == "slices" and parts[2] not in ("", ".", ".."):
+        return parts[2]
+    return None
+
+
 def _find_source_frame(round_dir: str, rel_or_name: str) -> tuple[str | None, list[str]]:
     """
     Locate a frame to archive under `round_dir` (`<rel>`, `slices/`, `cases/`,
@@ -92,6 +101,7 @@ def archive_and_prune(
     prune_rounds: list[str] | None = None,
     allow_missing: bool = False,
     prune_videos: bool = False,
+    preserve_window_dirs: bool = False,
 ) -> dict[str, object]:
     """Copy `--keep` frames to `audited/`, aborting before pruning if any are missing."""
     archived: list[str] = []
@@ -110,7 +120,12 @@ def archive_and_prune(
             if src is not None:
                 base = os.path.basename(fn)
                 case_id = _infer_case_id(round_dir, src)
-                if case_id:
+                win_subdir = _infer_window_subdir(round_dir, src) if preserve_window_dirs else None
+                if case_id and win_subdir:
+                    target_dir = os.path.join(audited_dir, case_id, win_subdir)
+                    os.makedirs(target_dir, exist_ok=True)
+                    dst = os.path.join(target_dir, base)
+                elif case_id:
                     case_dir = os.path.join(audited_dir, case_id)
                     os.makedirs(case_dir, exist_ok=True)
                     dst = os.path.join(case_dir, base)
@@ -213,6 +228,11 @@ def main() -> int:
         action="store_true",
         help="Also delete `cases/<case_id>/video.mp4` inside pruned rounds after archiving.",
     )
+    parser.add_argument(
+        "--preserve-window-dirs",
+        action="store_true",
+        help="Preserve `<window>` subdirectories under `audited/<case_id>/<window>/` when archiving from `slices/`.",
+    )
     args = parser.parse_args()
 
     prefixes = [p.strip() for p in args.prune_prefixes.split(",") if p.strip()]
@@ -224,6 +244,7 @@ def main() -> int:
         prune_rounds=rounds,
         allow_missing=args.allow_missing,
         prune_videos=args.prune_videos,
+        preserve_window_dirs=args.preserve_window_dirs,
     )
     print(json.dumps(result, indent=2))
     return MISSING_FRAME_EXIT_CODE if result.get("aborted") else 0

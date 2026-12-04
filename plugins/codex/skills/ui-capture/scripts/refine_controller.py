@@ -89,22 +89,26 @@ def save_json(path: str, payload: dict[str, Any]) -> None:
     os.replace(tmp_path, path)
 
 
+def _find_auto_refine_root(path: str) -> str | None:
+    cur = os.path.abspath(path)
+    while True:
+        if os.path.basename(cur) == ".auto-refine":
+            return cur
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return None
+        cur = parent
+
+
 def ensure_auto_refine_gitignore(path: str) -> str | None:
     """
     Locate the `.auto-refine` root directory for `path` and create
     `<auto_refine_root>/.gitignore` containing `*\\n` only if it does not
     already exist (never overwriting a custom `.gitignore`).
     """
-    cur = os.path.abspath(path)
-    auto_refine_root: str | None = None
-    while True:
-        if os.path.basename(cur) == ".auto-refine":
-            auto_refine_root = cur
-            break
-        parent = os.path.dirname(cur)
-        if parent == cur:
-            return None
-        cur = parent
+    auto_refine_root = _find_auto_refine_root(path)
+    if auto_refine_root is None:
+        return None
 
     os.makedirs(auto_refine_root, exist_ok=True)
     gitignore_path = os.path.join(auto_refine_root, ".gitignore")
@@ -116,6 +120,48 @@ def ensure_auto_refine_gitignore(path: str) -> str | None:
     except FileExistsError:
         pass
     return gitignore_path
+
+
+def write_active_session_pointer(state_path: str, now_iso: str) -> str | None:
+    """Record active session `state_path` in `<auto_refine_root>/active_session.json`."""
+    auto_refine_root = _find_auto_refine_root(state_path)
+    if auto_refine_root is None:
+        return None
+    ptr_path = os.path.join(auto_refine_root, "active_session.json")
+    save_json(
+        ptr_path,
+        {
+            "state_path": os.path.abspath(state_path),
+            "updated_at": now_iso,
+        },
+    )
+    return ptr_path
+
+
+def resolve_active_session_state_path(start_dir: str | None = None) -> str | None:
+    """Walk upward from `start_dir` (default CWD) to find an active `.auto-refine` session state file."""
+    cur = os.path.abspath(start_dir or os.getcwd())
+    while True:
+        candidate_root = os.path.join(cur, ".auto-refine")
+        ptr_path = os.path.join(candidate_root, "active_session.json")
+        if os.path.isfile(ptr_path):
+            try:
+                data = load_json(ptr_path)
+            except (OSError, ValueError):
+                data = {}
+            raw_sp = data.get("state_path") if isinstance(data, dict) else None
+            if isinstance(raw_sp, str) and raw_sp.strip():
+                resolved = raw_sp if os.path.isabs(raw_sp) else os.path.join(candidate_root, raw_sp)
+                resolved = os.path.abspath(resolved)
+                if os.path.isfile(resolved):
+                    return resolved
+        direct_state = os.path.join(candidate_root, "state.json")
+        if os.path.isfile(direct_state):
+            return os.path.abspath(direct_state)
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return None
+        cur = parent
 
 
 def validate_config_dict(cfg: dict[str, Any]) -> list[str]:
@@ -147,14 +193,17 @@ def validate_config_dict(cfg: dict[str, Any]) -> list[str]:
 
 
 def _resolve_state_path(args: argparse.Namespace) -> str:
-    """Resolve state JSON path from `--state` or `--session-dir`."""
+    """Resolve state JSON path from `--state`/`--state-file`, `--session-dir`, or active session pointer."""
     state = getattr(args, "state", None)
     if state:
         return str(state)
     session_dir = getattr(args, "session_dir", None)
     if session_dir:
         return os.path.join(str(session_dir), "state.json")
-    raise SystemExit("Either --state or --session-dir must be provided")
+    active = resolve_active_session_state_path()
+    if active:
+        return active
+    raise SystemExit("Either --state/--state-file, --session-dir, or an active .auto-refine session must be present")
 
 
 def _slugify_ledger_target(raw: str) -> str:
@@ -402,7 +451,25 @@ def cmd_init(args: argparse.Namespace) -> int:
     }
     save_json(state_path, state)
     ensure_auto_refine_gitignore(state_path)
+    write_active_session_pointer(state_path, now.isoformat())
     print(json.dumps(evaluate_state(state, args.now, for_wave=True), indent=2))
+    return 0
+
+
+def cmd_start_round(args: argparse.Namespace) -> int:
+    state_path = _resolve_state_path(args)
+    state = load_json(state_path)
+    tz = ZoneInfo(state.get("timezone") or "UTC")
+    now = resolve_now(args.now, tz)
+    active_rounds: dict[str, Any] = state.setdefault("active_rounds", {})
+    round_entry = {
+        "round_id": args.round_id,
+        "wave": args.wave,
+        "started_at": now.isoformat(),
+    }
+    active_rounds[args.round_id] = round_entry
+    save_json(state_path, state)
+    print(json.dumps({"state_path": os.path.abspath(state_path), **round_entry}, indent=2))
     return 0
 
 
@@ -413,6 +480,29 @@ def cmd_record_round(args: argparse.Namespace) -> int:
     now = resolve_now(args.now, tz)
     rounds: list[dict[str, Any]] = state.setdefault("rounds", [])
     audited_frames = [f.strip() for f in args.audited_frames.split(",") if f.strip()]
+
+    if getattr(args, "validate_audited_frames", False):
+        state_dir = os.path.dirname(os.path.abspath(state_path))
+        missing_frames: list[str] = []
+        for frame_ref in audited_frames:
+            candidates = (frame_ref, os.path.join(state_dir, frame_ref), os.path.abspath(frame_ref))
+            if not any(os.path.isfile(cand) for cand in candidates):
+                missing_frames.append(frame_ref)
+        if missing_frames:
+            print(json.dumps({"valid": False, "missing_audited_frames": missing_frames}, indent=2), file=sys.stderr)
+            return 2
+
+    active_rounds = state.get("active_rounds")
+    active_entry = active_rounds.pop(args.round_id, None) if isinstance(active_rounds, dict) else None
+    resolved_duration_sec: float | None = args.duration_sec
+    if resolved_duration_sec is None and isinstance(active_entry, dict) and active_entry.get("started_at"):
+        try:
+            started_dt = parse_clock_or_iso(str(active_entry["started_at"]), tz, now)
+            elapsed = (now - started_dt).total_seconds()
+            if elapsed > 0.0:
+                resolved_duration_sec = round(elapsed, 2)
+        except ValueError:
+            pass
 
     existing_idx: int | None = None
     for idx, existing in enumerate(rounds):
@@ -426,20 +516,20 @@ def cmd_record_round(args: argparse.Namespace) -> int:
         prev_total = prev.get("total_duration_sec")
         if prev_total is None:
             prev_total = prev.get("duration_sec")
-        if args.duration_sec is not None:
-            total_duration_sec: float | None = float(prev_total or 0.0) + float(args.duration_sec)
+        if resolved_duration_sec is not None:
+            total_duration_sec: float | None = float(prev_total or 0.0) + float(resolved_duration_sec)
         else:
             total_duration_sec = float(prev_total) if prev_total is not None else None
     else:
         attempts = 1
-        total_duration_sec = float(args.duration_sec) if args.duration_sec is not None else None
+        total_duration_sec = float(resolved_duration_sec) if resolved_duration_sec is not None else None
 
     entry = {
         "round_id": args.round_id,
         "wave": args.wave,
         "status": args.status,
         "attempts": attempts,
-        "duration_sec": args.duration_sec,
+        "duration_sec": resolved_duration_sec,
         "total_duration_sec": total_duration_sec,
         "audited_frames": audited_frames,
         "notes": args.notes,
@@ -539,7 +629,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_val.set_defaults(func=cmd_validate_config)
 
     p_init = sub.add_parser("init", help="Initialize run controller state.")
-    p_init.add_argument("--state", default=None, help="Path to state JSON file.")
+    p_init.add_argument("--state", "--state-file", dest="state", default=None, help="Path to state JSON file.")
     p_init.add_argument("--session-dir", default=None, help="Session directory containing state.json.")
     p_init.add_argument("--config", default=None, help="Optional path to .auto-refine/config.json.")
     p_init.add_argument("--mode", required=True, choices=["rounds", "until", "hybrid"])
@@ -552,20 +642,33 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--now", default=None, help="Optional current-time override for testing.")
     p_init.set_defaults(func=cmd_init)
 
+    p_start = sub.add_parser("start-round", help="Record start timestamp for an in-progress round.")
+    p_start.add_argument("--state", "--state-file", dest="state", default=None)
+    p_start.add_argument("--session-dir", default=None)
+    p_start.add_argument("--round-id", required=True)
+    p_start.add_argument("--wave", type=int, default=None)
+    p_start.add_argument("--now", default=None)
+    p_start.set_defaults(func=cmd_start_round)
+
     p_rec = sub.add_parser("record-round", help="Record a completed round result and duration.")
-    p_rec.add_argument("--state", default=None)
+    p_rec.add_argument("--state", "--state-file", dest="state", default=None)
     p_rec.add_argument("--session-dir", default=None)
     p_rec.add_argument("--round-id", required=True)
     p_rec.add_argument("--wave", type=int, default=None)
     p_rec.add_argument("--status", required=True, choices=["pass", "fail", "deferred"])
     p_rec.add_argument("--duration-sec", type=float, default=None)
     p_rec.add_argument("--audited-frames", default="")
+    p_rec.add_argument(
+        "--validate-audited-frames",
+        action="store_true",
+        help="Fail with exit code 2 if any path in --audited-frames does not exist on disk.",
+    )
     p_rec.add_argument("--notes", default="")
     p_rec.add_argument("--now", default=None)
     p_rec.set_defaults(func=cmd_record_round)
 
     p_wave = sub.add_parser("record-wave", help="Record a banked wave commit checkpoint.")
-    p_wave.add_argument("--state", default=None)
+    p_wave.add_argument("--state", "--state-file", dest="state", default=None)
     p_wave.add_argument("--session-dir", default=None)
     p_wave.add_argument("--wave", type=int, required=True)
     p_wave.add_argument("--commit", required=True)
@@ -575,14 +678,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_wave.set_defaults(func=cmd_record_wave)
 
     p_chk = sub.add_parser("check", help="Check whether to continue or wrap up (exit 0 or 10).")
-    p_chk.add_argument("--state", default=None)
+    p_chk.add_argument("--state", "--state-file", dest="state", default=None)
     p_chk.add_argument("--session-dir", default=None)
     p_chk.add_argument("--for-wave", action="store_true", help="Compute recommended next wave size.")
     p_chk.add_argument("--now", default=None)
     p_chk.set_defaults(func=cmd_check)
 
     p_st = sub.add_parser("status", help="Print full controller state and pacing summary.")
-    p_st.add_argument("--state", default=None)
+    p_st.add_argument("--state", "--state-file", dest="state", default=None)
     p_st.add_argument("--session-dir", default=None)
     p_st.add_argument("--now", default=None)
     p_st.set_defaults(func=cmd_status)

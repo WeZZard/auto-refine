@@ -123,11 +123,15 @@ If the user did **not** specify a clear stop condition, ask immediately
        `python3 {{SCRIPT_PREFIX}}/record_macos_probe.py rank-images --input - [--required-os <ver>]`
        to prefer `required_os` matches, full node sync (`synced_nodes == total_nodes`
        and `synced_ratio`), newest OS version, and highest `acquirable` capacity.
+       Audit cluster replication parity and restrict lease targets to synced nodes with
+       `python3 {{SCRIPT_PREFIX}}/record_macos_probe.py audit-cluster-sync --input - [--image <line>] [--format table]`,
+       and complete image sync on lagging nodes before opening general scheduling.
      - Persist any confirmed mode (`local`, `isolated-vm`, `physical-mac`),
        `--provider`, `--target`, and `--os-version` (e.g., `macos26`, `macos27`)
        via `env-config --mode ... [--os-version ...]`. `macos-env.json` maintains
-       independent `"targets"` records keyed by `<mode>:<provider>:<target>:<os_version>`,
-       so switching OS versions or falling back to `local` preserves per-target
+       independent `"targets"` records keyed by `<mode>:<provider_scope>:<provider>:<target>:<os_version>`,
+       so switching from standalone single-host VMs to a cluster (`migration_recheck_required`),
+       switching OS versions, or falling back to `local` isolates and preserves per-target
        verification state cleanly.
    - **Stage B (`CK-2` — Target-Scoped Read-Only Doctor & Probe Compatibility):**
      Execute inside the resolved target environment (local Mac, acquired VM guest,
