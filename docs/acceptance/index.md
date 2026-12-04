@@ -23,3 +23,4 @@ VM Maintainer
 2. AC-8: Cluster sync auditing identifies lagging/missing/unreachable nodes, emits staleness alerts, and filters lease hosts.
 3. AC-9: Single-pass coded frame pool extraction, `frame_map.json["frames"]`, and `--preserve-window-dirs` archive layout.
 4. AC-10: Controller `start-round`, `--state-file`, `active_session.json` resolution, frame validation, and `.auto-refine/config.json` auto-discovery.
+5. AC-14: Release secret bundling and isolated-keychain signing identity / Team ID auto-extraction (`tools/setup_release_secrets.py`).

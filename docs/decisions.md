@@ -146,3 +146,18 @@
     - The user's words (2026-12-03): "Process AutoRefine by stripping out its test cases into a private repository under `/Users/wezzard/Artifacts/Repositories/com.github/WeZZard/auto-refine-tests`, and make it a private GitHub repository."
     - Refines: `README.md`, `.github/workflows/release-macos-recorder.yml`,
       and `tests/`.
+17. [User] Simplify macOS recorder GitHub Actions release credentials by
+    auto-extracting the `Developer ID Application` signing identity and
+    `10`-character `Team ID` directly from the `.p12` certificate inside an
+    isolated temporary keychain, making the `.p12` passphrase optional,
+    supporting both Apple ID App-Specific Password and App Store Connect `.p8`
+    API Key notarization, and supporting a single bundled
+    `APPLE_RELEASE_CREDENTIALS` secret provisioned via
+    `tools/setup_release_secrets.py`. (2026-12-03)
+    - The user's words (2026-12-03): "Can that be simplified a bit? The Secrets
+      all come from my Apple Developer account, so why are there two sets — Sign
+      Cert and Notary? Okay, and tell me how to operate it — how to export the
+      certificate from this machine and what steps to take."
+    - Refines: `.github/workflows/release-macos-recorder.yml`,
+      `core/scripts/build_macos_probe.py`, and
+      `tools/setup_release_secrets.py`.
