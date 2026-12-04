@@ -397,6 +397,24 @@ static BOOL isLayerEffectivelyVisible(CALayer *layer) {
     return NO;
 }
 
+static CALayer *safePresentationLayer(CALayer *layer) {
+    if (!layer) return nil;
+    @try {
+        return layer.presentationLayer;
+    } @catch (NSException * __unused exc) {
+        return nil;
+    }
+}
+
+static CFTimeInterval safeLayerConvertTimeToRoot(CALayer *layer, CFTimeInterval timeVal, CFTimeInterval fallback) {
+    if (!layer) return fallback;
+    @try {
+        return [layer convertTime:timeVal toLayer:nil];
+    } @catch (NSException * __unused exc) {
+        return fallback;
+    }
+}
+
 static void inspectLayerSubtree(
     CALayer *layer,
     int depth,
@@ -416,8 +434,12 @@ static void inspectLayerSubtree(
     if (layer.hidden || layer.opacity <= 0.01f) return;
     if (isIgnoredIndicatorSubtree(layer)) return;
 
-    CALayer *pres = layer.presentationLayer ?: layer;
-    if (pres.hidden || pres.opacity <= 0.01f) return;
+    CALayer *pres = safePresentationLayer(layer) ?: layer;
+    @try {
+        if (pres.hidden || pres.opacity <= 0.01f) return;
+    } @catch (NSException * __unused exc) {
+        pres = layer;
+    }
 
     NSArray<NSString *> *keys = layer.animationKeys;
     BOOL hasOnlyInfiniteAnims = NO;
@@ -433,7 +455,7 @@ static void inspectLayerSubtree(
                     continue;
                 }
                 if (a.beginTime > 0.0) {
-                    double startMedia = [layer convertTime:a.beginTime toLayer:nil];
+                    double startMedia = safeLayerConvertTimeToRoot(layer, a.beginTime, a.beginTime);
                     if (startMedia > nowMedia + 0.04) {
                         continue;
                     }
@@ -452,7 +474,7 @@ static void inspectLayerSubtree(
     }
 
     CALayer *hashLayer = hasOnlyInfiniteAnims ? layer : pres;
-    {
+    @try {
         uint64_t h = *hashOut;
         CGRect bounds = hashLayer.bounds;
         CGPoint pos = hashLayer.position;
@@ -495,8 +517,10 @@ static void inspectLayerSubtree(
             h = fnvMixDouble(h, gl.startPoint.y);
             h = fnvMixDouble(h, gl.endPoint.x);
             h = fnvMixDouble(h, gl.endPoint.y);
-            for (NSNumber *loc in gl.locations) {
-                h = fnvMixDouble(h, loc.doubleValue);
+            for (id locObj in gl.locations) {
+                if ([locObj isKindOfClass:[NSNumber class]]) {
+                    h = fnvMixDouble(h, ((NSNumber *)locObj).doubleValue);
+                }
             }
             for (id c in gl.colors) {
                 h = fnvMixCGColor(h, (__bridge CGColorRef)c);
@@ -520,6 +544,8 @@ static void inspectLayerSubtree(
         }
 
         *hashOut = h;
+    } @catch (NSException * __unused exc) {
+        // Keep *hashOut unchanged and continue subtree traversal cleanly.
     }
 
     id delegate = layer.delegate;
@@ -1094,7 +1120,7 @@ static void hooked_layerAddAnimation(id self, SEL _cmd, CAAnimation *anim, NSStr
     double nowMedia = CACurrentMediaTime();
     double beginOffset = 0.0;
     if (anim.beginTime > 0.0) {
-        double converted = [layer convertTime:anim.beginTime toLayer:nil];
+        double converted = safeLayerConvertTimeToRoot(layer, anim.beginTime, anim.beginTime);
         if (converted > nowMedia + 0.04) {
             beginOffset = converted - nowMedia;
         }
