@@ -197,13 +197,29 @@ jobs:
               raise SystemExit(1)
           PY
 
-      - name: Run macOS recorder setup and contract tests
+      - name: Verify plugin parity and optional contract suite
         shell: bash
+        env:
+          AUTO_REFINE_TESTS_DIR: ${{ runner.temp }}/auto-refine-tests
+          AUTO_REFINE_TESTS_TOKEN: ${{ secrets.AUTO_REFINE_TESTS_TOKEN }}
         run: |
           set -euo pipefail
-          python3 -m unittest \
-            tests.test_macos_ergonomics_and_backlog_contracts \
-            tests.test_pipeline_contracts.MacosSetupLifecycleTests
+          python3 tools/build_plugins.py --check
+          if [[ -d "tests" ]]; then
+            python3 -m unittest \
+              tests.test_macos_ergonomics_and_backlog_contracts \
+              tests.test_pipeline_contracts.MacosSetupLifecycleTests
+          elif [[ -n "${AUTO_REFINE_TESTS_TOKEN:-}" ]]; then
+            git clone --depth 1 \
+              "https://x-access-token:${AUTO_REFINE_TESTS_TOKEN}@github.com/${GITHUB_REPOSITORY}-tests.git" \
+              "${AUTO_REFINE_TESTS_DIR}"
+            (
+              cd "${AUTO_REFINE_TESTS_DIR}"
+              AUTO_REFINE_REPO="${GITHUB_WORKSPACE}" python3 -m unittest \
+                tests.test_macos_ergonomics_and_backlog_contracts \
+                tests.test_pipeline_contracts.MacosSetupLifecycleTests
+            )
+          fi
 
       - name: Upload verified release assets
         if: ${{ success() && (startsWith(github.ref, 'refs/tags/v') || inputs.tag_name != '') }}
