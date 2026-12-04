@@ -104,3 +104,19 @@
     defect's parent exploration path steps and highlight the step matching
     `defect.step_index`. (2026-12-03)
     - Refines: decision 8.
+14. [Agent, taken under the standing default] Complete `RL-2` cluster migration
+    scope isolation and multi-node image sync/drift auditing and lease host
+    filtering (`US-15`, `US-16`) across `record_macos_probe.py`,
+    `auto-refine.skill.md`, and `macos-vm-setup.md`, and finish the remaining
+    engineering backlog refinements across `extract_frames.py`,
+    `prepare_audit_jobs.py`, `archive_wave.py`, `refine_controller.py`, and
+    `record_ios_probe.py`. (2026-12-03)
+    - Refines: `core/scripts/record_macos_probe.py`,
+      `core/prompts/auto-refine.skill.md`,
+      `core/references/macos-vm-setup.md`,
+      `core/scripts/extract_frames.py`,
+      `core/scripts/prepare_audit_jobs.py`,
+      `core/scripts/archive_wave.py`,
+      `core/scripts/refine_controller.py`,
+      `core/scripts/record_ios_probe.py`, and
+      `docs/engineering-backlog.md`.

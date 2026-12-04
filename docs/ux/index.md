@@ -3,6 +3,7 @@
 ## Table of Contents
 
 Comparison Report Scene
+Cluster Sync Monitor
 
 ## Comparison Report Scene
 
@@ -14,3 +15,7 @@ Comparison Report Scene
 6. UX-1: Three-column desktop workbench shell and mobile topbar drawer specification.
 7. UX-2: Single-vs-comparison `Entrance Overview` component specification.
 8. UX-3: Dual-bound physical media stage and per-display calibration modal specification.
+
+## Cluster Sync Monitor
+
+1. UX-4: CLI table and JSON contract for `audit-cluster-sync`.

@@ -18,6 +18,7 @@ import bisect
 import json
 import math
 import os
+import shutil
 import sys
 from typing import Any
 
@@ -380,6 +381,7 @@ def _extract_settled_grid_frames(
     indices: list[int],
     target_fps: float,
     skip_extract: bool = False,
+    coded_pool: dict[int, str] | None = None,
 ) -> list[dict[str, Any]]:
     """Extract settled coded frames named on the 0-based `target_fps` grid (`frame_<n:05d>.png`)."""
     if not skip_extract:
@@ -400,10 +402,13 @@ def _extract_settled_grid_frames(
         filename = f"frame_{grid_n:05d}.png"
         dst = os.path.join(out_dir, filename)
         if not skip_extract:
-            tmp_dir = os.path.join(out_dir, f"_tmp_{idx}")
-            files = extract_frames.extract_frame_slice(video_path, tmp_dir, idx, idx)
-            os.replace(files[0], dst)
-            os.rmdir(tmp_dir)
+            if coded_pool is not None and idx in coded_pool:
+                extract_frames.link_or_copy_file(coded_pool[idx], dst)
+            else:
+                tmp_dir = os.path.join(out_dir, f"_tmp_{idx}")
+                files = extract_frames.extract_frame_slice(video_path, tmp_dir, idx, idx)
+                os.replace(files[0], dst)
+                os.rmdir(tmp_dir)
         results.append(
             {
                 "path": dst,
@@ -468,6 +473,8 @@ def prepare_audit_jobs(
 
         window_ranges: list[tuple[int, int]] = []
         window_pts_ranges: list[tuple[float, float]] = []
+        planned_segments: list[tuple[str, list[dict[str, Any]]]] = []
+        needed_coded: set[int] = set()
         probe_init_pts: float | None = None
         if probe_path and os.path.isfile(probe_path) and record_start_media is not None:
             with open(probe_path, "r", encoding="utf-8") as fh:
@@ -510,39 +517,24 @@ def prepare_audit_jobs(
                 for seg_idx, (seg_n_s, seg_n_e) in enumerate(segments, start=1):
                     suffix = "" if len(segments) == 1 else f"_part{seg_idx}"
                     slice_dir = os.path.join(run_abs, "slices", case_id, f"window_{wid}{suffix}")
-                    if skip_extract:
-                        planned = extract_frames.plan_fixed_fps_window_frames(
-                            frame_table=frame_table,
-                            start_frame_idx=seg_n_s,
-                            end_frame_idx=seg_n_e,
-                            fps=target_fps,
-                        )
-                        frames_meta = [
-                            {
-                                "path": os.path.join(slice_dir, str(entry["filename"])),
-                                **entry,
-                            }
-                            for entry in planned
-                        ]
-                    else:
-                        frames_meta = extract_frames.extract_fixed_fps_window_slice(
-                            video_path=video_path,
-                            out_dir=slice_dir,
-                            frame_table=frame_table,
-                            start_frame_idx=seg_n_s,
-                            end_frame_idx=seg_n_e,
-                            fps=target_fps,
-                        )
-
+                    planned = extract_frames.plan_fixed_fps_window_frames(
+                        frame_table=frame_table,
+                        start_frame_idx=seg_n_s,
+                        end_frame_idx=seg_n_e,
+                        fps=target_fps,
+                    )
+                    frames_meta = [
+                        {
+                            "path": os.path.join(slice_dir, str(entry["filename"])),
+                            **entry,
+                        }
+                        for entry in planned
+                    ]
                     if dedup_static_holds:
                         frames_meta = deduplicate_static_hold_frames(frames_meta)
-                        if not skip_extract and os.path.isdir(slice_dir):
-                            kept_paths = {os.path.abspath(str(entry["path"])) for entry in frames_meta}
-                            for fn in os.listdir(slice_dir):
-                                if fn.endswith(".png"):
-                                    fp = os.path.abspath(os.path.join(slice_dir, fn))
-                                    if fp not in kept_paths:
-                                        os.remove(fp)
+
+                    planned_segments.append((slice_dir, frames_meta))
+                    needed_coded.update(int(entry["coded_index"]) for entry in frames_meta if "coded_index" in entry)
 
                     kept_grid_indices = [
                         int(entry["frame_index"])
@@ -595,25 +587,50 @@ def prepare_audit_jobs(
             window_pts_ranges=window_pts_ranges,
         )
         if settled_indices:
-            vis_dir = os.path.join(run_abs, "slices", case_id, "visual")
-            vis_meta = _extract_settled_grid_frames(
-                video_path=video_path,
-                out_dir=vis_dir,
-                frame_table=frame_table,
-                indices=settled_indices,
-                target_fps=target_fps,
-                skip_extract=skip_extract,
-            )
-            items.append(
-                {
-                    "item_id": f"{case_id}:visual_settled",
-                    "case_id": case_id,
-                    "check_type": "visual_check",
-                    "target_fps": target_fps,
-                    "frame_count": len(vis_meta),
-                    "frames": vis_meta,
-                }
-            )
+            needed_coded.update(int(idx) for idx in settled_indices)
+
+        pool_dir = os.path.join(run_abs, "slices", case_id, "_coded_pool")
+        coded_pool: dict[int, str] | None = None
+        try:
+            if not skip_extract and needed_coded:
+                coded_pool = extract_frames.extract_coded_frame_set(
+                    video_path=video_path,
+                    out_dir=pool_dir,
+                    coded_indices=needed_coded,
+                )
+                for slice_dir, seg_frames in planned_segments:
+                    if os.path.exists(slice_dir):
+                        shutil.rmtree(slice_dir)
+                    os.makedirs(slice_dir, exist_ok=True)
+                    for entry in seg_frames:
+                        coded_idx = int(entry["coded_index"])
+                        dst_path = str(entry["path"])
+                        extract_frames.link_or_copy_file(coded_pool[coded_idx], dst_path)
+
+            if settled_indices:
+                vis_dir = os.path.join(run_abs, "slices", case_id, "visual")
+                vis_meta = _extract_settled_grid_frames(
+                    video_path=video_path,
+                    out_dir=vis_dir,
+                    frame_table=frame_table,
+                    indices=settled_indices,
+                    target_fps=target_fps,
+                    skip_extract=skip_extract,
+                    coded_pool=coded_pool,
+                )
+                items.append(
+                    {
+                        "item_id": f"{case_id}:visual_settled",
+                        "case_id": case_id,
+                        "check_type": "visual_check",
+                        "target_fps": target_fps,
+                        "frame_count": len(vis_meta),
+                        "frames": vis_meta,
+                    }
+                )
+        finally:
+            if os.path.exists(pool_dir):
+                shutil.rmtree(pool_dir, ignore_errors=True)
 
     jobs = schedule_audit_jobs(
         items,

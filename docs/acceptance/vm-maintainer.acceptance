@@ -1,0 +1,17 @@
+# Acceptance Criteria: VM Maintainer & Pipeline Refinements
+
+## AC-7: Single-VM-to-Cluster Migration Isolation (Covers US-15)
+
+- **Given** a local machine config where a standalone Tart VM (`provider="tart"`, `os_version="macos27"`) already has `last_doctor_status="ready"`, **when** `save_local_env_config` or CLI `env-config` switches to `provider="mcp-relay"` on `macos27`, **then** the new cluster entry uses `provider_scope="cluster"`, `last_doctor_status` is `None` (`"ready"` is NOT inherited), and `migration_recheck_required` is `True`.
+
+## AC-8: Cluster Sync Auditing, Drift/Stale Alerts, and Lease Filtering (Covers US-15, US-16)
+
+- **Given** a multi-host catalog where `Mac-mini-M5-Pro` holds the latest `generation=2` image while `Mac-mini-M4-Pro` lags at `generation=1` for `30` hours (`>= stale_hours=24`) and another node is `missing` or `unreachable`, **when** `audit-cluster-sync` runs, **then** `fully_synced` is `False`, `lagging_nodes`, `missing_nodes`, and `unreachable_nodes` identify each node accurately, `stale` is `True` on `Mac-mini-M4-Pro`, alerts warn against general cluster scheduling and staleness, `eligible_lease_instances` contains only `["Mac-mini-M5-Pro"]`, and `--format table` renders all columns plus eligible hosts.
+
+## AC-9: Single-Pass Frame Decoding, `frame_map.json` Metadata, and Window Subdirs (Covers Backlog Items 1 & 3)
+
+- **Given** a synthetic test video with multiple non-adjacent continuity windows and settled frames, **when** `prepare_audit_jobs` extracts frames, **then** `extract_coded_frame_set` decodes all required coded frames in a single `ffmpeg` invocation per video, `extract_frames.py` populates a top-level `"frames"` array inside `frame_map.json`, `extract_frame_slice` uses `setpts=N`, and `archive_wave.py --preserve-window-dirs` stores kept frames under `audited/<case_id>/<window>/frame_XXXXX.png`.
+
+## AC-10: Controller Start-Round Timing, State Pointer Resolution, Frame Validation, and Capture Config Auto-Read (Covers Backlog Item 4)
+
+- **Given** an initialized session under `.auto-refine/runs/<session_id>/state.json`, **when** running `refine_controller.py start-round` followed by `record-round` without `--state`, `--session-dir`, or `--duration-sec`, **then** `refine_controller.py` resolves `state.json` via `.auto-refine/active_session.json` and records positive wall-clock `duration_sec`, rejects nonexistent frames when `--validate-audited-frames` is passed, accepts `--state-file`, and `record_ios_probe.py init-session` / `record_macos_probe.py init-session` auto-read `.auto-refine/config.json` when `--product`/`--platform` are omitted.

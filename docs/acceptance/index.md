@@ -3,6 +3,7 @@
 ## Table of Contents
 
 Report Reviewer
+VM Maintainer
 
 ## Report Reviewer
 
@@ -12,3 +13,10 @@ Report Reviewer
 4. AC-4: Mobile topbar places the Exploration Steps trigger rightmost next to Session Overview and theme toggle.
 5. AC-5: Recording captures `device_display` specs and fallback inference supplies dimensions for historical sessions.
 6. AC-6: Desktop media respects both physical size upper bounds and remaining stage space across phone and tablet profiles.
+
+## VM Maintainer
+
+1. AC-7: Single-host VM readiness never carries over across migration to cluster scope.
+2. AC-8: Cluster sync auditing identifies lagging/missing/unreachable nodes, emits staleness alerts, and filters lease hosts.
+3. AC-9: Single-pass coded frame pool extraction, `frame_map.json["frames"]`, and `--preserve-window-dirs` archive layout.
+4. AC-10: Controller `start-round`, `--state-file`, `active_session.json` resolution, frame validation, and `.auto-refine/config.json` auto-discovery.
