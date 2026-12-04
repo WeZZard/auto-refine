@@ -36,3 +36,4 @@
 
 - Within `#mobile-topbar .mobile-topbar-actions`, `#mobile-steps-btn` is placed immediately to the right of `#mobile-info-btn` and `#mobile-theme-toggle`.
 - Tapping `#mobile-steps-btn` opens `#steps-drawer` as a right-aligned slide-over panel above `.drawer-backdrop`, closing any open navigation sheet cleanly.
+- Opening `#steps-drawer` or `#nav-drawer` on mobile (`<= 700px`) applies `body.drawer-scroll-lock` (`position: fixed` preserving exact `window.scrollY`), and non-passive `touchmove`/`wheel` guards on `#drawer-backdrop`, `#steps-drawer`, and `#nav-drawer` block background scroll chaining whenever the drawer does not overflow or hits scroll boundaries, restoring exact `window.scrollY` when closed.

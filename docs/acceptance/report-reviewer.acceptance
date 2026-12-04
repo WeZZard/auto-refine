@@ -25,3 +25,15 @@
 ## AC-6: Dual-Bound Media Sizing and Display Calibration (Covers US-33, US-34)
 
 - **Given** a phone capture viewed on a `2560x1440` desktop viewport and a `13" iPad Pro` (`2064x2752 @ 264 PPI`) capture viewed on a `1280x800` desktop viewport, **when** rendered in `#stage-review-content`, **then** phone single-frame width is bounded near `~288-316px` (`<= physical width`) rather than expanding across the full column, tablet media shrinks to fit within remaining stage width and height without overflowing `contentEl.clientWidth`, and updating calibration in `#calibration-modal` persists in `localStorage` and immediately updates image widths.
+
+## AC-11: Wipe Slider Layering & Center-Handle Scrubbing
+
+- **Given** a `.wipe-stage` comparison rendered on desktop, **when** hit-testing the center split line/knob of `.wipe-divider`, **then** `document.elementFromPoint` hits `.wipe-divider` with computed `cursor: ew-resize` (never `zoom-in`), image elements have `draggable="false"`, dragging horizontally starting on `.wipe-divider` updates `.wipe-range` value and `.wipe-overlay` width while `#lightbox` stays closed, and clicking left/right of `.wipe-divider` opens `#lightbox` with the corresponding `Before` or `After` variant.
+
+## AC-12: Frosted Translucent Lightbox & Shared-Element FLIP Transition
+
+- **Given** an image or comparison view in the report, **when** opening `#lightbox`, **then** `#lightbox` renders a blurred translucent scrim (`backdrop-filter`) with floating pill controls, `#lightbox-img` displays with non-zero fitted dimensions, `#lightbox-transform` animates from the clicked `sourceEl` bounds, `#lightbox-side-switch` toggles between `Before` and `After` while preserving current zoom `scale` when opened from a comparison pair, and closing synchronously restores `.hidden` and `pointer-events: none`.
+
+## AC-13: Mobile Exploration Steps Drawer Background Scroll Lock
+
+- **Given** a mobile viewport (`390x844`) scrolled down (`scrollY > 150`), **when** tapping `#mobile-steps-btn` to open `#steps-drawer.open`, **then** `body.drawer-scroll-lock` prevents underlying page scrolling, cancelable `touchmove` events on `#drawer-backdrop` and a short non-overflowing `#steps-drawer` have `defaultPrevented === true` while `#steps-panel-body` (`.steps-drawer-list`) still scrolls internally when overflowing, and closing `#steps-drawer` restores the exact prior `window.scrollY`.

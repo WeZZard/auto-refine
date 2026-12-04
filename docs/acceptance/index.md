@@ -13,6 +13,9 @@ VM Maintainer
 4. AC-4: Mobile topbar places the Exploration Steps trigger rightmost next to Session Overview and theme toggle.
 5. AC-5: Recording captures `device_display` specs and fallback inference supplies dimensions for historical sessions.
 6. AC-6: Desktop media respects both physical size upper bounds and remaining stage space across phone and tablet profiles.
+7. AC-11: Desktop Wipe Slider center handle receives `ew-resize` pointer input cleanly without triggering native image drag or opening the Lightbox.
+8. AC-12: Lightbox renders frosted translucent chrome, supports Before/After switching, and animates cleanly from/to clicked source media.
+9. AC-13: Mobile `Exploration Steps` drawer locks underlying page scroll on open and restores prior scroll offset on close.
 
 ## VM Maintainer
 

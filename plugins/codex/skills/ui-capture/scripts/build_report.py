@@ -2092,10 +2092,15 @@ def _render_offline_html(model: dict[str, Any]) -> str:
     -webkit-user-select: none;
   }}
   .wipe-stage img.base-img {{
+    position: relative;
+    z-index: 1;
     display: block;
     width: 100%;
     height: auto;
     cursor: zoom-in;
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-user-drag: none;
   }}
   .wipe-overlay {{
     position: absolute;
@@ -2110,16 +2115,33 @@ def _render_offline_html(model: dict[str, Any]) -> str:
     max-width: none;
     height: auto;
     pointer-events: none;
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-user-drag: none;
   }}
   .wipe-divider {{
     position: absolute;
     top: 0;
     bottom: 0;
+    width: 32px;
+    margin-left: -16px;
+    background: transparent;
+    pointer-events: auto;
+    cursor: ew-resize;
+    touch-action: none;
+    z-index: 12;
+  }}
+  .wipe-divider::before {{
+    content: "";
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 50%;
     width: 1.5px;
-    background: rgba(255, 255, 255, 0.92);
-    box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.22);
+    transform: translateX(-50%);
+    background: rgba(255, 255, 255, 0.94);
+    box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.24), 0 0 10px rgba(0, 0, 0, 0.16);
     pointer-events: none;
-    z-index: 8;
   }}
   .wipe-divider::after {{
     content: "\\2194";
@@ -2127,19 +2149,32 @@ def _render_offline_html(model: dict[str, Any]) -> str:
     top: 50%;
     left: 50%;
     transform: translate(-50%, -50%);
-    width: 28px;
-    height: 28px;
+    width: 32px;
+    height: 32px;
     border-radius: 999px;
-    background: #ffffff;
+    background: rgba(255, 255, 255, 0.96);
     color: #18181b;
-    border: 1px solid rgba(24, 24, 27, 0.16);
-    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.28);
+    border: 1px solid rgba(24, 24, 27, 0.18);
+    box-shadow: 0 3px 12px rgba(0, 0, 0, 0.28);
     display: flex;
     align-items: center;
     justify-content: center;
     font-size: 13px;
     font-weight: 700;
     line-height: 1;
+    cursor: ew-resize;
+    transition: transform 140ms cubic-bezier(0.2, 0.9, 0.2, 1), box-shadow 140ms ease;
+  }}
+  .wipe-divider:hover::after {{
+    transform: translate(-50%, -50%) scale(1.08);
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.34);
+  }}
+  .wipe-stage.is-scrubbing,
+  .wipe-stage.is-scrubbing img.base-img {{
+    cursor: ew-resize !important;
+  }}
+  .wipe-stage.is-scrubbing .wipe-divider::after {{
+    transform: translate(-50%, -50%) scale(0.96);
   }}
   .wipe-range {{
     width: 100%;
@@ -2199,6 +2234,9 @@ def _render_offline_html(model: dict[str, Any]) -> str:
     border-radius: 10px;
     border: 1px solid var(--hairline);
     cursor: zoom-in;
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-user-drag: none;
   }}
   .media-frame {{
     min-width: 0;
@@ -2221,6 +2259,11 @@ def _render_offline_html(model: dict[str, Any]) -> str:
     border-radius: 10px;
     border: 1px solid var(--hairline);
     cursor: zoom-in;
+  }}
+  .media-frame img {{
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-user-drag: none;
   }}
   .video-stage video {{
     cursor: default;
@@ -2600,15 +2643,46 @@ def _render_offline_html(model: dict[str, Any]) -> str:
     overflow: hidden;
     overscroll-behavior: none;
   }}
+  body.drawer-scroll-lock {{
+    position: fixed;
+    left: 0;
+    right: 0;
+    width: 100%;
+    overflow: hidden !important;
+    overscroll-behavior: none;
+  }}
+  .app-shell.overlay-pane-lock .stage-pane {{
+    overflow: hidden !important;
+  }}
+  .steps-drawer,
+  .steps-drawer-list,
+  .nav-drawer,
+  .nav-scroll {{
+    overscroll-behavior: contain;
+    -webkit-overflow-scrolling: touch;
+  }}
   .lightbox {{
     position: fixed;
     inset: 0;
-    background: rgba(9, 9, 11, 0.96);
-    display: flex;
+    background: rgba(12, 12, 16, 0.76);
+    backdrop-filter: blur(22px) saturate(135%);
+    -webkit-backdrop-filter: blur(22px) saturate(135%);
+    display: flex !important;
     flex-direction: column;
+    opacity: 1;
+    visibility: visible;
+    pointer-events: auto;
     overscroll-behavior: contain;
     touch-action: none;
     z-index: 9999;
+    transition: opacity 220ms cubic-bezier(0.22, 1, 0.36, 1), visibility 0s linear 0s;
+  }}
+  .lightbox.hidden {{
+    display: flex !important;
+    opacity: 0;
+    visibility: hidden;
+    pointer-events: none;
+    transition: opacity 200ms cubic-bezier(0.32, 0, 0.67, 0), visibility 0s linear 200ms;
   }}
   .lightbox-header {{
     flex: 0 0 auto;
@@ -2616,11 +2690,26 @@ def _render_offline_html(model: dict[str, Any]) -> str:
     align-items: center;
     justify-content: space-between;
     gap: 10px;
-    padding: calc(10px + env(safe-area-inset-top)) max(14px, env(safe-area-inset-right)) 10px max(14px, env(safe-area-inset-left));
-    border-bottom: 1px solid rgba(255, 255, 255, 0.10);
-    background: rgba(14, 14, 17, 0.92);
+    padding: calc(12px + env(safe-area-inset-top)) max(16px, env(safe-area-inset-right)) 8px max(16px, env(safe-area-inset-left));
+    background: transparent;
     color: #f4f4f5;
+    pointer-events: none;
     z-index: 2;
+  }}
+  .lightbox-title-pill {{
+    pointer-events: auto;
+    display: inline-flex;
+    align-items: center;
+    max-width: min(440px, 56vw);
+    min-height: 36px;
+    padding: 0 14px;
+    border-radius: 999px;
+    background: rgba(24, 24, 29, 0.76);
+    backdrop-filter: blur(16px);
+    -webkit-backdrop-filter: blur(16px);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    box-shadow: 0 8px 28px rgba(0, 0, 0, 0.32);
+    min-width: 0;
   }}
   .lightbox-caption {{
     font-size: 13px;
@@ -2631,10 +2720,46 @@ def _render_offline_html(model: dict[str, Any]) -> str:
     min-width: 0;
   }}
   .lightbox-header-actions {{
-    display: flex;
+    pointer-events: auto;
+    display: inline-flex;
     align-items: center;
-    gap: 8px;
+    gap: 6px;
+    padding: 4px;
+    border-radius: 999px;
+    background: rgba(24, 24, 29, 0.76);
+    backdrop-filter: blur(16px);
+    -webkit-backdrop-filter: blur(16px);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    box-shadow: 0 8px 28px rgba(0, 0, 0, 0.32);
     flex: 0 0 auto;
+  }}
+  .lb-seg {{
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 2px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.08);
+    border: 1px solid rgba(255, 255, 255, 0.10);
+  }}
+  .lb-seg-btn {{
+    appearance: none;
+    -webkit-appearance: none;
+    border: 0;
+    background: transparent;
+    color: rgba(244, 244, 245, 0.74);
+    min-height: 28px;
+    padding: 0 10px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    touch-action: manipulation;
+  }}
+  .lb-seg-btn.active {{
+    background: rgba(255, 255, 255, 0.94);
+    color: #18181b;
+    font-weight: 600;
   }}
   .lightbox-viewport {{
     flex: 1 1 auto;
@@ -2658,9 +2783,9 @@ def _render_offline_html(model: dict[str, Any]) -> str:
   .lightbox-stage {{
     position: relative;
     display: block;
-    border-radius: 8px;
+    border-radius: 12px;
     overflow: hidden;
-    box-shadow: 0 12px 44px rgba(0, 0, 0, 0.55);
+    box-shadow: 0 20px 60px rgba(0, 0, 0, 0.52), 0 0 0 1px rgba(255, 255, 255, 0.14);
   }}
   .lightbox-stage img {{
     display: block;
@@ -2677,11 +2802,23 @@ def _render_offline_html(model: dict[str, Any]) -> str:
     display: flex;
     align-items: center;
     justify-content: center;
-    gap: 8px;
-    padding: 10px max(14px, env(safe-area-inset-right)) calc(10px + env(safe-area-inset-bottom)) max(14px, env(safe-area-inset-left));
-    border-top: 1px solid rgba(255, 255, 255, 0.10);
-    background: rgba(14, 14, 17, 0.92);
+    padding: 8px max(16px, env(safe-area-inset-right)) calc(14px + env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
+    background: transparent;
+    pointer-events: none;
     z-index: 2;
+  }}
+  .lightbox-hud-pill {{
+    pointer-events: auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 6px;
+    border-radius: 999px;
+    background: rgba(24, 24, 29, 0.78);
+    backdrop-filter: blur(16px);
+    -webkit-backdrop-filter: blur(16px);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    box-shadow: 0 8px 28px rgba(0, 0, 0, 0.36);
   }}
   .lb-btn {{
     appearance: none;
@@ -2690,39 +2827,44 @@ def _render_offline_html(model: dict[str, Any]) -> str:
     align-items: center;
     justify-content: center;
     gap: 6px;
-    min-height: 36px;
-    padding: 0 12px;
-    border-radius: 9px;
-    border: 1px solid rgba(255, 255, 255, 0.18);
-    background: rgba(39, 39, 42, 0.85);
+    min-height: 32px;
+    padding: 0 11px;
+    border-radius: 999px;
+    border: 1px solid transparent;
+    background: transparent;
     color: #f4f4f5;
-    font-size: 13px;
+    font-size: 12.5px;
     font-weight: 500;
     cursor: pointer;
     touch-action: manipulation;
     white-space: nowrap;
   }}
   .lb-btn:hover {{
-    background: rgba(63, 63, 70, 0.92);
-    border-color: rgba(255, 255, 255, 0.34);
+    background: rgba(255, 255, 255, 0.12);
+    border-color: rgba(255, 255, 255, 0.16);
   }}
   .lb-btn.active {{
-    background: rgba(63, 63, 70, 0.95);
-    border-color: rgba(255, 255, 255, 0.42);
+    background: rgba(255, 255, 255, 0.18);
+    border-color: rgba(255, 255, 255, 0.28);
     font-weight: 600;
   }}
   .lb-icon-btn {{
-    width: 36px;
+    width: 32px;
     padding: 0;
     font-size: 18px;
     line-height: 1;
   }}
   .lb-scale-btn {{
-    min-width: 60px;
+    min-width: 56px;
     font-variant-numeric: tabular-nums;
   }}
   .lb-close-pill {{
     display: none;
+  }}
+  @media (prefers-reduced-motion: reduce) {{
+    .lightbox, .lightbox.hidden {{
+      transition: none !important;
+    }}
   }}
 
   /* Compact Desktop / Half-Screen Viewport */
@@ -3137,7 +3279,7 @@ def _render_offline_html(model: dict[str, Any]) -> str:
         </div>
         <button id="steps-close-btn" class="btn icon-btn" type="button" aria-label="Toggle exploration steps panel" title="Hide or dock Exploration Steps">&times;</button>
       </div>
-      <div class="steps-scroll" id="steps-panel-body"></div>
+      <div class="steps-scroll steps-drawer-list" id="steps-panel-body"></div>
     </aside>
   </div>
 
@@ -3218,8 +3360,14 @@ def _render_offline_html(model: dict[str, Any]) -> str:
 
   <div id="lightbox" class="lightbox hidden" role="dialog" aria-modal="true" aria-label="Image Lightbox">
     <div class="lightbox-header">
-      <div class="lightbox-caption" id="lightbox-caption">Image Preview</div>
+      <div class="lightbox-title-pill">
+        <div class="lightbox-caption" id="lightbox-caption">Image Preview</div>
+      </div>
       <div class="lightbox-header-actions">
+        <div id="lightbox-side-switch" class="lb-seg hidden" role="group" aria-label="Before and After preview switch">
+          <button id="lightbox-side-before" class="lb-seg-btn" type="button" data-lb-side="before">Before</button>
+          <button id="lightbox-side-after" class="lb-seg-btn" type="button" data-lb-side="after">After</button>
+        </div>
         <button id="lightbox-ann-audit-btn" class="lb-btn ann-toggle-btn active" type="button" data-toggle-ann="audit" aria-pressed="true" title="Toggle AI Audit annotations">
           <span class="ann-toggle-dot" aria-hidden="true"></span>
           <span>Audit</span>
@@ -3240,10 +3388,12 @@ def _render_offline_html(model: dict[str, Any]) -> str:
       </div>
     </div>
     <div class="lightbox-footer">
-      <button id="lightbox-zoom-out" class="lb-btn lb-icon-btn" type="button" aria-label="Zoom out">&minus;</button>
-      <button id="lightbox-zoom-reset" class="lb-btn lb-scale-btn" type="button" title="Reset zoom to fit">100%</button>
-      <button id="lightbox-zoom-in" class="lb-btn lb-icon-btn" type="button" aria-label="Zoom in">+</button>
-      <button id="lightbox-footer-close" class="lb-btn lb-close-pill" type="button">Close</button>
+      <div class="lightbox-hud-pill">
+        <button id="lightbox-zoom-out" class="lb-btn lb-icon-btn" type="button" aria-label="Zoom out">&minus;</button>
+        <button id="lightbox-zoom-reset" class="lb-btn lb-scale-btn" type="button" title="Reset zoom to fit">100%</button>
+        <button id="lightbox-zoom-in" class="lb-btn lb-icon-btn" type="button" aria-label="Zoom in">+</button>
+        <button id="lightbox-footer-close" class="lb-btn lb-close-pill" type="button">Close</button>
+      </div>
     </div>
   </div>
 
@@ -3551,12 +3701,14 @@ def _render_offline_html(model: dict[str, Any]) -> str:
     `;
     if (infoModal.classList.contains('hidden')) {{
       infoModal.classList.remove('hidden');
+      syncOverlayScrollLock();
       if (!opts.fromPopstate && !isDesktop()) pushOverlayHistory();
     }}
   }}
   function closeInfoModal(opts = {{}}) {{
     if (!infoModal.classList.contains('hidden')) {{
       infoModal.classList.add('hidden');
+      syncOverlayScrollLock();
       if (!opts.fromPopstate && !isDesktop()) popOverlayHistoryIfNeeded();
     }}
   }}
@@ -3565,6 +3717,9 @@ def _render_offline_html(model: dict[str, Any]) -> str:
 
   const lightbox = document.getElementById('lightbox');
   const lightboxCaption = document.getElementById('lightbox-caption');
+  const lightboxSideSwitch = document.getElementById('lightbox-side-switch');
+  const lightboxSideBeforeBtn = document.getElementById('lightbox-side-before');
+  const lightboxSideAfterBtn = document.getElementById('lightbox-side-after');
   const lightboxViewport = document.getElementById('lightbox-viewport');
   const lightboxTransform = document.getElementById('lightbox-transform');
   const lightboxStage = document.getElementById('lightbox-stage');
@@ -3579,6 +3734,15 @@ def _render_offline_html(model: dict[str, Any]) -> str:
   const lightboxZoomReset = document.getElementById('lightbox-zoom-reset');
 
   const lightboxState = {{ scale: 1, tx: 0, ty: 0, baseW: 0, baseH: 0 }};
+  const lightboxContext = {{ sourceEl: null, pair: null, annotations: [], side: 'both', scopeKey: null, hintW: 0, hintH: 0, animTimer: null }};
+  const prefersReducedMotion = () => Boolean(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+  function clearLightboxAnimTransition() {{
+    if (lightboxContext.animTimer) {{
+      clearTimeout(lightboxContext.animTimer);
+      lightboxContext.animTimer = null;
+    }}
+    if (lightboxTransform) lightboxTransform.style.transition = '';
+  }}
 
   function clampLightboxTransform() {{
     if (!lightboxViewport) return;
@@ -3614,13 +3778,13 @@ def _render_offline_html(model: dict[str, Any]) -> str:
     }}
   }}
 
-  function fitLightboxImage() {{
+  function fitLightboxImage(hintW = 0, hintH = 0) {{
     if (!lightboxViewport || !lightboxStage || !lightboxImg) return;
     const vw = lightboxViewport.clientWidth || window.innerWidth;
     const vh = lightboxViewport.clientHeight || window.innerHeight;
     const pad = isDesktop() ? 32 : 16;
-    const natW = lightboxImg.naturalWidth || 800;
-    const natH = lightboxImg.naturalHeight || 600;
+    const natW = lightboxImg.naturalWidth || hintW || lightboxContext.hintW || 800;
+    const natH = lightboxImg.naturalHeight || hintH || lightboxContext.hintH || 600;
     const availW = Math.max(120, vw - pad * 2);
     const availH = Math.max(120, vh - pad * 2);
     const fitRatio = Math.min(availW / natW, availH / natH);
@@ -3638,6 +3802,7 @@ def _render_offline_html(model: dict[str, Any]) -> str:
 
   function zoomLightboxBy(factor, anchorX, anchorY) {{
     if (!lightboxViewport) return;
+    clearLightboxAnimTransition();
     const vw = lightboxViewport.clientWidth || window.innerWidth;
     const vh = lightboxViewport.clientHeight || window.innerHeight;
     const cx = typeof anchorX === 'number' ? anchorX : vw / 2;
@@ -3682,6 +3847,7 @@ def _render_offline_html(model: dict[str, Any]) -> str:
 
     lightboxViewport.addEventListener('pointerdown', (e) => {{
       if (e.button !== 0 && e.pointerType === 'mouse') return;
+      clearLightboxAnimTransition();
       lbPointers.set(e.pointerId, {{ x: e.clientX, y: e.clientY }});
       try {{ lightboxViewport.setPointerCapture(e.pointerId); }} catch (_err) {{}}
       lightboxViewport.classList.add('dragging');
@@ -3772,12 +3938,53 @@ def _render_offline_html(model: dict[str, Any]) -> str:
 
   function closeZoom(opts = {{}}) {{
     if (!lightbox.classList.contains('hidden')) {{
+      clearLightboxAnimTransition();
+      const srcEl = lightboxContext.sourceEl;
+      if (srcEl && srcEl.isConnected && lightboxTransform && lightboxViewport && lightboxState.baseW > 0 && !prefersReducedMotion()) {{
+        const srcRect = srcEl.getBoundingClientRect();
+        const vpRect = lightboxViewport.getBoundingClientRect();
+        if (srcRect.width >= 16 && srcRect.height >= 16 && srcRect.bottom > 0 && srcRect.top < window.innerHeight) {{
+          const endScale = Math.max(0.08, Math.min(srcRect.width / lightboxState.baseW, srcRect.height / lightboxState.baseH));
+          const endTx = (srcRect.left - vpRect.left) + (srcRect.width - lightboxState.baseW * endScale) / 2;
+          const endTy = (srcRect.top - vpRect.top) + (srcRect.height - lightboxState.baseH * endScale) / 2;
+          lightboxTransform.style.transition = 'transform 200ms cubic-bezier(0.32, 0, 0.67, 0)';
+          lightboxTransform.style.transform = `translate(${{endTx}}px, ${{endTy}}px) scale(${{endScale}})`;
+        }}
+      }}
       lightbox.classList.add('hidden');
       document.body.classList.remove('lightbox-open');
-      if (lightboxAnnLayer) lightboxAnnLayer.innerHTML = '';
+      lightboxContext.animTimer = setTimeout(() => {{
+        clearLightboxAnimTransition();
+        if (lightbox.classList.contains('hidden') && lightboxAnnLayer) {{
+          lightboxAnnLayer.innerHTML = '';
+        }}
+      }}, 220);
       if (!opts.fromPopstate && !isDesktop()) popOverlayHistoryIfNeeded();
     }}
   }}
+  function syncLightboxSideSwitch() {{
+    const hasPair = Boolean(lightboxContext.pair && lightboxContext.pair.beforeSrc && lightboxContext.pair.afterSrc);
+    if (lightboxSideSwitch) lightboxSideSwitch.classList.toggle('hidden', !hasPair);
+    if (lightboxSideBeforeBtn) lightboxSideBeforeBtn.classList.toggle('active', lightboxContext.side === 'before');
+    if (lightboxSideAfterBtn) lightboxSideAfterBtn.classList.toggle('active', lightboxContext.side === 'after');
+  }}
+  function switchLightboxSide(targetSide) {{
+    const pair = lightboxContext.pair;
+    if (!pair || !pair.beforeSrc || !pair.afterSrc) return;
+    const nextSide = targetSide === 'before' ? 'before' : 'after';
+    if (nextSide === lightboxContext.side) return;
+    const nextSrc = nextSide === 'before' ? pair.beforeSrc : pair.afterSrc;
+    const nextCap = nextSide === 'before' ? (pair.beforeLabel || 'Before') : (pair.afterLabel || 'After');
+    lightboxContext.side = nextSide;
+    if (lightboxCaption) lightboxCaption.textContent = nextCap;
+    if (lightboxAnnLayer) {{
+      lightboxAnnLayer.innerHTML = renderAnnotationBoxesHtml(lightboxContext.annotations, nextSide, {{ isAfterVariant: nextSide === 'after' }});
+    }}
+    syncLightboxSideSwitch();
+    if (lightboxImg) lightboxImg.src = nextSrc;
+  }}
+  if (lightboxSideBeforeBtn) lightboxSideBeforeBtn.addEventListener('click', (e) => {{ e.stopPropagation(); switchLightboxSide('before'); }});
+  if (lightboxSideAfterBtn) lightboxSideAfterBtn.addEventListener('click', (e) => {{ e.stopPropagation(); switchLightboxSide('after'); }});
   if (lightboxClose) {{
     lightboxClose.addEventListener('click', (e) => {{
       e.stopPropagation();
@@ -3792,7 +3999,10 @@ def _render_offline_html(model: dict[str, Any]) -> str:
   }}
   if (lightboxZoomIn) lightboxZoomIn.addEventListener('click', () => zoomLightboxBy(1.35));
   if (lightboxZoomOut) lightboxZoomOut.addEventListener('click', () => zoomLightboxBy(1 / 1.35));
-  if (lightboxZoomReset) lightboxZoomReset.addEventListener('click', fitLightboxImage);
+  if (lightboxZoomReset) lightboxZoomReset.addEventListener('click', () => {{
+    clearLightboxAnimTransition();
+    fitLightboxImage();
+  }});
   if (lightboxAnnAuditBtn) {{
     lightboxAnnAuditBtn.addEventListener('click', (e) => {{
       e.stopPropagation();
@@ -3807,16 +4017,39 @@ def _render_offline_html(model: dict[str, Any]) -> str:
   }}
   if (lightboxImg) {{
     lightboxImg.addEventListener('load', () => {{
-      if (!lightbox.classList.contains('hidden')) fitLightboxImage();
+      if (!lightbox.classList.contains('hidden')) {{
+        if (lightboxState.scale <= 1.01) fitLightboxImage();
+      }}
     }});
   }}
-  function openZoom(src, annotations, side, caption, scopeKey) {{
+  function openZoom(src, annotations, side, caption, scopeKey, opts = {{}}) {{
     if (!src) return;
+    clearLightboxAnimTransition();
     const list = Array.isArray(annotations) ? annotations : [];
     const targetSide = side || 'both';
     const hasAudit = list.some(a => (a.source || 'audit') === 'audit');
     const hasDiff = list.some(a => a.source === 'diff');
+    const sourceEl = opts && opts.sourceEl ? opts.sourceEl : null;
+    const pair = (opts && opts.pair && opts.pair.beforeSrc && opts.pair.afterSrc) ? opts.pair : null;
+    let hintW = 0;
+    let hintH = 0;
+    if (sourceEl) {{
+      const refImg = sourceEl.tagName === 'IMG'
+        ? sourceEl
+        : (sourceEl.querySelector(`img[src="${{src}}"]`) || sourceEl.querySelector('img'));
+      if (refImg && refImg.naturalWidth > 0) {{
+        hintW = refImg.naturalWidth;
+        hintH = refImg.naturalHeight;
+      }}
+    }}
     lightboxAnnScope = scopeKey || '__lightbox__';
+    lightboxContext.sourceEl = sourceEl;
+    lightboxContext.pair = pair;
+    lightboxContext.annotations = list;
+    lightboxContext.side = targetSide;
+    lightboxContext.scopeKey = lightboxAnnScope;
+    lightboxContext.hintW = hintW;
+    lightboxContext.hintH = hintH;
     getAnnState(lightboxAnnScope, hasAudit, hasDiff);
     if (lightboxCaption) lightboxCaption.textContent = caption || 'Image Preview';
     if (lightboxAnnLayer) {{
@@ -3828,20 +4061,105 @@ def _render_offline_html(model: dict[str, Any]) -> str:
     if (lightboxAnnDiffBtn) {{
       lightboxAnnDiffBtn.classList.toggle('hidden', !hasDiff);
     }}
+    syncLightboxSideSwitch();
     syncAnnotationScope(lightboxAnnScope);
+    lightboxImg.src = src;
     if (lightbox.classList.contains('hidden')) {{
       lightbox.classList.remove('hidden');
       document.body.classList.add('lightbox-open');
       if (!isDesktop()) pushOverlayHistory();
     }}
-    lightboxImg.src = src;
-    fitLightboxImage();
-    requestAnimationFrame(fitLightboxImage);
+    fitLightboxImage(hintW, hintH);
+    const srcRect = (sourceEl && sourceEl.getBoundingClientRect) ? sourceEl.getBoundingClientRect() : null;
+    if (srcRect && srcRect.width >= 16 && srcRect.height >= 16 && lightboxViewport && lightboxTransform && !prefersReducedMotion()) {{
+      const vpRect = lightboxViewport.getBoundingClientRect();
+      const startScale = Math.max(0.08, Math.min(srcRect.width / lightboxState.baseW, srcRect.height / lightboxState.baseH));
+      const startTx = (srcRect.left - vpRect.left) + (srcRect.width - lightboxState.baseW * startScale) / 2;
+      const startTy = (srcRect.top - vpRect.top) + (srcRect.height - lightboxState.baseH * startScale) / 2;
+      lightboxTransform.style.transition = 'none';
+      lightboxTransform.style.transform = `translate(${{startTx}}px, ${{startTy}}px) scale(${{startScale}})`;
+      void lightboxTransform.offsetWidth;
+      lightboxTransform.style.transition = 'transform 280ms cubic-bezier(0.2, 0.9, 0.2, 1)';
+      applyLightboxTransform();
+      lightboxContext.animTimer = setTimeout(() => {{
+        clearLightboxAnimTransition();
+      }}, 300);
+    }} else {{
+      requestAnimationFrame(() => fitLightboxImage(hintW, hintH));
+    }}
+  }}
+
+  let lockedScrollY = 0;
+  function syncOverlayScrollLock() {{
+    const calVisible = Boolean(typeof calModal !== 'undefined' && calModal && !calModal.classList.contains('hidden'));
+    const infoVisible = Boolean(infoModal && !infoModal.classList.contains('hidden'));
+    const mobileSheetOpen = isMobileLayout() && (state.drawerOpen || state.stepsDrawerOpen || calVisible || infoVisible);
+    const desktopOverlayOpen = !isMobileLayout() && ((state.stepsOverlay && state.stepsDrawerOpen) || calVisible || infoVisible);
+    const appShell = document.querySelector('.app-shell');
+    if (appShell) appShell.classList.toggle('overlay-pane-lock', desktopOverlayOpen);
+    const wasLocked = document.body.classList.contains('drawer-scroll-lock');
+    if (mobileSheetOpen && !wasLocked) {{
+      lockedScrollY = window.scrollY || window.pageYOffset || 0;
+      document.body.style.top = `-${{lockedScrollY}}px`;
+      document.body.classList.add('drawer-scroll-lock');
+    }} else if (!mobileSheetOpen && wasLocked) {{
+      document.body.classList.remove('drawer-scroll-lock');
+      document.body.style.top = '';
+      window.scrollTo(0, lockedScrollY);
+    }}
+  }}
+  function wireOverlayScrollContainment() {{
+    const backdrop = document.getElementById('drawer-backdrop');
+    if (backdrop) {{
+      ['touchmove', 'wheel'].forEach(evtName => {{
+        backdrop.addEventListener(evtName, (e) => {{
+          if (!backdrop.classList.contains('hidden')) e.preventDefault();
+        }}, {{ passive: false }});
+      }});
+    }}
+    const guardDrawerScroll = (drawerId, scrollerSelector) => {{
+      const drawerEl = document.getElementById(drawerId);
+      if (!drawerEl) return;
+      let touchStartY = 0;
+      drawerEl.addEventListener('touchstart', (e) => {{
+        if (e.touches && e.touches.length > 0) touchStartY = e.touches[0].clientY;
+      }}, {{ passive: true }});
+      drawerEl.addEventListener('touchmove', (e) => {{
+        if (!drawerEl.classList.contains('open')) return;
+        if (!isMobileLayout() && !state.stepsOverlay) return;
+        const scroller = e.target && e.target.closest ? e.target.closest(scrollerSelector) : null;
+        if (!scroller || scroller.scrollHeight <= scroller.clientHeight + 1) {{
+          e.preventDefault();
+          return;
+        }}
+        if (e.touches && e.touches.length > 0) {{
+          const dy = e.touches[0].clientY - touchStartY;
+          const atTop = scroller.scrollTop <= 0 && dy > 0;
+          const atBottom = (scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 1) && dy < 0;
+          if (atTop || atBottom) e.preventDefault();
+        }}
+      }}, {{ passive: false }});
+      drawerEl.addEventListener('wheel', (e) => {{
+        if (!drawerEl.classList.contains('open')) return;
+        if (!isMobileLayout() && !state.stepsOverlay) return;
+        const scroller = e.target && e.target.closest ? e.target.closest(scrollerSelector) : null;
+        if (!scroller || scroller.scrollHeight <= scroller.clientHeight + 1) {{
+          e.preventDefault();
+          return;
+        }}
+        const atTop = scroller.scrollTop <= 0 && e.deltaY < 0;
+        const atBottom = (scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 1) && e.deltaY > 0;
+        if (atTop || atBottom) e.preventDefault();
+      }}, {{ passive: false }});
+    }};
+    guardDrawerScroll('steps-drawer', '#steps-panel-body, .steps-drawer-list, .steps-scroll');
+    guardDrawerScroll('nav-drawer', '.sidebar-scroll');
   }}
 
   function syncBackdrop() {{
     const anyOpen = state.drawerOpen || (state.stepsDrawerOpen && (state.stepsOverlay || isMobileLayout()));
     document.getElementById('drawer-backdrop').classList.toggle('hidden', !anyOpen);
+    syncOverlayScrollLock();
   }}
   function openDrawer(opts = {{}}) {{
     if (state.stepsDrawerOpen) closeStepsDrawer({{ fromPopstate: true }});
@@ -3987,12 +4305,14 @@ def _render_offline_html(model: dict[str, Any]) -> str:
     syncCalibrationModalUi();
     if (calModal.classList.contains('hidden')) {{
       calModal.classList.remove('hidden');
+      syncOverlayScrollLock();
       if (!opts.fromPopstate && !isDesktop()) pushOverlayHistory();
     }}
   }}
   function closeCalibrationModal(opts = {{}}) {{
     if (!calModal.classList.contains('hidden')) {{
       calModal.classList.add('hidden');
+      syncOverlayScrollLock();
       if (!opts.fromPopstate && !isDesktop()) popOverlayHistoryIfNeeded();
     }}
   }}
@@ -4721,7 +5041,7 @@ def _render_offline_html(model: dict[str, Any]) -> str:
     return `
       <div class="entrance-single-wrap">
         <div class="media-img-wrap" data-media-box="1" data-media-kind="single" data-media-w="${{esc(iw)}}" data-media-h="${{esc(ih)}}">
-          <img class="entrance-single-frame" src="${{esc(imgRel)}}" alt="Entrance overview preview" data-zoom-src="${{esc(imgRel)}}" data-ann-key="${{esc(key)}}" data-ann-side="after" />
+          <img class="entrance-single-frame" src="${{esc(imgRel)}}" alt="Entrance overview preview" draggable="false" data-zoom-src="${{esc(imgRel)}}" data-ann-key="${{esc(key)}}" data-ann-side="after" />
         </div>
         <div class="muted" style="text-align:center;">Unchanged across campaign &mdash; showing representative entrance frame.</div>
       </div>
@@ -4768,13 +5088,13 @@ def _render_offline_html(model: dict[str, Any]) -> str:
         <div class="compare-section ${{scopeCls}}" data-ann-scope="${{esc(key)}}">
           ${{controls}}
           <div class="wipe-stage" data-media-box="1" data-media-kind="wipe" data-media-w="${{esc(mw)}}" data-media-h="${{esc(mh)}}" data-wipe-stage="${{esc(key)}}" data-before-src="${{esc(beforeRel)}}" data-after-src="${{esc(afterRel)}}" data-before-label="${{esc(beforeLabel)}}" data-after-label="${{esc(afterLabel)}}" data-ann-key="${{esc(key)}}">
-            <img class="base-img" src="${{esc(afterRel)}}" alt="${{esc(afterLabel)}}" />
+            <img class="base-img" src="${{esc(afterRel)}}" alt="${{esc(afterLabel)}}" draggable="false" />
             ${{wipeAfterAnns ? `<div class="ann-layer">${{wipeAfterAnns}}</div>` : ''}}
             <div class="wipe-overlay" style="width:50%;">
-              <img src="${{esc(beforeRel)}}" alt="${{esc(beforeLabel)}}" />
+              <img src="${{esc(beforeRel)}}" alt="${{esc(beforeLabel)}}" draggable="false" />
               ${{wipeBeforeAnns ? `<div class="ann-wipe-overlay-layer">${{wipeBeforeAnns}}</div>` : ''}}
             </div>
-            <div class="wipe-divider" style="left:50%;"></div>
+            <div class="wipe-divider" style="left:50%;" aria-hidden="true"></div>
           </div>
           <input class="wipe-range" type="range" min="0" max="100" value="50" data-wipe-input="${{esc(key)}}" aria-label="Before and After wipe slider" />
           <div class="wipe-captions">
@@ -4794,11 +5114,11 @@ def _render_offline_html(model: dict[str, Any]) -> str:
         <div class="side-grid" data-media-box="1" data-media-kind="side" data-media-w="${{esc(mw)}}" data-media-h="${{esc(mh)}}">
           <div class="media-frame">
             <div class="media-frame-label">${{esc(beforeLabel)}}</div>
-            ${{beforeRel ? `<div class="media-img-wrap"><img src="${{esc(beforeRel)}}" alt="${{esc(beforeLabel)}}" data-zoom-src="${{esc(beforeRel)}}" data-ann-key="${{esc(key)}}" data-ann-side="before" />${{sideBeforeAnns ? `<div class="ann-layer">${{sideBeforeAnns}}</div>` : ''}}</div>` : '<div class="muted">No image recorded</div>'}}
+            ${{beforeRel ? `<div class="media-img-wrap"><img src="${{esc(beforeRel)}}" alt="${{esc(beforeLabel)}}" draggable="false" data-zoom-src="${{esc(beforeRel)}}" data-ann-key="${{esc(key)}}" data-ann-side="before" data-pair-before="${{esc(beforeRel)}}" data-pair-after="${{esc(afterRel)}}" data-pair-before-label="${{esc(beforeLabel)}}" data-pair-after-label="${{esc(afterLabel)}}" />${{sideBeforeAnns ? `<div class="ann-layer">${{sideBeforeAnns}}</div>` : ''}}</div>` : '<div class="muted">No image recorded</div>'}}
           </div>
           <div class="media-frame">
             <div class="media-frame-label">${{esc(afterLabel)}}</div>
-            ${{afterRel ? `<div class="media-img-wrap"><img src="${{esc(afterRel)}}" alt="${{esc(afterLabel)}}" data-zoom-src="${{esc(afterRel)}}" data-ann-key="${{esc(key)}}" data-ann-side="after" />${{sideAfterAnns ? `<div class="ann-layer">${{sideAfterAnns}}</div>` : ''}}</div>` : '<div class="muted">No image recorded</div>'}}
+            ${{afterRel ? `<div class="media-img-wrap"><img src="${{esc(afterRel)}}" alt="${{esc(afterLabel)}}" draggable="false" data-zoom-src="${{esc(afterRel)}}" data-ann-key="${{esc(key)}}" data-ann-side="after" data-pair-before="${{esc(beforeRel)}}" data-pair-after="${{esc(afterRel)}}" data-pair-before-label="${{esc(beforeLabel)}}" data-pair-after-label="${{esc(afterLabel)}}" />${{sideAfterAnns ? `<div class="ann-layer">${{sideAfterAnns}}</div>` : ''}}</div>` : '<div class="muted">No image recorded</div>'}}
           </div>
         </div>
         ${{legendHtml}}
@@ -4989,8 +5309,25 @@ def _render_offline_html(model: dict[str, Any]) -> str:
         if (!rect.width) return 50;
         return ((clientX - rect.left) / rect.width) * 100;
       }};
+      stage.addEventListener('dragstart', (e) => {{
+        e.preventDefault();
+      }});
       stage.addEventListener('pointerdown', (e) => {{
         if (e.button !== 0 && e.pointerType === 'mouse') return;
+        const onDivider = Boolean(e.target && e.target.closest && e.target.closest('.wipe-divider'));
+        if (onDivider) {{
+          e.preventDefault();
+          tracking = true;
+          dragging = true;
+          suppressNextClick = true;
+          dragStartX = e.clientX;
+          dragStartY = e.clientY;
+          stage.classList.add('is-scrubbing');
+          try {{ stage.setPointerCapture(e.pointerId); }} catch (_err) {{}}
+          applyPct(pctFromClientX(e.clientX));
+          return;
+        }}
+        if (e.pointerType === 'mouse') e.preventDefault();
         tracking = true;
         dragging = false;
         dragStartX = e.clientX;
@@ -5008,6 +5345,7 @@ def _render_offline_html(model: dict[str, Any]) -> str:
           }}
           dragging = true;
           suppressNextClick = true;
+          stage.classList.add('is-scrubbing');
           try {{ stage.setPointerCapture(e.pointerId); }} catch (_err) {{}}
         }}
         if (dragging) {{
@@ -5020,13 +5358,15 @@ def _render_offline_html(model: dict[str, Any]) -> str:
           applyPct(pctFromClientX(e.clientX));
           try {{ stage.releasePointerCapture(e.pointerId); }} catch (_err) {{}}
         }}
+        stage.classList.remove('is-scrubbing');
         tracking = false;
         dragging = false;
       }};
       stage.addEventListener('pointerup', endDrag);
       stage.addEventListener('pointercancel', endDrag);
       stage.addEventListener('click', (e) => {{
-        if (suppressNextClick) {{
+        const onDivider = Boolean(e.target && e.target.closest && e.target.closest('.wipe-divider'));
+        if (suppressNextClick || onDivider) {{
           suppressNextClick = false;
           e.preventDefault();
           e.stopPropagation();
@@ -5039,7 +5379,15 @@ def _render_offline_html(model: dict[str, Any]) -> str:
         const label = stage.getAttribute(chooseBefore ? 'data-before-label' : 'data-after-label');
         const annKey = stage.getAttribute('data-ann-key');
         const anns = (annKey && window.__annRegistry && window.__annRegistry[annKey]) || [];
-        openZoom(src, anns, chooseBefore ? 'before' : 'after', label, annKey);
+        openZoom(src, anns, chooseBefore ? 'before' : 'after', label, annKey, {{
+          sourceEl: stage,
+          pair: {{
+            beforeSrc: stage.getAttribute('data-before-src'),
+            afterSrc: stage.getAttribute('data-after-src'),
+            beforeLabel: stage.getAttribute('data-before-label') || 'Before',
+            afterLabel: stage.getAttribute('data-after-label') || 'After',
+          }},
+        }});
       }});
     }});
 
@@ -5049,7 +5397,18 @@ def _render_offline_html(model: dict[str, Any]) -> str:
         const annKey = img.getAttribute('data-ann-key');
         const annSide = img.getAttribute('data-ann-side') || 'both';
         const anns = (annKey && window.__annRegistry && window.__annRegistry[annKey]) || [];
-        openZoom(src, anns, annSide, img.getAttribute('alt') || '', annKey);
+        const pBefore = img.getAttribute('data-pair-before');
+        const pAfter = img.getAttribute('data-pair-after');
+        const pair = (pBefore && pAfter) ? {{
+          beforeSrc: pBefore,
+          afterSrc: pAfter,
+          beforeLabel: img.getAttribute('data-pair-before-label') || 'Before',
+          afterLabel: img.getAttribute('data-pair-after-label') || 'After',
+        }} : null;
+        openZoom(src, anns, annSide, img.getAttribute('alt') || '', annKey, {{
+          sourceEl: img,
+          pair,
+        }});
       }});
     }});
 
@@ -5498,6 +5857,7 @@ def _render_offline_html(model: dict[str, Any]) -> str:
   wireMapViewport();
   wirePipResize();
   wireLightboxViewport();
+  wireOverlayScrollContainment();
   renderChromeHeaders();
   syncCalibrationModalUi();
   syncResponsiveStepsLayout();
