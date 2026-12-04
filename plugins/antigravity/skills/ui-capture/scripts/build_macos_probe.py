@@ -41,6 +41,7 @@ RECORDER_APP_ENV = "AUTO_REFINE_MAC_RECORDER_APP"
 RECORDER_BUNDLE_ID_ENV = "AUTO_REFINE_MAC_RECORDER_BUNDLE_ID"
 SIGN_IDENTITY_ENV = "AUTO_REFINE_MAC_SIGN_IDENTITY"
 NOTARY_PROFILE_ENV = "AUTO_REFINE_MAC_NOTARY_PROFILE"
+NOTARY_KEYCHAIN_ENV = "AUTO_REFINE_MAC_NOTARY_KEYCHAIN"
 
 
 def find_probe_source(source_path: str | None = None) -> str:
@@ -206,6 +207,12 @@ def resolve_notary_profile(notary_profile: str | None = None) -> str | None:
     return raw or None
 
 
+def resolve_notary_keychain(notary_keychain: str | None = None) -> str | None:
+    """Resolve optional keychain file path for xcrun notarytool submission."""
+    raw = (notary_keychain if notary_keychain is not None else os.environ.get(NOTARY_KEYCHAIN_ENV, "")).strip()
+    return os.path.abspath(os.path.expanduser(raw)) if raw else None
+
+
 def _recorder_stamp_path(app_path: str) -> str:
     digest = hashlib.sha256(os.path.abspath(app_path).encode("utf-8")).hexdigest()[:16]
     return os.path.join(
@@ -263,21 +270,26 @@ def _verify_signed_app(app_path: str, bundle_id: str) -> str:
     return req_out.strip()
 
 
-def _notarize_and_staple_app(app_path: str, notary_profile: str) -> None:
+def _notarize_and_staple_app(
+    app_path: str,
+    notary_profile: str,
+    notary_keychain: str | None = None,
+) -> None:
     with tempfile.TemporaryDirectory() as tmp_dir:
         zip_path = os.path.join(tmp_dir, "AutoRefineMacRecorder.zip")
         subprocess.check_call(["ditto", "-c", "-k", "--keepParent", app_path, zip_path])
-        subprocess.check_call(
-            [
-                "xcrun",
-                "notarytool",
-                "submit",
-                zip_path,
-                "--keychain-profile",
-                notary_profile,
-                "--wait",
-            ]
-        )
+        submit_cmd = [
+            "xcrun",
+            "notarytool",
+            "submit",
+            zip_path,
+            "--keychain-profile",
+            notary_profile,
+        ]
+        if notary_keychain:
+            submit_cmd.extend(["--keychain", notary_keychain])
+        submit_cmd.append("--wait")
+        subprocess.check_call(submit_cmd)
         subprocess.check_call(["xcrun", "stapler", "staple", app_path])
         subprocess.check_call(["xcrun", "stapler", "validate", app_path])
 
@@ -312,6 +324,7 @@ def build_macos_recorder_app(
     sign_identity: str | None = None,
     bundle_id: str | None = None,
     notary_profile: str | None = None,
+    notary_keychain: str | None = None,
     sdk: str = "macosx",
     arch: str = "arm64",
     deployment_target: str = "15.0",
@@ -324,6 +337,7 @@ def build_macos_recorder_app(
     resolved_app = resolve_recorder_app_path(app_path)
     resolved_bundle_id = resolve_recorder_bundle_id(bundle_id)
     resolved_notary = resolve_notary_profile(notary_profile)
+    resolved_notary_keychain = resolve_notary_keychain(notary_keychain)
 
     src = find_recorder_source(source_path)
     src_hash = compute_source_sha256(src)
@@ -437,7 +451,7 @@ def build_macos_recorder_app(
         )
         designated_req = _verify_signed_app(staged_app, resolved_bundle_id)
         if resolved_notary:
-            _notarize_and_staple_app(staged_app, resolved_notary)
+            _notarize_and_staple_app(staged_app, resolved_notary, resolved_notary_keychain)
             designated_req = _verify_signed_app(staged_app, resolved_bundle_id)
 
         _install_app_atomically(staged_app, resolved_app)
@@ -531,6 +545,11 @@ def main() -> int:
         help=f"Optional keychain notary profile for --target recorder (env: {NOTARY_PROFILE_ENV}).",
     )
     parser.add_argument(
+        "--notary-keychain",
+        default=None,
+        help=f"Optional keychain path holding --notary-profile (env: {NOTARY_KEYCHAIN_ENV}).",
+    )
+    parser.add_argument(
         "--package-dir",
         default=None,
         help="Optional directory to write release zip and SHA256SUMS when --target recorder is selected.",
@@ -549,6 +568,7 @@ def main() -> int:
             sign_identity=args.sign_identity,
             bundle_id=args.bundle_id,
             notary_profile=args.notary_profile,
+            notary_keychain=args.notary_keychain,
             sdk=args.sdk,
             arch=args.arch,
             deployment_target=args.deployment_target,
