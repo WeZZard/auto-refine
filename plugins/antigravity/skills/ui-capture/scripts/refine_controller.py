@@ -4,25 +4,38 @@ Project configuration, stop-condition, wave-pacing, and checkpoint controller
 for auto-refine runs.
 
 Subcommands:
-  - init-config:     Write `.auto-refine/config.json` from CLI flags.
-  - validate-config: Validate required fields and schema of `.auto-refine/config.json`.
-  - init:            Initialize `.auto-refine/state.json` with stop policy & optional config ref.
-  - record-round:    Record a round result, duration, wave index, and audited frame paths.
-  - record-wave:     Record a banked wave checkpoint with commit SHA and included round IDs.
-  - check:           Evaluate stop/pacing rules (exit 0 to continue, exit 10 to wrap up).
-  - status:          Emit full state, config summary, waves, and round history as JSON.
+  - init-config:       Write `.auto-refine/config.json` from CLI flags.
+  - validate-config:   Validate required fields and schema of `.auto-refine/config.json`.
+  - init:              Initialize `.auto-refine/state.json` with stop policy & optional config ref.
+  - bootstrap-session: Validate config, allocate `run-1/`, initialize `state.json`, and optionally init `exploration_map.json`.
+  - start-round:       Record start timestamp for an in-progress round.
+  - record-round:      Record a round result, duration, wave index, and audited frame paths.
+  - record-wave:       Record a banked wave checkpoint with commit SHA and included round IDs.
+  - check:             Evaluate stop/pacing rules (exit 0 to continue, exit 10 to wrap up).
+  - status:            Emit full state, config summary, waves, and round history as JSON.
+  - finalize-session:  Validate map, build offline report, ensure report server, and emit consolidated JSON.
 """
 
 from __future__ import annotations
 
 import argparse
 import datetime as dt
+import importlib
 import json
 import os
 import re
 import sys
 from typing import Any
 from zoneinfo import ZoneInfo
+
+SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
+def _load_sibling_module(name: str) -> Any:
+    """Lazily import a sibling script module from `core/scripts/`."""
+    if SCRIPTS_DIR not in sys.path:
+        sys.path.insert(0, SCRIPTS_DIR)
+    return importlib.import_module(name)
 
 WRAP_UP_EXIT_CODE = 10
 
@@ -404,8 +417,7 @@ def cmd_validate_config(args: argparse.Namespace) -> int:
     return 0 if not errors else 1
 
 
-def cmd_init(args: argparse.Namespace) -> int:
-    state_path = _resolve_state_path(args)
+def _validate_policy_args(args: argparse.Namespace) -> tuple[ZoneInfo, dt.datetime]:
     tz = ZoneInfo(args.tz)
     now = resolve_now(args.now, tz)
 
@@ -421,10 +433,18 @@ def cmd_init(args: argparse.Namespace) -> int:
         raise SystemExit("--buffer-minutes must be >= 0")
     if args.default_round_sec <= 0:
         raise SystemExit("--default-round-sec must be > 0")
+    return tz, now
+
+
+def _build_initial_state(args: argparse.Namespace, state_path: str) -> tuple[dict[str, Any], dt.datetime]:
+    tz, now = _validate_policy_args(args)
 
     config_path: str | None = None
     if args.config:
-        cfg = load_json(args.config)
+        try:
+            cfg = load_json(args.config)
+        except (OSError, ValueError) as exc:
+            raise SystemExit(f"Invalid or missing config at {args.config}: {exc}") from exc
         errors = validate_config_dict(cfg)
         if errors:
             raise SystemExit(f"Invalid config at {args.config}: {'; '.join(errors)}")
@@ -449,10 +469,124 @@ def cmd_init(args: argparse.Namespace) -> int:
         "waves": [],
         "rounds": [],
     }
+    return state, now
+
+
+def cmd_init(args: argparse.Namespace) -> int:
+    state_path = _resolve_state_path(args)
+    state, now = _build_initial_state(args, state_path)
     save_json(state_path, state)
     ensure_auto_refine_gitignore(state_path)
     write_active_session_pointer(state_path, now.isoformat())
     print(json.dumps(evaluate_state(state, args.now, for_wave=True), indent=2))
+    return 0
+
+
+def cmd_bootstrap_session(args: argparse.Namespace) -> int:
+    # Validate stop policy and config before creating session directories on disk.
+    _validate_policy_args(args)
+    try:
+        cfg = load_json(args.config)
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"Invalid or missing config at {args.config}: {exc}") from exc
+    errors = validate_config_dict(cfg)
+    if errors:
+        raise SystemExit(f"Invalid config at {args.config}: {'; '.join(errors)}")
+
+    product = args.product.strip() or str(cfg["app_name"])
+    platform = args.platform.strip() or str(cfg["platform"])
+    target_devices = cfg.get("target_devices") or []
+    default_device = str(target_devices[0]) if isinstance(target_devices, list) and target_devices else ""
+    device = args.device.strip() or default_device
+
+    record_ios_probe = _load_sibling_module("record_ios_probe")
+    manifest = record_ios_probe.init_session_and_run(
+        runs_root=args.runs_root,
+        task=args.task,
+        product=product,
+        platform=platform,
+        tz_name=args.tz,
+        device=device,
+    )
+    session_dir = os.path.abspath(manifest["session_dir"])
+    session_id = str(manifest["session_id"])
+    run_dir = os.path.abspath(manifest["run_dir"])
+    state_path = os.path.join(session_dir, "state.json")
+
+    state, now = _build_initial_state(args, state_path)
+    save_json(state_path, state)
+    ensure_auto_refine_gitignore(state_path)
+    write_active_session_pointer(state_path, now.isoformat())
+
+    exploration_map_path: str | None = None
+    if args.root_screen:
+        exploration_map = _load_sibling_module("exploration_map")
+        exploration_map_path = os.path.join(session_dir, "exploration_map.json")
+        exploration_map.init_exploration_map(
+            map_path=exploration_map_path,
+            session_id=session_id,
+            app_name=product,
+            platform=platform,
+            root_screen=args.root_screen,
+            root_title=args.root_title,
+            discovery_sources=args.discovery_source or None,
+        )
+
+    payload = {
+        "session_id": session_id,
+        "session_dir": session_dir,
+        "run_dir": run_dir,
+        "state_path": state_path,
+        "config_path": os.path.abspath(args.config),
+        "ledger_path": str(cfg.get("ledger_path") or "playtest-ledger.md"),
+        "exploration_map_path": exploration_map_path,
+        "evaluation": evaluate_state(state, args.now, for_wave=True),
+    }
+    print(json.dumps(payload, indent=2))
+    return 0
+
+
+def cmd_finalize_session(args: argparse.Namespace) -> int:
+    state_path = _resolve_state_path(args)
+    state = load_json(state_path)
+    session_dir = os.path.dirname(os.path.abspath(state_path))
+    session_id = os.path.basename(session_dir)
+    runs_root = os.path.dirname(session_dir)
+    map_path = os.path.join(session_dir, "exploration_map.json")
+
+    report_payload: dict[str, Any] | None = None
+    map_summary: dict[str, Any] | None = None
+    if os.path.isfile(map_path):
+        exploration_map = _load_sibling_module("exploration_map")
+        validation = exploration_map.validate_map(map_path)
+        if not validation.get("valid"):
+            print(json.dumps(validation, indent=2), file=sys.stderr)
+            return 2
+        build_report = _load_sibling_module("build_report")
+        report_payload = build_report.build_report(session_dir)
+        map_summary = exploration_map.summarize_map(map_path)
+
+    server_payload: dict[str, Any] | None = None
+    if not args.no_serve and report_payload is not None:
+        serve_reports = _load_sibling_module("serve_reports")
+        server_payload = serve_reports.ensure_server(
+            runs_root,
+            host=args.host,
+            port=args.port,
+            session_id=session_id,
+        )
+
+    summary = {
+        "session_id": session_id,
+        "session_dir": session_dir,
+        "evaluation": evaluate_state(state, args.now, for_wave=True),
+        "waves": state.get("waves", []),
+        "rounds": state.get("rounds", []),
+        "exploration_summary": map_summary,
+        "report": report_payload,
+        "server": server_payload,
+    }
+    print(json.dumps(summary, indent=2))
     return 0
 
 
@@ -689,6 +823,41 @@ def build_parser() -> argparse.ArgumentParser:
     p_st.add_argument("--session-dir", default=None)
     p_st.add_argument("--now", default=None)
     p_st.set_defaults(func=cmd_status)
+
+    p_boot = sub.add_parser(
+        "bootstrap-session",
+        help="Validate config, allocate run-1/, initialize state.json, and optionally initialize exploration_map.json.",
+    )
+    p_boot.add_argument("--config", default=".auto-refine/config.json", help="Path to .auto-refine/config.json.")
+    p_boot.add_argument("--runs-root", default=".auto-refine/runs", help="Root directory for session runs.")
+    p_boot.add_argument("--task", required=True, help="Task name or slug for the session.")
+    p_boot.add_argument("--product", default="", help="Optional product override (defaults to config app_name).")
+    p_boot.add_argument("--platform", default="", help="Optional platform override (defaults to config platform).")
+    p_boot.add_argument("--device", default="", help="Optional device override (defaults to first target_devices entry).")
+    p_boot.add_argument("--mode", required=True, choices=["rounds", "until", "hybrid"])
+    p_boot.add_argument("--rounds", type=int, default=None, help="Target round count.")
+    p_boot.add_argument("--until", default=None, help="Deadline time ('HH:MM' or ISO-8601).")
+    p_boot.add_argument("--tz", default="UTC", help="IANA timezone name (e.g. 'UTC').")
+    p_boot.add_argument("--buffer-minutes", type=int, default=20, help="Wrap-up buffer before deadline.")
+    p_boot.add_argument("--wave-size", type=int, default=5, help="Rounds per wave checkpoint.")
+    p_boot.add_argument("--default-round-sec", type=float, default=180.0, help="Initial round estimate.")
+    p_boot.add_argument("--root-screen", default=None, help="Optional single launch screen slug to init exploration_map.json.")
+    p_boot.add_argument("--root-title", default=None, help="Optional human-readable title for --root-screen.")
+    p_boot.add_argument("--discovery-source", action="append", default=[], help="Repeatable map discovery source.")
+    p_boot.add_argument("--now", default=None, help="Optional current-time override for testing.")
+    p_boot.set_defaults(func=cmd_bootstrap_session)
+
+    p_fin = sub.add_parser(
+        "finalize-session",
+        help="Validate exploration_map.json, build the offline report, ensure the report server, and print consolidated status.",
+    )
+    p_fin.add_argument("--state", "--state-file", dest="state", default=None)
+    p_fin.add_argument("--session-dir", default=None)
+    p_fin.add_argument("--no-serve", action="store_true", help="Skip ensuring the background HTTP report server.")
+    p_fin.add_argument("--host", default="0.0.0.0", help="Bind host when ensuring the report server.")
+    p_fin.add_argument("--port", type=int, default=None, help="Optional port override when ensuring the report server.")
+    p_fin.add_argument("--now", default=None, help="Optional current-time override for testing.")
+    p_fin.set_defaults(func=cmd_finalize_session)
 
     return parser
 

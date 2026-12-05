@@ -14,6 +14,44 @@ well as standalone remote physical test Macs.
 > 2. **UX Pitfall 2 — Frozen VM Timestamp Triggers a 30-Day Re-Prompt (Unlike Daily-Use Macs):**
 >    You rarely encounter this reminder on an actively used personal Mac because routine captures continuously refresh macOS's last-used timestamp. Saving a VM base image or snapshot freezes that timestamp at bake time—so clones booted more than 30 days after baking appear idle for >30 days to macOS and will re-prompt on first capture. The same happens to any recorder left idle for 30 days. See [Avoiding the 30-Day Re-Prompt](#avoiding-the-30-day-re-prompt) for the options (`RO-1` keep-warm agent, `RO-2` base-image refresh, `RO-3` MDM `com.apple.applicationaccess` `forceBypassScreenCaptureAlert` profile, `RO-4` far-future approval date). Agents only suggest these options; the user runs them.
 
+## 0. Pre-Run Gate (`CK-1` & `CK-2`) & Re-Prompt Briefing Protocol
+
+Run this mandatory two-stage gate before Step 3 whenever `platform == "macos"` so `ui-capture` subagents execute strictly non-interactively:
+
+### Stage A (`CK-1` — Resolve Target Topology First)
+
+- Read the user's current instructions and machine-local preferences at `~/.config/auto-refine/macos-env.json` via `python3 <SCRIPT_PREFIX>/record_macos_probe.py env-config --show`. NEVER store personal VM paths or host-local topology inside shared `.auto-refine/config.json`.
+- Check `declined_vm_recommendation`: when `true`, do NOT re-prompt or recommend switching to an isolated VM unless the user explicitly asks to revisit VM setup (clearing the preference with `env-config --clear-vm-decline`). If the user declines a VM recommendation during `CK-1`, persist `python3 <SCRIPT_PREFIX>/record_macos_probe.py env-config --decline-vm`.
+- Proactively detect available macOS virtualization (local hypervisors such as Tart, UTM, Parallels, VMware, VirtualBuddy, or Lume, as well as `mcp-relay` via read-only `relay_probe(scope="host")` and `relay_acquisition_capabilities`). Do NOT use `relay_search` to assume `~/Library/Application Support/AutoRefine/AutoRefineMacRecorder.app` is missing because image scanners only catalog `/Applications`.
+- When selecting among `mcp-relay` cluster images, pipe candidates through `python3 <SCRIPT_PREFIX>/record_macos_probe.py rank-images --input - [--required-os <ver>]` (preferring `required_os` match, full node sync `synced_nodes == total_nodes` and `synced_ratio`, newest OS version, and highest `acquirable` capacity) and audit replication parity via `python3 <SCRIPT_PREFIX>/record_macos_probe.py audit-cluster-sync --input - [--image <line>] [--format table]`, completing image sync on lagging nodes before opening general scheduling and restricting leases to synced nodes only.
+- Persist any confirmed mode (`local`, `isolated-vm`, `physical-mac`), `--provider`, `--target`, and `--os-version` (for example `macos26` or `macos27`) via `env-config --mode ... [--os-version ...]`. `macos-env.json` isolates per-target verification records under `<mode>:<provider_scope>:<provider>:<target>:<os_version>` so migrating from a single-host VM to a cluster (`migration_recheck_required`), switching OS versions, or falling back to `local` preserves independent verification state.
+
+### Stage B (`CK-2` — Target-Scoped Read-Only Doctor & Probe Compatibility)
+
+Execute inside the resolved target environment (local Mac, acquired VM guest, or physical Mac):
+
+```bash
+python3 <SCRIPT_PREFIX>/record_macos_probe.py doctor [--check-update] [--check-probe-compat --target-app <path>]
+```
+
+- `--check-update` (or `record_macos_probe.py check-update`) is strictly non-blocking: network errors or timeouts return `"checked": false` and NEVER alter `doctor`'s exit code.
+- **Exit `0` (`ready`)**: Skip Setup completely with zero file writes or installs and proceed immediately to Step 3.
+- **Exit `17` (`probe_compat_failed` from `--check-probe-compat` or `check-probe-compat`)**: Either `xcrun --find clang` is unavailable or the target `.app` enables Hardened Runtime without `com.apple.security.cs.disable-library-validation` or `com.apple.security.get-task-allow`. Either rebuild with `relaxed_debug_signing`, execute inside an `isolated-vm`, or pass `--probe-mode off` for visual-only capture.
+- **Exit `11` / `12` / `13` / `15` (`local` mode)**: Run targeted one-time Setup for the specific failure only (`install-recorder` with `--remove-legacy-applications` on exit `13`; `request-permission` on exit `15` when `system_consent_modal_present` is absent), then re-run `doctor`. When exit `15` reports `system_consent_modal_present`, ask the user to click **Allow** and wait for confirmation before re-running `doctor`; do not start Step 3 until `doctor` exits `0`.
+- **Non-zero in `isolated-vm` or `physical-mac`**: Stop before waves and follow Sections 1–3 below. For `isolated-vm` exit `15` consent modals, offer interactive VNC console assistance (`relay_console_open` / `relay_console_resolve`) **ONLY** when `relay_acquisition_capabilities` confirms interactive VNC console support on a VM guest (where the user clicks **Allow**); otherwise fall back to standard offline VM or physical-display instructions.
+- **Clean uninstall**: When retiring a host or VM recorder setup, run `python3 <SCRIPT_PREFIX>/record_macos_probe.py uninstall-recorder [--purge-config] [--dry-run]` to stop running `AutoRefineMacRecorder` processes and remove the `.app` bundle, `~/.cache/auto-refine`, and optionally `macos-env.json`.
+
+### Re-Prompt Briefing Trigger & Delivery Rules
+
+- **When to brief (trigger once per event, never repeat on subsequent `doctor` exit `0` runs against the same unchanged target):**
+  1. The user asks to prepare, bake, or configure a macOS VM image (`isolated-vm`) or remote test Mac (`physical-mac`).
+  2. Stage A (`CK-1`) persists a mode for the first time or changes `macos_execution_mode` or `vm_target` (such as migrating from `local` to `isolated-vm`, or switching to a newly created VM base image).
+  3. One-time Setup runs in Stage B (`CK-2`).
+  4. `doctor` exits `15` (including `system_consent_modal_present`) in any mode.
+- **Interactive Setup / VM Image Baking (`doctor != 0`, or preparing/configuring a VM image or host):** Explain UX Pitfall 1 (two-step approval) and UX Pitfall 2 (30-day re-prompt) in visible text first, then present a single-select picker listing the mode-matching options (`RO-2`, `RO-3`, `RO-4`, plus *Skip for now* for `isolated-vm`; `RO-1`, `RO-3`, `RO-4`, plus *Skip for now* for `local` / `physical-mac`). After the user selects an option, copy **only that selected option's** ready-to-run steps from [Avoiding the 30-Day Re-Prompt](#avoiding-the-30-day-re-prompt) into your message.
+- **Already-Ready Target Switch (`doctor` exits `0` right after `CK-1` sets or switches `mode` / `vm_target` during a playtest run):** Do **not** block Step 3 with a picker; emit a short non-blocking note naming the mode-matching `RO-*` options (referencing this guide and offering steps on request) and proceed immediately into Step 3.
+- **Hard prohibitions:** Agents **MUST NOT** execute, install, load, write, or upload anything for an `RO` option, **MUST NOT** click **Allow** on the user's behalf, **MUST NOT** suggest editing `TCC.db`, and **MUST NOT** wait for the user's choice before Step 3 when `doctor` exits `0`.
+
 ## 1. Universal 5-Step VM Image Baking Workflow (GUI Session)
 
 Follow these five steps whenever preparing or upgrading a reusable macOS VM

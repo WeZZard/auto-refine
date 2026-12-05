@@ -30,6 +30,30 @@ REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 CORE_DIR = os.path.join(REPO_ROOT, "core")
 
 PLACEHOLDER_RE = re.compile(r"\{\{[A-Z0-9_]+\}\}")
+SKILL_BODY_MAX_BYTES = 24000
+
+
+def measure_skill_body_bytes(skill_md: str) -> int:
+    """Measure UTF-8 byte length of a SKILL.md body excluding YAML frontmatter."""
+    if skill_md.startswith("---\n"):
+        parts = skill_md.split("---\n", 2)
+        if len(parts) == 3:
+            return len(parts[2].strip().encode("utf-8"))
+    return len(skill_md.strip().encode("utf-8"))
+
+
+def enforce_skill_body_budget(
+    skill_md: str,
+    label: str,
+    max_bytes: int = SKILL_BODY_MAX_BYTES,
+) -> int:
+    """Fail closed when a rendered SKILL.md body exceeds the cross-platform byte ceiling."""
+    body_bytes = measure_skill_body_bytes(skill_md)
+    if body_bytes > max_bytes:
+        raise ValueError(
+            f"{label} body is {body_bytes} bytes, exceeding strict limit of {max_bytes} bytes"
+        )
+    return body_bytes
 
 
 def read_text(path: str) -> str:
@@ -141,7 +165,8 @@ def build_into(target_root: str) -> None:
             label,
         )
 
-    def populate_skill_dir(skill_dir: str, skill_md: str) -> None:
+    def populate_skill_dir(skill_dir: str, skill_md: str, label: str) -> None:
+        enforce_skill_body_budget(skill_md, label)
         write_text(os.path.join(skill_dir, "SKILL.md"), skill_md)
         copy_dir_files(refs_dir, os.path.join(skill_dir, "references"))
         copy_dir_files(scripts_dir, os.path.join(skill_dir, "scripts"), executable=True)
@@ -188,9 +213,13 @@ def build_into(target_root: str) -> None:
         format_frontmatter(agy_adapter["auditor_frontmatter"]) + render_auditor_body(agy_adapter),
     )
     agy_skill = os.path.join(agy_root, "skills", "auto-refine")
-    populate_skill_dir(agy_skill, render_skill(agy_adapter))
+    populate_skill_dir(agy_skill, render_skill(agy_adapter), "plugins/antigravity/skills/auto-refine/SKILL.md")
     if capture_tmpl is not None:
-        populate_skill_dir(os.path.join(agy_root, "skills", "ui-capture"), render_capture_skill(agy_adapter))
+        populate_skill_dir(
+            os.path.join(agy_root, "skills", "ui-capture"),
+            render_capture_skill(agy_adapter),
+            "plugins/antigravity/skills/ui-capture/SKILL.md",
+        )
 
     # 2. Claude Code plugin
     cc_adapter = read_json(os.path.join(CORE_DIR, "adapters", "claude-code.json"))
@@ -217,9 +246,13 @@ def build_into(target_root: str) -> None:
         format_frontmatter(cc_adapter["auditor_frontmatter"]) + render_auditor_body(cc_adapter),
     )
     cc_skill = os.path.join(cc_root, "skills", "auto-refine")
-    populate_skill_dir(cc_skill, render_skill(cc_adapter))
+    populate_skill_dir(cc_skill, render_skill(cc_adapter), "plugins/claude-code/skills/auto-refine/SKILL.md")
     if capture_tmpl is not None:
-        populate_skill_dir(os.path.join(cc_root, "skills", "ui-capture"), render_capture_skill(cc_adapter))
+        populate_skill_dir(
+            os.path.join(cc_root, "skills", "ui-capture"),
+            render_capture_skill(cc_adapter),
+            "plugins/claude-code/skills/ui-capture/SKILL.md",
+        )
 
     # 3. OpenAI Codex plugin
     codex_adapter = read_json(os.path.join(CORE_DIR, "adapters", "codex.json"))
@@ -270,7 +303,7 @@ def build_into(target_root: str) -> None:
     write_text(os.path.join(codex_root, "codex-agents", "visual-auditor.toml"), toml_content)
 
     codex_skill = os.path.join(codex_root, "skills", "auto-refine")
-    populate_skill_dir(codex_skill, render_skill(codex_adapter))
+    populate_skill_dir(codex_skill, render_skill(codex_adapter), "plugins/codex/skills/auto-refine/SKILL.md")
     write_text(
         os.path.join(codex_skill, "agents", "openai.yaml"),
         "\n".join(
@@ -289,7 +322,11 @@ def build_into(target_root: str) -> None:
     )
     if capture_tmpl is not None:
         codex_capture_skill = os.path.join(codex_root, "skills", "ui-capture")
-        populate_skill_dir(codex_capture_skill, render_capture_skill(codex_adapter))
+        populate_skill_dir(
+            codex_capture_skill,
+            render_capture_skill(codex_adapter),
+            "plugins/codex/skills/ui-capture/SKILL.md",
+        )
         write_text(
             os.path.join(codex_capture_skill, "agents", "openai.yaml"),
             "\n".join(
