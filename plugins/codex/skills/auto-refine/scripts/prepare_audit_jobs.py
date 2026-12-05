@@ -715,6 +715,9 @@ def main() -> int:
         help="Collapse contiguous runs of >= 3 identical coded_index frames inside continuity windows to entry/exit boundaries.",
     )
     args = parser.parse_args()
+    # Test-time work runs through the machine-global `test` queue (AR-14).
+    import work_queue  # noqa: E402
+    work_queue.ensure_queued(label=f"prepare_audit_jobs {os.path.basename(os.path.normpath(args.run_dir))}")
 
     summary = prepare_audit_jobs(
         run_dir=args.run_dir,
