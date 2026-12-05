@@ -280,3 +280,27 @@
       `core/probes/macos/AutoRefineMacContinuityProbe.m`,
       `docs/arch/cluster-and-pipeline.md`, and
       `docs/acceptance/vm-maintainer.acceptance`.
+25. [User] Simplify `core/prompts/auto-refine.skill.md` so generated `SKILL.md`
+    bundles remain compact and pass strict validation across all platforms
+    without losing any functionality, correctness, or semantic meaning, by
+    moving detailed runbooks into `core/references/`, abstracting deterministic
+    multi-step workflows into fixed code, and tightening verbose phrasing
+    (`US-39`, `AR-13`, `AC-23`). (2026-12-04)
+    - The user's words (2026-12-04, translated from Chinese): "OK, without losing the functionality and correctness of this skill.md, you may simplify skill.md, including but not limited to: moving text to references, abstracting into fixed code, and using simpler phrasing itself. However, using simpler phrasing itself must strictly preserve the original semantics."
+    - Refines: `core/prompts/auto-refine.skill.md`,
+      `core/references/macos-vm-setup.md`,
+      `core/references/continuity-probe.md`,
+      `core/references/comparison-report.md`,
+      `core/scripts/refine_controller.py`,
+      `tools/build_plugins.py`, `docs/intents.md`, `docs/user-stories/`,
+      `docs/arch/`, and `docs/acceptance/`.
+26. [Agent, taken under the standing default] Enforce a `24,000`-byte UTF-8
+    body ceiling (`SKILL_BODY_MAX_BYTES = 24000`) on every generated `SKILL.md`
+    inside `tools/build_plugins.py`, and add backward-compatible
+    `bootstrap-session` and `finalize-session` subcommands to
+    `core/scripts/refine_controller.py` so multi-step session initialization
+    and wrap-up execute deterministically (`AR-13`, `AC-23`). (2026-12-04)
+    - Refines: `tools/build_plugins.py`,
+      `core/scripts/refine_controller.py`,
+      `docs/arch/cluster-and-pipeline.md`, and
+      `docs/acceptance/vm-maintainer.acceptance`.

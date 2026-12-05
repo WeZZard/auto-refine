@@ -15,3 +15,12 @@
 - **Contracts:**
   - `audit_cluster_sync()` reports per-node `sync_status` (`synced`, `lagging`, `missing`, `unreachable`), per-node `lag_age_hours`, boolean `stale`, explicit `alerts`, and `eligible_lease_instances` containing only `synced` nodes.
   - `format_cluster_sync_table()` renders a human-readable ASCII overview of node generation/revision/status/staleness alongside eligible lease hosts and alerts.
+
+## US-39: Compact, Lossless Cross-Platform `SKILL.md` Bundles with Strict 24 KB Enforcement
+
+- **Profile:** VM & Environment Maintainer (`UP-2`).
+- **Intent:** Generated `SKILL.md` prompts across Antigravity, Claude Code, and OpenAI Codex must stay compact enough to load without truncation and pass every platform's strict validator while preserving every operational rule, exit code, and safety guardrail.
+- **Contracts:**
+  - Detailed macOS pre-run runbooks, relay extraction hygiene rules, and defect evidence writing rules live in `core/references/` (`macos-vm-setup.md`, `continuity-probe.md`, `comparison-report.md`) and are linked directly from `core/prompts/auto-refine.skill.md`.
+  - Multi-step session initialization and wrap-up plumbing are exposed as deterministic subcommands (`bootstrap-session` and `finalize-session`) in `core/scripts/refine_controller.py` without breaking existing individual subcommands.
+  - `tools/build_plugins.py` enforces a `24,000`-byte UTF-8 body ceiling on every generated `SKILL.md` file so future prompt edits cannot silently reintroduce truncation.

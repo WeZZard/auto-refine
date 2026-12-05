@@ -18,395 +18,246 @@ recorded playtesting and frame-level visual QA.
 
 Resolve `SKILL_SCRIPTS` to the `scripts/` directory adjacent to this `SKILL.md` file (for example, `SKILL_SCRIPTS="/path/to/auto-refine/skills/auto-refine/scripts"`), while keeping `.auto-refine/...` paths relative to the target repository root.
 
-Store per-session playtest artifacts under `.auto-refine/runs/<session_id>/` inside
-the target repository (and ensure `.auto-refine/` is gitignored) so sandboxed
-read-only auditors can inspect extracted PNG frames reliably. Each
-`(task-name, product-name, platform)` tuple (e.g., `ios`, `ipados`, and `macos`
-for the same product) MUST run in an isolated `auto-refine` instance with its
-own `<task-name>-<product-name>-<platform>-<YYYYMMDD>T<HHMMSS><tz>/` session
-directory, containing its own `state.json` and sequential `run-1/`, `run-2/`, ...
-subdirectories.
+Store per-session playtest artifacts under `.auto-refine/runs/<session_id>/`
+inside the target repository (and ensure `.auto-refine/` is gitignored) so
+sandboxed read-only auditors can read extracted PNG frames reliably. Run each
+`(task-name, product-name, platform)` tuple (e.g., `ios`, `ipados`, `macos`) in
+an isolated `auto-refine` instance with its own
+`<task-name>-<product-name>-<platform>-<YYYYMMDD>T<HHMMSS><tz>/` directory
+holding `state.json`, `exploration_map.json`, and `run-1/`, `run-2/`, ....
 
 ## Step 1: Establish Stop Condition & Session Identity
 
-Before inspecting scenarios or planning Round 1, determine the session parameters
-(`task-name`, `product-name`, `platform`, `tz`) and how the run stops.
-**MUST NOT** ask the user to review or confirm application exploration paths;
-discover and prioritize exploration paths autonomously in Step 2 so refinement
-begins immediately.
-If the user did **not** specify a clear stop condition, ask immediately
-(asking the user directly before executing Round 1) which boundary to enforce:
+Determine session identity (`task-name`, `product-name`, `platform`, `tz`) and
+the stop boundary before Round 1. **MUST NOT** ask the user to review or confirm
+exploration paths; discover and prioritize them autonomously in Step 2 so
+refinement begins immediately. If no stop boundary was given, ask immediately
+(asking the user directly before executing Round 1):
 
-1. **Fixed Round Count (`rounds`)** — Stop after completing `N` passing rounds
-   (e.g., `10`, `20`, `30`).
-2. **Wall-Clock Deadline (`until`)** — Run continuously until a specific local
-   clock time and timezone (e.g., `07:00 Asia/Shanghai`), keeping a wrap-up
-   buffer (default `20` minutes) before the deadline for final regression tests,
-   commits, optional device install, and reporting.
-3. **Hybrid (`hybrid`)** — Complete at least `N` rounds, then continue adding
-   waves until the wall-clock cutoff if time remains.
+1. **Fixed Round Count (`rounds`)** — Stop after `N` passing rounds (e.g., `10`, `20`, `30`).
+2. **Wall-Clock Deadline (`until`)** — Run until a local clock time and timezone
+   (e.g., `07:00 Asia/Shanghai`), reserving a wrap-up buffer (default `20` min)
+   for final regression tests, commits, optional device deploy, and reporting.
+3. **Hybrid (`hybrid`)** — Complete at least `N` rounds, then keep adding waves
+   until the wall-clock cutoff if time remains.
 
 ## Step 2: Initialize Project Config, Controller, Exploration Map & Ledger
 
 1. **Create or validate `.auto-refine/config.json`.**
    - Read [./references/project-config-schema.md](./references/project-config-schema.md).
-   - Inspect workspace docs (`AGENTS.md`, README, CI/test scripts, scheme configs)
-     to populate `app_name`, `platform`, `target_devices`, `hig_standard`,
-     `design_principles`, `auditor_model`, `auditor_reasoning_effort`,
-     `record_command` (optional when `ui_test_command` captures video natively),
-     `ui_test_command`, `full_test_command`, `static_check_command`,
-     `deploy_command`, and `ledger_path`.
-   - Ask the user only for fields that cannot be determined reliably from the
-     workspace.
-   - Persist and validate `.auto-refine/config.json`:
+   - Infer required and optional fields (`app_name`, `platform`, `target_devices`,
+     `hig_standard`, `design_principles`, `auditor_model`,
+     `auditor_reasoning_effort`, `record_command`, `ui_test_command`,
+     `full_test_command`, `static_check_command`, `deploy_command`,
+     `ledger_path`) from workspace docs (`AGENTS.md`, README, CI/test scripts,
+     scheme configs), asking the user only for fields that cannot be determined
+     reliably.
+   - Persist and validate via `refine_controller.py init-config` and `validate-config`:
      ```bash
      python3 $SKILL_SCRIPTS/refine_controller.py init-config --config .auto-refine/config.json [--ledger-target <target>] ...
      python3 $SKILL_SCRIPTS/refine_controller.py validate-config --config .auto-refine/config.json
      ```
-2. **Initialize the run state controller (`state.json`) & session directory:**
-   ```bash
-   # Allocate <session_dir>/run-1/ first:
-   python3 $SKILL_SCRIPTS/record_ios_probe.py init-session \
-     --runs-root .auto-refine/runs \
-     --task "<task-name>" --product "<product-name>" --platform "<platform>" --tz "UTC"
-
-   # Example: rounds mode inside the isolated session directory
-   python3 $SKILL_SCRIPTS/refine_controller.py init \
-     --session-dir "$session_dir" \
-     --config .auto-refine/config.json \
-     --mode rounds --rounds 20
-   ```
-   Also support `--mode until --until 07:00 --tz Asia/Shanghai --buffer-minutes 20`
-   on `$session_dir/state.json` for wall-clock deadline runs.
-3. **Autonomously Discover Exploration Paths (`exploration_map.json`):**
+2. **Bootstrap the session directory & run controller (`state.json`).**
+   - Allocate `<session_dir>/run-1/`, write `$session_dir/state.json` +
+     `.auto-refine/active_session.json`, and (when `<root_screen>` is already
+     known) initialize `$session_dir/exploration_map.json` in one call:
+     ```bash
+     python3 $SKILL_SCRIPTS/refine_controller.py bootstrap-session \
+       --config .auto-refine/config.json --task "<task-name>" \
+       --mode rounds --rounds 20 [--root-screen <root_screen>]
+     ```
+     Also supports `--mode until --until 07:00 --tz Asia/Shanghai --buffer-minutes 20`
+     or `--mode hybrid`. Individual `record_ios_probe.py init-session` and
+     `refine_controller.py init` subcommands remain available separately.
+3. **Autonomously Discover Exploration Paths (`exploration_map.json`).**
    - Follow [./references/exploration-path-discovery.md](./references/exploration-path-discovery.md)
      and [./references/comparison-report.md](./references/comparison-report.md).
-   - Initialize `$session_dir/exploration_map.json` with the application's single launch screen via
-     `$SKILL_SCRIPTS/exploration_map.py init --root-screen <root_screen>`.
-   - Launch or inspect the running application's **Accessibility Tree**
-     (macOS via `cua-driver` including `AXMenuBar` / `AXMenuItem` shortcuts and
-     `AXMain` / `AXFocused` / `AXFocusedUIElement` focus attributes, iOS/iPadOS
-     via `XCTest` accessibility hierarchy, Web via Playwright/DevTools
-     accessibility snapshot), supplemented by design specs, navigation source
-     code, and existing tests, to infer reachable screens and valid user
-     actions on each control.
-   - On `macos`, explicitly seed desktop keyboard-ergonomics paths covering
-     standard shortcuts (`Cmd+,`, `Cmd+W`, `Esc`, `Return`, `Space`) plus
-     `Tab` / `Shift+Tab` focus-loop and arrow-key traversal alongside pointer
-     flows.
-   - Seed initial prioritized **exploration paths** (`upsert-path` with canonical
-     snake_case `screen_id` slugs and non-empty `steps`; use `--conditions-json` /
-     `--tags` for device, orientation, Dark Mode, or Dynamic Type variants,
-     `--focus-screen` for `Entrance Overview`, and `--direct-entry` only when
-     launching directly into a non-root screen without prior solid steps), run
-     `$SKILL_SCRIPTS/exploration_map.py validate --map "$session_dir/exploration_map.json"`,
-     and begin optimizing the highest-priority path immediately without waiting
-     for user confirmation; never pre-register unlinked `upsert-screen` entries
-     without steps, and expand the map incrementally with connected paths whenever
-     new screens or flows are discovered mid-campaign.
+   - If not initialized during `bootstrap-session`, run
+     `$SKILL_SCRIPTS/exploration_map.py init --root-screen <root_screen>` at
+     the single launch screen.
+   - Inspect the live **Accessibility Tree** (macOS via `cua-driver` including
+     `AXMenuBar` / `AXMenuItem` shortcuts and `AXMain` / `AXFocused` /
+     `AXFocusedUIElement` focus attributes; iOS/iPadOS via `XCTest`; Web via
+     Playwright/DevTools), supplemented by design specs, navigation source code,
+     and existing tests.
+   - On `macos`, explicitly seed desktop keyboard-ergonomics paths exercising
+     `Cmd+,`, `Cmd+W`, `Esc`, `Return`, `Space`, `Tab` / `Shift+Tab` focus-loop
+     traversal, and arrow-key container navigation alongside pointer flows.
+   - Seed prioritized connected paths via `upsert-path` (canonical snake_case
+     `screen_id` slugs, non-empty `steps`, `--conditions-json` / `--tags` for
+     device/orientation/Dark Mode/Dynamic Type variants, `--focus-screen` for
+     `Entrance Overview`, and `--direct-entry` only for direct non-root launches
+     lacking prior solid steps; never pre-register unlinked `upsert-screen`
+     nodes), run `$SKILL_SCRIPTS/exploration_map.py validate --map "$session_dir/exploration_map.json"`,
+     begin optimizing the highest-priority path immediately without user
+     confirmation, and expand connected paths incrementally mid-run.
 4. **Initialize the playtest ledger (`ledger_path`).**
-   - Create or resume `playtest-ledger.md` using
-     [./references/ledger-template.md](./references/ledger-template.md), recording
-     the Design Charter from `design_principles` and `hig_standard`.
-4. **macOS Pre-Run Environment & Setup Gate (`platform == "macos"` only):**
-   Run this mandatory gate before Step 3 so `ui-capture` subagents stay strictly
-   non-interactive:
-   - **Stage A (`CK-1` — Resolve Target Topology First):** Read the user's current
-     instructions and machine-local preferences at `~/.config/auto-refine/macos-env.json`
-     (`python3 $SKILL_SCRIPTS/record_macos_probe.py env-config --show`) — NEVER
-     store personal VM paths or host-local topology inside shared `.auto-refine/config.json`.
-     - Check `declined_vm_recommendation`: if `true`, do NOT re-prompt or
-       recommend switching to an isolated VM unless the user explicitly asks to
-       revisit VM setup (clearing with `env-config --clear-vm-decline`). If the
-       user declines a VM recommendation during `CK-1`, persist
-       `python3 $SKILL_SCRIPTS/record_macos_probe.py env-config --decline-vm`.
-     - Proactively detect available macOS virtualization (local hypervisors such as
-       Tart/UTM/Parallels/VMware/VirtualBuddy/Lume, or `mcp-relay` via read-only
-       `relay_probe(scope="host")` and `relay_acquisition_capabilities`). Do NOT use
-       `relay_search` to assume `~/Library/Application Support/AutoRefine/AutoRefineMacRecorder.app`
-       is missing (image scanners only catalog `/Applications`). When ranking
-       `mcp-relay` cluster images, pipe candidates through
-       `python3 $SKILL_SCRIPTS/record_macos_probe.py rank-images --input - [--required-os <ver>]`
-       to prefer `required_os` matches, full node sync (`synced_nodes == total_nodes`
-       and `synced_ratio`), newest OS version, and highest `acquirable` capacity.
-       Audit cluster replication parity and restrict lease targets to synced nodes with
-       `python3 $SKILL_SCRIPTS/record_macos_probe.py audit-cluster-sync --input - [--image <line>] [--format table]`,
-       and complete image sync on lagging nodes before opening general scheduling.
-     - Persist any confirmed mode (`local`, `isolated-vm`, `physical-mac`),
-       `--provider`, `--target`, and `--os-version` (e.g., `macos26`, `macos27`)
-       via `env-config --mode ... [--os-version ...]`. `macos-env.json` maintains
-       independent `"targets"` records keyed by `<mode>:<provider_scope>:<provider>:<target>:<os_version>`,
-       so switching from standalone single-host VMs to a cluster (`migration_recheck_required`),
-       switching OS versions, or falling back to `local` isolates and preserves per-target
-       verification state cleanly.
-   - **Stage B (`CK-2` — Target-Scoped Read-Only Doctor & Probe Compatibility):**
-     Execute inside the resolved target environment (local Mac, acquired VM guest,
-     or physical Mac):
+   - Create or resume `playtest-ledger.md` per
+     [./references/ledger-template.md](./references/ledger-template.md),
+     recording the Design Charter from `design_principles` and `hig_standard`.
+5. **macOS Pre-Run Environment & Setup Gate (`platform == "macos"` only).**
+   Complete this mandatory gate before Step 3 so `ui-capture` subagents remain
+   strictly non-interactive; full procedures and exit-code details live in
+   [./references/macos-vm-setup.md](./references/macos-vm-setup.md) (Section 0):
+   - **Stage A (`CK-1` — Target Topology):** Inspect
+     `~/.config/auto-refine/macos-env.json` (`record_macos_probe.py env-config --show`);
+     never store personal VM paths or host topology in shared
+     `.auto-refine/config.json`. Respect `declined_vm_recommendation`
+     (`--decline-vm` / `--clear-vm-decline`). Detect local hypervisors or
+     `mcp-relay` (`relay_probe(scope="host")` + `relay_acquisition_capabilities`;
+     never use `relay_search` to assume `AutoRefineMacRecorder.app` is missing),
+     rank and audit cluster images via `rank-images` and `audit-cluster-sync`
+     (leasing synced nodes only), and persist `--mode` (`local`, `isolated-vm`,
+     `physical-mac`), `--provider`, `--target`, and `--os-version` via
+     `env-config` (isolated per target key).
+   - **Stage B (`CK-2` — Read-Only Doctor & Probe Compatibility):** Run inside
+     the resolved target:
      ```bash
      python3 $SKILL_SCRIPTS/record_macos_probe.py doctor [--check-update] [--check-probe-compat --target-app <path>]
      ```
-     - `--check-update` (or `record_macos_probe.py check-update`) is strictly
-       non-blocking: network errors or timeouts return `"checked": false` and
-       NEVER alter `doctor`'s exit code.
-     - **Exit `0` (`ready`)**: Skip Setup completely with zero file writes or installs
-       and proceed immediately to Step 3.
-     - **Exit `17` (`probe_compat_failed` from `--check-probe-compat` or `check-probe-compat`)**:
-       Compiler (`xcrun --find clang`) is unavailable or the target `.app` enables
-       Hardened Runtime without `com.apple.security.cs.disable-library-validation`
-       or `com.apple.security.get-task-allow`. Either rebuild with
-       `relaxed_debug_signing`, execute inside an `isolated_vm`, or fall back to
-       `--probe-mode off` for visual-only capture.
-     - **Exit `11`/`12`/`13`/`15` (local mode)**: Activate one-time Setup for the
-       specific failure only (`install-recorder` with `--remove-legacy-applications`
-       when `13`; `request-permission` when `15` without
-       `system_consent_modal_present`), then re-run `doctor`. When `15` reports
-       `system_consent_modal_present`, ask the user to click **Allow** and wait
-       for them before re-running `doctor`; do not start Step 3 until it exits `0`.
-     - **Non-zero in `isolated-vm` or `physical-mac`**: Stop before waves and follow
-       [./references/macos-vm-setup.md](./references/macos-vm-setup.md). For
-       `isolated-vm` exit `15` consent modals, offer interactive VNC console
-       assistance (`relay_console_open` / `relay_console_resolve`) **ONLY** when
-       `relay_acquisition_capabilities` confirms interactive VNC console support
-       on a VM guest (where the user clicks **Allow**); otherwise fall back to
-       standard offline VM or physical-display instructions.
-     - **Clean uninstall**: When retiring a host or VM recorder setup, run
-       `python3 $SKILL_SCRIPTS/record_macos_probe.py uninstall-recorder [--purge-config] [--dry-run]`
-       to stop running `AutoRefineMacRecorder` processes and remove the `.app`
-       bundle, `~/.cache/auto-refine`, and optionally `macos-env.json`.
+     `--check-update` / `check-update` is strictly non-blocking. **Exit `0`**:
+     skip Setup with zero writes and go to Step 3. **Exit `17`**
+     (`check-probe-compat`): rebuild with `relaxed_debug_signing`, run in
+     `isolated-vm`, or pass `--probe-mode off`. **Local exit `11`/`12`/`13`/`15`**:
+     run targeted Setup (`install-recorder --remove-legacy-applications` on `13`;
+     `request-permission` on `15` unless `system_consent_modal_present`, where
+     the user clicks **Allow**), then re-run `doctor` until exit `0`. **Non-zero
+     in `isolated-vm` / `physical-mac`**: stop before waves and follow
+     `./references/macos-vm-setup.md` (offering `relay_console_open` /
+     `relay_console_resolve` on `isolated-vm` exit `15` **only** when
+     `relay_acquisition_capabilities` confirms interactive VNC console support;
+     otherwise offline VM or physical-Mac instructions). Use
+     `uninstall-recorder [--purge-config] [--dry-run]` to retire a recorder.
 
    > [!IMPORTANT]
-   > **Suggest Ways to Avoid macOS Screen Recording Re-Prompts (Suggest, Never Run):**
-   > macOS 15+ asks twice before unattended capture. It asks again after
-   > `AutoRefineMacRecorder` goes **30 days without a capture**. Brief the
-   > user on both traps, then surface the re-prompt options that fit the
-   > resolved mode. `doctor` exit `15` catches any re-prompt an option did not stop.
-   >
-   > - **When to brief:** trigger once whenever:
-   >   1. The user asks to prepare, bake, or configure a macOS VM image
-   >      (`isolated-vm`) or remote test Mac (`physical-mac`);
-   >   2. Stage A (`CK-1`) persists a mode for the first time **or changes
-   >      `macos_execution_mode` or `vm_target`** (such as migrating from
-   >      `local` to `isolated-vm`, or switching to a newly created VM base image);
-   >   3. One-time Setup runs in Stage B (`CK-2`); or
-   >   4. `doctor` exits `15` (including `system_consent_modal_present`) in any mode.
-   >   Brief once per mode/target transition or Setup/consent event; do not
-   >   repeat on subsequent `doctor` exit `0` runs against the same unchanged target.
-   > - **Trap 1 — Two-step approval:** the System Settings toggle is only
-   >   step 1. The second dialog (*"AutoRefineMacRecorder is requesting to bypass the system private window picker and directly access your screen and audio"*)
-   >   appears on the first real capture. Tell the user to run `doctor` in the target GUI,
-   >   click **Allow**, and confirm exit `0` **before** saving any VM base image or
-   >   snapshot.
-   > - **Trap 2 — 30-day re-prompt:** a daily-use Mac rarely sees it, because
-   >   regular captures keep resetting the timer. A recorder left idle for
-   >   30 days, or a VM image saved more than 30 days ago, shows the dialog
-   >   again on its next capture.
-   > - **How to surface re-prompt options (`RO`):**
-   >   - **Interactive Setup / VM Image Baking (`doctor != 0`, or the user is preparing/configuring a VM image or host):**
-   >     explain Trap 1 and Trap 2 in visible text first, then pop up a
-   >     single-select option picker (presenting a concise numbered choice list) listing the options
-   >     that fit the target mode (for `isolated-vm` VM images: `RO-2`, `RO-3`,
-   >     `RO-4`, plus *Skip for now*; for `local` / `physical-mac`: `RO-1`,
-   >     `RO-3`, `RO-4`, plus *Skip for now*). After the user chooses an option,
-   >     copy **only that selected option's** ready-to-run steps from
-   >     [./references/macos-vm-setup.md](./references/macos-vm-setup.md)
-   >     (*Avoiding the 30-Day Re-Prompt*) into your message.
-   >   - **Already-Ready Target Switch (`doctor` exits `0` right after `CK-1` sets or switches `mode` / `vm_target` during a playtest run):**
-   >     do **not** block Step 3 with a picker; emit a short non-blocking note
-   >     naming the mode-matching `RO-*` options (pointing to
-   >     `./references/macos-vm-setup.md` and offering the steps on request) and
-   >     proceed immediately into Step 3.
-   > - **Re-prompt options (`RO`):**
-   >   - **`RO-1` Keep-warm launchd agent (`local`, `physical-mac`):** a
-   >     per-user LaunchAgent runs `doctor` daily so the recorder never sits
-   >     idle for 30 days.
-   >   - **`RO-2` Base-image refresh before day 30 (`isolated-vm`):** the user
-   >     boots the writable base image, runs `doctor`, and re-saves it at least
-   >     every 3 weeks.
-   >   - **`RO-3` MDM Restrictions profile (MDM-enrolled Macs or VMs, macOS 15.1+):** the user
-   >     uploads a `com.apple.applicationaccess` profile with
-   >     `forceBypassScreenCaptureAlert = true` to their own MDM server. macOS
-   >     does not accept this key from a manually installed profile.
-   >   - **`RO-4` Far-future approval date (`isolated-vm`; usable in any
-   >     mode):** in the base image, the user writes a far-future date for the
-   >     recorder into replayd's `ScreenCaptureApprovals.plist`. It replaces
-   >     `RO-2` for that image.
-   > - **Rules:** you **MUST NOT** execute, install, load, write, or upload anything for
-   >   an `RO` option; the user chooses and runs it. You **MUST NOT** click
-   >   **Allow** on the user's behalf. You **MUST NOT** suggest editing
-   >   `TCC.db`. When `doctor`
-   >   exits `0`, do not wait for the user's choice before Step 3.
+   > **Avoid macOS Screen Recording Re-Prompts (Suggest, Never Run):**
+   > macOS 15+ asks twice before unattended capture and re-prompts after **30 days
+   > without a capture** (`doctor` exit `15` catches it). Brief once when baking
+   > or configuring a VM/remote Mac, when `CK-1` first sets or switches
+   > `macos_execution_mode` / `vm_target`, when `CK-2` Setup runs, or on `doctor`
+   > exit `15` (never repeat on unchanged `doctor` exit `0` runs).
+   > - **Trap 1 (Two-step approval):** System Settings is only step 1; the first
+   >   capture shows *"AutoRefineMacRecorder is requesting to bypass the system private window picker and directly access your screen and audio"*.
+   >   Run `doctor`, click **Allow**, and confirm exit `0` before saving any VM image.
+   > - **Trap 2 (30-day re-prompt):** Idle Macs or VM images saved >30 days ago
+   >   re-prompt on next capture.
+   > - **Delivery:** When `doctor != 0` or baking/configuring a VM or host,
+   >   explain both traps first, show a single-select picker (presenting a concise numbered choice list)
+   >   (`isolated-vm`: `RO-2`, `RO-3`, `RO-4`, *Skip for now*; `local` /
+   >   `physical-mac`: `RO-1`, `RO-3`, `RO-4`, *Skip for now*), and paste **only
+   >   the chosen option's** steps from `./references/macos-vm-setup.md`. When
+   >   `doctor` exits `0` right after a `CK-1` target switch during a run, emit a
+   >   brief non-blocking note naming matching `RO-*` options and continue to Step 3.
+   > - **Options:** `RO-1` daily keep-warm LaunchAgent (`local`, `physical-mac`);
+   >   `RO-2` base-image refresh within 3 weeks (`isolated-vm`); `RO-3` MDM
+   >   `com.apple.applicationaccess` profile with `forceBypassScreenCaptureAlert = true`
+   >   (MDM-only, macOS 15.1+); `RO-4` far-future date in replayd
+   >   `ScreenCaptureApprovals.plist` (`isolated-vm`; any mode).
+   > - **Rules:** **MUST NOT** run, install, load, write, or upload any `RO`
+   >   option, click **Allow**, or suggest editing `TCC.db`; do not wait before
+   >   Step 3 when `doctor` exits `0`.
 
 ## Step 3: Gated Wave Loop
 
-Organize execution into waves (default `5` distinct rounds per wave, escalating
-from core flows to edge/empty/error states, rapid viewport/orientation shifts,
-keyboard/input ergonomics, and all media/content types).
-
-Before planning each wave, run the wave-level controller gate:
-
-```bash
-python3 $SKILL_SCRIPTS/refine_controller.py check --state .auto-refine/state.json --for-wave
-```
-
-When `estimated_additional_rounds <= 2`, also check before starting each
-individual round (without `--for-wave`):
+Organize runs into waves (default `5` distinct rounds per wave, escalating from
+core flows to edge/empty/error states, viewport/orientation shifts,
+keyboard/input ergonomics, and all media/content types). Gate each wave via
+`refine_controller.py check` (and gate each individual round without `--for-wave`
+whenever `estimated_additional_rounds <= 2`):
 
 ```bash
-python3 $SKILL_SCRIPTS/refine_controller.py check --state .auto-refine/state.json
+python3 $SKILL_SCRIPTS/refine_controller.py check --session-dir "$session_dir" --for-wave
 ```
 
-- Exit `0` (`action == "continue"`): Execute up to `recommended_wave_size` rounds.
-- Exit `10` (`action == "wrap_up"`): Stop starting new rounds immediately and
-  proceed to **Step 4: Wrap-Up**.
+- **Exit `0` (`continue`)**: Execute up to `recommended_wave_size` rounds,
+  binding each `<session_dir>/run-<N>` to an active `path_id` (preferring
+  `exploration_map.py summary`'s `next_pending_path`).
+- **Exit `10` (`wrap_up`)**: Stop starting rounds and jump to **Step 4: Wrap-Up**.
 
-For each round inside a wave (using `<session_dir>/run-<N>`), bind the round to an
-active `path_id` from `$session_dir/exploration_map.json` (preferring
-`exploration_map.py summary`'s `next_pending_path`):
-
-1. **Delegate Execution & Capture via Isolated Subagent (`ui-capture` skill)**
+1. **Delegate Execution & Capture via Isolated Subagent (`ui-capture` skill).**
    - Follow [./references/recording-pitfalls.md](./references/recording-pitfalls.md)
-     and [./references/continuity-probe.md](./references/continuity-probe.md).
-   - Delegate test execution, platform instrumentation, and synchronized screen
-     recording to an isolated execution subagent (or `relay-operator` / your VM
-     runner for `isolated-vm` macOS guests: compile target `.app` +
-     `build_macos_probe.py` probe dylib on host, stage into VM, run
-     `record_macos_probe.py record-case` using the pre-installed
-     `~/Library/Application Support/AutoRefine/AutoRefineMacRecorder.app`,
-     and extract `run-<N>/` back to host) equipped with the **`ui-capture` skill**,
-     keeping raw build and runner output out of the main agent's context window.
-     (On macOS, `AutoRefineMacContinuityProbe` covers mouse clicks/drags, keyboard
-     events, trackpad/AppKit gestures, scroll, animations, and windows; joystick /
-     game-controller events are TBD.)
-   - For `relay-operator` runs (`mcp-relay v0.23+`), prefer declaring `run-<N>`
-     directly as a directory extraction on `relay_acquire` and consume the exact
-     `extractions[].destination` path returned by `relay_finish` (never blindly
-     search `relay-evidence/` with `find -name`). If any archive must be
-     unpacked on the host, ALWAYS execute the shell command with
-     `set -euo pipefail`, verify `test -f "$ARCHIVE"` before calling `tar` or
-     `bsdtar`, and redirect stdin from `/dev/null` (`</dev/null`) so an empty
-     path can never block waiting on PTY stdin.
-   - Confirm the subagent populated `run_manifest.json` and `cases/<case_id>/`
-     (`video.mp4`, `recording_meta.json`, `test.log`, and `probe.jsonl` whenever
-     instrumentation is attached).
-
-2. **Deterministically Slice Native Frames & Plan Audit Jobs**
-   - **MUST NOT** resample by wall-clock intervals (`-r fps`), and **MUST NOT**
-     apply hardcoded pixel-diff anomaly thresholds.
-   - When the run contains `cases/` under `run-<N>` (or `probe.jsonl`), run the
-     deterministic job planner:
-     ```bash
-     python3 $SKILL_SCRIPTS/prepare_audit_jobs.py --run-dir "$run_dir"
-     ```
-     This maps `CLOCK_UPTIME_RAW` probe intervals onto 1-to-1 decoded I/P/B
-     frames via backward `floor` (start) and forward `ceil` (end), exports PNGs
-     into `slices/`, packs heavy windows onto dedicated jobs and light windows
-     into shared batches, and writes `audit_plan.json`.
-   - For legacy single-video captures without `run_manifest.json` / `cases/`, fall
-     back to `extract_frames.py "$round_dir/video.mp4" "$round_dir/frames" --test-log "$round_dir/test.log"`.
-   - On the first capture of a `path_id`, record its initial whole-path baseline
-     in `exploration_map.json` via `exploration_map.py record-baseline` (so
-     retries never overwrite the original Before state).
-
-3. **Infer Continuity Semantics & Fan Out Blind `visual-auditor` Jobs (1 PNG Per Turn)**
-   - Inspect target UI source code for each job in `audit_plan.json` to infer
-     what visual states and motion continuity properties must hold (e.g., shared
-     bar fade/motion, interactive drag handoff to spring settling).
-   - On `macos`, include explicit desktop **Intentional Design Context** in each
-     auditor prompt—stating whether the main window should be active/key or
+     and [./references/continuity-probe.md](./references/continuity-probe.md)
+     (Section 3 covers macOS host-compile -> VM-stage -> VM-capture ->
+     host-extract, `mcp-relay v0.23+` `extractions[].destination` without blind
+     `find`, and `set -euo pipefail` + `test -f "$ARCHIVE"` + `</dev/null` for
+     any archive unpack).
+   - Delegate test execution, instrumentation, and synchronized recording to an
+     isolated subagent (or `relay-operator` / VM runner) equipped with
+     `ui-capture`, and confirm `run_manifest.json` plus
+     `cases/<case_id>/{video.mp4,recording_meta.json,test.log,probe.jsonl}`.
+2. **Deterministically Slice Native Frames & Plan Audit Jobs.**
+   - **MUST NOT** resample by wall-clock intervals (`-r fps`) or apply hardcoded
+     pixel-diff anomaly thresholds.
+   - Run `python3 $SKILL_SCRIPTS/prepare_audit_jobs.py --run-dir "$run_dir"`
+     (mapping `CLOCK_UPTIME_RAW` intervals onto decoded I/P/B frames into
+     `slices/` and `audit_plan.json`; fall back to `extract_frames.py` for legacy
+     single-video captures without `cases/`).
+   - On the first capture of a `path_id`, save its initial baseline via
+     `exploration_map.py record-baseline` so retries never overwrite Before state.
+3. **Infer Continuity Semantics & Fan Out Blind `visual-auditor` Jobs (1 PNG Per Turn).**
+   - Inspect target UI source code per job in `audit_plan.json` to infer visual
+     states and motion continuity invariants.
+   - On `macos`, include explicit desktop **Intentional Design Context** in every
+     auditor prompt—stating whether the main window should be active and key or
      intentionally dimmed behind a modal sheet or secondary window, and which
-     controls hold keyboard focus during `Tab` / `Shift+Tab` traversal.
-   - Dispatch read-only blind `visual-auditor` instances sequentially or in
-     parallel across jobs (never passing target source code to the auditor):
+     controls hold keyboard focus targets during `Tab` / `Shift+Tab` traversal.
+   - Dispatch read-only blind `visual-auditor` instances (never passing target
+     source code to the auditor):
 - Spawn a read-only isolated subagent using the prompt in [./references/visual-auditor-prompt.md](./references/visual-auditor-prompt.md) (or target the `visual-auditor` role directly if `codex-agents/visual-auditor.toml` is installed under `~/.codex/agents/` or `.codex/agents/`), preserving `model_reasoning_effort: high` and read-only sandboxing.
 - Up to 2–3 isolated auditor subagents MAY run in parallel when auditing batch-recorded scenarios or independent focus ranges within a round.
 - Pass explicit **Intentional Design Context** in every auditor prompt so deliberate platform or layout behaviors are never misflagged.
 - Require the auditor to inspect **strictly one PNG per turn** via `view_image` (full detail) and return exact frame filenames, `PASS`/`FAIL`, `FRAME MISMATCH` alerts, and pixel evidence.
-
-4. **Capture Before Evidence, Fix, Re-Record & Capture After Evidence**
-   - Whenever the auditor uncovers a genuine visual, layout, contrast, flicker,
-     clipping, motion, or state defect, **immediately** call
-     `exploration_map.py record-defect` (`--status open`, `--category static|motion`,
-     referencing a canonical `--scene-screen` traversed by `path_id` and valid
-     `--step-index`, attaching `--before-frame`, **`--annotations-json`** with normalized defect
-     regions—preferring normalized Accessibility Tree element bounds when
-     available, otherwise the `visual-auditor` bounding boxes—and, for `motion`
-     defects, `--before-video` + `--before-start`/`--before-end`) **before**
-     modifying application code.
-   - Fix the defect, record any failed retry (`--status fail`) if tracking
-     intermediate retries, and re-run capture + extraction + audit until the
-     path passes cleanly.
-   - Once verified passing, attach `after` evidence and `1–3` structured
-     `--what-changed` bullets (`exploration_map.py record-defect --status fixed ...`),
-     writing each bullet as a concise, grammatically complete, plain-language
-     sentence using standard UI terminology in **Change-First, Condition-After**
-     order (opening with the UI element and concrete visual change, placing any
-     triggering condition afterward, and keeping `Verified PASS`, `run-N`,
-     `frame_NNNNN.png`, raw enum suffixes like `AccessibilityL`, and source
-     symbols out of `--title` / `--what-changed`—putting code details into
-     `--fix-summary` and `--changed-files` for the collapsed `Implementation Details`
-     disclosure), record the path's `final` entrance snapshot
-     (`exploration_map.py record-final`), and mark the path `passed`
-     (`exploration_map.py set-path-status --status passed`).
-   - Record the passing round telemetry:
+4. **Capture Before Evidence, Fix, Re-Record & Capture After Evidence.**
+   - Follow [./references/comparison-report.md](./references/comparison-report.md)
+     Section 1: **before** editing code, record each auditor-confirmed defect via
+     `exploration_map.py record-defect --status open` (`static|motion`, canonical
+     `--scene-screen`, valid `--step-index`, `--before-frame`, normalized
+     `--annotations-json` preferring Accessibility Tree bounds over auditor
+     boxes, plus `--before-video`/`--before-start`/`--before-end` for `motion`).
+   - Fix, log optional `--status fail` retries, and re-audit until passing.
+   - Record verified `after` evidence via `record-defect --status fixed` with
+     `1–3` concise, grammatically complete, plain-language `--what-changed`
+     bullets in **Change-First, Condition-After** order (excluding `Verified PASS`,
+     `run-N`, `frame_NNNNN.png`, raw enum suffixes, and source symbols; put code
+     details in `--fix-summary` and `--changed-files`), then call `record-final`,
+     `set-path-status --status passed`, and `refine_controller.py record-round`:
      ```bash
      python3 $SKILL_SCRIPTS/refine_controller.py record-round \
-       --state "$session_dir/state.json" \
-       --wave 1 --round-id round_01 --status pass \
-       --duration-sec 95 \
-       --audited-frames .auto-refine/runs/round_01/audited/frame_00120.png,.auto-refine/runs/round_01/audited/frame_00245.png
+       --session-dir "$session_dir" --wave 1 --round-id round_01 \
+       --status pass --duration-sec 95 --audited-frames <csv_paths>
      ```
-
-5. **Bank Each Passed Wave & Refresh Comparison Report**
-   - Validate single-root map integrity (`exploration_map.py validate`) and build
-     or refresh the offline Before/After comparison report **before**
-     pruning raw dumps so all referenced frames and motion clips are safely
-     copied into `$session_dir/report/media/`:
+5. **Bank Each Passed Wave & Refresh Comparison Report.**
+   - Validate the single-root map and rebuild the offline comparison report
+     **before** pruning so `report/media/` copies all frames and clips:
      ```bash
      python3 $SKILL_SCRIPTS/exploration_map.py validate --map "$session_dir/exploration_map.json"
      python3 $SKILL_SCRIPTS/build_report.py --session-dir "$session_dir"
      ```
-   - Archive verified frames into `audited/` and prune raw PNG dumps (never
-     delete `$session_dir/report/` or `$session_dir/exploration_map.json`):
-     ```bash
-     python3 $SKILL_SCRIPTS/archive_wave.py \
-       --base-dir "$session_dir" \
-       --keep run-1:slices/<case_id>/window_1/frame_00120.png \
-       --prune-rounds run-1 \
-       --prune-videos
-     ```
-   - Update `playtest-ledger.md` with audited frame references and code paths.
-   - Run `static_check_command` (if configured) and `full_test_command`.
-   - Commit the verified wave cleanly and record the wave checkpoint:
-     ```bash
-     python3 $SKILL_SCRIPTS/refine_controller.py record-wave \
-       --state "$session_dir/state.json" \
-       --wave 1 --commit <git_sha> --rounds round_01,round_02,round_03,round_04,round_05
-     ```
-   - Re-boot target simulators if the full test suite shut them down.
+   - Archive verified frames and prune raw dumps via `archive_wave.py` (never
+     deleting `$session_dir/report/` or `$session_dir/exploration_map.json`),
+     update `playtest-ledger.md`, run `static_check_command` and
+     `full_test_command`, commit the verified wave, record the checkpoint via
+     `refine_controller.py record-wave`, and re-boot simulators if shut down.
 
 ## Step 4: Wrap-Up
 
-1. If a late check uncovers a systemic multi-module gap near cutoff, document
-   concrete evidence and affected paths in `playtest-ledger.md` under Deferred
-   Architectural Follow-Ups instead of rushing an unstable rewrite, and mark any
-   unresolved defect/path `deferred` in `exploration_map.json`.
-2. Run `static_check_command` and `full_test_command` after final edits and
-   verify a clean VCS working tree.
-3. Run `deploy_command` (if configured and a target device is attached).
-4. Generate the final **100% offline Before/After comparison report** and ensure the
-   per-project streaming dev server is running (reusing the single server across runs):
+1. Near cutoff, document late systemic multi-module gaps in `playtest-ledger.md`
+   under Deferred Architectural Follow-Ups instead of rushing an unstable
+   rewrite, and mark unresolved defects/paths `deferred` in
+   `exploration_map.json`.
+2. Run `static_check_command` and `full_test_command` and confirm a clean VCS
+   working tree.
+3. Run `deploy_command` if configured and a target device is attached.
+4. Finalize the **100% offline Before/After comparison report**, ensure the
+   singleton per-project streaming server, and collect consolidated status JSON:
    ```bash
-   python3 $SKILL_SCRIPTS/build_report.py --session-dir "$session_dir"
-   python3 $SKILL_SCRIPTS/serve_reports.py ensure \
-     --runs-root "$(dirname "$session_dir")" \
-     --session "$(basename "$session_dir")"
+   python3 $SKILL_SCRIPTS/refine_controller.py finalize-session --session-dir "$session_dir"
    ```
-5. Read `refine_controller.py status --state "$session_dir/state.json"`,
-   `exploration_map.py summary --map "$session_dir/exploration_map.json"`,
-   and `playtest-ledger.md`, then deliver a concise final report with completion
-   timestamp, exploration path coverage, fixed issues summary, test results,
-   commits, device deploy status, the **direct streaming URL for this run**
-   (`/runs/<session_id>/` returned by `serve_reports.py ensure`) plus the
-   **Project Runs Hub URL** (`/`), and clickable links to
-   `"$session_dir/report/index.html"` (interactive offline comparison report),
-   `"$session_dir/report/summary.md"`, and `playtest-ledger.md`.
+   (Runs `exploration_map.py validate`, `build_report.py`, `serve_reports.py ensure`,
+   `refine_controller.py status`, and `exploration_map.py summary` together.)
+   Read `playtest-ledger.md` and deliver a concise final report containing the
+   completion timestamp, exploration path coverage, fixed issues summary, test
+   results, commits, deploy status, the **direct run streaming URL**
+   (`/runs/<session_id>/`), the **Project Runs Hub URL** (`/`), and clickable
+   links to `"$session_dir/report/index.html"`, `"$session_dir/report/summary.md"`,
+   and `playtest-ledger.md`.

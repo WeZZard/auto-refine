@@ -32,3 +32,4 @@ VM Maintainer
 4. AC-10: Controller `start-round`, `--state-file`, `active_session.json` resolution, frame validation, and `.auto-refine/config.json` auto-discovery.
 5. AC-14: Release secret bundling and isolated-keychain signing identity / Team ID auto-extraction (`tools/setup_release_secrets.py`).
 6. AC-22: Exception-safe Core Animation `presentationLayer`, time-conversion, and layer-property inspection across iOS and macOS continuity probes (`AR-12`).
+7. AC-23: Lossless `SKILL.md` simplification, `24,000`-byte strict build budget, cross-platform strict validation, and `refine_controller.py` `bootstrap-session` / `finalize-session` helpers (`US-39`, `AR-13`).

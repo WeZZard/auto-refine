@@ -72,3 +72,8 @@ overrides `docs/decisions.md`.
      committed platform bundles").
 2. The skill suggests system configuration changes to the user and never runs
    them itself. See decision 1.
+3. Keep rendered `SKILL.md` bodies within the `24,000`-byte strict
+   cross-platform ceiling (enforced by `tools/build_plugins.py`) by placing
+   detailed runbooks in `core/references/` and deterministic multi-step
+   orchestration in `core/scripts/` while preserving full operational
+   semantics (see decisions 25 and 26).

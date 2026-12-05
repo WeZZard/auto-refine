@@ -38,3 +38,21 @@ flowchart TD
 
 - Both `inspectLayerSubtree` and `caAddAnimation` wrap `layer.presentationLayer` (`safePresentationLayer`), `[layer convertTime:toLayer:nil]` (`safeLayerConvertTimeToRoot`), `pres` visibility checks, and `hashLayer` property hashing inside Objective-C `@try/@catch (NSException *)`, falling back cleanly to model-layer traversal without aborting mask/sublayer recursion or the host process.
 - `CAGradientLayer.locations` inspection validates `[loc isKindOfClass:[NSNumber class]]` before invoking `.doubleValue`.
+
+## AR-13: Lossless `SKILL.md` Partitioning, Controller Session Helpers, and 24 KB Build-Time Enforcement (`core/prompts/auto-refine.skill.md`, `core/references/`, `core/scripts/refine_controller.py`, `tools/build_plugins.py`)
+
+```mermaid
+flowchart LR
+    P["core/prompts/auto-refine.skill.md (concise orchestration)"] --> B["tools/build_plugins.py"]
+    R["core/references/*.md (detailed runbooks)"] --> B
+    C["core/scripts/refine_controller.py (bootstrap-session, finalize-session)"] --> B
+    B --> G{"enforce_skill_body_budget <= 24,000 bytes"}
+    G -->|Pass| OUT["plugins/antigravity, plugins/claude-code, plugins/codex"]
+    G -->|Fail| ERR["ValueError: fail closed"]
+```
+
+- `tools/build_plugins.py` defines `SKILL_BODY_MAX_BYTES = 24000`, `measure_skill_body_bytes(skill_md)` (measuring UTF-8 byte length of the stripped body after the closing YAML frontmatter `---` delimiter), and `enforce_skill_body_budget(skill_md, label, max_bytes=SKILL_BODY_MAX_BYTES)`, failing closed during `build_into()` and `--check` whenever any rendered `SKILL.md` body exceeds the ceiling.
+- `core/scripts/refine_controller.py` adds two backward-compatible orchestration subcommands using lazy sibling imports from `core/scripts/`:
+  - `bootstrap-session` validates `.auto-refine/config.json`, resolves product/platform/device defaults, allocates `<session_dir>/run-1/` via `record_ios_probe.init_session_and_run()`, writes `<session_dir>/state.json` plus `.auto-refine/active_session.json` and `.auto-refine/.gitignore`, optionally initializes `<session_dir>/exploration_map.json` when `--root-screen` is provided, and prints one consolidated JSON payload.
+  - `finalize-session` resolves the active session, validates `<session_dir>/exploration_map.json` when present (exiting `2` on invalid maps), builds the offline report via `build_report.build_report()`, ensures the singleton HTTP server via `serve_reports.ensure_server()` unless `--no-serve` is set, and returns one consolidated status JSON object.
+- Reference partitioning moves complete protocol runbooks and edge-case details into `core/references/macos-vm-setup.md` (`## 0. Pre-Run Gate (CK-1 & CK-2) & Re-Prompt Briefing Protocol`), `core/references/continuity-probe.md` (Section 3 relay extraction hygiene), and `core/references/comparison-report.md` (Section 1 Accessibility Tree annotation preference and `--status fail` retry logging), keeping `core/prompts/auto-refine.skill.md` focused on top-level control flow, mandatory invariants, and explicit reference pointers.

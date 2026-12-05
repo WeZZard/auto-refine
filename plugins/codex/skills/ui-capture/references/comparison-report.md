@@ -17,7 +17,7 @@ To ensure clean Before/After comparisons survive intermediate retries and raw-fr
      --note "Initial entrance state before fixes"
    ```
 2. **Per-Defect Before Evidence (Before Editing Code):**
-   - When the visual auditor identifies a defect, record its `before` evidence immediately before changing application code (optionally attaching `--annotations-json` with normalized `[0..1]` defect regions so the report pinpoints exact glitches; if omitted, `build_report.py` falls back to automatic pixel-diff region detection when Before/After frames share aspect ratio):
+   - When the visual auditor identifies a defect, record its `before` evidence immediately before changing application code (attaching `--annotations-json` with normalized `[0..1]` defect regions—preferring normalized Accessibility Tree element bounds when available, otherwise `visual-auditor` bounding boxes—so the report pinpoints exact glitches; if omitted, `build_report.py` falls back to automatic pixel-diff region detection when Before/After frames share aspect ratio):
    - For **static layout / contrast / truncation** issues (`--category static`): attach `--before-frame` and a plain-language `--before-note` describing only what is visible on screen (never source identifiers, `run-N`, `frame_NNNNN.png`, or raw enum suffixes like `AccessibilityL`—use human-readable terms such as `Accessibility Large`).
    - For **motion / transition / gesture** issues (`--category motion`): attach both a key freeze-frame (`--before-frame`) and the recorded video + clip range (`--before-video`, `--before-start`, `--before-end`).
    ```bash
@@ -35,7 +35,7 @@ To ensure clean Before/After comparisons survive intermediate retries and raw-fr
      --annotations-json '[{"x": 0.31, "y": 0.02, "w": 0.36, "h": 0.05, "label": "Lingering toolbar pill", "side": "both"}]'
    ```
 3. **Per-Defect After Evidence, `What Changed` Bullets & Entrance Final (After Fix Verified):**
-   - Once re-capture and blind visual audit pass, attach `after` evidence and structured `--what-changed` bullets on the same `defect_id` (existing `before` evidence is preserved automatically) and record the path's `final` entrance snapshot + `passed` status.
+   - If tracking intermediate failed fix attempts before a clean pass, record them with `exploration_map.py record-defect --status fail ...`. Once re-capture and blind visual audit pass, attach `after` evidence and structured `--what-changed` bullets on the same `defect_id` (existing `before` evidence is preserved automatically) and record the path's `final` entrance snapshot + `passed` status.
    - **Mandatory `What Changed` Writing Rules (`--what-changed`, repeatable 1–3 bullets):**
      - Write each bullet in **Change-First, Condition-After** clause order: start directly with `[UI Element + Concrete Visual Change]`, then state `[Resolved Visual Outcome + Triggering Condition]` (`at ...`, `when ...`, `in ...`). Never open with `"At ..."`, `"When ..."`, `"In Landscape..."`, `"Under ..."`, or `"Previously..."`.
      - Write every bullet as a **concise, grammatically complete sentence** ending with terminal punctuation (`.`).
