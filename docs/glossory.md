@@ -15,6 +15,9 @@
 - **Implementation Details Disclosure**: A collapsed-by-default disclosure panel (`<details class="impl-details">`) on a defect card that groups source-level technical change notes (`fix_summary`) and modified source file paths (`changed_files`).
 - **Mobile Map Inspector Sheet**: A compact docked inspector surface (`#map-node-sheet`) resting above `.mobile-dock` inside the mobile Exploration Map that displays the selected screen's metadata, active path strip, `Focus`, `Next Path`, and `Open Path` actions without closing the map on tap.
 - **One-Thumb Drag Zoom**: A single-handed mobile map gesture where holding and dragging vertically on the second tap of a double-tap smoothly zooms in (downward) or out (upward) around the tap anchor.
+- **Work Item**: One command with its working directory, environment, label and time limit, submitted to a queue and run by its own detached runner.
+- **Test-Time Queue**: The machine-global, one-slot, first-in-first-out `test` queue shared by every `auto-refine` session in every agent runtime on one machine.
+- **Merge Queue**: A one-slot, first-in-first-out queue for landing work on one target repository and branch; each merge target has its own.
 
 ## Identifier Prefixes
 

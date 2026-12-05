@@ -304,3 +304,27 @@
       `core/scripts/refine_controller.py`,
       `docs/arch/cluster-and-pipeline.md`, and
       `docs/acceptance/vm-maintainer.acceptance`.
+27. [User] The skill declares one machine-global test-time queue shared by
+    every `auto-refine` session in every agent runtime on the same machine;
+    sessions put test-time work into it as work items and wait on it with the
+    runtime's own waiting tool. (2026-12-05)
+    - The user's words (2026-12-05): "My recommendation is to have a global
+      queue for this skill. The skill itself should declare a global queue and
+      should have a global queue mechanism." / "The agent runtime can use an
+      appropriate tool to observe that queue. In Claude Code you can just use
+      Monitor and there are Antigravities, Codex, Open Code, and Pi." / "Don't
+      overdesign, okay?" / "Yeah let's just implement that global shared
+      queue." / "The test-time queue should be shared across all the
+      AutoRefine sessions across all the agent runtimes on the same machine."
+    - Refines: `core/scripts/`, `core/prompts/auto-refine.skill.md`,
+      `core/references/`.
+28. [User] Merge queues are isolated per merge target: each target repository
+    and branch has its own queue. (2026-12-05)
+    - The user's words (2026-12-05): "I think the merge queue should be
+      isolated for the merge targets, okay?"
+    - Refines: 27.
+29. [Agent, taken under the standing default] Both queues are one-slot,
+    first-in-first-out queues served by one stdlib script,
+    `core/scripts/work_queue.py`, with separate submit and wait calls, no
+    daemon, and no lock held by callers (`AR-14`, `AC-24`). (2026-12-05)
+    - Refines: 27 and 28.

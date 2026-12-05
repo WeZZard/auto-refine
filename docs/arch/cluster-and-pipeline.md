@@ -56,3 +56,23 @@ flowchart LR
   - `bootstrap-session` validates `.auto-refine/config.json`, resolves product/platform/device defaults, allocates `<session_dir>/run-1/` via `record_ios_probe.init_session_and_run()`, writes `<session_dir>/state.json` plus `.auto-refine/active_session.json` and `.auto-refine/.gitignore`, optionally initializes `<session_dir>/exploration_map.json` when `--root-screen` is provided, and prints one consolidated JSON payload.
   - `finalize-session` resolves the active session, validates `<session_dir>/exploration_map.json` when present (exiting `2` on invalid maps), builds the offline report via `build_report.build_report()`, ensures the singleton HTTP server via `serve_reports.ensure_server()` unless `--no-serve` is set, and returns one consolidated status JSON object.
 - Reference partitioning moves complete protocol runbooks and edge-case details into `core/references/macos-vm-setup.md` (`## 0. Pre-Run Gate (CK-1 & CK-2) & Re-Prompt Briefing Protocol`), `core/references/continuity-probe.md` (Section 3 relay extraction hygiene), and `core/references/comparison-report.md` (Section 1 Accessibility Tree annotation preference and `--status fail` retry logging), keeping `core/prompts/auto-refine.skill.md` focused on top-level control flow, mandatory invariants, and explicit reference pointers.
+
+## AR-14: Machine-Global Test-Time Queue and Per-Target Merge Queues (`core/scripts/work_queue.py`)
+
+```mermaid
+flowchart LR
+    S1["Session A (any runtime)"] -->|submit| Q["test queue (FIFO, one slot)"]
+    S2["Session B (any runtime)"] -->|submit| Q
+    Q -->|one at a time| R["detached runner: runs the command, writes log and result"]
+    S1 -->|wait / status| R
+    M1["Session A"] -->|submit| MQ1["merge queue: repo X, branch main"]
+    M2["Session C"] -->|submit| MQ2["merge queue: repo Y, branch main"]
+```
+
+- **Queues.** A queue is a directory under the queue root: `$AUTO_REFINE_QUEUE_ROOT`, else `~/Library/Application Support/AutoRefine/queues` on macOS, else `${XDG_STATE_HOME:-~/.local/state}/auto-refine/queues`. The `test` queue is machine-global. A merge queue is `merge-<hash>`, where `<hash>` is derived from the real path of the target repository's common git directory and the target branch, so worktrees of one repository share their target's queue and different targets never share one.
+- **Work items.** A work item is one command with its working directory, inherited environment, label and time limit. It is stored as `items/<seq>.json`; its output goes to `items/<seq>.log`. Its ID is `<queue>.<seq>`, so `wait` and `status` need only the ID.
+- **Ordering and the slot.** Sequence numbers are allocated under a short `flock` on `queue.lock` that is never held while a command runs. Each item gets its own detached runner process (new session, so a caller's tool-call timeout cannot kill it). A runner starts its command only when, under `queue.lock`, its item is the oldest `queued` item and no item is `running`.
+- **Recovery.** A runner refreshes a heartbeat every 2 seconds. An item whose runner process is gone or whose heartbeat is older than 30 seconds is marked `abandoned` by whichever process looks next. An item that exceeds its time limit (default 3600 s for `test`, 1800 s for merge queues; `0` disables) has its process group terminated and ends as `timeout` with exit code `124`. Finished items older than 24 hours are deleted.
+- **Nesting.** A running item exports `AUTO_REFINE_QUEUE_ITEM=<queue>`. `run` into the same queue from inside it runs the command inline; `submit` into the same queue from inside it fails with exit code `2`. This removes the nested-wait deadlock.
+- **CLI.** `submit` prints the item ID and returns at once; `wait <id>` streams the item's log, returns the command's exit code, and is safe to repeat (exit `75` if its own `--timeout` expires while the item continues); `run` is `submit` plus `wait`; `status [<id>]` prints the queue or one item as JSON; `cancel <id>` stops or removes an item. `--merge-target <repo> <branch>` selects a merge queue; otherwise the queue is `test`.
+- **Skill integration.** `record_ios_probe.py record-case`, `record_macos_probe.py record-case`, `extract_frames.py` and `prepare_audit_jobs.py` re-run themselves through the `test` queue via `work_queue.ensure_queued()` unless already inside a `test` item or `AUTO_REFINE_QUEUE=off`. The agent submits `full_test_command` to the `test` queue and waits with its runtime's waiting tool. Work that runs inside a remote VM guest is not queued on the host.

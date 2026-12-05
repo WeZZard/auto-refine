@@ -237,8 +237,17 @@ python3 $SKILL_SCRIPTS/refine_controller.py check --session-dir "$session_dir" -
    - Archive verified frames and prune raw dumps via `archive_wave.py` (never
      deleting `$session_dir/report/` or `$session_dir/exploration_map.json`),
      update `playtest-ledger.md`, run `static_check_command` and
-     `full_test_command`, commit the verified wave, record the checkpoint via
-     `refine_controller.py record-wave`, and re-boot simulators if shut down.
+     `full_test_command` (through the `test` queue), commit the verified wave,
+     record the checkpoint via `refine_controller.py record-wave`, and re-boot
+     simulators if shut down. Land the wave on a shared branch only through
+     that branch's merge queue.
+   - **Shared machine queues:** recording, frame extraction, audit-job
+     preparation and full test runs from every session on this machine run one
+     at a time through the machine-global `test` queue; the recorder and
+     extraction scripts queue themselves. Submit `full_test_command` with
+     `work_queue.py submit` and wait with `work_queue.py wait` or your
+     runtime's waiting tool. Never add your own locks. Follow
+     [./references/work-queue.md](./references/work-queue.md).
 
 ## Step 4: Wrap-Up
 
