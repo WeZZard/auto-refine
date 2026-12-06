@@ -15,6 +15,7 @@ Features:
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import hashlib
 import html
 import http.server
@@ -63,6 +64,109 @@ EXTRA_MIME_TYPES = {
 
 NO_STORE_EXTENSIONS = {".html", ".htm", ".json"}
 SESSION_ID_RE = re.compile(r"^[A-Za-z0-9.+_-]+$")
+_RUN_TOKEN_RE = re.compile(r"\b(run-[1-9][0-9]*)\b", re.IGNORECASE)
+
+
+def _parse_iso_utc_safe(raw: Any) -> Optional[dt.datetime]:
+    if not raw or not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    if not s:
+        return None
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    elif re.search(r"[+-]\d{4}$", s):
+        s = s[:-2] + ":" + s[-2:]
+    try:
+        parsed = dt.datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=dt.timezone.utc)
+    return parsed.astimezone(dt.timezone.utc)
+
+
+def _infer_legacy_round_stats(
+    emap: Dict[str, Any],
+    state: Dict[str, Any],
+    defects: List[Dict[str, Any]],
+) -> Tuple[int, int]:
+    """Infer `(rounds_total, rounds_refined)` when `manifest.json` lacks round counters."""
+    round_order: List[str] = []
+    round_runs: Dict[str, set] = {}
+    round_dts: List[Tuple[str, dt.datetime]] = []
+    refined_ids: set = set()
+
+    for sr in (state.get("rounds") if isinstance(state.get("rounds"), list) else []):
+        if not isinstance(sr, dict):
+            continue
+        rid = str(sr.get("round_id") or "").strip()
+        if not rid:
+            continue
+        if rid not in round_order:
+            round_order.append(rid)
+        toks = round_runs.setdefault(rid, set())
+        for raw_f in (sr.get("audited_frames") if isinstance(sr.get("audited_frames"), list) else []):
+            for m in _RUN_TOKEN_RE.finditer(str(raw_f or "")):
+                toks.add(m.group(1).lower())
+        for m in _RUN_TOKEN_RE.finditer(str(sr.get("run_dir") or "")):
+            toks.add(m.group(1).lower())
+        rdt = _parse_iso_utc_safe(sr.get("recorded_at"))
+        if rdt is not None:
+            round_dts.append((rid, rdt))
+        if isinstance(sr.get("defect_ids"), list) and len(sr["defect_ids"]) > 0:
+            refined_ids.add(rid)
+
+    for mr in (emap.get("rounds") if isinstance(emap.get("rounds"), list) else []):
+        if not isinstance(mr, dict):
+            continue
+        rid = str(mr.get("round_id") or "").strip()
+        if not rid:
+            continue
+        if rid not in round_order:
+            round_order.append(rid)
+        toks = round_runs.setdefault(rid, set())
+        for m in _RUN_TOKEN_RE.finditer(str(mr.get("run_dir") or "")):
+            toks.add(m.group(1).lower())
+        rdt = _parse_iso_utc_safe(mr.get("recorded_at"))
+        if rdt is not None and not any(x == rid for x, _ in round_dts):
+            round_dts.append((rid, rdt))
+        if isinstance(mr.get("defect_ids"), list) and len(mr["defect_ids"]) > 0:
+            refined_ids.add(rid)
+
+    round_dts.sort(key=lambda item: item[1])
+    unmatched_defects = 0
+    for d in defects:
+        drid = str(d.get("round_id") or "").strip()
+        if drid:
+            if drid not in round_order:
+                round_order.append(drid)
+            refined_ids.add(drid)
+            continue
+        ev_toks: set = set()
+        for side_key in ("after", "before"):
+            side = d.get(side_key) if isinstance(d.get(side_key), dict) else {}
+            for field in ("frame", "video", "run_dir"):
+                for m in _RUN_TOKEN_RE.finditer(str(side.get(field) or "")):
+                    ev_toks.add(m.group(1).lower())
+        matched_rid = next((rid for rid in round_order if ev_toks.intersection(round_runs.get(rid, set()))), None)
+        if not matched_rid and round_dts:
+            ddt = _parse_iso_utc_safe(d.get("updated_at") or d.get("created_at"))
+            if ddt is not None:
+                tol = dt.timedelta(seconds=15)
+                matched_rid = next((rid for rid, rdt in round_dts if ddt <= rdt + tol), round_dts[-1][0])
+        if matched_rid:
+            refined_ids.add(matched_rid)
+        else:
+            unmatched_defects += 1
+
+    rounds_total = len(round_order)
+    if rounds_total == 0:
+        return (0, 0)
+    rounds_refined = len(refined_ids)
+    if rounds_refined == 0 and unmatched_defects > 0:
+        rounds_refined = min(rounds_total, unmatched_defects)
+    return (rounds_total, min(rounds_total, rounds_refined))
 
 
 def default_state_path(runs_root: str) -> str:
@@ -312,8 +416,14 @@ def discover_runs(runs_root: str) -> List[Dict[str, Any]]:
             or 0
         )
         screens_total = int(stats.get("screens_total", screens_len) or 0)
+        if "rounds_total" in stats:
+            rounds_total = int(stats.get("rounds_total") or 0)
+            rounds_refined = int(stats.get("rounds_refined") or 0)
+        else:
+            rounds_total, rounds_refined = _infer_legacy_round_stats(emap, state, defects)
 
         sort_timestamp = updated_at or created_at or ""
+        q_folder = urllib.parse.quote(folder_id, safe="+-_.")
         discovered.append(
             {
                 "folder_id": folder_id,
@@ -322,7 +432,8 @@ def discover_runs(runs_root: str) -> List[Dict[str, Any]]:
                 "platform": str(emap.get("platform") or state.get("platform") or ""),
                 "created_at": created_at,
                 "updated_at": updated_at,
-                "url_path": f"/runs/{urllib.parse.quote(folder_id, safe='+-_.')}/",
+                "url_path": f"/runs/{q_folder}/",
+                "session_url_path": f"/sessions/{q_folder}/",
                 "stats": {
                     "screens_total": screens_total,
                     "paths_total": paths_total,
@@ -331,6 +442,8 @@ def discover_runs(runs_root: str) -> List[Dict[str, Any]]:
                     "defects_fixed": defects_fixed,
                     "defects_static": defects_static,
                     "defects_motion": defects_motion,
+                    "rounds_total": rounds_total,
+                    "rounds_refined": rounds_refined,
                     "packaged_media_files": int(stats.get("packaged_media_files", 0) or 0),
                 },
                 "_sort_key": (sort_timestamp, index_mtime, folder_id),
@@ -362,7 +475,7 @@ def _format_run_timestamp(iso_str: str) -> str:
 
 
 def _render_hub_html(runs_root: str, runs: List[Dict[str, Any]]) -> str:
-    """Render a zero-dependency Project Runs Hub page matching build_report.py's visual language."""
+    """Render a zero-dependency Project Sessions Hub page (`RG-6`, `UX-7`)."""
     project_name = os.path.basename(os.path.dirname(os.path.abspath(runs_root)))
     if project_name in (".auto-refine", "", "/"):
         parent = os.path.basename(os.path.dirname(os.path.dirname(os.path.abspath(runs_root))))
@@ -371,19 +484,30 @@ def _render_hub_html(runs_root: str, runs: List[Dict[str, Any]]) -> str:
         project_name = os.path.basename(os.path.abspath(runs_root)) or project_name
 
     primary_app = next((r["app_name"] for r in runs if r.get("app_name")), None)
-    heading_title = f"{primary_app} Runs" if primary_app and primary_app != "Auto Refine" else f"{project_name} Runs"
+    heading_title = (
+        f"{primary_app} Sessions"
+        if primary_app and primary_app != "Auto Refine"
+        else f"{project_name} Sessions"
+    )
     latest_run = runs[0] if runs else None
 
     distinct_apps = {r["app_name"] for r in runs if r.get("app_name")}
     multiple_apps = len(distinct_apps) > 1
     distinct_platforms = []
+    total_rounds = 0
     for r in runs:
         plat = str(r.get("platform") or "").strip()
         if plat and plat not in distinct_platforms:
             distinct_platforms.append(plat)
+        total_rounds += int((r.get("stats") or {}).get("rounds_total") or 0)
 
-    run_count_label = f"{len(runs)} run" if len(runs) == 1 else f"{len(runs)} runs"
-    hero_meta_parts = [f"<span>{html.escape(run_count_label)}</span>"]
+    session_count_label = f"{len(runs)} session" if len(runs) == 1 else f"{len(runs)} sessions"
+    hero_meta_parts = [f"<span>{html.escape(session_count_label)}</span>"]
+    if total_rounds > 0:
+        r_word = "round" if total_rounds == 1 else "rounds"
+        hero_meta_parts.append(
+            f'<span class="meta-sep">&middot;</span><span>{total_rounds} {r_word}</span>'
+        )
     if distinct_platforms:
         hero_meta_parts.append(
             f'<span class="meta-sep">&middot;</span><span>{html.escape(", ".join(distinct_platforms))}</span>'
@@ -396,9 +520,9 @@ def _render_hub_html(runs_root: str, runs: List[Dict[str, Any]]) -> str:
         pct = round((st["paths_passed"] / st["paths_total"]) * 100) if st["paths_total"] > 0 else 0
         is_latest = idx == 0
         all_done = (
-            st["defects_total"] > 0
-            and st["defects_fixed"] == st["defects_total"]
+            st["paths_total"] > 0
             and st["paths_passed"] == st["paths_total"]
+            and st["defects_fixed"] == st["defects_total"]
         )
         dot_cls = "passed" if all_done else "in_progress"
         timestamp_raw = run.get("updated_at") or run.get("created_at") or ""
@@ -412,6 +536,14 @@ def _render_hub_html(runs_root: str, runs: List[Dict[str, Any]]) -> str:
             show_ts_in_meta = False
 
         latest_tag = '<span class="row-tag">Latest</span>' if is_latest else ""
+        r_tot = int(st.get("rounds_total") or 0)
+        r_ref = int(st.get("rounds_refined") or 0)
+        if r_tot > 0:
+            r_noun = "round" if r_tot == 1 else "rounds"
+            round_label = f"{r_tot} {r_noun} &middot; {r_ref} refined" if r_ref > 0 else f"{r_tot} {r_noun}"
+            rounds_tag = f'<span class="row-tag row-tag-rounds">{round_label}</span>'
+        else:
+            rounds_tag = ""
 
         meta_items = [f'<span class="mono">{html.escape(run["folder_id"])}</span>']
         if run.get("platform"):
@@ -437,12 +569,13 @@ def _render_hub_html(runs_root: str, runs: List[Dict[str, Any]]) -> str:
 
         rows_html.append(
             f"""
-            <a class="run-row" href="{html.escape(run['url_path'])}" data-search="{html.escape(search_blob)}">
+            <a class="run-row" href="{html.escape(run['url_path'])}" data-session-id="{html.escape(run['folder_id'])}" data-search="{html.escape(search_blob)}">
               <div class="run-row-top">
                 <div class="run-row-title-group">
                   <span class="status-dot {dot_cls}" aria-hidden="true"></span>
                   <span class="run-row-title">{html.escape(primary_label)}</span>
                   {latest_tag}
+                  {rounds_tag}
                 </div>
                 <div class="run-row-right">
                   <span class="run-row-metrics">{st['paths_passed']}/{st['paths_total']} paths &middot; {st['defects_fixed']}/{st['defects_total']} fixed</span>
@@ -456,12 +589,12 @@ def _render_hub_html(runs_root: str, runs: List[Dict[str, Any]]) -> str:
         )
 
     rows_markup = (
-        f'<div id="runs-list" class="runs-list">\n{"".join(rows_html)}\n</div>'
+        f'<div id="runs-list" class="runs-list" aria-label="Session Catalog List">\n{"".join(rows_html)}\n</div>'
         if rows_html
         else """
         <div class="empty-state">
-          <div class="empty-title">No comparison reports yet</div>
-          <p class="empty-sub">Run <code class="mono">build_report.py --session-dir ...</code> or finish an <code class="mono">/auto-refine</code> session to populate runs here.</p>
+          <div class="empty-title">No session reports yet</div>
+          <p class="empty-sub">Run <code class="mono">build_report.py --session-dir ...</code> or finish an <code class="mono">/auto-refine</code> session to populate historical sessions here.</p>
         </div>
         """
     )
@@ -470,7 +603,7 @@ def _render_hub_html(runs_root: str, runs: List[Dict[str, Any]]) -> str:
         """
         <div class="filter-bar">
           <input id="run-filter" class="filter-input" type="search" placeholder="Filter by session ID, app, or platform..." autocomplete="off" />
-          <span id="run-count" class="filter-count">{count} runs</span>
+          <span id="run-count" class="filter-count">{count} sessions</span>
         </div>
         """.replace("{count}", str(len(runs)))
         if len(runs) > 1
@@ -478,7 +611,7 @@ def _render_hub_html(runs_root: str, runs: List[Dict[str, Any]]) -> str:
     )
 
     latest_cta = (
-        '<a class="btn" href="/latest">Latest Run &rarr;</a>'
+        '<a class="btn" href="/latest">Latest Session &rarr;</a>'
         if latest_run
         else ""
     )
@@ -708,9 +841,11 @@ def _render_hub_html(runs_root: str, runs: List[Dict[str, Any]]) -> str:
     border-left: 2px solid transparent;
     transition: background-color 120ms ease, border-color 120ms ease;
   }}
-  .run-row:hover {{
-    background: rgba(128, 128, 128, 0.05);
+  .run-row:hover,
+  .run-row.keyboard-selected {{
+    background: rgba(128, 128, 128, 0.06);
     border-left-color: var(--ink);
+    outline: none;
   }}
   .run-row-top {{
     display: flex;
@@ -743,6 +878,12 @@ def _render_hub_html(runs_root: str, runs: List[Dict[str, Any]]) -> str:
     letter-spacing: 0.03em;
     text-transform: uppercase;
     color: var(--ink-secondary);
+    font-variant-numeric: tabular-nums;
+  }}
+  .row-tag-rounds {{
+    text-transform: none;
+    letter-spacing: 0.01em;
+    font-size: 11px;
   }}
   .run-row-right {{
     display: inline-flex;
@@ -825,7 +966,7 @@ def _render_hub_html(runs_root: str, runs: List[Dict[str, Any]]) -> str:
   <main class="page">
     <header class="page-header">
       <div class="header-main">
-        <div class="micro-label">Auto Refine &middot; Runs</div>
+        <div class="micro-label">Auto Refine &middot; Sessions</div>
         <h1>{html.escape(heading_title)}</h1>
         <div class="meta-row header-meta">{hero_meta_html}</div>
       </div>
@@ -872,22 +1013,68 @@ def _render_hub_html(runs_root: str, runs: List[Dict[str, Any]]) -> str:
         }});
       }}
 
+      const allRows = Array.from(document.querySelectorAll('.run-row'));
+      let selectedIdx = -1;
+      function visibleRows() {{
+        return allRows.filter(r => !r.classList.contains('hidden'));
+      }}
+      function syncKeyboardSelection(scrollIntoView) {{
+        const vis = visibleRows();
+        allRows.forEach(r => r.classList.remove('keyboard-selected'));
+        if (selectedIdx < 0 || vis.length === 0) return;
+        if (selectedIdx >= vis.length) selectedIdx = vis.length - 1;
+        const target = vis[selectedIdx];
+        if (target) {{
+          target.classList.add('keyboard-selected');
+          if (scrollIntoView && typeof target.scrollIntoView === 'function') {{
+            target.scrollIntoView({{ block: 'nearest' }});
+          }}
+        }}
+      }}
+
       const filterInput = document.getElementById('run-filter');
       const countEl = document.getElementById('run-count');
       if (filterInput) {{
-        const rows = Array.from(document.querySelectorAll('.run-row'));
         filterInput.addEventListener('input', () => {{
           const q = filterInput.value.trim().toLowerCase();
           let shown = 0;
-          for (const row of rows) {{
+          for (const row of allRows) {{
             const hay = row.getAttribute('data-search') || '';
             const match = !q || hay.includes(q);
             row.classList.toggle('hidden', !match);
             if (match) shown += 1;
           }}
-          if (countEl) countEl.textContent = shown + (shown === 1 ? ' run' : ' runs');
+          if (countEl) countEl.textContent = shown + (shown === 1 ? ' session' : ' sessions');
+          if (selectedIdx >= 0) {{
+            selectedIdx = shown > 0 ? 0 : -1;
+            syncKeyboardSelection(false);
+          }}
         }});
       }}
+
+      document.addEventListener('keydown', (e) => {{
+        if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
+        const tag = e.target && e.target.tagName;
+        if (tag === 'TEXTAREA' || tag === 'SELECT') return;
+        const vis = visibleRows();
+        if (vis.length === 0) return;
+        if (e.key === 'ArrowDown') {{
+          e.preventDefault();
+          selectedIdx = selectedIdx < 0 ? 0 : Math.min(vis.length - 1, selectedIdx + 1);
+          syncKeyboardSelection(true);
+        }} else if (e.key === 'ArrowUp') {{
+          e.preventDefault();
+          selectedIdx = selectedIdx <= 0 ? 0 : selectedIdx - 1;
+          syncKeyboardSelection(true);
+        }} else if (e.key === 'Enter' && selectedIdx >= 0 && selectedIdx < vis.length) {{
+          if (e.target && e.target.classList && e.target.classList.contains('run-row')) return;
+          const href = vis[selectedIdx].getAttribute('href');
+          if (href) {{
+            e.preventDefault();
+            window.location.href = href;
+          }}
+        }}
+      }});
     }})();
   </script>
 </body>
@@ -1089,11 +1276,24 @@ class ReportHubHandler(http.server.BaseHTTPRequestHandler):
     def _resolve_run_asset(self, session_id: str, rel_subpath: str) -> Tuple[int, Optional[str]]:
         if "\x00" in session_id or "\x00" in rel_subpath:
             return 403, None
-        if not SESSION_ID_RE.match(session_id):
+        if session_id in (".", "..") or not SESSION_ID_RE.match(session_id):
+            return 403, None
+
+        # Reject parent traversal segments in URL path upfront (before filesystem probes)
+        raw_parts = [p for p in rel_subpath.split("/") if p]
+        if any(p in (".", "..") or "\\" in p for p in raw_parts):
             return 403, None
 
         runs_root = self.server.runs_root  # type: ignore[attr-defined]
-        report_dir = os.path.realpath(os.path.join(runs_root, session_id, "report"))
+        candidate_report_dir = os.path.realpath(os.path.join(runs_root, session_id, "report"))
+        try:
+            root_common = os.path.commonpath([runs_root, candidate_report_dir])
+        except ValueError:
+            return 403, None
+        if root_common != runs_root:
+            return 403, None
+
+        report_dir = candidate_report_dir
         if not os.path.isdir(report_dir):
             # Fallback if runs_root itself is a single session directory matching session_id
             if os.path.basename(runs_root) == session_id and os.path.isdir(
@@ -1102,11 +1302,6 @@ class ReportHubHandler(http.server.BaseHTTPRequestHandler):
                 report_dir = os.path.realpath(os.path.join(runs_root, "report"))
             else:
                 return 404, None
-
-        # Reject parent traversal segments in URL path upfront
-        raw_parts = [p for p in rel_subpath.split("/") if p]
-        if any(p in (".", "..") or "\\" in p for p in raw_parts):
-            return 403, None
 
         target_rel = os.path.join(*raw_parts) if raw_parts else "index.html"
         candidate = os.path.join(report_dir, target_rel)
@@ -1154,7 +1349,7 @@ class ReportHubHandler(http.server.BaseHTTPRequestHandler):
             )
             return
 
-        if raw_path == "/api/runs":
+        if raw_path in ("/api/runs", "/api/sessions"):
             runs = discover_runs(runs_root)
             self._send_json(
                 200,
@@ -1162,6 +1357,7 @@ class ReportHubHandler(http.server.BaseHTTPRequestHandler):
                     "runs_root": runs_root,
                     "latest_session_id": runs[0]["folder_id"] if runs else None,
                     "runs": runs,
+                    "sessions": runs,
                 },
                 head_only=head_only,
             )
@@ -1200,13 +1396,14 @@ class ReportHubHandler(http.server.BaseHTTPRequestHandler):
             )
             return
 
-        if raw_path.startswith("/runs/"):
-            tail = raw_path[len("/runs/") :]
+        if raw_path.startswith("/runs/") or raw_path.startswith("/sessions/"):
+            prefix = "/runs/" if raw_path.startswith("/runs/") else "/sessions/"
+            tail = raw_path[len(prefix) :]
             if "/" not in tail:
-                if not tail or not SESSION_ID_RE.match(tail):
+                if not tail or tail in (".", "..") or not SESSION_ID_RE.match(tail):
                     self._send_bytes(403, "text/plain; charset=utf-8", b"Forbidden", head_only=head_only)
                     return
-                location = f"/runs/{urllib.parse.quote(tail, safe='+-_.')}/"
+                location = f"{prefix}{urllib.parse.quote(tail, safe='+-_.')}/"
                 self._send_bytes(
                     301,
                     "text/plain; charset=utf-8",

@@ -25,6 +25,7 @@ VALID_PATH_STATUSES = ("pending", "in_progress", "passed", "deferred", "skipped"
 VALID_DEFECT_CATEGORIES = ("static", "motion")
 VALID_DEFECT_SEVERITIES = ("high", "medium", "low")
 VALID_DEFECT_STATUSES = ("open", "fixed", "deferred")
+VALID_ROUND_STATUSES = ("pass", "passed", "in_progress", "fail", "failed", "deferred")
 VALID_ANNOTATION_SIDES = ("both", "before", "after")
 VALID_ANNOTATION_SOURCES = ("audit", "diff")
 SCREEN_ID_RE = re.compile(r"^[a-z][a-z0-9_-]*$")
@@ -250,6 +251,174 @@ def _compute_undirected_wcc(screen_ids: list[str], edges: list[tuple[str, str]])
     return count
 
 
+def _normalize_round_status(raw: str | None, default: str = "passed") -> str:
+    cleaned = str(raw or "").strip().lower()
+    if not cleaned:
+        return default
+    if cleaned not in VALID_ROUND_STATUSES:
+        raise ValueError(
+            f"Invalid round status {raw!r}; expected one of {VALID_ROUND_STATUSES}"
+        )
+    return cleaned
+
+
+def _infer_round_index(round_id: str, existing_rounds: list[dict[str, Any]]) -> int:
+    m = re.search(r"([1-9][0-9]*)$", round_id.strip())
+    if m:
+        return int(m.group(1))
+    m_any = re.search(r"0*([1-9][0-9]*)", round_id.strip())
+    if m_any:
+        return int(m_any.group(1))
+    max_existing = max(
+        (int(r.get("round_index") or 0) for r in existing_rounds if isinstance(r, dict)),
+        default=0,
+    )
+    return max_existing + 1
+
+
+def _upsert_round_in_data(
+    data: dict[str, Any],
+    round_id: str,
+    *,
+    round_index: int | None = None,
+    wave: int | None = None,
+    path_id: str | None = None,
+    path_ids: list[str] | None = None,
+    status: str | None = None,
+    duration_sec: float | None = None,
+    run_dir: str | None = None,
+    defect_ids: list[str] | None = None,
+    notes: str | None = None,
+    recorded_at: str | None = None,
+) -> dict[str, Any]:
+    rid = str(round_id or "").strip()
+    if not rid:
+        raise ValueError("round_id must be a non-empty string.")
+    if wave is not None and (not isinstance(wave, int) or wave <= 0):
+        raise ValueError(f"wave must be a positive integer (got {wave!r}).")
+
+    known_paths = {
+        str(p.get("path_id") or "")
+        for p in (data.get("paths") or [])
+        if isinstance(p, dict) and p.get("path_id")
+    }
+    explicit_primary = path_id.strip() if (path_id is not None and path_id.strip()) else ""
+    incoming_pids: list[str] = []
+    for pid in path_ids or []:
+        cleaned_pid = str(pid or "").strip()
+        if cleaned_pid and cleaned_pid not in incoming_pids:
+            incoming_pids.append(cleaned_pid)
+    if explicit_primary and explicit_primary not in incoming_pids:
+        incoming_pids.append(explicit_primary)
+    for pid in incoming_pids:
+        if pid not in known_paths:
+            raise KeyError(f"Exploration path not found for round '{rid}': {pid}")
+
+    rounds: list[dict[str, Any]] = data.setdefault("rounds", [])
+    existing: dict[str, Any] | None = None
+    for item in rounds:
+        if isinstance(item, dict) and item.get("round_id") == rid:
+            existing = item
+            break
+
+    now = recorded_at.strip() if (isinstance(recorded_at, str) and recorded_at.strip()) else utc_now_iso()
+    if existing is None:
+        resolved_index = (
+            int(round_index)
+            if (round_index is not None and int(round_index) > 0)
+            else _infer_round_index(rid, rounds)
+        )
+        norm_defects = [str(d).strip() for d in (defect_ids or []) if str(d).strip()]
+        created: dict[str, Any] = {
+            "round_id": rid,
+            "round_index": resolved_index,
+            "wave": wave,
+            "path_id": explicit_primary or (incoming_pids[0] if incoming_pids else ""),
+            "path_ids": list(incoming_pids),
+            "status": _normalize_round_status(status, default="passed"),
+            "duration_sec": float(duration_sec) if duration_sec is not None else None,
+            "run_dir": str(run_dir or "").strip(),
+            "defect_ids": norm_defects,
+            "notes": str(notes or "").strip(),
+            "recorded_at": now,
+        }
+        rounds.append(created)
+        return created
+
+    if round_index is not None and int(round_index) > 0:
+        existing["round_index"] = int(round_index)
+    elif not existing.get("round_index"):
+        existing["round_index"] = _infer_round_index(rid, rounds)
+    if wave is not None:
+        existing["wave"] = wave
+    if incoming_pids:
+        merged_pids = list(existing.get("path_ids") or [])
+        if existing.get("path_id") and existing["path_id"] not in merged_pids:
+            merged_pids.insert(0, str(existing["path_id"]))
+        for pid in incoming_pids:
+            if pid not in merged_pids:
+                merged_pids.append(pid)
+        existing["path_ids"] = merged_pids
+        if path_id is not None and path_id.strip():
+            existing["path_id"] = path_id.strip()
+        elif not existing.get("path_id"):
+            existing["path_id"] = merged_pids[0]
+    if status is not None:
+        existing["status"] = _normalize_round_status(status)
+    if duration_sec is not None:
+        existing["duration_sec"] = float(duration_sec)
+    if run_dir is not None and run_dir.strip():
+        existing["run_dir"] = run_dir.strip()
+    if defect_ids is not None:
+        merged_dids = list(existing.get("defect_ids") or [])
+        for did in defect_ids:
+            cleaned_did = str(did or "").strip()
+            if cleaned_did and cleaned_did not in merged_dids:
+                merged_dids.append(cleaned_did)
+        existing["defect_ids"] = merged_dids
+    if notes is not None and notes.strip():
+        existing["notes"] = notes.strip()
+    if recorded_at is not None and recorded_at.strip():
+        existing["recorded_at"] = recorded_at.strip()
+    elif not existing.get("recorded_at"):
+        existing["recorded_at"] = now
+    return existing
+
+
+def upsert_round(
+    map_path: str,
+    round_id: str,
+    round_index: int | None = None,
+    wave: int | None = None,
+    path_id: str | None = None,
+    path_ids: list[str] | None = None,
+    status: str | None = None,
+    duration_sec: float | None = None,
+    run_dir: str | None = None,
+    defect_ids: list[str] | None = None,
+    notes: str | None = None,
+    recorded_at: str | None = None,
+) -> dict[str, Any]:
+    """Create or update a refinement round entry inside `exploration_map.json`."""
+    data = load_map(map_path)
+    entry = _upsert_round_in_data(
+        data,
+        round_id,
+        round_index=round_index,
+        wave=wave,
+        path_id=path_id,
+        path_ids=path_ids,
+        status=status,
+        duration_sec=duration_sec,
+        run_dir=run_dir,
+        defect_ids=defect_ids,
+        notes=notes,
+        recorded_at=recorded_at,
+    )
+    save_map(map_path, data)
+    return entry
+
+
 def validate_map_data(data: dict[str, Any]) -> dict[str, Any]:
     """Validate single-root schema, slug hygiene, path step closure, and defect references."""
     errors: list[str] = []
@@ -424,8 +593,48 @@ def validate_map_data(data: dict[str, Any]) -> dict[str, Any]:
                         normalize_and_validate_what_changed(raw_wc)
                     except ValueError as exc:
                         errors.append(f"Defect '{did}' on path '{pid}': {exc}")
+            raw_drid = d.get("round_id")
+            if raw_drid is not None and not isinstance(raw_drid, str):
+                errors.append(f"Defect '{did}' on path '{pid}': round_id must be a string when provided.")
 
         valid_path_entries.append((pid, entry, steps, is_direct, path_screens))
+
+    known_path_ids = {pid for pid, _, _, _, _ in valid_path_entries if pid and pid != "<unknown>"}
+    rounds_raw = data.get("rounds")
+    if rounds_raw is not None:
+        if not isinstance(rounds_raw, list):
+            errors.append("'rounds' must be a list when provided.")
+        else:
+            seen_round_ids: set[str] = set()
+            for r_idx, r_item in enumerate(rounds_raw):
+                if not isinstance(r_item, dict):
+                    errors.append(f"rounds[{r_idx}] must be an object.")
+                    continue
+                rid = str(r_item.get("round_id") or "").strip()
+                if not rid:
+                    errors.append(f"rounds[{r_idx}] is missing a non-empty 'round_id'.")
+                elif rid in seen_round_ids:
+                    errors.append(f"Duplicate round_id '{rid}' in rounds[].")
+                else:
+                    seen_round_ids.add(rid)
+                raw_rst = r_item.get("status")
+                if raw_rst is not None and str(raw_rst).strip():
+                    try:
+                        _normalize_round_status(str(raw_rst))
+                    except ValueError as exc:
+                        errors.append(f"Round '{rid or r_idx}': {exc}")
+                r_pid = str(r_item.get("path_id") or "").strip()
+                if r_pid and r_pid not in known_path_ids:
+                    errors.append(f"Round '{rid or r_idx}' references unknown path_id '{r_pid}'.")
+                r_pids = r_item.get("path_ids")
+                if r_pids is not None:
+                    if not isinstance(r_pids, list):
+                        errors.append(f"Round '{rid or r_idx}': path_ids must be a list of strings.")
+                    else:
+                        for item_pid in r_pids:
+                            cp = str(item_pid or "").strip()
+                            if cp and cp not in known_path_ids:
+                                errors.append(f"Round '{rid or r_idx}' references unknown path_id '{cp}' in path_ids[].")
 
     reachable: set[str] = set()
     solid_reachable: set[str] = set()
@@ -525,6 +734,7 @@ def init_exploration_map(
         "discovery_sources": sources,
         "screens": [],
         "paths": [],
+        "rounds": [],
     }
     _ensure_screen(payload, root_sid, title=root_title)
     save_map(map_path, payload)
@@ -638,6 +848,16 @@ def delete_path(
 
     candidate = json.loads(json.dumps(data))
     del candidate["paths"][idx_to_remove]
+    if isinstance(candidate.get("rounds"), list):
+        for r_item in candidate["rounds"]:
+            if not isinstance(r_item, dict):
+                continue
+            if r_item.get("path_id") == path_id:
+                r_item["path_id"] = ""
+            if isinstance(r_item.get("path_ids"), list):
+                r_item["path_ids"] = [p for p in r_item["path_ids"] if p != path_id]
+                if not r_item.get("path_id") and r_item["path_ids"]:
+                    r_item["path_id"] = r_item["path_ids"][0]
 
     if prune_orphan_screens:
         root_screen = str(candidate.get("root_screen") or "").strip()
@@ -913,6 +1133,7 @@ def record_baseline(
     video: str | None = None,
     note: str = "",
     force: bool = False,
+    round_id: str | None = None,
 ) -> dict[str, Any]:
     """
     Record the initial entrance overview baseline snapshot.
@@ -929,14 +1150,19 @@ def record_baseline(
             "baseline": path_entry["baseline"],
         }
 
-    snapshot = {
+    now = utc_now_iso()
+    cleaned_round = str(round_id).strip() if round_id and str(round_id).strip() else None
+    snapshot: dict[str, Any] = {
         "run_dir": run_dir,
         "case_id": case_id,
         "overview_frame": overview_frame,
         "video": video,
         "note": note,
-        "recorded_at": utc_now_iso(),
+        "recorded_at": now,
     }
+    if cleaned_round:
+        snapshot["round_id"] = cleaned_round
+        _upsert_round_in_data(data, cleaned_round, path_id=path_id, run_dir=run_dir or None, recorded_at=now)
     path_entry["baseline"] = snapshot
     save_map(map_path, data)
     return {
@@ -954,18 +1180,24 @@ def record_final(
     case_id: str = "",
     video: str | None = None,
     note: str = "",
+    round_id: str | None = None,
 ) -> dict[str, Any]:
     """Record or refresh the final verified entrance overview snapshot."""
     data = load_map(map_path)
     path_entry = _find_path(data, path_id)
-    snapshot = {
+    now = utc_now_iso()
+    cleaned_round = str(round_id).strip() if round_id and str(round_id).strip() else None
+    snapshot: dict[str, Any] = {
         "run_dir": run_dir,
         "case_id": case_id,
         "overview_frame": overview_frame,
         "video": video,
         "note": note,
-        "recorded_at": utc_now_iso(),
+        "recorded_at": now,
     }
+    if cleaned_round:
+        snapshot["round_id"] = cleaned_round
+        _upsert_round_in_data(data, cleaned_round, path_id=path_id, run_dir=run_dir or None, recorded_at=now)
     path_entry["final"] = snapshot
     save_map(map_path, data)
     return {
@@ -1075,6 +1307,8 @@ def record_defect(
     changed_files: list[str] | None = None,
     annotations: list[dict[str, Any]] | None = None,
     overwrite_before: bool = False,
+    round_id: str | None = None,
+    wave: int | None = None,
 ) -> dict[str, Any]:
     """
     Record or update a defect with paired before/after evidence on an exploration path.
@@ -1142,6 +1376,9 @@ def record_defect(
             break
 
     now = utc_now_iso()
+    cleaned_round = str(round_id).strip() if (round_id is not None and str(round_id).strip()) else None
+    if wave is not None and (not isinstance(wave, int) or wave <= 0):
+        raise ValueError(f"wave must be a positive integer (got {wave!r}).")
     prior_context: dict[str, str] | None = None
     if existing is None:
         if not title or not title.strip():
@@ -1177,6 +1414,10 @@ def record_defect(
             "created_at": now,
             "updated_at": now,
         }
+        if cleaned_round is not None:
+            defect_obj["round_id"] = cleaned_round
+        if wave is not None:
+            defect_obj["wave"] = wave
         defects.append(defect_obj)
     else:
         prev_title = str(existing.get("title") or "")
@@ -1193,6 +1434,10 @@ def record_defect(
             existing["scene_screen"] = resolved_scene
         if step_index is not None:
             existing["step_index"] = step_index
+        if cleaned_round is not None:
+            existing["round_id"] = cleaned_round
+        if wave is not None:
+            existing["wave"] = wave
         has_before_update = any(
             v is not None for v in (before_frame, before_video, before_start, before_end, before_run, before_note)
         )
@@ -1233,6 +1478,18 @@ def record_defect(
         defect_obj = existing
         if defect_obj.get("status") == "fixed":
             prior_context = {"title": prev_title, "before_note": prev_before_note}
+
+    eff_round = str(defect_obj.get("round_id") or "").strip()
+    if eff_round:
+        _upsert_round_in_data(
+            data,
+            eff_round,
+            wave=defect_obj.get("wave") if isinstance(defect_obj.get("wave"), int) else None,
+            path_id=path_id,
+            run_dir=(after_run or before_run) or None,
+            defect_ids=[defect_id],
+            recorded_at=now,
+        )
 
     save_map(map_path, data)
     if prior_context is not None:
@@ -1278,6 +1535,27 @@ def summarize_map(map_path: str) -> dict[str, Any]:
         pending_candidates.sort()
         next_pending = pending_candidates[0][2]
 
+    rounds_list: list[dict[str, Any]] = data.get("rounds") if isinstance(data.get("rounds"), list) else []
+    round_ids_seen: set[str] = {
+        str(r.get("round_id")).strip()
+        for r in rounds_list
+        if isinstance(r, dict) and str(r.get("round_id") or "").strip()
+    }
+    refined_round_ids: set[str] = {
+        str(r.get("round_id")).strip()
+        for r in rounds_list
+        if isinstance(r, dict)
+        and str(r.get("round_id") or "").strip()
+        and isinstance(r.get("defect_ids"), list)
+        and len(r["defect_ids"]) > 0
+    }
+    for p in paths:
+        for d in p.get("defects", []):
+            drid = str(d.get("round_id") or "").strip()
+            if drid:
+                round_ids_seen.add(drid)
+                refined_round_ids.add(drid)
+
     return {
         "session_id": data.get("session_id", ""),
         "app_name": data.get("app_name", ""),
@@ -1296,6 +1574,8 @@ def summarize_map(map_path: str) -> dict[str, Any]:
         "defect_count": total_defects,
         "defects_by_status": defects_by_status,
         "defects_by_category": defects_by_category,
+        "round_count": len(round_ids_seen),
+        "rounds_refined": len(refined_round_ids),
         "next_pending_path": next_pending,
     }
 
@@ -1419,6 +1699,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_base.add_argument("--video", default=None)
     p_base.add_argument("--note", default="")
     p_base.add_argument("--force", action="store_true")
+    p_base.add_argument("--round-id", default=None, help="Optional refinement round ID recording this baseline.")
 
     p_fin = sub.add_parser("record-final", help="Record entrance overview verified final snapshot.")
     p_fin.add_argument("--map", required=True)
@@ -1428,6 +1709,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_fin.add_argument("--case-id", default="")
     p_fin.add_argument("--video", default=None)
     p_fin.add_argument("--note", default="")
+    p_fin.add_argument("--round-id", default=None, help="Optional refinement round ID recording this final snapshot.")
+
+    p_rnd = sub.add_parser("record-round", help="Create or update a refinement round entry on the shared map.")
+    p_rnd.add_argument("--map", required=True)
+    p_rnd.add_argument("--round-id", required=True)
+    p_rnd.add_argument("--round-index", type=int, default=None)
+    p_rnd.add_argument("--wave", type=int, default=None)
+    p_rnd.add_argument("--path-id", default=None)
+    p_rnd.add_argument("--path-ids", default=None, help="Comma-separated path IDs exercised in this round.")
+    p_rnd.add_argument("--status", default=None)
+    p_rnd.add_argument("--duration-sec", type=float, default=None)
+    p_rnd.add_argument("--run-dir", default=None)
+    p_rnd.add_argument("--defect-ids", default=None, help="Comma-separated defect IDs resolved in this round.")
+    p_rnd.add_argument("--notes", default=None)
+    p_rnd.add_argument("--recorded-at", default=None)
 
     p_def = sub.add_parser("record-defect", help="Record or update defect before/after evidence.")
     p_def.add_argument("--map", required=True)
@@ -1473,6 +1769,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="JSON array string or path to JSON file of normalized defect highlight boxes.",
     )
     p_def.add_argument("--overwrite-before", action="store_true")
+    p_def.add_argument("--round-id", default=None, help="Optional refinement round ID that discovered/fixed this defect.")
+    p_def.add_argument("--wave", type=int, default=None, help="Optional wave index associated with this defect.")
 
     p_val = sub.add_parser("validate", help="Validate single-root connectivity and schema invariants.")
     p_val.add_argument("--map", required=True)
@@ -1570,6 +1868,7 @@ def main() -> int:
                 video=args.video,
                 note=args.note,
                 force=args.force,
+                round_id=args.round_id,
             )
             print(json.dumps(out, indent=2))
             return 0
@@ -1583,6 +1882,27 @@ def main() -> int:
                 case_id=args.case_id,
                 video=args.video,
                 note=args.note,
+                round_id=args.round_id,
+            )
+            print(json.dumps(out, indent=2))
+            return 0
+
+        if args.command == "record-round":
+            pids = [p.strip() for p in args.path_ids.split(",") if p.strip()] if args.path_ids else None
+            dids = [d.strip() for d in args.defect_ids.split(",") if d.strip()] if args.defect_ids else None
+            out = upsert_round(
+                map_path=args.map,
+                round_id=args.round_id,
+                round_index=args.round_index,
+                wave=args.wave,
+                path_id=args.path_id,
+                path_ids=pids,
+                status=args.status,
+                duration_sec=args.duration_sec,
+                run_dir=args.run_dir,
+                defect_ids=dids,
+                notes=args.notes,
+                recorded_at=args.recorded_at,
             )
             print(json.dumps(out, indent=2))
             return 0
@@ -1624,6 +1944,8 @@ def main() -> int:
                 changed_files=changed,
                 annotations=_parse_json_list_arg(args.annotations_json, flag_name="--annotations-json"),
                 overwrite_before=args.overwrite_before,
+                round_id=args.round_id,
+                wave=args.wave,
             )
             print(json.dumps(out, indent=2))
             return 0

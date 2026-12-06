@@ -596,11 +596,15 @@ def cmd_start_round(args: argparse.Namespace) -> int:
     tz = ZoneInfo(state.get("timezone") or "UTC")
     now = resolve_now(args.now, tz)
     active_rounds: dict[str, Any] = state.setdefault("active_rounds", {})
-    round_entry = {
+    round_entry: dict[str, Any] = {
         "round_id": args.round_id,
         "wave": args.wave,
         "started_at": now.isoformat(),
     }
+    if getattr(args, "path_id", None):
+        round_entry["path_id"] = str(args.path_id).strip()
+    if getattr(args, "run_dir", None):
+        round_entry["run_dir"] = str(args.run_dir).strip()
     active_rounds[args.round_id] = round_entry
     save_json(state_path, state)
     print(json.dumps({"state_path": os.path.abspath(state_path), **round_entry}, indent=2))
@@ -669,12 +673,71 @@ def cmd_record_round(args: argparse.Namespace) -> int:
         "notes": args.notes,
         "recorded_at": now.isoformat(),
     }
+    prev_entry = rounds[existing_idx] if existing_idx is not None else {}
+    resolved_path_id = (
+        str(args.path_id).strip()
+        if getattr(args, "path_id", None) and str(args.path_id).strip()
+        else str(
+            (active_entry or {}).get("path_id")
+            or prev_entry.get("path_id")
+            or ""
+        ).strip()
+    )
+    resolved_run_dir = (
+        str(args.run_dir).strip()
+        if getattr(args, "run_dir", None) and str(args.run_dir).strip()
+        else str(
+            (active_entry or {}).get("run_dir")
+            or prev_entry.get("run_dir")
+            or ""
+        ).strip()
+    )
+    defect_ids = [
+        d.strip()
+        for d in str(getattr(args, "defect_ids", "") or "").split(",")
+        if d.strip()
+    ]
+    if not defect_ids and isinstance(prev_entry.get("defect_ids"), list):
+        defect_ids = [str(d).strip() for d in prev_entry["defect_ids"] if str(d).strip()]
+    if resolved_path_id:
+        entry["path_id"] = resolved_path_id
+    if resolved_run_dir:
+        entry["run_dir"] = resolved_run_dir
+    if defect_ids:
+        entry["defect_ids"] = defect_ids
     if existing_idx is not None:
         rounds[existing_idx] = entry
     else:
         rounds.append(entry)
 
     save_json(state_path, state)
+
+    map_path = os.path.join(os.path.dirname(os.path.abspath(state_path)), "exploration_map.json")
+    if os.path.isfile(map_path):
+        try:
+            exploration_map = _load_sibling_module("exploration_map")
+            map_data = exploration_map.load_map(map_path)
+            known_pids = {
+                str(p.get("path_id") or "")
+                for p in (map_data.get("paths") or [])
+                if isinstance(p, dict) and p.get("path_id")
+            }
+            sync_pid = resolved_path_id if resolved_path_id in known_pids else None
+            exploration_map.upsert_round(
+                map_path=map_path,
+                round_id=args.round_id,
+                wave=args.wave,
+                path_id=sync_pid,
+                status=args.status,
+                duration_sec=total_duration_sec if total_duration_sec is not None else resolved_duration_sec,
+                run_dir=resolved_run_dir or None,
+                defect_ids=defect_ids or None,
+                notes=args.notes or None,
+                recorded_at=now.isoformat(),
+            )
+        except Exception:
+            pass
+
     print(json.dumps(evaluate_state(state, args.now, for_wave=True), indent=2))
     return 0
 
@@ -781,6 +844,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_start.add_argument("--session-dir", default=None)
     p_start.add_argument("--round-id", required=True)
     p_start.add_argument("--wave", type=int, default=None)
+    p_start.add_argument("--path-id", default=None, help="Optional exploration path ID bound to this round.")
+    p_start.add_argument("--run-dir", default=None, help="Optional capture run directory bound to this round.")
     p_start.add_argument("--now", default=None)
     p_start.set_defaults(func=cmd_start_round)
 
@@ -789,6 +854,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_rec.add_argument("--session-dir", default=None)
     p_rec.add_argument("--round-id", required=True)
     p_rec.add_argument("--wave", type=int, default=None)
+    p_rec.add_argument("--path-id", default=None, help="Optional exploration path ID exercised in this round.")
+    p_rec.add_argument("--run-dir", default=None, help="Optional capture run directory for this round.")
+    p_rec.add_argument("--defect-ids", default="", help="Optional comma-separated defect IDs resolved in this round.")
     p_rec.add_argument("--status", required=True, choices=["pass", "fail", "deferred"])
     p_rec.add_argument("--duration-sec", type=float, default=None)
     p_rec.add_argument("--audited-frames", default="")
