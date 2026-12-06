@@ -12,6 +12,7 @@ To ensure clean Before/After comparisons survive intermediate retries and raw-fr
    python3 "$SKILL_SCRIPTS/exploration_map.py" record-baseline \
      --map "$session_dir/exploration_map.json" \
      --path-id "open_detail_and_comment" \
+     --round-id "round_01" \
      --overview-frame "$run_dir/slices/case_a/visual/frame_00010.png" \
      --run-dir "$run_dir" --case-id "case_a" \
      --note "Initial entrance state before fixes"
@@ -25,6 +26,7 @@ To ensure clean Before/After comparisons survive intermediate retries and raw-fr
      --map "$session_dir/exploration_map.json" \
      --path-id "open_detail_and_comment" \
      --defect-id "sheet_toolbar_overlap" \
+     --round-id "round_01" --wave 1 \
      --title "Bottom toolbar overlaps rising comment sheet" \
      --category motion --severity high --status open \
      --scene-screen "comment_sheet" --step-index 2 \
@@ -77,7 +79,7 @@ python3 "$SKILL_SCRIPTS/build_report.py" --session-dir "$session_dir"
 
 Outputs under `<session_dir>/report/`:
 - `index.html`: **100% offline** interactive report (no external CDNs or network requests) featuring:
-  - **Dual Navigation Modes:** switch freely between **By Exploration Path** (interactive Visual Exploration Map graph + Entrance Overview + fixed issues) and **All Fixed Issues** (filterable flat list with direct jump back to each exploration path).
+  - **Three Navigation Modes & Per-Round Isolation:** switch freely between **By Round** (`Refined` rounds filter active by default with a one-click `All` toggle to inspect 0-defect clean audit rounds, isolating what each round refined over the session's single shared Exploration Map), **By Exploration Path** (interactive Visual Exploration Map graph + Entrance Overview + cumulative fixed issues), and **All Fixed Issues** (filterable by category, status, round, and path, with direct jump badges to each round or exploration path). Pressing `ArrowUp` and `ArrowDown` steps sequentially across items in the active navigation mode.
   - **Mobile Exploration Map Gestures & Inspector Sheet (`<= 700px`):** matches native mobile map/photo interaction ergonomics while inheriting the report's quiet monochrome chrome — touch single-tap uses iOS-style `require(toFail:)` disambiguation (`240ms` double-tap failure window) so double-tap node focus/reset, empty-canvas zoom/reset, and one-thumb double-tap-drag zoom execute with zero Tap-1 side effects while dedicated UI buttons keep `0ms` click latency; single-tap a screen node to select it and reveal a docked bottom inspector sheet (`Focus`, `Next Path`, `Open Path ->`) without navigating away from the map; pinch-to-zoom; and interruptible inertial flick panning. Browser visual-viewport zoom is isolated across `#map-view` and `#mobile-dock` so double-tapping zooms only the map canvas while keeping `.map-toolbar` and `.mobile-dock` fixed at `1.0` scale.
   - **Dedicated Right Exploration Steps Panel & Mobile Menu:** on wide desktop viewports (`>= 1280px` wide for phones, `>= 1440px` wide for tablets/desktops), **Exploration Steps** renders in a dedicated third panel on the far right (automatically collapsing into an accessible header drawer button on narrower windows such as 13-inch laptops, with manual hide/expand). On mobile (`<= 700px`), the header button to the right of the Info and Theme buttons opens the Exploration Steps drawer, and selecting a defect in **All Fixed Issues** highlights its parent path step.
   - **Entrance Overview (Pixel-Diff-Gated):** shows what the path's target scene (`focus_screen`, falling back to `entry_screen`) looks like while preserving single-root step topology (`entry_screen == steps[0].from_screen`). When only one snapshot exists or the baseline and final entrance frames show zero visual pixel difference (`_frames_visually_differ`), it renders a single clean scene-preview image with no Before/After toggle; when the entrance frame changed after fixes, it unlocks Before/After comparison.
@@ -90,9 +92,9 @@ Outputs under `<session_dir>/report/`:
 
 ---
 
-## 3. Project Dev Server & Streaming Media (`serve_reports.py`)
+## 3. Project Sessions Hub & Streaming Media (`serve_reports.py`)
 
-While `<session_dir>/report/index.html` remains 100% functional as an offline `file://` bundle, serving reports over HTTP enables progressive **HTTP Byte Range (`206 Partial Content`)** video streaming on desktop and mobile devices without waiting for full `.mp4` downloads, and provides a shared hub across historical runs in a project.
+While `<session_dir>/report/index.html` remains 100% functional as an offline `file://` bundle, serving reports over HTTP enables progressive **HTTP Byte Range (`206 Partial Content`)** video streaming on desktop and mobile devices without waiting for full `.mp4` downloads, and provides a shared **Project Sessions Hub** across historical AutoRefine invocations in a project.
 
 ```bash
 python3 <scripts_dir>/serve_reports.py ensure \
@@ -100,10 +102,10 @@ python3 <scripts_dir>/serve_reports.py ensure \
   --session "<session_id>"
 ```
 
-- **Singleton Per Project:** One server process is reused for all runs under the same `--runs-root`, tracked in `<runs_root>/../server.json` (PID + deterministic per-project port) and verified via `GET /__health`. Re-running `ensure` on subsequent `/auto-refine` sessions reuses the running server instead of spawning duplicates.
+- **Singleton Per Project:** One server process is reused for all sessions under the same `--runs-root`, tracked in `<runs_root>/../server.json` (PID + deterministic per-project port) and verified via `GET /__health`. Re-running `ensure` on subsequent `/auto-refine` sessions reuses the running server instead of spawning duplicates.
 - **Routes:**
-  - `GET /`: **Project Runs Hub** listing every run under `--runs-root` sorted newest-first, with search filtering and pass/fix metrics.
-  - `GET /latest`: `302 Found` redirect to the newest run's `/runs/<session_id>/`.
-  - `GET /runs/<session_id>/...`: serves that session's `report/` bundle with `Accept-Ranges: bytes`, `206 Partial Content` streaming for `.mp4` clips, `Cache-Control: no-store` on HTML/JSON, and strict `os.path.realpath` containment. When loaded via `/runs/<session_id>/`, the report header displays a subtle `← All Runs` link back to `/` (hidden when opened offline via `file://`).
-  - `GET /api/runs` and `GET /__health`: machine-readable run catalog and health status.
+  - `GET /`: **Project Sessions Hub** listing every historical AutoRefine session under `--runs-root` sorted newest-first, with round/refined badges, search filtering, `ArrowUp` / `ArrowDown` + `Enter` keyboard selection, and pass/fix metrics.
+  - `GET /latest`: `302 Found` redirect to the newest session's `/runs/<session_id>/`.
+  - `GET /runs/<session_id>/...` (and alias `GET /sessions/<session_id>/...`): serves that session's `report/` bundle with `Accept-Ranges: bytes`, `206 Partial Content` streaming for `.mp4` clips, `Cache-Control: no-store` on HTML/JSON, and strict `os.path.realpath` containment. When loaded via `/runs/<session_id>/` or `/sessions/<session_id>/`, the report header displays a `← All Sessions` link back to `/` (hidden when opened offline via `file://`).
+  - `GET /api/runs`, `GET /api/sessions`, and `GET /__health`: machine-readable session catalog and health status.
 - **Lifecycle CLI:** `ensure`, `status`, and `stop` all accept `--runs-root` (and optional `--json`).

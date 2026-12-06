@@ -15,6 +15,7 @@ Cluster & Pipeline Refinements
 6. AR-9: Tolerant legacy run discovery and fallback counter aggregation (`serve_reports.py`).
 7. AR-10: Structured `what_changed` defect schema, write-time copy hygiene guardrails, and defect card rendering (`exploration_map.py`, `build_report.py`).
 8. AR-11: Mobile native-map gesture engine, inertial viewport physics, and report-aligned screen inspector sheet (`build_report.py`).
+9. AR-15: Session-vs-round provenance recording, retroactive multi-source round reconstruction, per-round report packaging, and Sessions Hub catalog (`exploration_map.py`, `refine_controller.py`, `build_report.py`, `serve_reports.py`).
 
 ## Cluster & Pipeline Refinements
 

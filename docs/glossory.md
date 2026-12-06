@@ -15,6 +15,10 @@
 - **Implementation Details Disclosure**: A collapsed-by-default disclosure panel (`<details class="impl-details">`) on a defect card that groups source-level technical change notes (`fix_summary`) and modified source file paths (`changed_files`).
 - **Mobile Map Inspector Sheet**: A compact docked inspector surface (`#map-node-sheet`) resting above `.mobile-dock` inside the mobile Exploration Map that displays the selected screen's metadata, active path strip, `Focus`, `Next Path`, and `Open Path` actions without closing the map on tap.
 - **One-Thumb Drag Zoom**: A single-handed mobile map gesture where holding and dragging vertically on the second tap of a double-tap smoothly zooms in (downward) or out (upward) around the tap anchor.
+- **Session**: One complete execution of the `auto-refine` skill (`<session_id>` under `.auto-refine/runs/<session_id>/`), owning a single shared `exploration_map.json`, controller `state.json`, and self-contained comparison report (`report/index.html`).
+- **Refinement Round**: A single iterative audit-and-fix pass (`round_id`, such as `round_01`) inside a Session that explores a path on the Session's shared Exploration Map and records zero or more resolved defects.
+- **Session Catalog List**: The historical list of AutoRefine Sessions (`RG-6`) rendered at `GET /` on the Report DevServer (`serve_reports.py`).
+- **Round Focus Filter**: The inline filter chip control (`Refined` vs. `All`) inside `By Round` mode of `Left Navigation Sidebar` (`RG-1`) that defaults to rounds with refinements while allowing one-click inspection of zero-defect clean audit rounds.
 
 ## Identifier Prefixes
 
@@ -23,7 +27,7 @@
 - `CK`: Setup and preflight check stages in `auto-refine` target configuration.
 - `RL`: Release milestone scopes tracked in `docs/engineering-backlog.md`.
 - `US`: User stories under `docs/user-stories/`.
-- `RG`: Named comparison report layout regions (`RG-1` through `RG-5`) under `docs/ux/`.
+- `RG`: Named comparison report and DevServer hub layout regions (`RG-1` through `RG-6`) under `docs/ux/`.
 - `UX`: User experience specifications under `docs/ux/`.
 - `AR`: Architecture components and contracts under `docs/arch/`.
 - `AC`: Acceptance criteria under `docs/acceptance/`.

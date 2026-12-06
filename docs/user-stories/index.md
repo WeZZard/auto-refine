@@ -16,6 +16,8 @@ VM Maintainer
 7. US-36: View each path's `Entrance Overview` for its `focus_screen` while preserving strict single-root `entry_screen` topology.
 8. US-37: Review a cohesive bullet-point `What Changed` summary in Change-First, Condition-After order with collapsible `Implementation Details` and semantic-only bottom callout chips.
 9. US-38: Navigate the mobile Exploration Map with native map/photo gestures and a report-aligned docked screen inspector sheet.
+10. US-40: Browse all historical AutoRefine Sessions on the Report DevServer homepage (`RG-6`) with round counts and open any Session's Comparison Report via click or keyboard arrows.
+11. US-41: Focus on each Round's isolated refinements inside a Session's Comparison Report (`By Round` in `RG-1`, defaulting to `Refined` with an `All` toggle) over a shared Exploration Map, and step across items with `Up` and `Down` arrow keys.
 
 ## VM Maintainer
 

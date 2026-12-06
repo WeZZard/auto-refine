@@ -79,3 +79,32 @@ flowchart TD
   - `setMapMode()` and the window `resize` listener toggle `body.map-fullscreen-open` (`overflow: hidden; overscroll-behavior: none;`) during mobile fullscreen map mode without mutating `document.body` to `position: fixed; top: -scrollY`, preventing viewport chrome shifts when opened from a scrolled Review stage.
   - `wireMapViewport()` attaches non-passive `touchend` (preventing default on targets outside `button, select, a, input, label, summary`), `touchmove` (during mobile fullscreen), `dblclick`, and `gesturestart` / `gesturechange` / `gestureend` listeners on `#map-view` and `#mobile-dock` so iOS WebKit's `WKDeferringGestureRecognizer` cancels native `WKScrollView` smart-zoom even when Tap 1 replaces `svg.innerHTML`.
   - Touch pointer taps (`e.pointerType === 'touch'`) on wide touch viewports (`isDesktop() === true`, such as iPad) are also dispatched directly inside `endPointer` (`activateDesktopMapNode` on single tap; `focusMapNode` / `doubleTapMapCanvas` on double tap) so `touchend` default prevention never blocks iPad node taps while desktop mouse clicks continue through existing `.map-node` `click` handlers unchanged.
+
+## AR-15: Session-vs-Round Provenance, Retroactive Round Reconstruction, and Sessions Hub (`exploration_map.py`, `refine_controller.py`, `build_report.py`, `serve_reports.py`)
+
+```mermaid
+flowchart TD
+    C["refine_controller.py (state.json: rounds + waves)"] --> R["build_report.py (_reconstruct_session_rounds)"]
+    E["exploration_map.py (exploration_map.json: shared map + rounds + defect.round_id)"] --> R
+    M["run-<N>/run_manifest.json"] --> R
+    R --> O["MODEL.rounds + MODEL.stats (rounds_total, rounds_refined)"]
+    O --> H["serve_reports.py (Sessions Hub RG-6 + /runs/ & /sessions/ routes)"]
+```
+
+- **Shared Map with Round Provenance (`exploration_map.py` & `refine_controller.py`)**:
+  - Each Session keeps one shared `exploration_map.json` (`root_screen`, `screens[]`, `paths[]`) across all rounds of that AutoRefine skill invocation.
+  - `exploration_map.py` supports an optional top-level `"rounds": list[dict]` inventory (`upsert_round` / CLI `record-round`) and optional `--round-id` / `--wave` arguments on `record-defect`, `record-baseline`, and `record-final` (preserving `round_id` across partial defect updates and validating any non-empty `path_id` references in `rounds[]` inside `validate_map_data` while tolerating legacy maps without `rounds`).
+  - `refine_controller.py` extends `start-round` and `record-round` with optional `--path-id`, `--run-dir`, and `--defect-ids` fields in `state.json`, carrying `path_id` and `run_dir` forward from `active_rounds[round_id]` and opportunistically syncing round metadata into `<session_dir>/exploration_map.json` when present.
+- **Deterministic Multi-Tier Round Reconstruction (`build_report.py`)**:
+  - `_reconstruct_session_rounds(session_dir, raw_map, packaged_paths)` merges `state.json["rounds"]` (plus wave commit SHAs from `state.json["waves"]`), `raw_map.get("rounds")`, and explicit `defect.round_id` entries into an ordered list of canonical rounds (`Round 1..N`).
+  - Every defect is attributed to its originating round using a five-tier precedence chain so existing 24-hour sessions without `defect.round_id` reconstruct cleanly upon `build_report.py` rebuild:
+    1. Explicit `defect["round_id"]`;
+    2. Explicit `defect_id` membership in `round["defect_ids"]`;
+    3. Capture `run-<N>` directory correlation matching `defect.after` (then `defect.before`) `frame` / `video` / `run_dir` against `round["audited_frames"]` and `round["run_dir"]`;
+    4. Timestamp window correlation matching `defect["updated_at"]` / `defect["created_at"]` against `(prev_round.recorded_at, round.recorded_at + 15s]`;
+    5. Fallback synthesis grouping by distinct `run-<N>` capture indices or exploration paths when neither `state.json["rounds"]` nor `raw_map["rounds"]` is present.
+  - Clean-pass rounds (`0` attributed defects) resolve their exercised `path_ids` from explicit `round.path_id`, `run-<N>` matches on `path.baseline` / `path.final`, `path_id` mentions in `round.notes`, or snapshot `recorded_at` timestamps.
+  - `MODEL` and `manifest.json["stats"]` emit `rounds_total` and `rounds_refined` alongside `MODEL.rounds`, and the inline client runtime powers `By Round` (`Refined` / `All`), `#filter-round`, `[data-jump-round]`, and guarded `ArrowUp` / `ArrowDown` navigation across `By Round`, `By Path`, and `All Issues`.
+- **Sessions Hub Catalog and Compatible Routing (`serve_reports.py`)**:
+  - `discover_runs()` populates `stats.rounds_total` and `stats.rounds_refined` from `manifest.json["stats"]` with tolerant fallback to `state.json["rounds"]` and `exploration_map.json["rounds"]`.
+  - `_render_hub_html()` renders `Session Catalog List` (`RG-6`) with `Sessions` headings, per-session round badges, and `ArrowUp` / `ArrowDown` + `Enter` keyboard navigation while preserving `.auto-refine/runs/<session_id>/` on disk, `/runs/<session_id>/` canonical URLs, and `/sessions/<session_id>/` + `/api/sessions` HTTP aliases.

@@ -23,6 +23,8 @@ VM Maintainer
 14. AC-19: Mobile Exploration Map provides native map/photo gestures (in-map inspector sheet, double-tap node focus/reset, canvas zoom/reset, one-thumb drag zoom, inertial pan) styled in the report page's quiet stone/zinc visual system.
 15. AC-20: Mobile Exploration Map isolates browser visual-viewport zoom on double-tap and touch interactions so only `#map-stage-transform` scales while `.map-toolbar`, `.mobile-dock`, and `visualViewport.scale` remain locked at `1.0`.
 16. AC-21: Exploration Map resolves single-tap vs. double-tap conflicts via a `240ms` `require(toFail:)` deferred single-tap state machine with zero Tap-1 side effects on double-tap or one-thumb drag zoom while preserving `0ms` button latency.
+17. AC-24: Report DevServer homepage (`RG-6`) presents historical AutoRefine `Sessions` with accurate round/refined counts, compatible `/runs/` and `/sessions/` routes, `← All Sessions` report back-navigation, and `ArrowUp`/`ArrowDown` + `Enter` selection.
+18. AC-25: `exploration_map.py`, `refine_controller.py`, and `build_report.py` record and retroactively reconstruct per-round provenance over a single shared Exploration Map, isolate per-round refinements under `By Round` (`Refined` default + `All` toggle), and navigate rounds, paths, and issues via `ArrowUp` and `ArrowDown` keys.
 
 ## VM Maintainer
 

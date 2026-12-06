@@ -304,3 +304,49 @@
       `core/scripts/refine_controller.py`,
       `docs/arch/cluster-and-pipeline.md`, and
       `docs/acceptance/vm-maintainer.acceptance`.
+27. [User] Split outer AutoRefine skill invocations from inner refinement
+    iterations so all iterations within one skill invocation share a single
+    Exploration Map, the Report DevServer homepage lists all historical skill
+    invocations leading into each invocation's Comparison Report page, and the
+    Comparison Report lets reviewers focus on each iteration's isolated
+    refinements and step between them with Up and Down arrow keys (`US-40`,
+    `US-41`, `RG-6`, `UX-7`, `UX-8`, `AR-15`, `AC-24`, `AC-25`). (2026-12-05)
+    - The user's words (2026-12-05): "This plugin implements `run`, meaning each
+      invocation of the AutoRefine skill, not the iterations or, say, rounds
+      inside each AutoRefine task. We need to split them up. We need to build
+      the following add-ons: - For each AutoRefine skill invocation, the rounds
+      just explore the app from the same baseline. Then we can just think the
+      exploration map is roughly stable. We refine. We didn't remove functions
+      and we didn't add functions so they can share the same exploration map. -
+      We have to build the following navigations: when we come to the report
+      DevServer homepage, we should see a list of all the historical other
+      AutoRefine skill invocations. By clicking any one of these invocations, we
+      just enter the same page, which is just the refine compare page. Inside
+      that page we should have an opportunity to select to focus on what each
+      run has refined. This should also consider keyboard navigation. We can
+      just navigate between the isolated results for each iteration, each run,
+      with keyboard up and down arrows. That's it. Currently the exploration map
+      just shows the explorations of each round and I think that is okay."
+    - Refines: `docs/intents.md`, `docs/glossory.md`, `docs/user-stories/`,
+      `docs/ux/`, `docs/arch/`, `docs/acceptance/`,
+      `core/scripts/exploration_map.py`, `core/scripts/refine_controller.py`,
+      `core/scripts/build_report.py`, `core/scripts/serve_reports.py`,
+      `core/references/comparison-report.md`, and
+      `core/prompts/auto-refine.skill.md`.
+28. [Agent, taken by the user on 2026-12-05] Label outer AutoRefine skill
+    invocations `Sessions` on the Report DevServer homepage and back links and
+    label inner iterations `Rounds` (`By Round`: `Round 1`, `Round 2`, ...)
+    inside the Comparison Report, defaulting the `By Round` list filter to
+    rounds with refinements (`Refined`) alongside a one-click `All` toggle that
+    reveals zero-defect clean audit passes (`UX-7`, `UX-8`, `AC-24`, `AC-25`).
+    - The user's words (2026-12-05): "I'll take your recommendations"
+    - Agent's reading: Applies both recommended options presented in the HTML
+      design preview (`Sessions + Rounds` labels and `Refined` default filter
+      with `All` toggle).
+    - Refines: decision 27.
+29. [Agent, taken under the standing default] Reconstruct per-round provenance
+    retroactively for existing completed sessions while preserving existing
+    `.auto-refine/runs/<session_id>/` on-disk paths and `/runs/<session_id>/`
+    HTTP routes (`AR-15`, `AC-24`, `AC-25`). (2026-12-05)
+    - Refines: decisions 27 and 28, `docs/arch/report-pipeline.md`, and
+      `docs/acceptance/report-reviewer.acceptance`.

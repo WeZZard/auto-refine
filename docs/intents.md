@@ -64,6 +64,31 @@ overrides `docs/decisions.md`.
      resolution between double tap and single tap, you need to delay the
      trigger time of the single tap and use the max duration of the double tap
      as the delayed time of the single tap." / "Yep, go on."
+7. Outer AutoRefine skill invocations (`Sessions`) are split cleanly from inner
+   refinement iterations (`Rounds`): all rounds within one skill invocation
+   share a single `exploration_map.json` and `Exploration Map`, the Report
+   DevServer homepage (`/`) lists all historical skill invocations leading into
+   each invocation's Comparison Report page, and the Comparison Report provides
+   a `By Round` mode (defaulting to refined rounds with an `All` toggle) plus
+   `Up` and `Down` arrow-key navigation across isolated per-round results (see
+   decisions 27, 28, and 29).
+   - The user's words (2026-12-05): "This plugin implements `run`, meaning each
+     invocation of the AutoRefine skill, not the iterations or, say, rounds
+     inside each AutoRefine task. We need to split them up. We need to build the
+     following add-ons: - For each AutoRefine skill invocation, the rounds just
+     explore the app from the same baseline. Then we can just think the
+     exploration map is roughly stable. We refine. We didn't remove functions
+     and we didn't add functions so they can share the same exploration map. -
+     We have to build the following navigations: when we come to the report
+     DevServer homepage, we should see a list of all the historical other
+     AutoRefine skill invocations. By clicking any one of these invocations, we
+     just enter the same page, which is just the refine compare page. Inside
+     that page we should have an opportunity to select to focus on what each run
+     has refined. This should also consider keyboard navigation. We can just
+     navigate between the isolated results for each iteration, each run, with
+     keyboard up and down arrows. That's it. Currently the exploration map just
+     shows the explorations of each round and I think that is okay." / "I'll
+     take your recommendations"
 
 ## Standing Defaults
 

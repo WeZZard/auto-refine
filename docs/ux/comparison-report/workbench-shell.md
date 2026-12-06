@@ -6,10 +6,10 @@
 +------------------+----------------------------------+--------------------+
 | RG-1             | RG-2                             | RG-4               |
 | Left Nav Rail    | Stage Topbar (Prev/Next/Steps)   | Exploration Steps  |
-| - Session Header | Path Header                      | - Step 1 ...       |
-| - Display Calib  | - Entrance Overview (RG-3)       | - Step 2 ...       |
-| - Map Trigger    | - Fixed Issues (Defects List)    | - Step 3 ...       |
-| - Path / Issues  |                  [PiP Map Float] | [Collapse Button]  |
+| - All Sessions   | Round or Path Header             | - Step 1 ...       |
+| - Session Header | - Entrance Overview (RG-3)       | - Step 2 ...       |
+| - Map Trigger    | - Isolated or Path Fixed Issues  | - Step 3 ...       |
+| - Round/Path/Iss |                  [PiP Map Float] | [Collapse Button]  |
 +------------------+----------------------------------+--------------------+
 ```
 

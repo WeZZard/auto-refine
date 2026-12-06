@@ -67,3 +67,21 @@
   - Single-tapping a screen node on mobile selects and highlights the node in-place and opens a docked bottom inspector sheet without closing the map; navigating to the Review stage happens explicitly when tapping `Open Path`.
   - Double-tapping a screen node focuses and centers it at readable detail scale (or resets to Fit when already focused) without leaving the map or double-advancing ranked path cycling.
   - Double-tapping empty map space zooms in around the tap coordinate (or resets to Fit when already zoomed in), holding and dragging vertically on the second tap performs continuous one-thumb zoom, and flick panning coasts smoothly with immediately interruptible inertia.
+
+## US-40: Browse Historical AutoRefine Sessions on the Report DevServer Homepage
+
+- **Story**: As a report reviewer returning to the Report DevServer homepage (`/`), I want to see a clear list of all historical AutoRefine Sessions (`RG-6`) with their round counts and fix metrics so I can open any Session's Comparison Report page by clicking or using `Up` / `Down` + `Enter` keys and return via `← All Sessions`.
+- **Rules**:
+  - The Report DevServer homepage (`/`) labels each AutoRefine skill invocation as a `Session` (`<AppName> Sessions`, `Auto Refine · Sessions`, `Latest Session →`, and `← All Sessions` inside HTTP-served Comparison Reports) rather than conflating an outer skill invocation with an inner refinement round.
+  - Each row in `Session Catalog List` (`RG-6`) displays its timestamp, session identifier, platform, round count badge (`<rounds_total> rounds · <rounds_refined> refined` when round data is present), path pass ratio, and fixed defect ratio, and opens that Session's Comparison Report page when clicked.
+  - Pressing `ArrowDown` and `ArrowUp` on the homepage highlights visible session rows sequentially and pressing `Enter` navigates into the highlighted Session's Comparison Report page.
+
+## US-41: Focus on Per-Round Isolated Refinements with Shared Map and Arrow-Key Navigation
+
+- **Story**: As a report reviewer inspecting a multi-round or 24-hour AutoRefine Session, I want to select an individual `Round` in `Left Navigation Sidebar` (`RG-1`) and step between rounds with `Up` and `Down` arrow keys so `Center Review Stage` (`RG-2`) isolates what each Round refined while keeping one shared `Exploration Map` across the Session.
+- **Rules**:
+  - All rounds within one Session share a single `exploration_map.json` and visual `Exploration Map` because application features remain stable across the rounds of one AutoRefine invocation.
+  - `Left Navigation Sidebar` (`RG-1`) provides three primary navigation tabs (`By Round`, `By Path`, and `All Issues`), defaulting to `By Round` whenever round entries exist.
+  - `By Round` filters to rounds with refinements (`Refined`) by default when at least one round resolved a defect, and provides a one-click `All` toggle to inspect zero-defect clean audit rounds.
+  - Selecting a round updates `Center Review Stage` (`RG-2`) to show that round's metadata (wave, commit when banked, duration, and target path), scene context via `Entrance Overview` (`RG-3`), and only the defects refined in that round (or a clean-pass summary card when zero defects occurred), while synchronizing `Exploration Steps Panel` (`RG-4`) and the highlighted path on the shared `Exploration Map`.
+  - Pressing `ArrowUp` and `ArrowDown` steps cleanly to the previous or next item in the active navigation mode (`By Round`, `By Path`, or `All Issues`) without hijacking keystrokes inside form inputs, select menus, video elements, or open modal overlays.

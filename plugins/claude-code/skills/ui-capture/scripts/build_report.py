@@ -16,9 +16,11 @@ and emits:
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import html
 import json
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -764,7 +766,462 @@ def _package_defect_media(
         "compare_video_rel": _rel(cmp_vid_dst),
         "compare_video_size": _safe_video_dimensions(cmp_vid_dst),
         "compare_video_layout": cmp_vid_layout,
+        "round_id": str(defect.get("round_id") or "").strip() or None,
+        "wave": defect.get("wave") if isinstance(defect.get("wave"), int) else None,
     }
+
+
+_RUN_TOKEN_RE = re.compile(r"(?:^|[/\\])(run-[1-9][0-9]*)(?:$|[/\\])", re.IGNORECASE)
+_RUN_INLINE_RE = re.compile(r"\b(run-[1-9][0-9]*)\b", re.IGNORECASE)
+
+
+def _extract_run_tokens(*values: Any) -> list[str]:
+    """Extract normalized `run-<N>` tokens from frame/video/run_dir strings."""
+    found: list[str] = []
+    for raw in values:
+        if not raw:
+            continue
+        text = str(raw).strip()
+        if not text:
+            continue
+        for regex in (_RUN_TOKEN_RE, _RUN_INLINE_RE):
+            for match in regex.finditer(text):
+                tok = match.group(1).lower()
+                if tok not in found:
+                    found.append(tok)
+    return found
+
+
+def _run_token_number(tok: str) -> int:
+    m = re.match(r"^run-([1-9][0-9]*)$", tok)
+    return int(m.group(1)) if m else 0
+
+
+def _parse_iso_utc(raw: Any) -> dt.datetime | None:
+    """Parse an ISO-8601 timestamp into an aware UTC datetime."""
+    if not raw or not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    if not s:
+        return None
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    elif re.search(r"[+-]\d{4}$", s):
+        s = s[:-2] + ":" + s[-2:]
+    try:
+        parsed = dt.datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=dt.timezone.utc)
+    return parsed.astimezone(dt.timezone.utc)
+
+
+def _normalize_report_round_status(raw: Any) -> str:
+    s = str(raw or "").strip().lower()
+    if s in ("pass", "passed"):
+        return "passed"
+    if s in ("fail", "failed"):
+        return "failed"
+    if s in ("in_progress", "deferred"):
+        return s
+    return "passed"
+
+
+def _reconstruct_session_rounds(
+    session_dir: str,
+    raw_map: dict[str, Any],
+    packaged_paths: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], bool]:
+    """
+    Reconstruct per-round isolated metadata across `state.json`, `exploration_map.json`,
+    explicit `defect.round_id`, `run-<N>` capture paths, and round timestamps (`AR-15`).
+    """
+    state_data: dict[str, Any] = {}
+    state_path = os.path.join(session_dir, "state.json")
+    if os.path.isfile(state_path):
+        try:
+            with open(state_path, "r", encoding="utf-8") as fh:
+                loaded = json.load(fh)
+            if isinstance(loaded, dict):
+                state_data = loaded
+        except (OSError, ValueError):
+            state_data = {}
+
+    wave_commits: dict[int, str] = {}
+    round_to_wave: dict[str, int] = {}
+    for w_entry in state_data.get("waves") or []:
+        if not isinstance(w_entry, dict):
+            continue
+        w_num = w_entry.get("wave")
+        if isinstance(w_num, int) and w_num > 0:
+            wave_commits[w_num] = str(w_entry.get("commit") or "").strip()
+            for rid in w_entry.get("rounds") or []:
+                r_clean = str(rid or "").strip()
+                if r_clean and r_clean not in round_to_wave:
+                    round_to_wave[r_clean] = w_num
+
+    known_pids = {p["path_id"] for p in packaged_paths}
+    round_map: dict[str, dict[str, Any]] = {}
+
+    def _ensure_round_rec(rid: str) -> dict[str, Any]:
+        if rid not in round_map:
+            round_map[rid] = {
+                "round_id": rid,
+                "round_index": None,
+                "wave": round_to_wave.get(rid),
+                "status": "passed",
+                "duration_sec": None,
+                "recorded_at": "",
+                "notes": "",
+                "path_ids": [],
+                "defect_ids": [],
+                "run_tokens": [],
+            }
+        return round_map[rid]
+
+    for sr in state_data.get("rounds") or []:
+        if not isinstance(sr, dict):
+            continue
+        rid = str(sr.get("round_id") or "").strip()
+        if not rid:
+            continue
+        rec = _ensure_round_rec(rid)
+        if isinstance(sr.get("wave"), int) and sr["wave"] > 0:
+            rec["wave"] = sr["wave"]
+        rec["status"] = _normalize_report_round_status(sr.get("status"))
+        dur = sr.get("total_duration_sec")
+        if dur is None:
+            dur = sr.get("duration_sec")
+        if dur is not None:
+            try:
+                rec["duration_sec"] = round(float(dur), 2)
+            except (TypeError, ValueError):
+                pass
+        if sr.get("recorded_at"):
+            rec["recorded_at"] = str(sr["recorded_at"]).strip()
+        if sr.get("notes"):
+            rec["notes"] = str(sr["notes"]).strip()
+        spid = str(sr.get("path_id") or "").strip()
+        if spid and spid in known_pids and spid not in rec["path_ids"]:
+            rec["path_ids"].append(spid)
+        for did in sr.get("defect_ids") or []:
+            dclean = str(did or "").strip()
+            if dclean and dclean not in rec["defect_ids"]:
+                rec["defect_ids"].append(dclean)
+        for tok in _extract_run_tokens(*(sr.get("audited_frames") or []), sr.get("run_dir")):
+            if tok not in rec["run_tokens"]:
+                rec["run_tokens"].append(tok)
+
+    for mr in raw_map.get("rounds") or []:
+        if not isinstance(mr, dict):
+            continue
+        rid = str(mr.get("round_id") or "").strip()
+        if not rid:
+            continue
+        rec = _ensure_round_rec(rid)
+        if isinstance(mr.get("round_index"), int) and mr["round_index"] > 0:
+            rec["round_index"] = mr["round_index"]
+        if isinstance(mr.get("wave"), int) and mr["wave"] > 0:
+            rec["wave"] = mr["wave"]
+        if mr.get("status"):
+            rec["status"] = _normalize_report_round_status(mr.get("status"))
+        if mr.get("duration_sec") is not None and rec["duration_sec"] is None:
+            try:
+                rec["duration_sec"] = round(float(mr["duration_sec"]), 2)
+            except (TypeError, ValueError):
+                pass
+        if mr.get("recorded_at") and not rec["recorded_at"]:
+            rec["recorded_at"] = str(mr["recorded_at"]).strip()
+        if mr.get("notes") and not rec["notes"]:
+            rec["notes"] = str(mr["notes"]).strip()
+        for cand_pid in [mr.get("path_id"), *(mr.get("path_ids") or [])]:
+            cp = str(cand_pid or "").strip()
+            if cp and cp in known_pids and cp not in rec["path_ids"]:
+                rec["path_ids"].append(cp)
+        for did in mr.get("defect_ids") or []:
+            dclean = str(did or "").strip()
+            if dclean and dclean not in rec["defect_ids"]:
+                rec["defect_ids"].append(dclean)
+        for tok in _extract_run_tokens(mr.get("run_dir")):
+            if tok not in rec["run_tokens"]:
+                rec["run_tokens"].append(tok)
+
+    raw_paths = raw_map.get("paths") or []
+    for rp in raw_paths:
+        if not isinstance(rp, dict):
+            continue
+        rpid = str(rp.get("path_id") or "").strip()
+        for snap_key in ("baseline", "final"):
+            snap = rp.get(snap_key)
+            if isinstance(snap, dict) and str(snap.get("round_id") or "").strip():
+                srid = str(snap["round_id"]).strip()
+                rec = _ensure_round_rec(srid)
+                if rpid in known_pids and rpid not in rec["path_ids"]:
+                    rec["path_ids"].append(rpid)
+        for rd in rp.get("defects") or []:
+            if not isinstance(rd, dict):
+                continue
+            drid = str(rd.get("round_id") or "").strip()
+            if drid:
+                rec = _ensure_round_rec(drid)
+                if isinstance(rd.get("wave"), int) and rd["wave"] > 0 and not rec["wave"]:
+                    rec["wave"] = rd["wave"]
+                if rpid in known_pids and rpid not in rec["path_ids"]:
+                    rec["path_ids"].append(rpid)
+
+    raw_path_by_id = {
+        str(rp.get("path_id") or ""): rp
+        for rp in raw_paths
+        if isinstance(rp, dict) and rp.get("path_id")
+    }
+    pkg_path_by_id = {p["path_id"]: p for p in packaged_paths}
+
+    # Fallback synthesis when neither state.json nor exploration_map.json recorded rounds
+    if not round_map:
+        defect_run_nums: list[int] = []
+        for rp in raw_paths:
+            if not isinstance(rp, dict):
+                continue
+            for rd in rp.get("defects") or []:
+                if not isinstance(rd, dict):
+                    continue
+                a_obj = rd.get("after") or {}
+                b_obj = rd.get("before") or {}
+                toks = _extract_run_tokens(
+                    a_obj.get("frame"), a_obj.get("video"), a_obj.get("run_dir"),
+                    b_obj.get("frame"), b_obj.get("video"), b_obj.get("run_dir"),
+                )
+                if toks:
+                    defect_run_nums.append(_run_token_number(toks[0]))
+
+        distinct_runs = sorted({n for n in defect_run_nums if n > 0})
+        if len(distinct_runs) >= 2:
+            for idx, rnum in enumerate(distinct_runs, start=1):
+                rid = f"round_{idx:02d}"
+                rec = _ensure_round_rec(rid)
+                rec["round_index"] = idx
+                rec["run_tokens"].append(f"run-{rnum}")
+            rounds_explicit = True
+        else:
+            out_rounds: list[dict[str, Any]] = []
+            for idx, pkg_p in enumerate(packaged_paths, start=1):
+                rid = f"round_{idx:02d}"
+                label = f"Round {idx}"
+                d_keys: list[str] = []
+                fixed_cnt = 0
+                for pkg_d in pkg_p.get("defects") or []:
+                    pkg_d["round_id"] = rid
+                    pkg_d["round_index"] = idx
+                    pkg_d["round_label"] = label
+                    d_keys.append(f"{pkg_p['path_id']}::{pkg_d['defect_id']}")
+                    if pkg_d.get("status") == "fixed":
+                        fixed_cnt += 1
+                out_rounds.append(
+                    {
+                        "round_id": rid,
+                        "round_index": idx,
+                        "label": label,
+                        "wave": None,
+                        "commit": "",
+                        "status": pkg_p.get("status") if pkg_p.get("status") in ("passed", "in_progress", "deferred") else "passed",
+                        "duration_sec": None,
+                        "recorded_at": "",
+                        "notes": "",
+                        "path_ids": [pkg_p["path_id"]],
+                        "primary_path_id": pkg_p["path_id"],
+                        "defect_ids": [k.split("::", 1)[1] for k in d_keys if "::" in k],
+                        "defect_keys": d_keys,
+                        "defects_total": len(d_keys),
+                        "defects_fixed": fixed_cnt,
+                        "refined": len(d_keys) > 0,
+                        "run_dirs": [],
+                    }
+                )
+            return (out_rounds, len(out_rounds) > 1)
+    else:
+        rounds_explicit = True
+
+    round_list = list(round_map.values())
+    for pos, rec in enumerate(round_list, start=1):
+        if not rec["round_index"]:
+            m_num = re.search(r"0*([1-9][0-9]*)$", rec["round_id"])
+            rec["round_index"] = int(m_num.group(1)) if m_num else pos
+        rec["_recorded_dt"] = _parse_iso_utc(rec.get("recorded_at"))
+        rec["defect_keys"] = []
+
+    dated_rounds = [r for r in round_list if r["_recorded_dt"] is not None]
+    dated_rounds.sort(key=lambda r: r["_recorded_dt"])
+
+    # Attribute every packaged defect to its originating round (5-tier precedence)
+    for pkg_p in packaged_paths:
+        pid = pkg_p["path_id"]
+        rp = raw_path_by_id.get(pid) or {}
+        raw_defects_by_id = {
+            str(rd.get("defect_id") or ""): rd
+            for rd in (rp.get("defects") or [])
+            if isinstance(rd, dict) and rd.get("defect_id")
+        }
+        for pkg_d in pkg_p.get("defects") or []:
+            did = pkg_d["defect_id"]
+            rd = raw_defects_by_id.get(did) or {}
+            chosen: dict[str, Any] | None = None
+
+            # Tier 1: Explicit defect.round_id
+            explicit_rid = str(rd.get("round_id") or pkg_d.get("round_id") or "").strip()
+            if explicit_rid and explicit_rid in round_map:
+                chosen = round_map[explicit_rid]
+
+            # Tier 2: Explicit round.defect_ids membership
+            if chosen is None:
+                for cand in round_list:
+                    if did in cand["defect_ids"] and (not cand["path_ids"] or pid in cand["path_ids"]):
+                        chosen = cand
+                        break
+                if chosen is None:
+                    for cand in round_list:
+                        if did in cand["defect_ids"]:
+                            chosen = cand
+                            break
+
+            # Tier 3: Capture run-<N> correlation (prefer after, then before)
+            if chosen is None:
+                a_obj = rd.get("after") or {}
+                b_obj = rd.get("before") or {}
+                after_toks = set(
+                    _extract_run_tokens(a_obj.get("frame"), a_obj.get("video"), a_obj.get("run_dir"))
+                )
+                before_toks = set(
+                    _extract_run_tokens(b_obj.get("frame"), b_obj.get("video"), b_obj.get("run_dir"))
+                )
+                for tok_set in (after_toks, before_toks):
+                    if not tok_set:
+                        continue
+                    matches = [c for c in round_list if tok_set.intersection(c["run_tokens"])]
+                    if matches:
+                        pid_matches = [c for c in matches if pid in c["path_ids"]]
+                        chosen = pid_matches[0] if pid_matches else matches[0]
+                        break
+
+            # Tier 4: Round timestamp window correlation
+            if chosen is None and dated_rounds:
+                d_dt = _parse_iso_utc(rd.get("updated_at") or rd.get("created_at"))
+                if d_dt is not None:
+                    tolerance = dt.timedelta(seconds=15)
+                    for cand in dated_rounds:
+                        if d_dt <= cand["_recorded_dt"] + tolerance:
+                            chosen = cand
+                            break
+                    if chosen is None:
+                        chosen = dated_rounds[-1]
+
+            # Tier 5: Path match or final round fallback
+            if chosen is None:
+                for cand in round_list:
+                    if pid in cand["path_ids"]:
+                        chosen = cand
+                        break
+                if chosen is None and round_list:
+                    chosen = round_list[-1]
+
+            if chosen is not None:
+                d_key = f"{pid}::{did}"
+                if d_key not in chosen["defect_keys"]:
+                    chosen["defect_keys"].append(d_key)
+                if pid not in chosen["path_ids"]:
+                    chosen["path_ids"].append(pid)
+                pkg_d["round_id"] = chosen["round_id"]
+
+    # Resolve path_ids for clean-pass rounds (0 defects) when not explicitly set
+    for idx, rec in enumerate(round_list):
+        if rec["path_ids"]:
+            continue
+        r_toks = set(rec["run_tokens"])
+        if r_toks:
+            for pid, rp in raw_path_by_id.items():
+                b_snap = rp.get("baseline") or {}
+                f_snap = rp.get("final") or {}
+                p_toks = set(
+                    _extract_run_tokens(
+                        b_snap.get("run_dir"), b_snap.get("overview_frame"),
+                        f_snap.get("run_dir"), f_snap.get("overview_frame"),
+                    )
+                )
+                if r_toks.intersection(p_toks) and pid not in rec["path_ids"]:
+                    rec["path_ids"].append(pid)
+        if not rec["path_ids"] and rec["notes"]:
+            notes_low = rec["notes"].lower()
+            for pid in packaged_paths:
+                cand_id = pid["path_id"]
+                if cand_id.lower() in notes_low and cand_id not in rec["path_ids"]:
+                    rec["path_ids"].append(cand_id)
+        if not rec["path_ids"] and rec["_recorded_dt"] is not None:
+            prev_dt = round_list[idx - 1]["_recorded_dt"] if idx > 0 else None
+            upper_dt = rec["_recorded_dt"] + dt.timedelta(seconds=15)
+            for pid, rp in raw_path_by_id.items():
+                for snap_key in ("baseline", "final"):
+                    snap_dt = _parse_iso_utc((rp.get(snap_key) or {}).get("recorded_at"))
+                    if snap_dt is not None and snap_dt <= upper_dt and (prev_dt is None or snap_dt > prev_dt):
+                        if pid not in rec["path_ids"]:
+                            rec["path_ids"].append(pid)
+        if not rec["path_ids"] and len(packaged_paths) == 1:
+            rec["path_ids"].append(packaged_paths[0]["path_id"])
+
+    # Emit normalized MODEL.rounds and stamp final labels on packaged defects
+    defect_lookup: dict[str, dict[str, Any]] = {
+        f"{p['path_id']}::{d['defect_id']}": d
+        for p in packaged_paths
+        for d in (p.get("defects") or [])
+    }
+    used_indices: set[int] = set()
+    packaged_rounds: list[dict[str, Any]] = []
+    for seq_num, rec in enumerate(round_list, start=1):
+        r_idx = int(rec["round_index"] or seq_num)
+        if r_idx in used_indices:
+            r_idx = seq_num
+        used_indices.add(r_idx)
+        label = f"Round {r_idx}"
+        w_num = rec["wave"] if isinstance(rec.get("wave"), int) else None
+        commit_sha = wave_commits.get(w_num, "") if w_num is not None else ""
+
+        fixed_cnt = 0
+        for d_key in rec["defect_keys"]:
+            d_obj = defect_lookup.get(d_key)
+            if d_obj is not None:
+                d_obj["round_id"] = rec["round_id"]
+                d_obj["round_index"] = r_idx
+                d_obj["round_label"] = label
+                if w_num is not None and d_obj.get("wave") is None:
+                    d_obj["wave"] = w_num
+                if d_obj.get("status") == "fixed":
+                    fixed_cnt += 1
+
+        primary_pid = rec["path_ids"][0] if rec["path_ids"] else (
+            packaged_paths[0]["path_id"] if packaged_paths else ""
+        )
+        packaged_rounds.append(
+            {
+                "round_id": rec["round_id"],
+                "round_index": r_idx,
+                "label": label,
+                "wave": w_num,
+                "commit": commit_sha,
+                "status": rec["status"],
+                "duration_sec": rec["duration_sec"],
+                "recorded_at": rec["recorded_at"],
+                "notes": rec["notes"],
+                "path_ids": list(rec["path_ids"]),
+                "primary_path_id": primary_pid if primary_pid in pkg_path_by_id else "",
+                "defect_ids": [k.split("::", 1)[1] for k in rec["defect_keys"] if "::" in k],
+                "defect_keys": list(rec["defect_keys"]),
+                "defects_total": len(rec["defect_keys"]),
+                "defects_fixed": fixed_cnt,
+                "refined": len(rec["defect_keys"]) > 0,
+                "run_dirs": list(rec["run_tokens"]),
+            }
+        )
+
+    return (packaged_rounds, rounds_explicit)
 
 
 def _render_summary_markdown(model: dict[str, Any]) -> str:
@@ -790,7 +1247,30 @@ def _render_summary_markdown(model: dict[str, Any]) -> str:
         f"- **Resolved Issues:** {stats['defects_fixed']} / {stats['defects_total']} fixed "
         f"({stats['defects_static']} static, {stats['defects_motion']} motion)"
     )
+    if stats.get("rounds_total", 0) > 0:
+        lines.append(
+            f"- **Refinement Rounds:** {stats['rounds_total']} total "
+            f"({stats.get('rounds_refined', 0)} refined)"
+        )
     lines.append("")
+    if model.get("rounds"):
+        lines.append("## Refinement Rounds")
+        lines.append("")
+        lines.append("| Round | Wave | Path(s) | Status | Fixed Issues |")
+        lines.append("| --- | --- | --- | --- | --- |")
+        path_titles = {p["path_id"]: p["title"] for p in model["paths"]}
+        for r in model["rounds"]:
+            if r.get("wave") and r.get("commit"):
+                wave_cell = f"Wave {r['wave']} (`{r['commit']}`)"
+            elif r.get("wave"):
+                wave_cell = f"Wave {r['wave']}"
+            else:
+                wave_cell = "—"
+            p_labels = [f"{path_titles.get(pid, pid)} (`{pid}`)" for pid in (r.get("path_ids") or [])]
+            path_cell = ", ".join(p_labels) if p_labels else "—"
+            fix_cell = f"{r['defects_fixed']}/{r['defects_total']}" if r["defects_total"] > 0 else "Clean pass"
+            lines.append(f"| {r['label']} (`{r['round_id']}`) | {wave_cell} | {path_cell} | {r['status']} | {fix_cell} |")
+        lines.append("")
     lines.append("## Exploration Path Coverage")
     lines.append("")
     lines.append("| Path | Priority | Status | Fixed Issues | Entrance Overview |")
@@ -1843,10 +2323,84 @@ def _render_offline_html(model: dict[str, Any]) -> str:
   }}
   .sidebar-controls .segmented {{
     display: grid;
-    grid-template-columns: 1fr 1fr;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
     width: 100%;
   }}
-  .sidebar-controls .seg-btn {{ text-align: center; }}
+  .sidebar-controls .seg-btn {{
+    padding: 6px 6px;
+    font-size: 12px;
+    text-align: center;
+  }}
+  .round-filter-bar {{
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 10px;
+    padding-bottom: 10px;
+    border-bottom: 1px solid var(--hairline);
+  }}
+  .round-filter-chips {{
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    flex-wrap: wrap;
+  }}
+  .round-chip {{
+    appearance: none;
+    -webkit-appearance: none;
+    border: 1px solid var(--hairline-strong);
+    background: var(--bg);
+    color: var(--ink-secondary);
+    border-radius: 999px;
+    padding: 3px 9px;
+    font: inherit;
+    font-size: 11px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    cursor: pointer;
+    touch-action: manipulation;
+    transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+  }}
+  .round-chip:hover {{ color: var(--ink); border-color: var(--ink-tertiary); }}
+  .round-chip.active {{
+    background: var(--ink);
+    color: var(--bg);
+    border-color: var(--ink);
+  }}
+  .round-kbd-hint {{
+    font-size: 11px;
+    color: var(--ink-tertiary);
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    white-space: nowrap;
+  }}
+  .round-clean-pass {{
+    border: 1px dashed var(--hairline-strong);
+    border-radius: 10px;
+    background: var(--surface);
+    padding: 16px 18px;
+    font-size: 13px;
+    color: var(--ink-secondary);
+  }}
+  .round-clean-pass strong {{ color: var(--ink); }}
+  .round-badge-btn {{
+    appearance: none;
+    -webkit-appearance: none;
+    border: 1px solid var(--hairline-strong);
+    background: var(--surface-subtle);
+    color: var(--ink-secondary);
+    border-radius: 5px;
+    padding: 1px 6px;
+    font: inherit;
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+    touch-action: manipulation;
+  }}
+  .round-badge-btn:hover {{
+    color: var(--ink);
+    border-color: var(--ink-tertiary);
+  }}
   .map-trigger-btn {{
     appearance: none;
     -webkit-appearance: none;
@@ -3638,12 +4192,23 @@ def _render_offline_html(model: dict[str, Any]) -> str:
           <span class="map-trigger-count" id="nav-map-count"></span>
         </button>
         <div class="segmented" role="tablist" aria-label="Report Navigation Mode">
-          <button id="mode-path-btn" class="seg-btn active" type="button" role="tab" aria-selected="true">By Path</button>
+          <button id="mode-round-btn" class="seg-btn active" type="button" role="tab" aria-selected="true">By Round</button>
+          <button id="mode-path-btn" class="seg-btn" type="button" role="tab" aria-selected="false">By Path</button>
           <button id="mode-issues-btn" class="seg-btn" type="button" role="tab" aria-selected="false">All Issues</button>
         </div>
       </div>
       <div class="sidebar-scroll">
-        <div id="nav-path-section">
+        <div id="nav-round-section">
+          <div class="round-filter-bar" id="round-filter-bar">
+            <div class="round-filter-chips" role="group" aria-label="Filter rounds">
+              <button id="round-filter-refined" class="round-chip active" type="button">Refined</button>
+              <button id="round-filter-all" class="round-chip" type="button">All</button>
+            </div>
+            <span class="round-kbd-hint" title="Use Up and Down arrow keys to step across items">&uarr;/&darr;</span>
+          </div>
+          <div class="path-list" id="round-sidebar"></div>
+        </div>
+        <div id="nav-path-section" class="hidden">
           <div class="path-list" id="path-sidebar"></div>
         </div>
         <div id="nav-issues-section" class="hidden">
@@ -3662,6 +4227,9 @@ def _render_offline_html(model: dict[str, Any]) -> str:
                 <option value="deferred">Deferred</option>
               </select>
             </div>
+            <select id="filter-round" aria-label="Filter by round">
+              <option value="all">All Rounds</option>
+            </select>
             <select id="filter-path" aria-label="Filter by exploration path">
               <option value="all">All Exploration Paths</option>
             </select>
@@ -3892,10 +4460,36 @@ def _render_offline_html(model: dict[str, Any]) -> str:
     return !isMobileLayout();
   }}
 
+  const _allRoundsInit = Array.isArray(MODEL.rounds) ? MODEL.rounds : [];
+  const _defaultRoundFilter = (MODEL.stats && Number(MODEL.stats.rounds_refined || 0) > 0) ? 'refined' : 'all';
+  const _initVisibleRounds = _allRoundsInit.filter(r => _defaultRoundFilter === 'all' || r.refined);
+  let _initMode = _allRoundsInit.length > 0 ? 'round' : 'exploration_path';
+  let _initRoundId = _initVisibleRounds.length > 0
+    ? _initVisibleRounds[0].round_id
+    : (_allRoundsInit.length > 0 ? _allRoundsInit[0].round_id : null);
+  try {{
+    const _params = new URLSearchParams(window.location.search || '');
+    const _qMode = (_params.get('mode') || '').trim().toLowerCase();
+    if (_qMode === 'path' || _qMode === 'exploration_path') _initMode = 'exploration_path';
+    else if (_qMode === 'issues' || _qMode === 'all_issues') _initMode = 'all_issues';
+    else if (_qMode === 'round' && _allRoundsInit.length > 0) _initMode = 'round';
+    const _qRound = (_params.get('round') || '').trim();
+    if (_qRound && _allRoundsInit.some(r => r.round_id === _qRound)) {{
+      _initRoundId = _qRound;
+      _initMode = 'round';
+    }}
+  }} catch (_e) {{}}
+  const _initRoundObj = _allRoundsInit.find(r => r.round_id === _initRoundId) || null;
+  const _effectiveRoundFilter = (_initRoundObj && !_initRoundObj.refined) ? 'all' : _defaultRoundFilter;
+
   const state = {{
-    mode: 'exploration_path',
+    mode: _initMode,
+    roundFilter: _effectiveRoundFilter,
+    selectedRoundId: _initRoundId,
     mapMode: isDesktop() ? 'pip' : 'hidden',
-    selectedPathId: (MODEL.paths && MODEL.paths.length > 0) ? MODEL.paths[0].path_id : null,
+    selectedPathId: (_initRoundObj && _initRoundObj.primary_path_id)
+      ? _initRoundObj.primary_path_id
+      : ((MODEL.paths && MODEL.paths.length > 0) ? MODEL.paths[0].path_id : null),
     selectedIssueKey: null,
     compareModes: {{}},
     annStates: {{}},
@@ -3971,18 +4565,38 @@ def _render_offline_html(model: dict[str, Any]) -> str:
   function filteredDefects() {{
     const catFilter = document.getElementById('filter-category').value;
     const stFilter = document.getElementById('filter-status').value;
+    const roundSelectEl = document.getElementById('filter-round');
+    const roundFilterVal = roundSelectEl ? roundSelectEl.value : 'all';
     const pathFilter = document.getElementById('filter-path').value;
     const query = document.getElementById('filter-search').value.trim().toLowerCase();
     return allDefectsFlat().filter(d => {{
       if (catFilter !== 'all' && d.category !== catFilter) return false;
       if (stFilter !== 'all' && d.status !== stFilter) return false;
+      if (roundFilterVal !== 'all' && String(d.round_id || '') !== roundFilterVal) return false;
       if (pathFilter !== 'all' && d.path_id !== pathFilter) return false;
       if (query) {{
-        const hay = `${{d.title}} ${{d.scene_screen}} ${{d.fix_summary}} ${{d.path_title}}`.toLowerCase();
+        const hay = `${{d.title}} ${{d.scene_screen}} ${{d.fix_summary}} ${{d.path_title}} ${{d.round_label || ''}}`.toLowerCase();
         if (!hay.includes(query)) return false;
       }}
       return true;
     }});
+  }}
+
+  function visibleRounds() {{
+    const all = Array.isArray(MODEL.rounds) ? MODEL.rounds : [];
+    if (state.roundFilter === 'refined') {{
+      return all.filter(r => Boolean(r.refined));
+    }}
+    return all;
+  }}
+
+  function formatDurationSec(sec) {{
+    const n = Number(sec);
+    if (!Number.isFinite(n) || n <= 0) return '';
+    if (n < 60) return `${{Math.round(n)}}s`;
+    const mins = Math.floor(n / 60);
+    const rem = Math.round(n % 60);
+    return rem > 0 ? `${{mins}}m ${{rem}}s` : `${{mins}}m`;
   }}
 
   function effectiveTheme() {{
@@ -4167,6 +4781,11 @@ def _render_offline_html(model: dict[str, Any]) -> str:
           <div class="micro-label">Fixed Issues</div>
           <div class="info-val">${{s.defects_fixed}} / ${{s.defects_total}}</div>
           <div class="muted">${{s.defects_static}} static &middot; ${{s.defects_motion}} motion</div>
+        </div>
+        <div>
+          <div class="micro-label">Refinement Rounds</div>
+          <div class="info-val">${{s.rounds_total || 0}}</div>
+          <div class="muted">${{s.rounds_refined || 0}} refined</div>
         </div>
         <div>
           <div class="micro-label">Offline Media</div>
@@ -4844,6 +5463,18 @@ def _render_offline_html(model: dict[str, Any]) -> str:
       else if (state.stepsDrawerOpen) closeStepsDrawer();
       else if (state.drawerOpen) closeDrawer();
       else if (state.mapMode === 'fullscreen') setMapMode(isDesktop() ? 'pip' : 'hidden');
+      return;
+    }}
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {{
+      if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
+      const tgt = e.target;
+      if (tgt && tgt.closest && tgt.closest('input, textarea, select, video, [contenteditable="true"]')) return;
+      if (!lightbox.classList.contains('hidden')) return;
+      if (!calModal.classList.contains('hidden')) return;
+      if (!infoModal.classList.contains('hidden')) return;
+      if (!isDesktop() && state.mapMode === 'fullscreen') return;
+      e.preventDefault();
+      stepNavigation(e.key === 'ArrowDown' ? 1 : -1);
     }}
   }});
 
@@ -4894,7 +5525,7 @@ def _render_offline_html(model: dict[str, Any]) -> str:
       const proto = window.location && window.location.protocol;
       if (proto !== 'http:' && proto !== 'https:') return false;
       const path = String(window.location.pathname || '');
-      return /\\/runs\\/[^/]+\\//.test(path);
+      return /\\/(?:runs|sessions)\\/[^/]+\\//.test(path);
     }} catch (_e) {{
       return false;
     }}
@@ -4905,10 +5536,13 @@ def _render_offline_html(model: dict[str, Any]) -> str:
     const pct = s.paths_total > 0 ? Math.round((s.paths_passed / s.paths_total) * 100) : 0;
     const showHubBack = isServedUnderRunsHub();
     const sidebarHubBack = showHubBack
-      ? '<a class="hub-back-link" href="../../">&larr; All Runs</a>'
+      ? '<a class="hub-back-link" href="../../">&larr; All Sessions</a>'
       : '';
     const mobileHubBack = showHubBack
-      ? '<a class="btn icon-btn hub-back-mobile" href="../../" aria-label="All runs" title="All runs">&larr;</a>'
+      ? '<a class="btn icon-btn hub-back-mobile" href="../../" aria-label="All sessions" title="All sessions">&larr;</a>'
+      : '';
+    const roundsPrefix = Number(s.rounds_total || 0) > 0
+      ? `${{s.rounds_total}} ${{s.rounds_total === 1 ? 'round' : 'rounds'}} &middot; `
       : '';
     document.getElementById('sidebar-head').innerHTML = `
       <div class="sidebar-title-row">
@@ -4923,7 +5557,7 @@ def _render_offline_html(model: dict[str, Any]) -> str:
           <button id="theme-toggle" class="btn icon-btn" type="button" aria-label="Toggle theme" title="Toggle theme">${{themeIconSvg(effectiveTheme())}}</button>
         </div>
       </div>
-      <div class="sidebar-summary">${{s.paths_passed}}/${{s.paths_total}} paths &middot; ${{s.defects_fixed}}/${{s.defects_total}} fixed (${{pct}}%)</div>
+      <div class="sidebar-summary">${{roundsPrefix}}${{s.paths_passed}}/${{s.paths_total}} paths &middot; ${{s.defects_fixed}}/${{s.defects_total}} fixed (${{pct}}%)</div>
       <div class="progress-bar"><div class="progress-fill" style="width:${{pct}}%"></div></div>
     `;
     document.getElementById('nav-map-count').textContent = `${{s.screens_total}} screens`;
@@ -6106,7 +6740,7 @@ def _render_offline_html(model: dict[str, Any]) -> str:
     `;
   }}
 
-  function renderDefectCardHtml(d, showPathJump) {{
+  function renderDefectCardHtml(d, showPathJump, showRoundJump = true) {{
     const catLabel = d.category === 'motion' ? 'Motion & Transition' : 'Static Layout';
     const cmpKey = `defect-${{d.path_id}}-${{d.defect_id}}`;
     const vidKey = `vid-${{d.path_id}}-${{d.defect_id}}`;
@@ -6252,6 +6886,7 @@ def _render_offline_html(model: dict[str, Any]) -> str:
               <span class="meta-sep">&middot;</span>
               <span>${{esc(d.severity || 'medium')}} severity</span>
               ${{d.scene_screen ? `<span class="meta-sep">&middot;</span><span class="mono">${{esc(d.scene_screen)}}</span>` : ''}}
+              ${{(showRoundJump && d.round_id && d.round_label) ? `<span class="meta-sep">&middot;</span><button class="round-badge-btn" type="button" data-jump-round="${{esc(d.round_id)}}" data-jump-defect-card="${{esc(d.path_id)}}-${{esc(d.defect_id)}}">${{esc(d.round_label)}}</button>` : ''}}
               ${{showPathJump ? `<span class="meta-sep">&middot;</span><span>${{esc(d.path_title || d.path_id)}}</span>` : ''}}
             </div>
           </div>
@@ -6499,28 +7134,145 @@ def _render_offline_html(model: dict[str, Any]) -> str:
         if (target) target.scrollIntoView({{ behavior: 'smooth', block: 'center' }});
       }});
     }});
+
+    root.querySelectorAll('[data-jump-round]').forEach(btn => {{
+      btn.addEventListener('click', () => {{
+        const rid = btn.getAttribute('data-jump-round');
+        const cardSuffix = btn.getAttribute('data-jump-defect-card');
+        const targetRound = (MODEL.rounds || []).find(r => r.round_id === rid);
+        if (!targetRound) return;
+        if (state.roundFilter === 'refined' && !targetRound.refined) {{
+          state.roundFilter = 'all';
+        }}
+        state.selectedRoundId = rid;
+        if (targetRound.primary_path_id) state.selectedPathId = targetRound.primary_path_id;
+        state.mode = 'round';
+        if (state.mapMode === 'fullscreen') setMapMode(isDesktop() ? 'pip' : 'hidden');
+        renderApp();
+        if (cardSuffix) {{
+          const target = document.getElementById(`card-${{cardSuffix}}`);
+          if (target) target.scrollIntoView({{ behavior: 'smooth', block: 'center' }});
+        }}
+      }});
+    }});
+  }}
+
+  function scrollActiveSidebarItemIntoView() {{
+    let containerId = 'path-sidebar';
+    if (state.mode === 'round') containerId = 'round-sidebar';
+    else if (state.mode === 'all_issues') containerId = 'issues-nav-list';
+    const container = document.getElementById(containerId);
+    if (!container) return;
+    const activeBtn = container.querySelector('.path-item.active');
+    if (activeBtn && typeof activeBtn.scrollIntoView === 'function') {{
+      activeBtn.scrollIntoView({{ block: 'nearest' }});
+    }}
   }}
 
   function stepNavigation(delta) {{
-    if (state.mode === 'exploration_path') {{
+    if (state.mode === 'round') {{
+      const list = visibleRounds();
+      if (list.length === 0) return;
+      const curIdx = Math.max(0, list.findIndex(r => r.round_id === state.selectedRoundId));
+      const nextIdx = Math.max(0, Math.min(list.length - 1, curIdx + delta));
+      if (nextIdx === curIdx && list[curIdx].round_id === state.selectedRoundId) return;
+      state.selectedRoundId = list[nextIdx].round_id;
+      if (list[nextIdx].primary_path_id) state.selectedPathId = list[nextIdx].primary_path_id;
+    }} else if (state.mode === 'exploration_path') {{
       const paths = MODEL.paths || [];
       if (paths.length === 0) return;
       const curIdx = Math.max(0, paths.findIndex(p => p.path_id === state.selectedPathId));
       const nextIdx = Math.max(0, Math.min(paths.length - 1, curIdx + delta));
+      if (nextIdx === curIdx && paths[curIdx].path_id === state.selectedPathId) return;
       state.selectedPathId = paths[nextIdx].path_id;
     }} else {{
       const list = filteredDefects();
       if (list.length === 0) return;
       const curIdx = Math.max(0, list.findIndex(d => issueKeyOf(d) === state.selectedIssueKey));
       const nextIdx = Math.max(0, Math.min(list.length - 1, curIdx + delta));
+      if (nextIdx === curIdx && issueKeyOf(list[curIdx]) === state.selectedIssueKey) return;
       state.selectedIssueKey = issueKeyOf(list[nextIdx]);
     }}
     if (state.mapMode === 'fullscreen') setMapMode(isDesktop() ? 'pip' : 'hidden');
     renderApp();
+    scrollActiveSidebarItemIntoView();
     scrollReviewToTop();
   }}
 
   function renderSidebarLists() {{
+    const allRounds = MODEL.rounds || [];
+    const refinedTotal = allRounds.filter(r => r.refined).length;
+    const chipRefined = document.getElementById('round-filter-refined');
+    const chipAll = document.getElementById('round-filter-all');
+    if (chipRefined) {{
+      chipRefined.textContent = `Refined (${{refinedTotal}})`;
+      chipRefined.classList.toggle('active', state.roundFilter === 'refined');
+    }}
+    if (chipAll) {{
+      chipAll.textContent = `All (${{allRounds.length}})`;
+      chipAll.classList.toggle('active', state.roundFilter === 'all');
+    }}
+
+    const roundsVis = visibleRounds();
+    const roundEl = document.getElementById('round-sidebar');
+    if (roundEl) {{
+      if (allRounds.length === 0) {{
+        roundEl.innerHTML = '<div class="muted" style="padding:8px;">No rounds recorded yet.</div>';
+      }} else if (roundsVis.length === 0) {{
+        roundEl.innerHTML = `
+          <div class="muted" style="padding:8px; display:flex; flex-direction:column; gap:8px;">
+            <span>No rounds recorded defect fixes.</span>
+            <button id="show-all-rounds-btn" class="btn" type="button">Show All Rounds (${{allRounds.length}})</button>
+          </div>
+        `;
+        const showAllBtn = document.getElementById('show-all-rounds-btn');
+        if (showAllBtn) {{
+          showAllBtn.addEventListener('click', () => {{
+            state.roundFilter = 'all';
+            renderApp();
+          }});
+        }}
+      }} else {{
+        if (!roundsVis.some(r => r.round_id === state.selectedRoundId)) {{
+          state.selectedRoundId = roundsVis[0].round_id;
+        }}
+        const pathById = Object.fromEntries((MODEL.paths || []).map(p => [p.path_id, p]));
+        roundEl.innerHTML = roundsVis.map(r => {{
+          const isAct = r.round_id === state.selectedRoundId;
+          const pObj = r.primary_path_id ? pathById[r.primary_path_id] : null;
+          const pathSubtitle = pObj ? pObj.title : ((r.path_ids && r.path_ids.length > 0) ? r.path_ids.join(', ') : 'Audit pass');
+          const metaParts = [];
+          if (r.wave != null) metaParts.push(`Wave ${{r.wave}}`);
+          if (r.defects_total > 0) metaParts.push(`${{r.defects_fixed}}/${{r.defects_total}} fixed`);
+          else metaParts.push('Clean pass');
+          const durTxt = formatDurationSec(r.duration_sec);
+          if (durTxt) metaParts.push(durTxt);
+          const dotStatus = r.defects_total > 0 ? (r.defects_fixed === r.defects_total ? 'passed' : 'in_progress') : r.status;
+          return `
+            <button class="path-item ${{isAct ? 'active' : ''}}" type="button" data-select-round="${{esc(r.round_id)}}">
+              <div class="path-item-title">
+                <span>${{esc(r.label)}}</span>
+                <span class="status-dot ${{esc(dotStatus)}}"></span>
+              </div>
+              <div class="path-item-meta" style="color:var(--ink-secondary);">${{esc(pathSubtitle)}}</div>
+              <div class="path-item-meta">${{metaParts.map(esc).join(' &middot; ')}}</div>
+            </button>
+          `;
+        }}).join('');
+        roundEl.querySelectorAll('[data-select-round]').forEach(btn => {{
+          btn.addEventListener('click', () => {{
+            const rid = btn.getAttribute('data-select-round');
+            state.selectedRoundId = rid;
+            const rObj = roundsVis.find(item => item.round_id === rid);
+            if (rObj && rObj.primary_path_id) state.selectedPathId = rObj.primary_path_id;
+            closeDrawer();
+            if (state.mapMode === 'fullscreen') setMapMode(isDesktop() ? 'pip' : 'hidden');
+            renderApp();
+            scrollReviewToTop();
+          }});
+        }});
+      }}
+    }}
     const paths = MODEL.paths || [];
     const pathEl = document.getElementById('path-sidebar');
     if (paths.length === 0) {{
@@ -6587,16 +7339,32 @@ def _render_offline_html(model: dict[str, Any]) -> str:
 
   function activeStepsContext() {{
     const paths = MODEL.paths || [];
+    if (state.mode === 'round') {{
+      const roundsVis = visibleRounds();
+      const activeRound = roundsVis.find(r => r.round_id === state.selectedRoundId) || roundsVis[0] || null;
+      if (!activeRound) return {{ path: null, highlightStep: null, highlightSteps: new Set(), fromIssuesMode: false }};
+      const p = paths.find(item => item.path_id === activeRound.primary_path_id) || null;
+      const keySet = new Set(activeRound.defect_keys || []);
+      const hiSet = new Set();
+      if (p) {{
+        (p.defects || []).forEach(d => {{
+          if (keySet.has(issueKeyOf(d)) && d.step_index != null) {{
+            hiSet.add(Number(d.step_index));
+          }}
+        }});
+      }}
+      return {{ path: p, highlightStep: null, highlightSteps: hiSet, fromIssuesMode: false }};
+    }}
     if (state.mode === 'exploration_path') {{
       const p = paths.find(item => item.path_id === state.selectedPathId) || paths[0] || null;
-      return {{ path: p, highlightStep: null, fromIssuesMode: false }};
+      return {{ path: p, highlightStep: null, highlightSteps: new Set(), fromIssuesMode: false }};
     }}
     const issues = filteredDefects();
     const activeDefect = issues.find(d => issueKeyOf(d) === state.selectedIssueKey) || issues[0] || null;
-    if (!activeDefect) return {{ path: null, highlightStep: null, fromIssuesMode: true }};
+    if (!activeDefect) return {{ path: null, highlightStep: null, highlightSteps: new Set(), fromIssuesMode: true }};
     const parentPath = paths.find(item => item.path_id === activeDefect.path_id) || null;
     const hi = activeDefect.step_index != null ? Number(activeDefect.step_index) : null;
-    return {{ path: parentPath, highlightStep: hi, fromIssuesMode: true }};
+    return {{ path: parentPath, highlightStep: hi, highlightSteps: hi !== null ? new Set([hi]) : new Set(), fromIssuesMode: true }};
   }}
 
   function renderStepsPanel() {{
@@ -6620,7 +7388,7 @@ def _render_offline_html(model: dict[str, Any]) -> str:
     }}
     const listHtml = p.steps.map((st, idx) => {{
       const stepNum = st.step_index != null ? Number(st.step_index) : (idx + 1);
-      const isHighlight = ctx.highlightStep !== null && stepNum === ctx.highlightStep;
+      const isHighlight = (ctx.highlightStep !== null && stepNum === ctx.highlightStep) || Boolean(ctx.highlightSteps && ctx.highlightSteps.has(stepNum));
       const routeParts = [];
       if (st.from_screen) routeParts.push(st.from_screen);
       if (st.to_screen) routeParts.push(st.to_screen);
@@ -6681,7 +7449,101 @@ def _render_offline_html(model: dict[str, Any]) -> str:
 
   function renderReviewStage() {{
     const contentEl = document.getElementById('stage-review-content');
-    if (state.mode === 'exploration_path') {{
+    if (state.mode === 'round') {{
+      const roundsVis = visibleRounds();
+      if (roundsVis.length === 0) {{
+        renderStageTopbarAndDock(0, 0, 'No Matching Rounds');
+        contentEl.innerHTML = `
+          <div class="empty-state">
+            <div>No rounds match the current filter.</div>
+            <button id="stage-show-all-rounds" class="btn" type="button">Show All Rounds</button>
+          </div>
+        `;
+        const btnAll = document.getElementById('stage-show-all-rounds');
+        if (btnAll) {{
+          btnAll.addEventListener('click', () => {{
+            state.roundFilter = 'all';
+            renderApp();
+          }});
+        }}
+        renderStepsPanel();
+        return;
+      }}
+      let curIdx = roundsVis.findIndex(r => r.round_id === state.selectedRoundId);
+      if (curIdx < 0) {{
+        curIdx = 0;
+        state.selectedRoundId = roundsVis[0].round_id;
+      }}
+      const r = roundsVis[curIdx];
+      const paths = MODEL.paths || [];
+      const p = r.primary_path_id ? paths.find(item => item.path_id === r.primary_path_id) : null;
+      if (p) state.selectedPathId = p.path_id;
+      const topLabel = p ? `${{r.label}} \u00b7 ${{p.title}}` : r.label;
+      renderStageTopbarAndDock(curIdx, roundsVis.length, topLabel);
+
+      let entranceSectionHtml = '';
+      if (p) {{
+        const baseFrame = p.baseline ? p.baseline.frame_rel : null;
+        const finFrame = p.final ? p.final.frame_rel : null;
+        const baseSize = p.baseline ? p.baseline.frame_size : null;
+        const finSize = p.final ? p.final.frame_size : null;
+        if (p.entrance_changed && baseFrame && finFrame) {{
+          entranceSectionHtml = `
+            <div>
+              <div class="section-heading">Entrance Overview</div>
+              ${{renderImageComparisonHtml(`overview-${{p.path_id}}`, baseFrame, finFrame, 'Entrance Before (Baseline)', 'Entrance After (Final)', p.entrance_annotations || [], baseSize, finSize)}}
+            </div>
+          `;
+        }} else if (finFrame || baseFrame) {{
+          entranceSectionHtml = `
+            <div>
+              <div class="section-heading">Entrance Overview</div>
+              ${{renderSingleEntranceHtml(`overview-${{p.path_id}}`, finFrame || baseFrame, finFrame ? finSize : baseSize)}}
+            </div>
+          `;
+        }}
+      }}
+
+      const keySet = new Set(r.defect_keys || []);
+      const roundDefects = allDefectsFlat().filter(d => keySet.has(issueKeyOf(d)) || d.round_id === r.round_id);
+      const multiPathRound = (r.path_ids || []).length > 1;
+      const defectsHtml = roundDefects.length > 0
+        ? roundDefects.map(d => renderDefectCardHtml(d, multiPathRound, false)).join('')
+        : `<div class="round-clean-pass"><strong>Clean Audit Pass</strong> &mdash; No visual or interaction defects required fixes in ${{esc(r.label)}}${{p ? ` on ${{esc(p.title)}}` : ''}}.</div>`;
+
+      const durTxt = formatDurationSec(r.duration_sec);
+      const commitShort = r.commit ? String(r.commit).slice(0, 7) : '';
+      const dotCls = roundDefects.length > 0
+        ? (r.defects_fixed === roundDefects.length ? 'passed' : 'in_progress')
+        : r.status;
+
+      contentEl.innerHTML = `
+        <div class="detail-panel">
+          <div class="path-detail-header">
+            <h2>${{esc(p ? `${{r.label}}: ${{p.title}}` : r.label)}}</h2>
+            <div class="meta-row">
+              <span class="status-pill"><span class="status-dot ${{esc(dotCls)}}"></span>${{esc(statusLabel(r.status))}}</span>
+              ${{r.wave != null ? `<span class="meta-sep">&middot;</span><span>Wave ${{esc(r.wave)}}</span>` : ''}}
+              ${{commitShort ? `<span class="meta-sep">&middot;</span><span class="mono">commit ${{esc(commitShort)}}</span>` : ''}}
+              ${{durTxt ? `<span class="meta-sep">&middot;</span><span>${{esc(durTxt)}}</span>` : ''}}
+              ${{p ? `<span class="meta-sep">&middot;</span><span>${{esc(p.priority)}}</span><span class="meta-sep">&middot;</span><span class="mono">${{esc(p.path_id)}}</span><span class="meta-sep">&middot;</span><span>Entry: <span class="mono">${{esc(p.entry_screen || MODEL.root_screen || 'root')}}</span></span>` : ''}}
+              ${{(p && p.focus_screen && p.focus_screen !== p.entry_screen) ? `<span class="meta-sep">&middot;</span><span>Scene: <span class="mono">${{esc(p.focus_screen)}}</span></span>` : ''}}
+              ${{(p && p.direct_entry) ? `<span class="meta-sep">&middot;</span><span class="status-pill">Direct Entry</span>` : ''}}
+            </div>
+          </div>
+
+          ${{entranceSectionHtml}}
+
+          <div>
+            <div class="section-heading">Fixed Issues (${{roundDefects.length}})</div>
+            <div class="issues-list">${{defectsHtml}}</div>
+          </div>
+        </div>
+      `;
+      wireInteractiveControls(contentEl);
+      renderStepsPanel();
+      applyPhysicalMediaBounds();
+    }} else if (state.mode === 'exploration_path') {{
       const paths = MODEL.paths || [];
       const curIdx = paths.findIndex(p => p.path_id === state.selectedPathId);
       const p = curIdx >= 0 ? paths[curIdx] : paths[0];
@@ -6762,8 +7624,11 @@ def _render_offline_html(model: dict[str, Any]) -> str:
           resetBtn.addEventListener('click', () => {{
             document.getElementById('filter-category').value = 'all';
             document.getElementById('filter-status').value = 'all';
+            const fRound = document.getElementById('filter-round');
+            if (fRound) fRound.value = 'all';
             document.getElementById('filter-path').value = 'all';
             document.getElementById('filter-search').value = '';
+            state.selectedIssueKey = null;
             renderApp();
           }});
         }}
@@ -6776,6 +7641,7 @@ def _render_offline_html(model: dict[str, Any]) -> str:
         state.selectedIssueKey = issueKeyOf(issues[0]);
       }}
       const d = issues[curIdx];
+      if (d && d.path_id) state.selectedPathId = d.path_id;
       renderStageTopbarAndDock(curIdx, issues.length, d.title);
       contentEl.innerHTML = `<div class="detail-panel">${{renderDefectCardHtml(d, true)}}</div>`;
       wireInteractiveControls(contentEl);
@@ -6785,25 +7651,26 @@ def _render_offline_html(model: dict[str, Any]) -> str:
   }}
 
   function syncModeTabs() {{
+    const roundBtn = document.getElementById('mode-round-btn');
     const pathBtn = document.getElementById('mode-path-btn');
     const issueBtn = document.getElementById('mode-issues-btn');
+    const roundNav = document.getElementById('nav-round-section');
     const pathNav = document.getElementById('nav-path-section');
     const issueNav = document.getElementById('nav-issues-section');
-    if (state.mode === 'exploration_path') {{
-      pathBtn.classList.add('active');
-      pathBtn.setAttribute('aria-selected', 'true');
-      issueBtn.classList.remove('active');
-      issueBtn.setAttribute('aria-selected', 'false');
-      pathNav.classList.remove('hidden');
-      issueNav.classList.add('hidden');
-    }} else {{
-      issueBtn.classList.add('active');
-      issueBtn.setAttribute('aria-selected', 'true');
-      pathBtn.classList.remove('active');
-      pathBtn.setAttribute('aria-selected', 'false');
-      issueNav.classList.remove('hidden');
-      pathNav.classList.add('hidden');
+    const isRound = state.mode === 'round';
+    const isPath = state.mode === 'exploration_path';
+    const isIssue = state.mode === 'all_issues';
+    if (roundBtn) {{
+      roundBtn.classList.toggle('active', isRound);
+      roundBtn.setAttribute('aria-selected', isRound ? 'true' : 'false');
     }}
+    pathBtn.classList.toggle('active', isPath);
+    pathBtn.setAttribute('aria-selected', isPath ? 'true' : 'false');
+    issueBtn.classList.toggle('active', isIssue);
+    issueBtn.setAttribute('aria-selected', isIssue ? 'true' : 'false');
+    if (roundNav) roundNav.classList.toggle('hidden', !isRound);
+    pathNav.classList.toggle('hidden', !isPath);
+    issueNav.classList.toggle('hidden', !isIssue);
   }}
 
   function renderApp() {{
@@ -6812,6 +7679,23 @@ def _render_offline_html(model: dict[str, Any]) -> str:
     renderReviewStage();
     if (state.mapMode !== 'hidden') renderExplorationMap();
   }}
+
+  document.getElementById('mode-round-btn').addEventListener('click', () => {{
+    state.mode = 'round';
+    if (state.mapMode === 'fullscreen') setMapMode(isDesktop() ? 'pip' : 'hidden');
+    renderApp();
+    scrollReviewToTop();
+  }});
+  document.getElementById('round-filter-refined').addEventListener('click', () => {{
+    state.roundFilter = 'refined';
+    renderApp();
+    scrollReviewToTop();
+  }});
+  document.getElementById('round-filter-all').addEventListener('click', () => {{
+    state.roundFilter = 'all';
+    renderApp();
+    scrollReviewToTop();
+  }});
 
   document.getElementById('mode-path-btn').addEventListener('click', () => {{
     state.mode = 'exploration_path';
@@ -6892,6 +7776,15 @@ def _render_offline_html(model: dict[str, Any]) -> str:
   document.getElementById('dock-scale-fit').addEventListener('click', () => fitMapToViewport({{ animated: true }}));
   document.getElementById('dock-map-back').addEventListener('click', () => setMapMode('hidden'));
 
+  const roundSelect = document.getElementById('filter-round');
+  if (roundSelect) {{
+    (MODEL.rounds || []).forEach(r => {{
+      const opt = document.createElement('option');
+      opt.value = r.round_id;
+      opt.textContent = r.label;
+      roundSelect.appendChild(opt);
+    }});
+  }}
   const pathSelect = document.getElementById('filter-path');
   (MODEL.paths || []).forEach(p => {{
     const opt = document.createElement('option');
@@ -6899,8 +7792,11 @@ def _render_offline_html(model: dict[str, Any]) -> str:
     opt.textContent = p.title;
     pathSelect.appendChild(opt);
   }});
-  ['filter-category', 'filter-status', 'filter-path'].forEach(id => {{
-    document.getElementById(id).addEventListener('change', () => {{
+  ['filter-category', 'filter-status', 'filter-round', 'filter-path'].forEach(id => {{
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.addEventListener('change', () => {{
+      state.selectedIssueKey = null;
       renderSidebarLists();
       renderReviewStage();
     }});
@@ -7086,6 +7982,14 @@ def build_report(
     for _, _, files in os.walk(media_root):
         packaged_media_files += len(files)
 
+    packaged_rounds, rounds_explicit = _reconstruct_session_rounds(
+        session_abs,
+        raw_map,
+        packaged_paths,
+    )
+    rounds_total = len(packaged_rounds)
+    rounds_refined = sum(1 for r in packaged_rounds if r.get("refined"))
+
     display_profile = _resolve_session_display_profile(session_abs, raw_map, packaged_paths)
     graph_layout = _compute_layered_graph_layout(
         list(raw_map.get("screens") or []),
@@ -7108,6 +8012,8 @@ def build_report(
         "device_display": display_profile,
         "screens": list(raw_map.get("screens") or []),
         "paths": packaged_paths,
+        "rounds": packaged_rounds,
+        "rounds_explicit": rounds_explicit,
         "graph_layout": graph_layout,
         "stats": {
             "screens_total": screens_total,
@@ -7117,6 +8023,8 @@ def build_report(
             "defects_fixed": fixed_defects,
             "defects_static": static_defects,
             "defects_motion": motion_defects,
+            "rounds_total": rounds_total,
+            "rounds_refined": rounds_refined,
             "packaged_media_files": packaged_media_files,
         },
     }

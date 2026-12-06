@@ -207,10 +207,11 @@ python3 {{SCRIPT_PREFIX}}/refine_controller.py check --session-dir "$session_dir
 4. **Capture Before Evidence, Fix, Re-Record & Capture After Evidence.**
    - Follow [./references/comparison-report.md](./references/comparison-report.md)
      Section 1: **before** editing code, record each auditor-confirmed defect via
-     `exploration_map.py record-defect --status open` (`static|motion`, canonical
-     `--scene-screen`, valid `--step-index`, `--before-frame`, normalized
-     `--annotations-json` preferring Accessibility Tree bounds over auditor
-     boxes, plus `--before-video`/`--before-start`/`--before-end` for `motion`).
+     `exploration_map.py record-defect --status open --round-id <round_id>`
+     (`static|motion`, canonical `--scene-screen`, valid `--step-index`,
+     `--before-frame`, normalized `--annotations-json` preferring Accessibility
+     Tree bounds over auditor boxes, plus `--before-video`/`--before-start`/`--before-end`
+     for `motion`).
    - Fix, log optional `--status fail` retries, and re-audit until passing.
    - Record verified `after` evidence via `record-defect --status fixed` with
      `1–3` concise, grammatically complete, plain-language `--what-changed`
@@ -220,7 +221,7 @@ python3 {{SCRIPT_PREFIX}}/refine_controller.py check --session-dir "$session_dir
      `set-path-status --status passed`, and `refine_controller.py record-round`:
      ```bash
      python3 {{SCRIPT_PREFIX}}/refine_controller.py record-round \
-       --session-dir "$session_dir" --wave 1 --round-id round_01 \
+       --session-dir "$session_dir" --wave 1 --round-id round_01 --path-id "<path_id>" \
        --status pass --duration-sec 95 --audited-frames <csv_paths>
      ```
 5. **Bank Each Passed Wave & Refresh Comparison Report.**
@@ -254,7 +255,7 @@ python3 {{SCRIPT_PREFIX}}/refine_controller.py check --session-dir "$session_dir
    `refine_controller.py status`, and `exploration_map.py summary` together.)
    Read `playtest-ledger.md` and deliver a concise final report containing the
    completion timestamp, exploration path coverage, fixed issues summary, test
-   results, commits, deploy status, the **direct run streaming URL**
-   (`/runs/<session_id>/`), the **Project Runs Hub URL** (`/`), and clickable
+   results, commits, deploy status, the **direct session streaming URL**
+   (`/runs/<session_id>/`), the **Project Sessions Hub URL** (`/`), and clickable
    links to `"$session_dir/report/index.html"`, `"$session_dir/report/summary.md"`,
    and `playtest-ledger.md`.
