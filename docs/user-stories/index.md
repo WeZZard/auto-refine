@@ -22,4 +22,3 @@ VM Maintainer
 1. US-15: Single-VM-to-cluster migration isolation and multi-node sync verification.
 2. US-16: Multi-node image sync monitoring, staleness alerts, and synced-host lease filtering.
 3. US-39: Compact, lossless cross-platform `SKILL.md` bundles with reference offload, controller session helpers, and strict 24 KB build-time enforcement.
-4. US-40: Run several `auto-refine` sessions on one machine through a machine-global test-time queue and per-target merge queues.

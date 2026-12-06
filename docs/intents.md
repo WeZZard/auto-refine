@@ -77,13 +77,3 @@ overrides `docs/decisions.md`.
    detailed runbooks in `core/references/` and deterministic multi-step
    orchestration in `core/scripts/` while preserving full operational
    semantics (see decisions 25 and 26).
-
-## Resource Sharing
-
-1. Concurrent `auto-refine` sessions on one machine share its CPU through one
-   machine-global test-time queue, and land work on a branch through a merge
-   queue isolated per merge target (see decisions 27, 28 and 29).
-   - The user's words (2026-12-05): "The test-time queue should be shared
-     across all the AutoRefine sessions across all the agent runtimes on the
-     same machine." / "I think the merge queue should be isolated for the
-     merge targets, okay?" / "Don't overdesign, okay?"
