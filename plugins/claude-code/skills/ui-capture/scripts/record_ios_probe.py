@@ -695,9 +695,6 @@ def main() -> int:
             cmd = cmd[1:]
         if not cmd:
             parser.error("record-case requires a test command after `--`.")
-        # Test-time work runs through the machine-global `test` queue (AR-14).
-        import work_queue  # noqa: E402
-        work_queue.ensure_queued(label=f"record_ios_probe record-case {args.case_id}")
         res = record_ios_case(
             run_dir=args.run_dir,
             case_id=args.case_id,
