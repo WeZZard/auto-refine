@@ -725,9 +725,11 @@ def run_doctor(
             final_remediation = (
                 f"{remediation} VM image note: {vm_notice}" if remediation else vm_notice
             )
+        import work_queue  # noqa: E402
         return {
             "status": status,
             "exit_code": exit_code,
+            "host_id": work_queue.host_machine_id(),
             "elapsed_sec": round(time.monotonic() - t_start, 3),
             "recorder_app": resolved_app,
             "checks": checks,
@@ -2392,6 +2394,9 @@ def main() -> int:
             cmd = cmd[1:]
         if not cmd:
             parser.error("record-case requires a target command after `--`.")
+        # Test-time work runs through the machine-local `test` queue (AR-14).
+        import work_queue  # noqa: E402
+        work_queue.ensure_queued(label=f"record_macos_probe record-case {args.case_id}")
         res = record_macos_case(
             run_dir=args.run_dir,
             case_id=args.case_id,

@@ -18,6 +18,7 @@ import json
 import os
 import plistlib
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -633,11 +634,225 @@ def record_ios_case(
     }
 
 
+EXIT_IOS_READY = 0
+EXIT_IOS_MISSING_XCODE = 11
+EXIT_IOS_MISSING_MEDIA_TOOLS = 12
+EXIT_IOS_MISSING_RUNTIME_OR_DEVICE = 16
+EXIT_IOS_MISSING_CLANG = 17
+
+
+def _find_tool(name: str, extra_dirs: tuple[str, ...] = ()) -> str | None:
+    found = shutil.which(name)
+    if found:
+        return found
+    for d in extra_dirs:
+        cand = os.path.join(d, name)
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+def _run_readonly_cmd(cmd: list[str], timeout_sec: float = 15.0) -> tuple[int, str, str]:
+    try:
+        res = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout_sec,
+            check=False,
+        )
+        return (res.returncode, res.stdout.strip(), res.stderr.strip())
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return (127, "", str(exc))
+
+
+def run_ios_doctor(
+    platform: str = "ios",
+    device: str = "",
+    require_booted: bool = False,
+) -> tuple[int, dict[str, Any]]:
+    """Strictly read-only diagnostic check for iOS/iPadOS Simulator capture readiness (AR-16)."""
+    import work_queue  # noqa: E402
+
+    plat_norm = (platform or "ios").strip().lower()
+    if plat_norm not in ("ios", "ipados"):
+        plat_norm = "ipados" if "ipad" in plat_norm else "ios"
+
+    host_id = work_queue.host_machine_id()
+    diagnostics: list[str] = []
+    capabilities: list[str] = []
+    xcodebuild_path: str | None = None
+    clang_path: str | None = None
+    sdk_path: str | None = None
+    ffmpeg_path: str | None = None
+    ffprobe_path: str | None = None
+    available_runtimes: list[dict[str, Any]] = []
+    matching_devices: list[dict[str, Any]] = []
+
+    def _result(code: int, status: str) -> tuple[int, dict[str, Any]]:
+        return (
+            code,
+            {
+                "status": status,
+                "exit_code": code,
+                "host_id": host_id,
+                "platform": plat_norm,
+                "xcodebuild_path": xcodebuild_path,
+                "clang_path": clang_path,
+                "iphonesimulator_sdk_path": sdk_path,
+                "ffmpeg_path": ffmpeg_path,
+                "ffprobe_path": ffprobe_path,
+                "available_runtimes": available_runtimes,
+                "matching_devices": matching_devices,
+                "capabilities": capabilities,
+                "diagnostics": diagnostics,
+            },
+        )
+
+    xcrun = _find_tool("xcrun")
+    if not xcrun:
+        diagnostics.append("xcrun was not found on PATH.")
+        return _result(EXIT_IOS_MISSING_XCODE, "missing_xcode_or_simctl")
+
+    rc_xb, out_xb, err_xb = _run_readonly_cmd([xcrun, "--find", "xcodebuild"])
+    if rc_xb != 0 or not out_xb:
+        diagnostics.append(f"xcodebuild lookup failed ({rc_xb}): {err_xb or 'not found'}")
+        return _result(EXIT_IOS_MISSING_XCODE, "missing_xcode_or_simctl")
+    xcodebuild_path = out_xb.splitlines()[0].strip()
+
+    rc_rt, out_rt, err_rt = _run_readonly_cmd([xcrun, "simctl", "list", "runtimes", "--json"])
+    if rc_rt != 0 or not out_rt:
+        diagnostics.append(f"xcrun simctl list runtimes failed ({rc_rt}): {err_rt or 'empty output'}")
+        return _result(EXIT_IOS_MISSING_XCODE, "missing_xcode_or_simctl")
+    try:
+        rt_payload = json.loads(out_rt)
+    except ValueError as exc:
+        diagnostics.append(f"Invalid simctl runtimes JSON: {exc}")
+        return _result(EXIT_IOS_MISSING_XCODE, "missing_xcode_or_simctl")
+
+    capabilities.append("xcode")
+
+    rc_cl, out_cl, err_cl = _run_readonly_cmd([xcrun, "--find", "clang"])
+    if rc_cl != 0 or not out_cl:
+        diagnostics.append(f"clang lookup failed ({rc_cl}): {err_cl or 'not found'}")
+        return _result(EXIT_IOS_MISSING_CLANG, "missing_clang_for_probe")
+    clang_path = out_cl.splitlines()[0].strip()
+
+    rc_sdk, out_sdk, err_sdk = _run_readonly_cmd([xcrun, "--sdk", "iphonesimulator", "--show-sdk-path"])
+    if rc_sdk != 0 or not out_sdk:
+        diagnostics.append(f"iphonesimulator SDK lookup failed ({rc_sdk}): {err_sdk or 'not found'}")
+        return _result(EXIT_IOS_MISSING_CLANG, "missing_clang_for_probe")
+    sdk_path = out_sdk.splitlines()[0].strip()
+
+    ffmpeg_path = _find_tool("ffmpeg")
+    ffprobe_path = _find_tool("ffprobe")
+    if not ffmpeg_path or not ffprobe_path:
+        missing = [n for n, p in (("ffmpeg", ffmpeg_path), ("ffprobe", ffprobe_path)) if not p]
+        diagnostics.append(f"Missing required media tool(s): {', '.join(missing)}.")
+        return _result(EXIT_IOS_MISSING_MEDIA_TOOLS, "missing_media_tools")
+
+    raw_runtimes = rt_payload.get("runtimes") if isinstance(rt_payload, dict) else []
+    available_rt_ids: set[str] = set()
+    if isinstance(raw_runtimes, list):
+        for rt in raw_runtimes:
+            if not isinstance(rt, dict):
+                continue
+            if rt.get("isAvailable") is not True:
+                continue
+            rt_id = str(rt.get("identifier") or "")
+            rt_name = str(rt.get("name") or "")
+            rt_platform = str(rt.get("platform") or "")
+            combined = f"{rt_id} {rt_name} {rt_platform}".lower()
+            if "ios" not in combined and "ipados" not in combined:
+                continue
+            available_rt_ids.add(rt_id)
+            available_runtimes.append(
+                {
+                    "identifier": rt_id,
+                    "name": rt_name,
+                    "version": str(rt.get("version") or ""),
+                }
+            )
+
+    if not available_runtimes:
+        diagnostics.append("No available iOS or iPadOS Simulator runtime was found.")
+        return _result(EXIT_IOS_MISSING_RUNTIME_OR_DEVICE, "missing_simulator_runtime_or_device")
+
+    rc_dev, out_dev, err_dev = _run_readonly_cmd([xcrun, "simctl", "list", "devices", "available", "--json"])
+    if rc_dev != 0 or not out_dev:
+        diagnostics.append(f"xcrun simctl list devices failed ({rc_dev}): {err_dev or 'empty output'}")
+        return _result(EXIT_IOS_MISSING_XCODE, "missing_xcode_or_simctl")
+    try:
+        dev_payload = json.loads(out_dev)
+    except ValueError as exc:
+        diagnostics.append(f"Invalid simctl devices JSON: {exc}")
+        return _result(EXIT_IOS_MISSING_XCODE, "missing_xcode_or_simctl")
+
+    dev_filter = (device or "").strip().lower()
+    raw_devices = dev_payload.get("devices") if isinstance(dev_payload, dict) else {}
+    if isinstance(raw_devices, dict):
+        for rt_key, devs in raw_devices.items():
+            if available_rt_ids and rt_key not in available_rt_ids:
+                continue
+            if not isinstance(devs, list):
+                continue
+            for d in devs:
+                if not isinstance(d, dict):
+                    continue
+                if d.get("isAvailable") is False:
+                    continue
+                d_udid = str(d.get("udid") or "")
+                d_name = str(d.get("name") or "")
+                d_state = str(d.get("state") or "")
+                if dev_filter:
+                    if d_udid.lower() != dev_filter and dev_filter not in d_name.lower():
+                        continue
+                else:
+                    if plat_norm == "ipados" and "ipad" not in d_name.lower():
+                        continue
+                    if plat_norm == "ios" and "iphone" not in d_name.lower():
+                        continue
+                if require_booted and d_state.lower() != "booted":
+                    continue
+                matching_devices.append(
+                    {
+                        "udid": d_udid,
+                        "name": d_name,
+                        "state": d_state,
+                        "runtime": rt_key,
+                    }
+                )
+
+    if not matching_devices:
+        reason = (
+            f"No matching {'booted ' if require_booted else ''}available Simulator device found "
+            f"for platform={plat_norm!r}" + (f", device={device!r}" if device else "") + "."
+        )
+        diagnostics.append(reason)
+        return _result(EXIT_IOS_MISSING_RUNTIME_OR_DEVICE, "missing_simulator_runtime_or_device")
+
+    capabilities.append("simctl")
+    return _result(EXIT_IOS_READY, "ready")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Manage isolated auto-refine session/run directories and synchronized iOS capture."
     )
     sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_doc = sub.add_parser(
+        "doctor",
+        help="Read-only diagnostic check for iOS/iPadOS Simulator capture readiness (never queues or boots).",
+    )
+    p_doc.add_argument("--platform", default="ios", choices=["ios", "ipados"], help="Target Simulator platform.")
+    p_doc.add_argument("--device", default="", help="Optional Simulator device name substring or UDID.")
+    p_doc.add_argument(
+        "--require-booted",
+        action="store_true",
+        default=False,
+        help="Require at least one matching Simulator device to already be in the Booted state.",
+    )
 
     p_init = sub.add_parser("init-session", help="Initialize or advance a session directory to run-N.")
     p_init.add_argument("--runs-root", default=os.path.join(".auto-refine", "runs"))
@@ -666,6 +881,15 @@ def main() -> int:
     p_rec.add_argument("command", nargs=argparse.REMAINDER, help="Target test command prefixed with `--`.")
 
     args = parser.parse_args()
+    if args.cmd == "doctor":
+        code, report = run_ios_doctor(
+            platform=args.platform,
+            device=args.device,
+            require_booted=args.require_booted,
+        )
+        print(json.dumps(report, indent=2))
+        return code
+
     if args.cmd == "init-session":
         proj_cfg = load_project_config_defaults(args.project_config)
         product = args.product or proj_cfg.get("app_name")
@@ -695,6 +919,9 @@ def main() -> int:
             cmd = cmd[1:]
         if not cmd:
             parser.error("record-case requires a test command after `--`.")
+        # Test-time work runs through the machine-local `test` queue (AR-14).
+        import work_queue  # noqa: E402
+        work_queue.ensure_queued(label=f"record_ios_probe record-case {args.case_id}")
         res = record_ios_case(
             run_dir=args.run_dir,
             case_id=args.case_id,

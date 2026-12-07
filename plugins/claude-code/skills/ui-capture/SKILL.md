@@ -32,7 +32,16 @@ Every capture run MUST populate `.auto-refine/runs/<session_id>/run-<N>/`:
 
 ## Workflow
 
-1. **Initialize or Reuse Run Directory**
+1. **Initialize or Reuse Run Directory & Verify Target Readiness**
+   - When executing on an external worker, verify both the required platform
+     capabilities (`xcode`, `simctl`, `ci-idle` for `ios`/`ipados`; `virtual`,
+     `xcode`, `cua-driver`, `ci-idle` for `macos`) and whole-host
+     `isolation: "exclusive"` were granted (wait `retryAfterSeconds` on
+     `CAPACITY_BUSY`; fall back to the local `test` queue on
+     `CAPABILITY_UNAVAILABLE` or unisolated providers), stage
+     sources cleanly via `stage_workspace.py pack` / `unpack`, and confirm
+     `record_ios_probe.py doctor` (`ios`/`ipados`) or
+     `record_macos_probe.py doctor` (`macos`) exits `0` before recording.
    - When the caller passes an existing `--run-dir` or `--session-dir`, use it directly.
    - Otherwise allocate the next `run-<N>` directory cleanly:
      ```bash
@@ -95,5 +104,9 @@ Every capture run MUST populate `.auto-refine/runs/<session_id>/run-<N>/`:
      - **Relay extraction contract (`mcp-relay v0.23+`)**: Prefer declaring `run-<N>` directly as a directory extraction on `relay_acquire` rather than wrapping it in a tarball. `mcp-relay v0.23+` writes declared outputs under `extractions/<YYYYMMDDTHHMMSSZ>-<seq>/<relative-path>` preserving original filenames, reuses unchanged prior extractions on `relay_finish`, and returns every delivered entry in `relay_finish.extractions` with its exact host `destination` path.
    - **Other platforms** (e.g., Web via Playwright/OBS): write the same `cases/<case_id>/` files (`video.mp4`, `recording_meta.json`, `test.log`, and optional `probe.jsonl`) and register them in `run_manifest.json`.
 
-4. **Return Compact Handoff**
+4. **Slice Remotely (When Offloaded) & Return Compact Handoff**
+   - When running inside a verified `exclusive` external worker, run
+     `prepare_audit_jobs.py --run-dir "$run_dir"` inside the guest so the host
+     only runs `prepare_audit_jobs.py --rebase-only --run-dir "$host_run_dir"`
+     after extraction (bypassing the host's local `test` queue).
    - Report ONLY `session_id`, `run_index`, `run_dir`, `run_manifest.json` path, every delivered extraction's exact host `destination` path returned by `relay_finish` (when running via `relay-operator`, never omit `destination` or leave the parent agent to guess paths with `find -name`), recorded `case_id` list, and pass/fail exit codes to the parent agent. Keep noisy build/xcodebuild logs in `test.log`.
