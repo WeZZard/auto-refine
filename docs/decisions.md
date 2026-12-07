@@ -350,3 +350,72 @@
     HTTP routes (`AR-15`, `AC-24`, `AC-25`). (2026-12-05)
     - Refines: decisions 27 and 28, `docs/arch/report-pipeline.md`, and
       `docs/acceptance/report-reviewer.acceptance`.
+30. [User] Discover external test execution capabilities openly at prompt time
+    against a capability and whole-host exclusivity contract (`capabilities`
+    plus `isolation: "exclusive"` with live telemetry, `ci-idle`, and
+    control-host exclusion, without hardcoding any specific external provider
+    in Python scripts), offload full test-time workloads (compilation,
+    synchronized recording, frame slicing, and full regression tests) across
+    `macos`, `ios`, and `ipados` to verified exclusive external workers so they
+    bypass the local test queue, fall back immediately to local execution
+    serialized through one built-in machine-local `test` queue whenever
+    external resource isolation and exclusivity cannot be guaranteed, and
+    serialize branch landings per `(repository, branch)` merge target (`US-42`,
+    `US-43`, `AR-14`, `AR-16`, `AC-26`, `AC-27`). (2026-12-06)
+    - The user's words (2026-12-06): "I deployed three AutoRefine tasks: -
+      Focus on a Mac OS app - Focus on an iPhone app - Focus on an iPad app.
+      These three tests are running on the same machine. During the tests there
+      are some animation tests that are very sensitive to CPU usage. Since
+      there are three tasks, sometimes the CPU usage is fully occupied by one
+      task and another task can share limited CPU slices. The animation tasks
+      failed but there were false negatives." / "Go with this design."
+    - The user's words (2026-12-06, translated from Chinese): "AutoRefine is
+      distributed as a standalone plugin, so we cannot assume every user has a
+      multi-machine pool like ours... AutoRefine should not assume it executes
+      tasks on a single machine; instead, it should discover external
+      capabilities and relay test tasks to external systems... Do you plan to
+      hardcode mcp-relay, or use the prompt to discover external capabilities?
+      ... External capability discovery should also verify whether the external
+      capability can ensure resource isolation and exclusivity. Refer to MCP
+      Relay's latest capabilities design, and when discovering external
+      capabilities, if an external capability cannot guarantee resource
+      isolation, we run on the local machine instead."
+    - Refines: `docs/intents.md`, `docs/glossory.md`, `docs/user-stories/`,
+      `docs/arch/`, `docs/acceptance/`, `core/scripts/`, `core/references/`,
+      and `core/prompts/`.
+31. [Agent, taken by the user on 2026-12-06] When an external exclusive
+    provider offers the required capabilities but all eligible worker hosts are
+    temporarily occupied (`CAPACITY_BUSY`, `retryable: true`,
+    `retryAfterSeconds`), enter a non-blocking wait (`retryAfterSeconds`) and
+    retry rather than overloading the local control host, falling back
+    immediately to the local `test` queue only when no external provider is
+    present, when an external provider cannot guarantee `exclusive` resource
+    isolation, or when `CAPABILITY_UNAVAILABLE` (`retryable: false`) is
+    returned (`US-43`, `AR-16`, `AC-27`). (2026-12-06)
+    - The user's words (2026-12-06): "Go with this design."
+    - Agent's reading: Adopts recommended Option A on Decision 2 of the
+      reviewed design specification.
+    - Refines: decision 30.
+32. [Agent, taken by the user on 2026-12-06] Map `ios` and `ipados` simulator
+    workloads to `require: ["xcode", "simctl", "ci-idle"]` with
+    `isolation: "exclusive"` (supporting scarcity-aware placement across
+    `durable` and `virtual` workers verified by read-only
+    `record_ios_probe.py doctor`), and map `macos` desktop workloads to
+    pre-authorized `virtual` images (or
+    `require: ["virtual", "xcode", "cua-driver", "ci-idle"]`) with
+    `isolation: "exclusive"` verified by `record_macos_probe.py doctor`
+    (`US-43`, `AR-16`, `AC-27`). (2026-12-06)
+    - The user's words (2026-12-06): "Go with this design."
+    - Agent's reading: Adopts recommended Option A on Decision 3 of the
+      reviewed design specification.
+    - Refines: decision 30.
+33. [Agent, taken under the standing default] Serve the built-in machine-local
+    `test` queue and per-target `merge-<hash>` queues with one zero-daemon
+    stdlib script (`core/scripts/work_queue.py`, including read-only
+    `host-id`), add symlink-safe source workspace packaging
+    (`core/scripts/stage_workspace.py`), add read-only
+    `record_ios_probe.py doctor`, and add zero-`ffmpeg`
+    `prepare_audit_jobs.py --rebase-only` so extracted remote `run-<N>/` slices
+    relocate onto host paths in milliseconds without entering the local `test`
+    queue (`AR-14`, `AR-16`, `AC-26`, `AC-27`). (2026-12-06)
+    - Refines: decisions 30, 31, and 32.

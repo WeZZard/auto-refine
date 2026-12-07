@@ -24,3 +24,5 @@ VM Maintainer
 1. US-15: Single-VM-to-cluster migration isolation and multi-node sync verification.
 2. US-16: Multi-node image sync monitoring, staleness alerts, and synced-host lease filtering.
 3. US-39: Compact, lossless cross-platform `SKILL.md` bundles with reference offload, controller session helpers, and strict 24 KB build-time enforcement.
+4. US-42: Serialize local test-time workloads through a machine-local test-time queue and serialize branch landings through per-target merge queues.
+5. US-43: Offload macOS, iOS, and iPadOS test-time workloads to capability-matched external workers with whole-host exclusive isolation and automatic local-queue fallback.

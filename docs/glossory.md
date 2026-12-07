@@ -19,6 +19,11 @@
 - **Refinement Round**: A single iterative audit-and-fix pass (`round_id`, such as `round_01`) inside a Session that explores a path on the Session's shared Exploration Map and records zero or more resolved defects.
 - **Session Catalog List**: The historical list of AutoRefine Sessions (`RG-6`) rendered at `GET /` on the Report DevServer (`serve_reports.py`).
 - **Round Focus Filter**: The inline filter chip control (`Refined` vs. `All`) inside `By Round` mode of `Left Navigation Sidebar` (`RG-1`) that defaults to rounds with refinements while allowing one-click inspection of zero-defect clean audit rounds.
+- **Work Item**: One command with its working directory, inherited environment, label, and time limit, submitted to a queue and executed by its own detached runner process.
+- **Test-Time Queue**: The machine-local, one-slot, first-in-first-out `test` queue shared by every local `auto-refine` session across all agent runtimes on one host, bypassed only when test-time execution runs on an external worker with verified whole-host `exclusive` isolation.
+- **Merge Queue**: A one-slot, first-in-first-out queue (`merge-<hash>`) serializing fast-forward landings onto one target repository and branch.
+- **Whole-Host Exclusive Isolation**: The external execution admission guarantee (`isolation: "exclusive"`) that locks an entire external worker host, excludes the local control host, and enforces live CPU (`cpu_busy_pct < 35%`), memory, thermal, and `ci-idle` telemetry checks.
+- **Audit Plan Path Rebase**: The zero-`ffmpeg`, unqueued host-side path relocation pass (`prepare_audit_jobs.py --rebase-only`) that rewrites guest absolute paths inside an extracted `audit_plan.json` onto the host repository's `run-<N>/` directory and verifies every sliced PNG exists on disk.
 
 ## Identifier Prefixes
 

@@ -35,3 +35,5 @@ VM Maintainer
 5. AC-14: Release secret bundling and isolated-keychain signing identity / Team ID auto-extraction (`tools/setup_release_secrets.py`).
 6. AC-22: Exception-safe Core Animation `presentationLayer`, time-conversion, and layer-property inspection across iOS and macOS continuity probes (`AR-12`).
 7. AC-23: Lossless `SKILL.md` simplification, `24,000`-byte strict build budget, cross-platform strict validation, and `refine_controller.py` `bootstrap-session` / `finalize-session` helpers (`US-39`, `AR-13`).
+8. AC-26: Machine-local test-time queue and per-target merge queues run one work item at a time in submission order, report hardware `host_id`, recover from dead runners and timeouts, run nested items inline, and keep merge targets isolated (`US-42`, `AR-14`).
+9. AC-27: Capability- and exclusive-isolation-gated external offload, iOS/iPadOS read-only doctor preflight, symlink-safe workspace packaging, and zero-`ffmpeg` `prepare_audit_jobs.py --rebase-only` host path relocation work end-to-end with local-queue fallback (`US-43`, `AR-16`).

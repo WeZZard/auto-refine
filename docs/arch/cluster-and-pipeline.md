@@ -56,3 +56,41 @@ flowchart LR
   - `bootstrap-session` validates `.auto-refine/config.json`, resolves product/platform/device defaults, allocates `<session_dir>/run-1/` via `record_ios_probe.init_session_and_run()`, writes `<session_dir>/state.json` plus `.auto-refine/active_session.json` and `.auto-refine/.gitignore`, optionally initializes `<session_dir>/exploration_map.json` when `--root-screen` is provided, and prints one consolidated JSON payload.
   - `finalize-session` resolves the active session, validates `<session_dir>/exploration_map.json` when present (exiting `2` on invalid maps), builds the offline report via `build_report.build_report()`, ensures the singleton HTTP server via `serve_reports.ensure_server()` unless `--no-serve` is set, and returns one consolidated status JSON object.
 - Reference partitioning moves complete protocol runbooks and edge-case details into `core/references/macos-vm-setup.md` (`## 0. Pre-Run Gate (CK-1 & CK-2) & Re-Prompt Briefing Protocol`), `core/references/continuity-probe.md` (Section 3 relay extraction hygiene), and `core/references/comparison-report.md` (Section 1 Accessibility Tree annotation preference and `--status fail` retry logging), keeping `core/prompts/auto-refine.skill.md` focused on top-level control flow, mandatory invariants, and explicit reference pointers.
+
+## AR-14: Machine-Local FIFO Test-Time Queue, Hardware Host-ID Inspection, and Per-Target Merge Queues (`core/scripts/work_queue.py`)
+
+```mermaid
+flowchart LR
+    S1["Local Session A (any runtime)"] -->|submit / ensure_queued| TQ["Local test queue (1-slot FIFO)"]
+    S2["Local Session B (any runtime)"] -->|submit / ensure_queued| TQ
+    TQ -->|one at a time| RN["Detached runner with 2s heartbeat and timeout"]
+    S1 -->|wait / status| RN
+    M1["Session A (worktree 1)"] -->|submit| MQ1["Merge queue: repo X, branch main"]
+    M2["Session C (repo Y)"] -->|submit| MQ2["Merge queue: repo Y, branch main"]
+```
+
+- **Queues (`work_queue.py`):** Each queue is stored as a directory under `$AUTO_REFINE_QUEUE_ROOT`, or `~/Library/Application Support/AutoRefine/queues` on macOS, or `${XDG_STATE_HOME:-~/.local/state}/auto-refine/queues` elsewhere. The `test` queue is machine-local for all workloads executing on the local host (including local single-host VMs). Each merge queue is named `merge-<hash>`, where `<hash>` hashes the real path of the target repository's common Git directory and the target branch so worktrees of one repository share a merge queue while distinct targets never collide.
+- **Work Items and Slot Ordering:** Each work item captures a command, working directory, inherited environment, label, and time limit in `items/<seq>.json` with output streamed to `items/<seq>.log`, identified by `<queue>.<seq>`. Sequence numbers and slot promotion run under a short `fcntl.flock` critical section on `queue.lock` that is never held while a command executes, and each item runs inside its own detached session runner process so caller tool timeouts never terminate running tests.
+- **Liveness, Recovery, and Nesting:** Each runner updates a heartbeat file every 2 seconds, and any item whose runner process exits or whose heartbeat is stale for more than 30 seconds is marked `abandoned` (exit `69`) and cleared for the next queued item. Commands exceeding their time limit (default `3600` seconds for `test`, `1800` seconds for merge queues, `0` disables) terminate their process group and exit `124`. Inside a running item, `AUTO_REFINE_QUEUE_ITEM=<queue>` causes nested `run` into the same queue to execute inline and nested `submit` to fail with exit `2`.
+- **Hardware Host Identity (`host-id`) and Integration:** `host_machine_id()` reads the macOS hardware UUID (`IOPlatformUUID`) via `libSystem.B.dylib` `gethostuuid()` inside standard sandboxes without creating queue directories, and `work_queue.py host-id` outputs `{"host_id": ..., "platform": ...}`. Local `record_ios_probe.py record-case`, `record_macos_probe.py record-case`, `extract_frames.py`, and non-rebase `prepare_audit_jobs.py` calls re-run themselves through `test` via `work_queue.ensure_queued()` unless `AUTO_REFINE_QUEUE=off` or already inside a `test` item, while tasks offloaded to verified `exclusive` external workers execute outside the local `test` queue.
+
+## AR-16: Capability- and Exclusivity-Gated External Offload, iOS/iPadOS Read-Only Doctor, Symlink-Safe Staging, and Zero-`ffmpeg` Audit Plan Rebasing (`core/scripts/record_ios_probe.py`, `core/scripts/stage_workspace.py`, `core/scripts/prepare_audit_jobs.py`)
+
+```mermaid
+flowchart TD
+    D["Open Prompt Discovery (capabilities + isolation: exclusive)"] --> G{"Whole-host exclusive isolation guaranteed?"}
+    G -->|No or CAPABILITY_UNAVAILABLE| L["Local fallback: execute through built-in test queue (AR-14)"]
+    G -->|Yes| A{"Worker available now?"}
+    A -->|CAPACITY_BUSY| W["Non-blocking wait (retryAfterSeconds) and retry"]
+    W --> A
+    A -->|Exclusive lease granted| ST["stage_workspace.py pack -> external guest unpack"]
+    ST --> DR["Guest read-only doctor (record_ios_probe.py / record_macos_probe.py)"]
+    DR --> EX["Guest compile + record-case + prepare_audit_jobs.py + full_test_command"]
+    EX --> RB["Host extract run-N -> prepare_audit_jobs.py --rebase-only (<10ms, no queue)"]
+    RB --> AU["Host blind visual-auditor + build_report.py + merge queue"]
+```
+
+- **Capability and Exclusivity Gate:** Prompt-level discovery evaluates available external execution capabilities against the standard `capabilities` contract (`require: ["xcode", "simctl", "ci-idle"]` for `ios` and `ipados`; pre-authorized `virtual` image or `require: ["virtual", "xcode", "cua-driver", "ci-idle"]` for `macos`) together with `isolation: "exclusive"` (whole-host lock, control-host exclusion, `cpu_busy_pct < 35%`, healthy memory/thermal state, and `ci-idle`). External providers that cannot guarantee whole-host exclusivity or return `CAPABILITY_UNAVAILABLE` are rejected immediately in favor of local execution through `AR-14`, whereas temporary `CAPACITY_BUSY` refusals enter a non-blocking wait for `retryAfterSeconds`.
+- **Read-Only iOS/iPadOS Preflight (`record_ios_probe.py doctor`):** `run_ios_doctor()` runs read-only without queueing or booting simulators, reports `host_id` and `capabilities`, and verifies `xcrun` / `xcodebuild` / `simctl` (exit `11`), `clang` and `iphonesimulator` SDK (exit `17`), `ffmpeg` and `ffprobe` (exit `12`), and available iOS/iPadOS Simulator runtimes and matching devices (exit `16`, supporting `--platform ios|ipados`, `--device`, and `--require-booted`). `record_macos_probe.py doctor` also emits `host_id` in its JSON report.
+- **Symlink-Safe Source Staging (`core/scripts/stage_workspace.py`):** `pack` creates a single regular `.tar.gz` archive excluding `.git/`, `.auto-refine/`, `.auto-refine-runtime/`, `DerivedData/`, `.build/`, `__pycache__/`, and `.DS_Store`, dereferencing intra-repo symlinks into regular files, rejecting symlinks that escape the repository root, and optionally bundling skill `scripts/` and `probes/` under `.auto-refine-runtime/`. `unpack` validates every tar member against traversal, absolute paths, and non-regular link/device types before extracting.
+- **Zero-`ffmpeg` Host Path Relocation (`prepare_audit_jobs.py --rebase-only`):** `prepare_audit_jobs()` writes portable `rel_path` fields alongside `path` in every frame entry of `audit_plan.json`. Running `prepare_audit_jobs.py --rebase-only --run-dir <host_run_dir>` bypasses `work_queue.ensure_queued()` and `ffmpeg`/`ffprobe`, rewrites `plan["run_dir"]` and every frame's `path` to `os.path.abspath(host_run_dir)`, rejects `..` traversal, and verifies every referenced PNG exists on disk.

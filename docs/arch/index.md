@@ -24,3 +24,5 @@ Cluster & Pipeline Refinements
 3. AR-6: Isolated-keychain PKCS#12 auto-extraction and bundled release secret provisioning (`tools/setup_release_secrets.py`, `core/scripts/build_macos_probe.py`, `.github/workflows/release-macos-recorder.yml`).
 4. AR-12: Exception-safe Core Animation `presentationLayer`, time-conversion, and layer-property inspection across iOS and macOS continuity probes (`AutoRefineContinuityProbe.m`, `AutoRefineMacContinuityProbe.m`).
 5. AR-13: Lossless `SKILL.md` reference partitioning, controller `bootstrap-session` / `finalize-session` helpers, and `24,000`-byte build-time enforcement (`core/prompts/auto-refine.skill.md`, `core/references/`, `core/scripts/refine_controller.py`, `tools/build_plugins.py`).
+6. AR-14: Machine-local FIFO test-time queue, hardware host-ID inspection, and per-target merge queues (`core/scripts/work_queue.py`).
+7. AR-16: Capability- and exclusive-isolation-gated external test offload, iOS/iPadOS read-only doctor preflight, symlink-safe workspace staging, and zero-`ffmpeg` audit-plan path rebasing (`core/scripts/record_ios_probe.py`, `core/scripts/stage_workspace.py`, `core/scripts/prepare_audit_jobs.py`).

@@ -95,10 +95,28 @@ refinement begins immediately. If no stop boundary was given, ask immediately
    - Create or resume `playtest-ledger.md` per
      [./references/ledger-template.md](./references/ledger-template.md),
      recording the Design Charter from `design_principles` and `hig_standard`.
-5. **macOS Pre-Run Environment & Setup Gate (`platform == "macos"` only).**
-   Complete this mandatory gate before Step 3 so `ui-capture` subagents remain
-   strictly non-interactive; full procedures and exit-code details live in
-   [./references/macos-vm-setup.md](./references/macos-vm-setup.md) (Section 0):
+5. **Pre-Run External Capability, Exclusivity & Environment Gate (`macos`, `ios`, `ipados`).**
+   Do not assume test execution must run on the local machine; discover
+   external execution capabilities openly from the session's available tools
+   against a **capabilities + whole-host exclusivity** gate (without hardcoding
+   a single provider in Python scripts; full rules in
+   [./references/continuity-probe.md](./references/continuity-probe.md) and
+   [./references/work-queue.md](./references/work-queue.md)):
+   - **External Capability & `exclusive` Gate (`macos`, `ios`, `ipados`):**
+     Require `["xcode", "simctl", "ci-idle"]` with `isolation: "exclusive"` for
+     `ios`/`ipados` (verified via read-only `record_ios_probe.py doctor`), and
+     a pre-authorized `virtual` image (or
+     `["virtual", "xcode", "cua-driver", "ci-idle"]`) with
+     `isolation: "exclusive"` for `macos`. If no external capability exists, if
+     an external tool cannot guarantee whole-host resource isolation (locking
+     the worker host, excluding `control`, and passing live telemetry/`ci-idle`
+     checks), or on `CAPABILITY_UNAVAILABLE`, execute locally through the
+     built-in `test` queue. On temporary `CAPACITY_BUSY`, wait non-blockingly
+     for `retryAfterSeconds` and retry.
+   - **macOS Pre-Run Setup Gate (`platform == "macos"` only):**
+     Complete this mandatory gate before Step 3 so `ui-capture` subagents remain
+     strictly non-interactive; full procedures and exit-code details live in
+     [./references/macos-vm-setup.md](./references/macos-vm-setup.md) (Section 0):
    - **Stage A (`CK-1` — Target Topology):** Inspect
      `~/.config/auto-refine/macos-env.json` (`record_macos_probe.py env-config --show`);
      never store personal VM paths or host topology in shared
@@ -175,23 +193,28 @@ python3 $SKILL_SCRIPTS/refine_controller.py check --session-dir "$session_dir" -
 - **Exit `10` (`wrap_up`)**: Stop starting rounds and jump to **Step 4: Wrap-Up**.
 
 1. **Delegate Execution & Capture via Isolated Subagent (`ui-capture` skill).**
-   - Follow [./references/recording-pitfalls.md](./references/recording-pitfalls.md)
-     and [./references/continuity-probe.md](./references/continuity-probe.md)
-     (Section 3 covers macOS host-compile -> VM-stage -> VM-capture ->
-     host-extract, `mcp-relay v0.23+` `extractions[].destination` without blind
-     `find`, and `set -euo pipefail` + `test -f "$ARCHIVE"` + `</dev/null` for
-     any archive unpack).
+   - Follow [./references/recording-pitfalls.md](./references/recording-pitfalls.md),
+     [./references/continuity-probe.md](./references/continuity-probe.md)
+     (Section 3 covers capability- & `exclusive`-gated remote offload via
+     `stage_workspace.py`, `mcp-relay v0.23+` `extractions[].destination`
+     without blind `find`, and `set -euo pipefail` + `test -f "$ARCHIVE"` +
+     `</dev/null` for any archive unpack), and
+     [./references/work-queue.md](./references/work-queue.md).
    - Delegate test execution, instrumentation, and synchronized recording to an
-     isolated subagent (or `relay-operator` / VM runner) equipped with
+     isolated subagent (or verified `exclusive` external worker) equipped with
      `ui-capture`, and confirm `run_manifest.json` plus
      `cases/<case_id>/{video.mp4,recording_meta.json,test.log,probe.jsonl}`.
 2. **Deterministically Slice Native Frames & Plan Audit Jobs.**
    - **MUST NOT** resample by wall-clock intervals (`-r fps`) or apply hardcoded
      pixel-diff anomaly thresholds.
-   - Run `python3 $SKILL_SCRIPTS/prepare_audit_jobs.py --run-dir "$run_dir"`
-     (mapping `CLOCK_UPTIME_RAW` intervals onto decoded I/P/B frames into
-     `slices/` and `audit_plan.json`; fall back to `extract_frames.py` for legacy
-     single-video captures without `cases/`).
+   - When frames were already sliced inside an external `exclusive` worker and
+     extracted to `$run_dir`, run
+     `python3 $SKILL_SCRIPTS/prepare_audit_jobs.py --rebase-only --run-dir "$run_dir"`
+     (zero `ffmpeg`, unqueued). Otherwise run
+     `python3 $SKILL_SCRIPTS/prepare_audit_jobs.py --run-dir "$run_dir"`
+     (self-queued on the local `test` queue; maps `CLOCK_UPTIME_RAW` intervals
+     onto decoded I/P/B frames into `slices/` and `audit_plan.json`; fall back
+     to `extract_frames.py` for legacy single-video captures without `cases/`).
    - On the first capture of a `path_id`, save its initial baseline via
      `exploration_map.py record-baseline` so retries never overwrite Before state.
 3. **Infer Continuity Semantics & Fan Out Blind `visual-auditor` Jobs (1 PNG Per Turn).**
@@ -238,8 +261,13 @@ python3 $SKILL_SCRIPTS/refine_controller.py check --session-dir "$session_dir" -
    - Archive verified frames and prune raw dumps via `archive_wave.py` (never
      deleting `$session_dir/report/` or `$session_dir/exploration_map.json`),
      update `playtest-ledger.md`, run `static_check_command` and
-     `full_test_command`, commit the verified wave, record the checkpoint via
+     `full_test_command` (in the external `exclusive` worker when offloaded, or
+     via `work_queue.py` `test` queue when local), commit the verified wave,
+     land on a shared branch only through that branch's `merge-<hash>` queue
+     (`work_queue.py run --merge-target`), record the checkpoint via
      `refine_controller.py record-wave`, and re-boot simulators if shut down.
+     Follow [./references/work-queue.md](./references/work-queue.md) and never
+     add custom locks.
 
 ## Step 4: Wrap-Up
 

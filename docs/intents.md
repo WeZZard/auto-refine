@@ -89,6 +89,26 @@ overrides `docs/decisions.md`.
      keyboard up and down arrows. That's it. Currently the exploration map just
      shows the explorations of each round and I think that is okay." / "I'll
      take your recommendations"
+8. AutoRefine discovers external execution capabilities openly at prompt time
+   against a `capabilities` plus whole-host `isolation: "exclusive"` contract
+   (without hardcoding a specific external provider in Python scripts),
+   offloads full `macos`, `ios`, and `ipados` test-time workloads to verified
+   exclusive external workers so they bypass the local test queue, waits
+   non-blockingly on `CAPACITY_BUSY`, falls back immediately to a built-in
+   machine-local FIFO `test` queue whenever external resource exclusivity is
+   absent or unguaranteed, and serializes branch landings through per-target
+   merge queues (see decisions 30, 31, 32, and 33).
+   - The user's words (2026-12-06): "I deployed three AutoRefine tasks: - Focus
+     on a Mac OS app - Focus on an iPhone app - Focus on an iPad app. These
+     three tests are running on the same machine. During the tests there are
+     some animation tests that are very sensitive to CPU usage... The animation
+     tasks failed but there were false negatives." / "Go with this design."
+   - The user's words (2026-12-06, translated from Chinese): "AutoRefine should
+     not assume it executes tasks on a single machine; instead, it should
+     discover external capabilities and relay test tasks to external systems...
+     Refer to MCP Relay's latest capabilities design, and when discovering
+     external capabilities, if an external capability cannot guarantee resource
+     isolation, we run on the local machine instead."
 
 ## Standing Defaults
 

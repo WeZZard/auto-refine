@@ -382,6 +382,7 @@ def _extract_settled_grid_frames(
     target_fps: float,
     skip_extract: bool = False,
     coded_pool: dict[int, str] | None = None,
+    run_abs: str | None = None,
 ) -> list[dict[str, Any]]:
     """Extract settled coded frames named on the 0-based `target_fps` grid (`frame_<n:05d>.png`)."""
     if not skip_extract:
@@ -409,16 +410,18 @@ def _extract_settled_grid_frames(
                 files = extract_frames.extract_frame_slice(video_path, tmp_dir, idx, idx)
                 os.replace(files[0], dst)
                 os.rmdir(tmp_dir)
-        results.append(
-            {
-                "path": dst,
-                "filename": filename,
-                "frame_index": grid_n,
-                "coded_index": idx,
-                "pts_sec": round(pts_sec, 6),
-                "pict_type": frame_table[idx]["pict_type"],
-            }
-        )
+        rel_path = os.path.relpath(dst, run_abs).replace(os.sep, "/") if run_abs else None
+        entry_meta: dict[str, Any] = {
+            "path": dst,
+            "filename": filename,
+            "frame_index": grid_n,
+            "coded_index": idx,
+            "pts_sec": round(pts_sec, 6),
+            "pict_type": frame_table[idx]["pict_type"],
+        }
+        if rel_path is not None:
+            entry_meta["rel_path"] = rel_path
+        results.append(entry_meta)
     return results
 
 
@@ -526,6 +529,10 @@ def prepare_audit_jobs(
                     frames_meta = [
                         {
                             "path": os.path.join(slice_dir, str(entry["filename"])),
+                            "rel_path": os.path.relpath(
+                                os.path.join(slice_dir, str(entry["filename"])),
+                                run_abs,
+                            ).replace(os.sep, "/"),
                             **entry,
                         }
                         for entry in planned
@@ -617,6 +624,7 @@ def prepare_audit_jobs(
                     target_fps=target_fps,
                     skip_extract=skip_extract,
                     coded_pool=coded_pool,
+                    run_abs=run_abs,
                 )
                 items.append(
                     {
@@ -680,11 +688,104 @@ def prepare_audit_jobs(
     }
 
 
+def _resolve_portable_frame_rel_path(frame: dict[str, Any], old_run_dir: str) -> str:
+    """Resolve a safe POSIX relative path under `run_dir` for one frame entry."""
+    raw_rel = frame.get("rel_path")
+    if isinstance(raw_rel, str) and raw_rel.strip():
+        candidate = raw_rel.strip().replace("\\", "/")
+    else:
+        raw_path = str(frame.get("path") or "").strip().replace("\\", "/")
+        if not raw_path:
+            raise ValueError("Frame entry is missing both 'rel_path' and 'path'.")
+        old_prefix = old_run_dir.strip().replace("\\", "/").rstrip("/")
+        if old_prefix and raw_path.startswith(old_prefix + "/"):
+            candidate = raw_path[len(old_prefix) + 1 :]
+        elif "/slices/" in raw_path:
+            candidate = "slices/" + raw_path.split("/slices/", 1)[1]
+        elif raw_path.startswith("slices/"):
+            candidate = raw_path
+        elif not raw_path.startswith("/"):
+            candidate = raw_path
+        else:
+            raise ValueError(f"Cannot derive relative path inside run_dir from {raw_path!r}")
+
+    if candidate.startswith("/") or ":" in candidate.split("/", 1)[0]:
+        raise ValueError(f"Unsafe absolute relative frame path: {candidate!r}")
+    parts = [p for p in candidate.split("/") if p not in ("", ".")]
+    if not parts or any(p == ".." for p in parts):
+        raise ValueError(f"Unsafe traversal in frame path: {candidate!r}")
+    return "/".join(parts)
+
+
+def rebase_audit_plan(run_dir: str) -> dict[str, Any]:
+    """Rewrite guest absolute paths inside `audit_plan.json` onto `run_dir` without ffmpeg or queueing."""
+    new_run_abs = os.path.abspath(os.path.expanduser(run_dir))
+    real_run_abs = os.path.realpath(new_run_abs)
+    plan_path = os.path.join(new_run_abs, "audit_plan.json")
+    if not os.path.isfile(plan_path):
+        raise FileNotFoundError(f"Missing audit_plan.json: {plan_path}")
+
+    with open(plan_path, "r", encoding="utf-8") as fh:
+        plan = json.load(fh)
+    if not isinstance(plan, dict):
+        raise ValueError(f"Invalid audit_plan.json payload in {plan_path}")
+
+    old_run_dir = str(plan.get("run_dir") or "")
+    plan["run_dir"] = new_run_abs
+    rebased_frames = 0
+
+    def _rebase_frame_list(frames: Any) -> None:
+        nonlocal rebased_frames
+        if not isinstance(frames, list):
+            return
+        for frame in frames:
+            if not isinstance(frame, dict):
+                continue
+            rel_norm = _resolve_portable_frame_rel_path(frame, old_run_dir)
+            new_path = os.path.abspath(os.path.join(new_run_abs, rel_norm))
+            real_new_path = os.path.realpath(new_path)
+            if os.path.commonpath([real_run_abs, real_new_path]) != real_run_abs:
+                raise ValueError(f"Rebased frame path escapes run_dir: {rel_norm!r}")
+            if not os.path.isfile(new_path):
+                raise FileNotFoundError(f"Missing rebased slice PNG: {new_path}")
+            frame["rel_path"] = rel_norm
+            frame["path"] = new_path
+            rebased_frames += 1
+
+    jobs = plan.get("jobs") or []
+    for job in jobs:
+        if not isinstance(job, dict):
+            continue
+        _rebase_frame_list(job.get("frames"))
+        for item in job.get("items") or []:
+            if isinstance(item, dict):
+                _rebase_frame_list(item.get("frames"))
+
+    tmp_path = f"{plan_path}.{os.getpid()}.tmp"
+    with open(tmp_path, "w", encoding="utf-8") as fh:
+        json.dump(plan, fh, indent=2)
+        fh.write("\n")
+    os.replace(tmp_path, plan_path)
+
+    return {
+        "audit_plan_path": plan_path,
+        "run_dir": new_run_abs,
+        "rebased_frames": rebased_frames,
+        "job_count": len(jobs),
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Read a run-N directory, map probe intervals onto a 0-based fixed-FPS grid, and emit audit_plan.json."
     )
     parser.add_argument("--run-dir", required=True, help="Path to `.auto-refine/runs/<session_id>/run-<N>`.")
+    parser.add_argument(
+        "--rebase-only",
+        action="store_true",
+        default=False,
+        help="Rewrite guest absolute paths in an existing audit_plan.json onto --run-dir without ffmpeg or queueing.",
+    )
     parser.add_argument("--target-frames-per-job", type=int, default=80)
     parser.add_argument("--max-cases-per-job", type=int, default=10)
     parser.add_argument("--heavy-window-frames", type=int, default=40)
@@ -715,6 +816,18 @@ def main() -> int:
         help="Collapse contiguous runs of >= 3 identical coded_index frames inside continuity windows to entry/exit boundaries.",
     )
     args = parser.parse_args()
+    if args.rebase_only:
+        try:
+            summary = rebase_audit_plan(args.run_dir)
+        except (OSError, ValueError) as exc:
+            print(f"[prepare_audit_jobs] rebase error: {exc}", file=sys.stderr)
+            return 2
+        print(json.dumps(summary, indent=2))
+        return 0
+
+    # Test-time work runs through the machine-local `test` queue (AR-14).
+    import work_queue  # noqa: E402
+    work_queue.ensure_queued(label=f"prepare_audit_jobs {os.path.basename(os.path.normpath(args.run_dir))}")
 
     summary = prepare_audit_jobs(
         run_dir=args.run_dir,

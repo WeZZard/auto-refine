@@ -48,14 +48,82 @@ Each `(task-name, product-name, platform)` tuple runs in its own isolated
     - Enforces clean control-socket `stop` -> `recording_stopped` finalization (with automatic stop on socket `EOF`), non-empty `video.mp4`, and valid `probe_init` in `AUTO_REFINE_PROBE_LOG` before writing `recording_meta.json` (zero fallbacks and zero `TCC.db` writes).
     - Inside the AppKit target, `AutoRefineMacContinuityProbe.m` tracks active intervals on `CACurrentMediaTime()` across `mouse` (clicks/drags), `keyboard` (key down/up, shortcuts, typing bursts, key repeats), `gesture` (trackpad & `NSGestureRecognizer`), `scroll` (`NSEventTypeScrollWheel` / live `NSScrollView` scroll & momentum), `appkit_anim` (`NSAnimation` / `NSViewAnimation`), `ca_anim` (`CALayer`), `ca_action` (`CAAction`), `window` (`NSWindow` resize/sheet/fullscreen & `NSPopover`), and `metal_draw`, while filtering out passive hover/cursor moves, blinking `NSTextInsertionIndicator` carets, and indeterminate spinners. Joystick / game-controller events (`GCController` / HID gamepad) are **TBD**.
 
-## 3. macOS Host-Compile -> VM-Stage -> VM-Capture -> Host-Extract Topology
+## 3. Capability- & Exclusivity-Gated External Offload (`macos`, `ios`, `ipados`)
 
-When targeting macOS AppKit apps with an isolated VM (`isolated-vm`, such as Tart, UTM, Parallels, VMware, VirtualBuddy, Lume, or `mcp-relay`) prepared per `references/macos-vm-setup.md`:
+Do not assume test execution must run on the local control machine. Discover
+external execution capabilities openly from the session's available tools
+(MCP servers, subagents, skills, or machine-local configuration) against a
+strict **capabilities + whole-host exclusivity** gate (aligned with `mcp-relay`
+`DC-97`–`DC-99`, without hardcoding any single provider inside Python scripts):
 
-1. **Compile Probe & Target on Host:** Build the target `.app` in the host worktree (`xcodebuild ... build`) and build/cache `AutoRefineMacContinuityProbe.dylib` via `python3 build_macos_probe.py --sdk macosx --arch arm64`. (Ensure `AutoRefineMacRecorder.app` is already pre-baked into the VM image at `~/Library/Application Support/AutoRefine/AutoRefineMacRecorder.app`.)
-2. **Stage into VM & Run Preflight:** Copy the target `.app`, `AutoRefineMacContinuityProbe.dylib`, `record_macos_probe.py`, and `record_ios_probe.py` into the guest VM and confirm `record_macos_probe.py doctor` returns exit `0`.
-3. **Capture inside VM:** Run `record_macos_probe.py record-case` non-interactively (pass `--probe-mode harness` for driver scripts launching the target `.app` with `DYLD_INSERT_LIBRARIES` + `AUTO_REFINE_PROBE_LOG`), producing `run-<N>/run_manifest.json` and `cases/<case_id>/`.
-4. **Extract & Audit on Host:** Pull `run-<N>/` back to the host repository under `.auto-refine/runs/<session_id>/` (when using `mcp-relay v0.23+`, declare `run-<N>` directly as a directory extraction on `relay_acquire` rather than tarring, and copy from the exact host `extractions[].destination` path returned by `relay_finish` under `extractions/<YYYYMMDDTHHMMSSZ>-<seq>/<relative-path>`—never blindly search `relay-evidence/` with `find -name`; if unpacking any archive on the host, always use `set -euo pipefail`, verify `test -f "$ARCHIVE"` before invoking `tar`/`bsdtar`, and redirect stdin `</dev/null` so an empty path cannot stall on PTY stdin), run `prepare_audit_jobs.py`, and fan out blind `visual-auditor` jobs locally.
+- **Platform capability requests:**
+  - **`ios` / `ipados` Simulator:** `require: ["xcode", "simctl", "ci-idle"]`
+    with `isolation: "exclusive"` (supports scarcity-aware placement across
+    `durable` Macs and `virtual` macOS VMs; verified via read-only
+    `record_ios_probe.py doctor --platform <ios|ipados>`).
+  - **`macos` AppKit:** pre-authorized `virtual` image (or
+    `require: ["virtual", "xcode", "cua-driver", "ci-idle"]`) with
+    `isolation: "exclusive"` (verified via read-only
+    `record_macos_probe.py doctor`).
+- **Whole-host resource isolation veto:** An external capability is eligible
+  ONLY when it guarantees whole-host `isolation: "exclusive"` (locking the
+  entire remote worker host, excluding the local `control` host, and enforcing
+  live telemetry checks such as `cpu_busy_pct < 35%`, healthy memory/thermal
+  state, and `ci-idle`). If no external tool is available, if an external tool
+  cannot guarantee whole-host resource isolation (such as an unisolated shared
+  SSH host or a local single-host VM sharing the local CPU), or if the provider
+  returns `CAPABILITY_UNAVAILABLE` (`retryable: false`), fall back immediately
+  to local execution serialized through the built-in `test` queue
+  (`./references/work-queue.md`).
+- **Non-blocking wait on `CAPACITY_BUSY`:** When an external exclusive provider
+  offers the required capabilities but all eligible workers are currently
+  occupied (`CAPACITY_BUSY`, `retryable: true`, `retryAfterSeconds`), enter a
+  non-blocking wait for `retryAfterSeconds` and retry rather than spinning or
+  overloading the local control host.
+
+When offloading full test-time execution to a verified exclusive external worker
+(or an `isolated-vm` prepared per `references/macos-vm-setup.md`):
+
+1. **Pack Symlink-Safe Source Workspace on Host:** Bundle the target worktree
+   (excluding `.git/`, `.auto-refine/`, `DerivedData/`, `.build/`, and
+   `__pycache__/`, materializing intra-repo symlinks as regular files) together
+   with the skill runtime via:
+   ```bash
+   python3 <SCRIPT_PREFIX>/stage_workspace.py pack \
+     --repo <worktree_root> --out <archive.tar.gz> --include-skill-root <skill_root>
+   ```
+   (For legacy host-compile macOS VMs, pre-building the `.app` and
+   `AutoRefineMacContinuityProbe.dylib` on the host remains supported when
+   explicitly needed, but full remote build + capture + slicing keeps host CPU
+   free.)
+2. **Stage into Exclusive Worker & Run Read-Only Preflight:** Transfer the
+   archive into the acquired exclusive guest, unpack safely with
+   `stage_workspace.py unpack --archive <archive.tar.gz> --dest <guest_work>`,
+   and confirm `record_ios_probe.py doctor` (`ios`/`ipados`) or
+   `record_macos_probe.py doctor` (`macos`) exits `0` (checking `host_id` differs
+   from local `work_queue.py host-id`).
+3. **Compile, Capture, Slice, and Test Inside the Exclusive Worker:** Execute
+   probe build (`build_ios_probe.py` or `build_macos_probe.py`), target app/test
+   build, `record_ios_probe.py record-case` or `record_macos_probe.py record-case`
+   (pass `--probe-mode harness` for macOS driver scripts launching the `.app`
+   with `DYLD_INSERT_LIBRARIES` + `AUTO_REFINE_PROBE_LOG`), and
+   `prepare_audit_jobs.py --run-dir "$guest_run_dir"` inside the remote worker
+   (keeping the warm lease across a wave for fast incremental builds and running
+   wave `full_test_command` inside the same exclusive worker). Because execution
+   occurs on the remote exclusive worker, it bypasses the host's local `test`
+   queue completely.
+4. **Extract, Rebase Paths (`< 10 ms`), and Audit on Host:** Pull `run-<N>/`
+   back to the host repository under `.auto-refine/runs/<session_id>/` (when
+   using `mcp-relay v0.23+`, declare `run-<N>` directly as a directory
+   extraction on `relay_acquire` rather than tarring, and copy from the exact
+   host `extractions[].destination` path returned by `relay_finish` under
+   `extractions/<YYYYMMDDTHHMMSSZ>-<seq>/<relative-path>`—never blindly search
+   `relay-evidence/` with `find -name`; if unpacking any archive on the host,
+   always use `set -euo pipefail`, verify `test -f "$ARCHIVE"` before invoking
+   `tar`/`bsdtar`, and redirect stdin `</dev/null` so an empty path cannot stall
+   on PTY stdin). Run `python3 <SCRIPT_PREFIX>/prepare_audit_jobs.py --rebase-only --run-dir "$host_run_dir"`
+   (zero `ffmpeg`, unqueued, verifying every sliced PNG exists on disk), and fan
+   out blind `visual-auditor` jobs locally.
 
 ## 4. Fixed-FPS 0-Based Time Grid & Lifecycle Sampling
 

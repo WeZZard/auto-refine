@@ -24,3 +24,21 @@
   - Detailed macOS pre-run runbooks, relay extraction hygiene rules, and defect evidence writing rules live in `core/references/` (`macos-vm-setup.md`, `continuity-probe.md`, `comparison-report.md`) and are linked directly from `core/prompts/auto-refine.skill.md`.
   - Multi-step session initialization and wrap-up plumbing are exposed as deterministic subcommands (`bootstrap-session` and `finalize-session`) in `core/scripts/refine_controller.py` without breaking existing individual subcommands.
   - `tools/build_plugins.py` enforces a `24,000`-byte UTF-8 body ceiling on every generated `SKILL.md` file so future prompt edits cannot silently reintroduce truncation.
+
+## US-42: Machine-Local Test-Time Queue and Per-Target Merge Queues
+
+- **Profile:** VM & Environment Maintainer (`UP-2`).
+- **Intent:** Standalone single-machine users and local fallback sessions may run several `auto-refine` tasks across different agent runtimes on one Mac at the same time, so CPU-sensitive test-time workloads must run one at a time on the local host without false-negative animation drops and branch merges must serialize per merge target without deadlocks.
+- **Contracts:**
+  - The skill's local test-time scripts (`record_ios_probe.py record-case`, `record_macos_probe.py record-case`, `extract_frames.py`, and `prepare_audit_jobs.py` when extracting) queue themselves through the built-in machine-local `test` queue unless already inside a `test` work item or `AUTO_REFINE_QUEUE=off`.
+  - Landing a verified wave onto a shared Git branch runs through the per-target `merge-<hash>` queue derived from the repository's common Git directory and target branch, isolating unrelated repositories and branches.
+  - Any agent runtime can submit work items, wait non-blockingly or incrementally (`wait --timeout`), inspect status, cancel items, and query the host hardware identifier (`host-id`) without running a daemon or holding caller locks.
+
+## US-43: Capability- and Exclusivity-Gated External Test-Time Offload Across macOS, iOS, and iPadOS
+
+- **Profile:** VM & Environment Maintainer (`UP-2`).
+- **Intent:** When running concurrent `macos`, `ios`, and `ipados` refinement tasks, `auto-refine` should discover external execution systems openly at prompt time against a standard capability and whole-host exclusivity contract, offload full build, recording, slicing, and regression test workloads to verified exclusive external workers without blocking on the local `test` queue, and fall back strictly to the local `test` queue whenever external resource exclusivity is unavailable or unguaranteed.
+- **Contracts:**
+  - Prompt-level capability discovery matches standard `capabilities` (`require: ["xcode", "simctl", "ci-idle"]` for `ios` and `ipados`; pre-authorized `virtual` image or `require: ["virtual", "xcode", "cua-driver", "ci-idle"]` for `macos`) together with `isolation: "exclusive"` (whole-host lock, control-host exclusion, and live telemetry checks) without hardcoding any single external provider inside Python scripts.
+  - External providers that cannot guarantee whole-host resource exclusivity, or that return `CAPABILITY_UNAVAILABLE`, are never used for timing-sensitive tests and fall back immediately to the built-in local `test` queue; temporary `CAPACITY_BUSY` refusals enter a non-blocking wait (`retryAfterSeconds`) and retry.
+  - Target preflight (`record_ios_probe.py doctor` and `record_macos_probe.py doctor`), symlink-safe workspace staging (`stage_workspace.py`), and zero-`ffmpeg` host path rebasing (`prepare_audit_jobs.py --rebase-only`) enable full remote execution and compact slice retrieval across all three Apple platforms.
