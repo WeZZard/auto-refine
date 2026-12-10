@@ -30,6 +30,39 @@ Every capture run MUST populate `.auto-refine/runs/<session_id>/run-<N>/`:
   - `cases/<case_id>/test.log`
   - `cases/<case_id>/probe.jsonl` (produced whenever instrumentation is attached)
 
+## Input Event Contract
+
+Drive the target only with simulated hardware events, so every interaction
+travels the app's real event path (`-[NSApplication sendEvent:]` on macOS,
+the touch pipeline on iOS, trusted DOM events in browsers):
+
+- **Pointer:** move the cursor and click, drag, or scroll at screen
+  coordinates. On macOS, use `cua-driver` `click` / `drag` / `scroll` with
+  `x`, `y` (pixel path), never `element_index` or `element_token`. On iOS and
+  iPadOS, use XCUITest coordinate taps or gestures. In browsers, use
+  Playwright `page.mouse` or `locator.click()`.
+- **Keys:** send key events (`cua-driver` `press_key` / `hotkey`, XCUITest
+  `typeKey`, Playwright `page.keyboard`).
+- **Typing text** is the only exception. Typing may use accessibility value
+  setting (`type_text`, `set_value`) when a key-by-key event stream is not the
+  behaviour under test.
+- **Never** use accessibility actions (`AXPress`, `AXShowMenu`, `AXPick`,
+  `AXConfirm`, `AXCancel`, `AXOpen`) or direct state entry to stand in for a
+  pointer or key interaction. A launch scenario may set the starting state,
+  but the interaction under test must be performed with hardware events.
+- **Record every input** in `cases/<case_id>/input_events.jsonl`, one line per
+  input: `t` (`CLOCK_UPTIME_RAW` seconds), `kind` (`pointer`, `key`, `text`),
+  `path` (`hardware` or `accessibility`), the target description, and the
+  driver's raw result.
+- **Verify delivery.** Run pointer and key cases with the probe attached. Each
+  `hardware` input must have a matching `mouse` or `keyboard` interval in
+  `probe.jsonl`. When one is missing, the event never reached the app.
+- **Fail closed.** When hardware events cannot reach the target (for example,
+  a guest without an Accessibility-trusted input injector), mark the case
+  `failed` with reason `hardware_input_unavailable` in `test.log` and
+  `run_manifest.json`. Do not fall back to accessibility actions; report the
+  gap to the caller.
+
 ## Workflow
 
 1. **Initialize or Reuse Run Directory & Verify Target Readiness**

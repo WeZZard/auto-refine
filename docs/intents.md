@@ -132,3 +132,12 @@ overrides `docs/decisions.md`.
    detailed runbooks in `core/references/` and deterministic multi-step
    orchestration in `core/scripts/` while preserving full operational
    semantics (see decisions 25 and 26).
+4. Capture drives the target with simulated hardware pointer and key
+   events, never accessibility actions, except for typing text. A capture
+   that cannot deliver hardware events fails instead of falling back.
+   - The user's words (2026-12-10): "I think I have enforced that the UI
+     capture process should always click with real mouse events. It should
+     send with real keyboard events, real hardware events, instead of
+     accessibility events, unless for keyboard typing." / "That skill should
+     just enforce simulated hardware events, not accessibility events, and I
+     think that can solve the problem."
