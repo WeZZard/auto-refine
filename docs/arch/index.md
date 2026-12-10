@@ -4,6 +4,7 @@
 
 Report Subsystem
 Cluster & Pipeline Refinements
+Product A to Product B
 
 ## Report Subsystem
 
@@ -26,3 +27,7 @@ Cluster & Pipeline Refinements
 5. AR-13: Lossless `SKILL.md` reference partitioning, controller `bootstrap-session` / `finalize-session` helpers, and `24,000`-byte build-time enforcement (`core/prompts/auto-refine.skill.md`, `core/references/`, `core/scripts/refine_controller.py`, `tools/build_plugins.py`).
 6. AR-14: Machine-local FIFO test-time queue, hardware host-ID inspection, and per-target merge queues (`core/scripts/work_queue.py`).
 7. AR-16: Capability- and exclusive-isolation-gated external test offload, iOS/iPadOS read-only doctor preflight, symlink-safe workspace staging, and zero-`ffmpeg` audit-plan path rebasing (`core/scripts/record_ios_probe.py`, `core/scripts/stage_workspace.py`, `core/scripts/prepare_audit_jobs.py`).
+
+## Product A to Product B
+
+1. AR-17: Product A + instructions → Product B: paired interaction capture, per-interaction blind judging, and coverage reporting (proposed; `docs/arch/product-a-to-product-b.md`).

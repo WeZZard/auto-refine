@@ -110,6 +110,16 @@ overrides `docs/decisions.md`.
      external capabilities, if an external capability cannot guarantee resource
      isolation, we run on the local machine instead."
 
+9. A session can build Product B from Product A plus the owner's instructions,
+   and its judges judge Product B against what the instructions inject.
+   - The user's words (2026-12-10): "My thesis is that the other refine skill
+     could be reframed into a product: A plus instructions, then come to
+     product B. The product here just means the product, not something that we
+     sell in the market, just something produced by other people or AI." /
+     "We just have those evaluators, those checkers, those judges to help us
+     judge the quality of this app. Previously we judged for difference but
+     currently we just inject what to judge into the process of judgment."
+
 ## Standing Defaults
 
 1. Edit only `core/`, then regenerate `plugins/` with `tools/build_plugins.py`.
