@@ -141,3 +141,9 @@ overrides `docs/decisions.md`.
      accessibility events, unless for keyboard typing." / "That skill should
      just enforce simulated hardware events, not accessibility events, and I
      think that can solve the problem."
+   - Device controls count as real input. The user's words (2026-12-10): "I
+     can find: shake, action button, app switcher, Siri, rotate left, rotate
+     right, screenshot, record screen, even lock and home on the controls menu
+     of the Device Hub. ... So even that cannot be simulated with the test
+     cases, the programmatic test cases, but it can just be performed by the
+     agent, right?"
