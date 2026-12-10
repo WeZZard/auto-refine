@@ -1,0 +1,4 @@
+interface:
+  display_name: "Preflight"
+  short_description: "Detect and initialize the test execution environment before auto-refine records."
+  default_prompt: "Check and prepare the test execution environment for auto-refine."

@@ -47,7 +47,7 @@ Every capture run MUST populate `.auto-refine/runs/<session_id>/run-<N>/`:
      ```bash
      python3 ${CLAUDE_PLUGIN_ROOT}/skills/auto-refine/scripts/build_macos_probe.py --sdk macosx --arch arm64
      ```
-     Note: `ui-capture` NEVER downloads, compiles, installs, or requests permissions for `~/Library/Application Support/AutoRefine/AutoRefineMacRecorder.app`. That pre-flight belongs to `auto-refine` Step 2 (`doctor` / `install-recorder` / `request-permission` and `references/macos-vm-setup.md`).
+     Note: `ui-capture` NEVER downloads, compiles, installs, or requests permissions for `~/Library/Application Support/AutoRefine/AutoRefineMacRecorder.app`. That pre-flight belongs to the `preflight` skill (`doctor` / `install-recorder` / `request-permission` and `references/macos-vm-setup.md`).
 
 3. **Run Test Command with Synchronized Recording & Instrumentation**
    - **iOS / iPadOS Simulator runs**: invoke `record_ios_probe.py record-case`, which verifies `xcrun simctl bootstatus <udid> -b`, performs strict startup handshake on `simctl recordVideo`'s `"Recording started"` (`CLOCK_UPTIME_RAW`), checks teardown exit code + stderr, and enforces `probe_init` presence before writing `recording_meta.json`:

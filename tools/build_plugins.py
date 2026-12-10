@@ -133,6 +133,7 @@ def build_into(target_root: str) -> None:
     skill_tmpl = read_text(os.path.join(CORE_DIR, "prompts", "auto-refine.skill.md"))
     capture_tmpl_path = os.path.join(CORE_DIR, "prompts", "ui-capture.skill.md")
     capture_tmpl = read_text(capture_tmpl_path) if os.path.isfile(capture_tmpl_path) else None
+    preflight_tmpl = read_text(os.path.join(CORE_DIR, "prompts", "preflight.skill.md"))
     auditor_tmpl = read_text(os.path.join(CORE_DIR, "prompts", "visual-auditor.body.md"))
 
     scripts_dir = os.path.join(CORE_DIR, "scripts")
@@ -168,6 +169,9 @@ def build_into(target_root: str) -> None:
         assert capture_tmpl is not None
         return render_skill_text(capture_tmpl, adapter, f"skill ui-capture ({adapter['platform']})")
 
+    def render_preflight_skill(adapter: dict[str, Any]) -> str:
+        return render_skill_text(preflight_tmpl, adapter, f"skill preflight ({adapter['platform']})")
+
     def render_auditor_body(adapter: dict[str, Any]) -> str:
         return render_template(
             auditor_tmpl,
@@ -202,6 +206,11 @@ def build_into(target_root: str) -> None:
     )
     agy_skill = os.path.join(agy_root, "skills", "auto-refine")
     populate_skill_dir(agy_skill, render_skill(agy_adapter), "plugins/antigravity/skills/auto-refine/SKILL.md")
+    populate_skill_dir(
+        os.path.join(agy_root, "skills", "preflight"),
+        render_preflight_skill(agy_adapter),
+        "plugins/antigravity/skills/preflight/SKILL.md",
+    )
     if capture_tmpl is not None:
         populate_skill_dir(
             os.path.join(agy_root, "skills", "ui-capture"),
@@ -235,6 +244,11 @@ def build_into(target_root: str) -> None:
     )
     cc_skill = os.path.join(cc_root, "skills", "auto-refine")
     populate_skill_dir(cc_skill, render_skill(cc_adapter), "plugins/claude-code/skills/auto-refine/SKILL.md")
+    populate_skill_dir(
+        os.path.join(cc_root, "skills", "preflight"),
+        render_preflight_skill(cc_adapter),
+        "plugins/claude-code/skills/preflight/SKILL.md",
+    )
     if capture_tmpl is not None:
         populate_skill_dir(
             os.path.join(cc_root, "skills", "ui-capture"),
@@ -307,6 +321,24 @@ def build_into(target_root: str) -> None:
     write_text(
         os.path.join(codex_skill, "references", "visual-auditor-prompt.md"),
         "# Visual Auditor Subagent Prompt\n\n" + codex_auditor_body,
+    )
+    codex_preflight_skill = os.path.join(codex_root, "skills", "preflight")
+    populate_skill_dir(
+        codex_preflight_skill,
+        render_preflight_skill(codex_adapter),
+        "plugins/codex/skills/preflight/SKILL.md",
+    )
+    write_text(
+        os.path.join(codex_preflight_skill, "agents", "openai.yaml"),
+        "\n".join(
+            [
+                "interface:",
+                '  display_name: "Preflight"',
+                '  short_description: "Detect and initialize the test execution environment before auto-refine records."',
+                '  default_prompt: "Check and prepare the test execution environment for auto-refine."',
+                "",
+            ]
+        ),
     )
     if capture_tmpl is not None:
         codex_capture_skill = os.path.join(codex_root, "skills", "ui-capture")
