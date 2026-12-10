@@ -1,12 +1,10 @@
 # UI Capture Contract & Probe Frame Alignment
 
-Use this reference when recording UI interactions with runtime instrumentation
-and preparing lossless frame slices for blind `visual-auditor` inspection.
+Use this reference when recording UI interactions with runtime instrumentation and preparing lossless frame slices for blind `visual-auditor` inspection.
 
 ## 1. Session & Run Directory Layout
 
-Each `(task-name, product-name, platform)` tuple runs in its own isolated
-`auto-refine` instance and stores artifacts under:
+Each `(task-name, product-name, platform)` tuple runs in its own isolated `auto-refine` instance and stores artifacts under:
 
 ```text
 .auto-refine/runs/<task-name>-<product-name>-<platform>-<YYYYMMDD>T<HHMMSS><tz>/
@@ -27,8 +25,7 @@ Each `(task-name, product-name, platform)` tuple runs in its own isolated
 ```
 
 - Timezone token `<tz>` is `Z` for UTC or numeric `+HHMM` / `-HHMM` (no colons).
-- Multiple platforms for the same product (e.g., `ios`, `ipados`, `macos`) MUST
-  run in separate agent instances with separate session directories.
+- Multiple platforms for the same product (e.g., `ios`, `ipados`, `macos`) MUST run in separate agent instances with separate session directories.
 
 ## 2. Synchronized Clock & Probe Events
 
@@ -50,118 +47,44 @@ Each `(task-name, product-name, platform)` tuple runs in its own isolated
 
 ## 3. Capability- & Exclusivity-Gated External Offload (`macos`, `ios`, `ipados`)
 
-Do not assume test execution must run on the local control machine. Discover
-external execution capabilities openly from the session's available tools
-(MCP servers, subagents, skills, or machine-local configuration) against a
-strict **capabilities + whole-host exclusivity** gate (aligned with `mcp-relay`
-`DC-97`–`DC-99`, without hardcoding any single provider inside Python scripts):
+Do not assume test execution must run on the local control machine. Discover external execution capabilities openly from the session's available tools (MCP servers, subagents, skills, or machine-local configuration) against a strict **capabilities + whole-host exclusivity** gate (aligned with `mcp-relay` `DC-97`–`DC-99`, without hardcoding any single provider inside Python scripts):
 
 - **Platform capability requests:**
-  - **`ios` / `ipados` Simulator:** `require: ["xcode", "simctl", "ci-idle"]`
-    with `isolation: "exclusive"` (supports scarcity-aware placement across
-    `durable` Macs and `virtual` macOS VMs; verified via read-only
-    `record_ios_probe.py doctor --platform <ios|ipados>`).
-  - **`macos` AppKit:** pre-authorized `virtual` image (or
-    `require: ["virtual", "xcode", "cua-driver", "ci-idle"]`) with
-    `isolation: "exclusive"` (verified via read-only
-    `record_macos_probe.py doctor`).
-- **Whole-host resource isolation veto:** An external capability is eligible
-  ONLY when it guarantees whole-host `isolation: "exclusive"` (locking the
-  entire remote worker host, excluding the local `control` host, and enforcing
-  live telemetry checks such as `cpu_busy_pct < 35%`, healthy memory/thermal
-  state, and `ci-idle`). If no external tool is available, if an external tool
-  cannot guarantee whole-host resource isolation (such as an unisolated shared
-  SSH host or a local single-host VM sharing the local CPU), or if the provider
-  returns `CAPABILITY_UNAVAILABLE` (`retryable: false`), fall back immediately
-  to local execution serialized through the built-in `test` queue
-  (`./references/work-queue.md`).
-- **Non-blocking wait on `CAPACITY_BUSY`:** When an external exclusive provider
-  offers the required capabilities but all eligible workers are currently
-  occupied (`CAPACITY_BUSY`, `retryable: true`, `retryAfterSeconds`), enter a
-  non-blocking wait for `retryAfterSeconds` and retry rather than spinning or
-  overloading the local control host.
+  - **`ios` / `ipados` Simulator:** `require: ["xcode", "simctl", "ci-idle"]` with `isolation: "exclusive"` (supports scarcity-aware placement across `durable` Macs and `virtual` macOS VMs; verified via read-only `record_ios_probe.py doctor --platform <ios|ipados>`).
+  - **`macos` AppKit:** pre-authorized `virtual` image (or `require: ["virtual", "xcode", "cua-driver", "ci-idle"]`) with `isolation: "exclusive"` (verified via read-only `record_macos_probe.py doctor`).
+- **Whole-host resource isolation veto:** An external capability is eligible ONLY when it guarantees whole-host `isolation: "exclusive"` (locking the entire remote worker host, excluding the local `control` host, and enforcing live telemetry checks such as `cpu_busy_pct < 35%`, healthy memory/thermal state, and `ci-idle`). If no external tool is available, if an external tool cannot guarantee whole-host resource isolation (such as an unisolated shared SSH host or a local single-host VM sharing the local CPU), or if the provider returns `CAPABILITY_UNAVAILABLE` (`retryable: false`), fall back immediately to local execution serialized through the built-in `test` queue (`./references/work-queue.md`).
+- **Non-blocking wait on `CAPACITY_BUSY`:** When an external exclusive provider offers the required capabilities but all eligible workers are currently occupied (`CAPACITY_BUSY`, `retryable: true`, `retryAfterSeconds`), enter a non-blocking wait for `retryAfterSeconds` and retry rather than spinning or overloading the local control host.
 
-When offloading full test-time execution to a verified exclusive external worker
-(or an `isolated-vm` prepared per `references/macos-vm-setup.md`):
+When offloading full test-time execution to a verified exclusive external worker (or an `isolated-vm` prepared per `references/macos-vm-setup.md`):
 
-1. **Pack Symlink-Safe Source Workspace on Host:** Bundle the target worktree
-   (excluding `.git/`, `.auto-refine/`, `DerivedData/`, `.build/`, and
-   `__pycache__/`, materializing intra-repo symlinks as regular files) together
-   with the skill runtime via:
+1. **Pack Symlink-Safe Source Workspace on Host:** Bundle the target worktree (excluding `.git/`, `.auto-refine/`, `DerivedData/`, `.build/`, and `__pycache__/`, materializing intra-repo symlinks as regular files) together with the skill runtime via:
    ```bash
    python3 <SCRIPT_PREFIX>/stage_workspace.py pack \
      --repo <worktree_root> --out <archive.tar.gz> --include-skill-root <skill_root>
    ```
-   (For legacy host-compile macOS VMs, pre-building the `.app` and
-   `AutoRefineMacContinuityProbe.dylib` on the host remains supported when
-   explicitly needed, but full remote build + capture + slicing keeps host CPU
-   free.)
-2. **Stage into Exclusive Worker & Run Read-Only Preflight:** Transfer the
-   archive into the acquired exclusive guest, unpack safely with
-   `stage_workspace.py unpack --archive <archive.tar.gz> --dest <guest_work>`,
-   and confirm `record_ios_probe.py doctor` (`ios`/`ipados`) or
-   `record_macos_probe.py doctor` (`macos`) exits `0` (checking `host_id` differs
-   from local `work_queue.py host-id`).
-3. **Compile, Capture, Slice, and Test Inside the Exclusive Worker:** Execute
-   probe build (`build_ios_probe.py` or `build_macos_probe.py`), target app/test
-   build, `record_ios_probe.py record-case` or `record_macos_probe.py record-case`
-   (pass `--probe-mode harness` for macOS driver scripts launching the `.app`
-   with `DYLD_INSERT_LIBRARIES` + `AUTO_REFINE_PROBE_LOG`), and
-   `prepare_audit_jobs.py --run-dir "$guest_run_dir"` inside the remote worker
-   (keeping the warm lease across a wave for fast incremental builds and running
-   wave `full_test_command` inside the same exclusive worker). Because execution
-   occurs on the remote exclusive worker, it bypasses the host's local `test`
-   queue completely.
-4. **Extract, Rebase Paths (`< 10 ms`), and Audit on Host:** Pull `run-<N>/`
-   back to the host repository under `.auto-refine/runs/<session_id>/` (when
-   using `mcp-relay v0.23+`, declare `run-<N>` directly as a directory
-   extraction on `relay_acquire` rather than tarring, and copy from the exact
-   host `extractions[].destination` path returned by `relay_finish` under
-   `extractions/<YYYYMMDDTHHMMSSZ>-<seq>/<relative-path>`—never blindly search
-   `relay-evidence/` with `find -name`; if unpacking any archive on the host,
-   always use `set -euo pipefail`, verify `test -f "$ARCHIVE"` before invoking
-   `tar`/`bsdtar`, and redirect stdin `</dev/null` so an empty path cannot stall
-   on PTY stdin). Run `python3 <SCRIPT_PREFIX>/prepare_audit_jobs.py --rebase-only --run-dir "$host_run_dir"`
-   (zero `ffmpeg`, unqueued, verifying every sliced PNG exists on disk), and fan
-   out blind `visual-auditor` jobs locally.
+   (For legacy host-compile macOS VMs, pre-building the `.app` and `AutoRefineMacContinuityProbe.dylib` on the host remains supported when explicitly needed, but full remote build + capture + slicing keeps host CPU free.)
+2. **Stage into Exclusive Worker & Run Read-Only Preflight:** Transfer the archive into the acquired exclusive guest, unpack safely with `stage_workspace.py unpack --archive <archive.tar.gz> --dest <guest_work>`, and confirm `record_ios_probe.py doctor` (`ios`/`ipados`) or `record_macos_probe.py doctor` (`macos`) exits `0` (checking `host_id` differs from local `work_queue.py host-id`).
+3. **Compile, Capture, Slice, and Test Inside the Exclusive Worker:** Execute probe build (`build_ios_probe.py` or `build_macos_probe.py`), target app/test build, `record_ios_probe.py record-case` or `record_macos_probe.py record-case` (pass `--probe-mode harness` for macOS driver scripts launching the `.app` with `DYLD_INSERT_LIBRARIES` + `AUTO_REFINE_PROBE_LOG`), and `prepare_audit_jobs.py --run-dir "$guest_run_dir"` inside the remote worker (keeping the warm lease across a wave for fast incremental builds and running wave `full_test_command` inside the same exclusive worker). Because execution occurs on the remote exclusive worker, it bypasses the host's local `test` queue completely.
+4. **Extract, Rebase Paths (`< 10 ms`), and Audit on Host:** Pull `run-<N>/` back to the host repository under `.auto-refine/runs/<session_id>/` (when using `mcp-relay v0.23+`, declare `run-<N>` directly as a directory extraction on `relay_acquire` rather than tarring, and copy from the exact host `extractions[].destination` path returned by `relay_finish` under `extractions/<YYYYMMDDTHHMMSSZ>-<seq>/<relative-path>`—never blindly search `relay-evidence/` with `find -name`; if unpacking any archive on the host, always use `set -euo pipefail`, verify `test -f "$ARCHIVE"` before invoking `tar`/`bsdtar`, and redirect stdin `</dev/null` so an empty path cannot stall on PTY stdin). Run `python3 <SCRIPT_PREFIX>/prepare_audit_jobs.py --rebase-only --run-dir "$host_run_dir"` (zero `ffmpeg`, unqueued, verifying every sliced PNG exists on disk), and fan out blind `visual-auditor` jobs locally.
 
 ## 4. Fixed-FPS 0-Based Time Grid & Lifecycle Sampling
 
-`prepare_audit_jobs.py` maps each window `[start_media_time, end_media_time]` to
-video time (`target_pts = probe_media_time - record_start_media_time`) and places
-decoded I/P/B frames (`ffprobe` `frame=pts_time,pict_type`, never
-`best_effort_timestamp_time`, zero `-r` time resampling) onto a unified 0-based
-fixed-FPS time grid (`frame_00000.png` at `t = 0.0`, `t_n = n / target_fps`):
+`prepare_audit_jobs.py` maps each window `[start_media_time, end_media_time]` to video time (`target_pts = probe_media_time - record_start_media_time`) and places decoded I/P/B frames (`ffprobe` `frame=pts_time,pict_type`, never `best_effort_timestamp_time`, zero `-r` time resampling) onto a unified 0-based fixed-FPS time grid (`frame_00000.png` at `t = 0.0`, `t_n = n / target_fps`):
 
-- **Mandatory `target_fps` in `recording_meta.json`**: every case MUST record a
-  positive numeric `"target_fps"` (e.g. `60` from `record_ios_probe.py`); missing
-  or non-positive `target_fps` raises `ValueError` immediately with no fallback to
-  container `r_frame_rate`.
+- **Mandatory `target_fps` in `recording_meta.json`**: every case MUST record a positive numeric `"target_fps"` (e.g. `60` from `record_ios_probe.py`); missing or non-positive `target_fps` raises `ValueError` immediately with no fallback to container `r_frame_rate`.
 - **0-based grid mapping (`floor` / `ceil`)**:
   - Time-to-grid index: `n = floor(max(0, t) * target_fps + 1e-6)`.
   - Window start: `n_start = min(max_grid_n, floor(max(0, target_start_pts) * target_fps + 1e-6))`.
   - Window end: `n_end = min(max_grid_n, max(n_start, ceil(max(0, target_end_pts) * target_fps - 1e-6)))`.
   - Coded frame lookup at slot `n`: latest decoded frame with `pts_sec <= (n / target_fps) + 1e-6`, normalizing sub-tick VFR jitter onto `frame_<n:05d>.png`.
-- **VFR hold expansion via POSIX hard links**: only the needed coded range
-  `[min_coded .. max_coded]` is decoded once via passthrough extraction; repeated
-  grid slots share the underlying regular file via POSIX hard links (`os.link`,
-  falling back to `shutil.copy2` on `OSError`, never symlinks or Finder aliases)
-  with zero extra disk bytes.
-- **Lifecycle-bounded settled sampling (`visual/`)**: excludes pre-render launch
-  blanks (`<= probe_init + 0.4s`) and post-teardown SpringBoard frames, sampling
-  the settled initial screen before `window_1`, inter-window idle gap midpoints
-  (`>= 0.20s`), and the final settled frame at the last `window_end`, using the
-  same unified 0-based `target_fps` grid numbering `frame_<n:05d>.png`.
+- **VFR hold expansion via POSIX hard links**: only the needed coded range `[min_coded .. max_coded]` is decoded once via passthrough extraction; repeated grid slots share the underlying regular file via POSIX hard links (`os.link`, falling back to `shutil.copy2` on `OSError`, never symlinks or Finder aliases) with zero extra disk bytes.
+- **Lifecycle-bounded settled sampling (`visual/`)**: excludes pre-render launch blanks (`<= probe_init + 0.4s`) and post-teardown SpringBoard frames, sampling the settled initial screen before `window_1`, inter-window idle gap midpoints (`>= 0.20s`), and the final settled frame at the last `window_end`, using the same unified 0-based `target_fps` grid numbering `frame_<n:05d>.png`.
 
 ## 5. Workload-Aware Job Packing
 
 `prepare_audit_jobs.py` packs extracted slices into `audit_plan.json`:
 
-- Normal `0.3s–0.7s` animations (`18–42` frames) and scroll sequences stay
-  unbroken inside one auditor job.
-- Heavy continuity windows (`>= 40` frames by default) each receive a dedicated
-  `visual-auditor` job.
-- Lighter items pack via First-Fit Decreasing up to `--target-frames-per-job 80`
-  and `--max-cases-per-job 10`.
-- Only extreme continuous windows above `--hard-max-frames-per-window 120` split
-  into consecutive segments with a `2`-frame overlap at every boundary.
+- Normal `0.3s–0.7s` animations (`18–42` frames) and scroll sequences stay unbroken inside one auditor job.
+- Heavy continuity windows (`>= 40` frames by default) each receive a dedicated `visual-auditor` job.
+- Lighter items pack via First-Fit Decreasing up to `--target-frames-per-job 80` and `--max-cases-per-job 10`.
+- Only extreme continuous windows above `--hard-max-frames-per-window 120` split into consecutive segments with a `2`-frame overlap at every boundary.

@@ -110,19 +110,7 @@ def format_frontmatter(fields: dict[str, Any]) -> str:
         elif isinstance(val, str):
             if len(val) > 78:
                 lines.append(f"{key}: >-")
-                words = val.split()
-                cur: list[str] = []
-                cur_len = 0
-                for word in words:
-                    if cur and cur_len + 1 + len(word) > 76:
-                        lines.append("  " + " ".join(cur))
-                        cur = [word]
-                        cur_len = len(word)
-                    else:
-                        cur.append(word)
-                        cur_len += (1 if cur_len else 0) + len(word)
-                if cur:
-                    lines.append("  " + " ".join(cur))
+                lines.append("  " + " ".join(val.split()))
             else:
                 lines.append(f"{key}: {val}")
         else:

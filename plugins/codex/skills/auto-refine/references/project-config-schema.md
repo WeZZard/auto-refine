@@ -1,18 +1,10 @@
 # Project Configuration Schema (`.auto-refine/config.json`)
 
-Every target workspace uses `.auto-refine/config.json` as its explicit,
-versioned contract for project identity, design philosophy, build/record/test
-commands, and auditor settings. Always create or validate it via
-`refine_controller.py init-config` and `refine_controller.py validate-config`.
+Every target workspace uses `.auto-refine/config.json` as its explicit, versioned contract for project identity, design philosophy, build/record/test commands, and auditor settings. Always create or validate it via `refine_controller.py init-config` and `refine_controller.py validate-config`.
 
 ## Artifact & Run Directory Convention
 
-Store round recordings, logs, extracted frames, and audited PNGs inside the
-workspace-local `.auto-refine/runs/` directory (gitignored via `.gitignore` in
-the target project, or kept outside VCS staging). Keeping frames inside the
-target repository guarantees that read-only sandboxed subagents across
-Antigravity, Claude Code, and Codex can inspect `.png` files without host-path
-sandbox rejections.
+Store round recordings, logs, extracted frames, and audited PNGs inside the workspace-local `.auto-refine/runs/` directory (gitignored via `.gitignore` in the target project, or kept outside VCS staging). Keeping frames inside the target repository guarantees that read-only sandboxed subagents across Antigravity, Claude Code, and Codex can inspect `.png` files without host-path sandbox rejections.
 
 ## Fields
 

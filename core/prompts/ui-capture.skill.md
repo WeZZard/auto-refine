@@ -1,18 +1,12 @@
 ---
 name: ui-capture
 description: >-
-  Execute UI tests or interactive playtest runs with synchronized screen
-  recording and runtime animation/gesture instrumentation, writing standardized
-  artifacts to `.auto-refine/runs/<session_id>/run-<N>/` for isolated context
-  execution (local subagents or remote relay guests).
+  Execute UI tests or interactive playtest runs with synchronized screen recording and runtime animation/gesture instrumentation, writing standardized artifacts to `.auto-refine/runs/<session_id>/run-<N>/` for isolated context execution (local subagents or remote relay guests).
 ---
 
 # UI Capture
 
-Execute UI test suites or scripted playtest commands in an isolated execution
-context, attach platform animation and gesture instrumentation when available,
-and write standardized capture artifacts to disk without returning bulky build
-logs or raw frame dumps to the orchestrator.
+Execute UI test suites or scripted playtest commands in an isolated execution context, attach platform animation and gesture instrumentation when available, and write standardized capture artifacts to disk without returning bulky build logs or raw frame dumps to the orchestrator.
 
 {{SCRIPT_ROOT_NOTE}}
 
@@ -20,8 +14,7 @@ logs or raw frame dumps to the orchestrator.
 
 Every capture run MUST populate `.auto-refine/runs/<session_id>/run-<N>/`:
 
-- `<session_id>`: `<task-name>-<product-name>-<platform>-<YYYYMMDD>T<HHMMSS><tz>`
-  (lowercase ASCII slugs, explicit `Z` or `+HHMM`/`-HHMM` timezone offset).
+- `<session_id>`: `<task-name>-<product-name>-<platform>-<YYYYMMDD>T<HHMMSS><tz>` (lowercase ASCII slugs, explicit `Z` or `+HHMM`/`-HHMM` timezone offset).
 - `<run-N>`: `run-1`, `run-2`, ... inside the session directory.
 - Required outputs per `run-<N>/`:
   - `run_manifest.json` (`session_id`, `run_index`, `platform`, `device`, `cases[]`)
@@ -33,15 +26,7 @@ Every capture run MUST populate `.auto-refine/runs/<session_id>/run-<N>/`:
 ## Workflow
 
 1. **Initialize or Reuse Run Directory & Verify Target Readiness**
-   - When executing on an external worker, verify both the required platform
-     capabilities (`xcode`, `simctl`, `ci-idle` for `ios`/`ipados`; `virtual`,
-     `xcode`, `cua-driver`, `ci-idle` for `macos`) and whole-host
-     `isolation: "exclusive"` were granted (wait `retryAfterSeconds` on
-     `CAPACITY_BUSY`; fall back to the local `test` queue on
-     `CAPABILITY_UNAVAILABLE` or unisolated providers), stage
-     sources cleanly via `stage_workspace.py pack` / `unpack`, and confirm
-     `record_ios_probe.py doctor` (`ios`/`ipados`) or
-     `record_macos_probe.py doctor` (`macos`) exits `0` before recording.
+   - When executing on an external worker, verify both the required platform capabilities (`xcode`, `simctl`, `ci-idle` for `ios`/`ipados`; `virtual`, `xcode`, `cua-driver`, `ci-idle` for `macos`) and whole-host `isolation: "exclusive"` were granted (wait `retryAfterSeconds` on `CAPACITY_BUSY`; fall back to the local `test` queue on `CAPABILITY_UNAVAILABLE` or unisolated providers), stage sources cleanly via `stage_workspace.py pack` / `unpack`, and confirm `record_ios_probe.py doctor` (`ios`/`ipados`) or `record_macos_probe.py doctor` (`macos`) exits `0` before recording.
    - When the caller passes an existing `--run-dir` or `--session-dir`, use it directly.
    - Otherwise allocate the next `run-<N>` directory cleanly:
      ```bash
@@ -62,10 +47,7 @@ Every capture run MUST populate `.auto-refine/runs/<session_id>/run-<N>/`:
      ```bash
      python3 {{SCRIPT_PREFIX}}/build_macos_probe.py --sdk macosx --arch arm64
      ```
-     Note: `ui-capture` NEVER downloads, compiles, installs, or requests permissions
-     for `~/Library/Application Support/AutoRefine/AutoRefineMacRecorder.app`. That
-     pre-flight belongs to `auto-refine` Step 2 (`doctor` / `install-recorder` /
-     `request-permission` and `references/macos-vm-setup.md`).
+     Note: `ui-capture` NEVER downloads, compiles, installs, or requests permissions for `~/Library/Application Support/AutoRefine/AutoRefineMacRecorder.app`. That pre-flight belongs to `auto-refine` Step 2 (`doctor` / `install-recorder` / `request-permission` and `references/macos-vm-setup.md`).
 
 3. **Run Test Command with Synchronized Recording & Instrumentation**
    - **iOS / iPadOS Simulator runs**: invoke `record_ios_probe.py record-case`, which verifies `xcrun simctl bootstatus <udid> -b`, performs strict startup handshake on `simctl recordVideo`'s `"Recording started"` (`CLOCK_UPTIME_RAW`), checks teardown exit code + stderr, and enforces `probe_init` presence before writing `recording_meta.json`:
@@ -105,8 +87,5 @@ Every capture run MUST populate `.auto-refine/runs/<session_id>/run-<N>/`:
    - **Other platforms** (e.g., Web via Playwright/OBS): write the same `cases/<case_id>/` files (`video.mp4`, `recording_meta.json`, `test.log`, and optional `probe.jsonl`) and register them in `run_manifest.json`.
 
 4. **Slice Remotely (When Offloaded) & Return Compact Handoff**
-   - When running inside a verified `exclusive` external worker, run
-     `prepare_audit_jobs.py --run-dir "$run_dir"` inside the guest so the host
-     only runs `prepare_audit_jobs.py --rebase-only --run-dir "$host_run_dir"`
-     after extraction (bypassing the host's local `test` queue).
+   - When running inside a verified `exclusive` external worker, run `prepare_audit_jobs.py --run-dir "$run_dir"` inside the guest so the host only runs `prepare_audit_jobs.py --rebase-only --run-dir "$host_run_dir"` after extraction (bypassing the host's local `test` queue).
    - Report ONLY `session_id`, `run_index`, `run_dir`, `run_manifest.json` path, every delivered extraction's exact host `destination` path returned by `relay_finish` (when running via `relay-operator`, never omit `destination` or leave the parent agent to guess paths with `find -name`), recorded `case_id` list, and pass/fail exit codes to the parent agent. Keep noisy build/xcodebuild logs in `test.log`.
