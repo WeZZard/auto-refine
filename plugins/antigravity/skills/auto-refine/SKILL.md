@@ -203,7 +203,13 @@ python3 $SKILL_SCRIPTS/refine_controller.py check --session-dir "$session_dir" -
    - Delegate test execution, instrumentation, and synchronized recording to an
      isolated subagent (or verified `exclusive` external worker) equipped with
      `ui-capture`, and confirm `run_manifest.json` plus
-     `cases/<case_id>/{video.mp4,recording_meta.json,test.log,probe.jsonl}`.
+     `cases/<case_id>/{video.mp4,recording_meta.json,test.log,probe.jsonl,input_events.jsonl}`.
+   - Never write an ad-hoc capture driver that bypasses `ui-capture`. Its
+     Input Event Contract requires simulated hardware pointer and key events;
+     accessibility actions are allowed only for typing text. Do not audit or
+     bank a case whose `input_events.jsonl` shows an `accessibility` pointer or
+     key input, or whose case failed with `hardware_input_unavailable`; report
+     the gap instead.
 2. **Deterministically Slice Native Frames & Plan Audit Jobs.**
    - **MUST NOT** resample by wall-clock intervals (`-r fps`) or apply hardcoded
      pixel-diff anomaly thresholds.
