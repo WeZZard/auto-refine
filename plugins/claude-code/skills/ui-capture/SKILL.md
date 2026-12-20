@@ -62,14 +62,14 @@ Drive the target only through its real event path, as a person or the device wou
      ```bash
      python3 ${CLAUDE_PLUGIN_ROOT}/skills/auto-refine/scripts/build_ios_probe.py --sdk iphonesimulator --arch arm64
      ```
-   - For macOS AppKit targets (`mouse`, `keyboard`, `gesture`, `scroll`, `appkit_anim`, `ca_anim`, `window`, `metal_draw`; joystick/gamepad events are TBD):
+   - For macOS AppKit targets (`mouse`, `keyboard`, `gesture`, `scroll`, `appkit_anim`, `ca_anim`, `window`, `metal_draw`):
      ```bash
      python3 ${CLAUDE_PLUGIN_ROOT}/skills/auto-refine/scripts/build_macos_probe.py --sdk macosx --arch arm64
      ```
-     Note: `ui-capture` NEVER downloads, compiles, installs, or requests permissions for `~/Library/Application Support/AutoRefine/AutoRefineMacRecorder.app`. That pre-flight belongs to the `preflight` skill (`doctor` / `install-recorder` / `request-permission` and `references/macos-vm-setup.md`).
+     Note: `ui-capture` NEVER downloads, compiles, installs, or requests permissions for `~/Library/Application Support/AutoRefine/AutoRefineMacRecorder.app`. When `record_macos_probe.py doctor` or `record_macos_probe.py record-case` exits non-zero, stop and report its exit code and output to the parent agent.
 
 3. **Run Test Command with Synchronized Recording & Instrumentation**
-   - **iOS / iPadOS Simulator runs**: invoke `record_ios_probe.py record-case`, which verifies `xcrun simctl bootstatus <udid> -b`, performs strict startup handshake on `simctl recordVideo`'s `"Recording started"` (`CLOCK_UPTIME_RAW`), checks teardown exit code + stderr, and enforces `probe_init` presence before writing `recording_meta.json`:
+   - **iOS / iPadOS Simulator runs**: invoke `record_ios_probe.py record-case`:
      ```bash
      python3 ${CLAUDE_PLUGIN_ROOT}/skills/auto-refine/scripts/record_ios_probe.py record-case \
        --run-dir "$run_dir" \
@@ -90,8 +90,8 @@ Drive the target only through its real event path, as a person or the device wou
            if let val = env[key], !val.isEmpty { app.launchEnvironment[key] = val }
        }
        ```
-     - Only direct `simctl launch --terminate-running-process` invocations use `--probe-mode direct` (`SIMCTL_CHILD_DYLD_INSERT_LIBRARIES` + `SIMCTL_CHILD_AUTO_REFINE_PROBE_LOG`).
-   - **macOS AppKit runs** (isolated capture strictly assuming `~/Library/Application Support/AutoRefine/AutoRefineMacRecorder.app` is already installed and authorized per `doctor` / `references/macos-vm-setup.md`): invoke `record_macos_probe.py record-case`, which launches the signed `AutoRefineMacRecorder.app` bundle via LaunchServices (`open -n -g`, never ad-hoc or direct child process) over an `AF_UNIX` control socket, checks Screen Recording permission non-interactively (`--check-permission`), captures native `ScreenCaptureKit` at 60 fps with exact Frame-0 `CMSampleBufferGetPresentationTimeStamp` / `CLOCK_UPTIME_RAW` handshake (`--startup-timeout-sec`) and mandatory `probe_init` verification, and injects `AutoRefineMacContinuityProbe.dylib`:
+     - Only direct `simctl launch --terminate-running-process` invocations use `--probe-mode direct`.
+   - **macOS AppKit runs**: invoke `record_macos_probe.py record-case`:
      ```bash
      python3 ${CLAUDE_PLUGIN_ROOT}/skills/auto-refine/scripts/record_macos_probe.py record-case \
        --run-dir "$run_dir" \
@@ -102,9 +102,9 @@ Drive the target only through its real event path, as a person or the device wou
      ```
      Pass `--probe-mode harness` when `<test_command...>` is a Python/UI driver script that spawns the `.app` with `DYLD_INSERT_LIBRARIES=$AUTO_REFINE_PROBE_DYLIB` and `AUTO_REFINE_PROBE_LOG`.
      - **Keyboard ergonomics (`macos`):** When the bound exploration path tests macOS keyboard ergonomics or focus traversal, drive the app with `cua-driver` `hotkey` / `press_key` actions—exercising `Cmd+W`, `Cmd+,`, `Esc`, `Tab` / `Shift+Tab`, `Return`, `Space`, and arrow keys (`Up`/`Down`/`Left`/`Right`)—so `AutoRefineMacContinuityProbe` records `key` events in `probe.jsonl` alongside the synchronized frames.
-     - **Relay extraction contract (`mcp-relay v0.23+`)**: Prefer declaring `run-<N>` directly as a directory extraction on `relay_acquire` rather than wrapping it in a tarball. `mcp-relay v0.23+` writes declared outputs under `extractions/<YYYYMMDDTHHMMSSZ>-<seq>/<relative-path>` preserving original filenames, reuses unchanged prior extractions on `relay_finish`, and returns every delivered entry in `relay_finish.extractions` with its exact host `destination` path.
+     - **Relay extraction contract (`mcp-relay v0.23+`)**: Prefer declaring `run-<N>` directly as a directory extraction on `relay_acquire` rather than wrapping it in a tarball.
    - **Other platforms** (e.g., Web via Playwright/OBS): write the same `cases/<case_id>/` files (`video.mp4`, `recording_meta.json`, `test.log`, and optional `probe.jsonl`) and register them in `run_manifest.json`.
 
 4. **Slice Remotely (When Offloaded) & Return Compact Handoff**
-   - When running inside a verified `exclusive` external worker, run `prepare_audit_jobs.py --run-dir "$run_dir"` inside the guest so the host only runs `prepare_audit_jobs.py --rebase-only --run-dir "$host_run_dir"` after extraction (bypassing the host's local `test` queue).
+   - When running inside a verified `exclusive` external worker, run `prepare_audit_jobs.py --run-dir "$run_dir"` inside the guest so the host only runs `prepare_audit_jobs.py --rebase-only --run-dir "$host_run_dir"` after extraction.
    - Report ONLY `session_id`, `run_index`, `run_dir`, `run_manifest.json` path, every delivered extraction's exact host `destination` path returned by `relay_finish` (when running via `relay-operator`, never omit `destination` or leave the parent agent to guess paths with `find -name`), recorded `case_id` list, and pass/fail exit codes to the parent agent. Keep noisy build/xcodebuild logs in `test.log`.

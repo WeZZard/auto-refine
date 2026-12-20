@@ -10,7 +10,7 @@ Act as maintainer and custodian of the target application, protecting both the m
 
 {{SCRIPT_ROOT_NOTE}}
 
-Store per-session playtest artifacts under `.auto-refine/runs/<session_id>/` inside the target repository (and ensure `.auto-refine/` is gitignored) so sandboxed read-only auditors can read extracted PNG frames reliably. Run each `(task-name, product-name, platform)` tuple (e.g., `ios`, `ipados`, `macos`) in an isolated `auto-refine` instance with its own `<task-name>-<product-name>-<platform>-<YYYYMMDD>T<HHMMSS><tz>/` directory holding `state.json`, `exploration_map.json`, and `run-1/`, `run-2/`, ....
+Store per-session playtest artifacts under `.auto-refine/runs/<session_id>/` inside the target repository (and ensure `.auto-refine/` is gitignored). Run each `(task-name, product-name, platform)` tuple (e.g., `ios`, `ipados`, `macos`) in an isolated `auto-refine` instance with its own `<task-name>-<product-name>-<platform>-<YYYYMMDD>T<HHMMSS><tz>/` directory holding `state.json`, `exploration_map.json`, and `run-1/`, `run-2/`, ....
 
 ## Step 1: Establish Stop Condition & Session Identity
 
@@ -37,7 +37,7 @@ Determine session identity (`task-name`, `product-name`, `platform`, `tz`) and t
        --config .auto-refine/config.json --task "<task-name>" \
        --mode rounds --rounds 20 [--root-screen <root_screen>]
      ```
-     Also supports `--mode until --until 07:00 --tz Asia/Shanghai --buffer-minutes 20` or `--mode hybrid`. Individual `record_ios_probe.py init-session` and `refine_controller.py init` subcommands remain available separately.
+     Also supports `--mode until --until 07:00 --tz Asia/Shanghai --buffer-minutes 20` or `--mode hybrid`.
 3. **Autonomously Discover Exploration Paths (`exploration_map.json`).**
    - Follow [./references/exploration-path-discovery.md](./references/exploration-path-discovery.md) and [./references/comparison-report.md](./references/comparison-report.md).
    - If not initialized during `bootstrap-session`, run `{{SCRIPT_PREFIX}}/exploration_map.py init --root-screen <root_screen>` at the single launch screen.
@@ -60,12 +60,12 @@ python3 {{SCRIPT_PREFIX}}/refine_controller.py check --session-dir "$session_dir
 - **Exit `10` (`wrap_up`)**: Stop starting rounds and jump to **Step 4: Wrap-Up**.
 
 1. **Delegate Execution & Capture via Isolated Subagent (`ui-capture` skill).**
-   - Follow [./references/recording-pitfalls.md](./references/recording-pitfalls.md), [./references/continuity-probe.md](./references/continuity-probe.md) (Section 3 covers capability- & `exclusive`-gated remote offload via `stage_workspace.py`, `mcp-relay v0.23+` `extractions[].destination` without blind `find`, and `set -euo pipefail` + `test -f "$ARCHIVE"` + `</dev/null` for any archive unpack), and [./references/work-queue.md](./references/work-queue.md).
+   - Follow [./references/recording-pitfalls.md](./references/recording-pitfalls.md), [./references/continuity-probe.md](./references/continuity-probe.md) (read Section 3 when capture runs on an external `exclusive` worker), and [./references/work-queue.md](./references/work-queue.md).
    - Delegate test execution, instrumentation, and synchronized recording to an isolated subagent (or verified `exclusive` external worker) equipped with `ui-capture`, and confirm `run_manifest.json` plus `cases/<case_id>/{video.mp4,recording_meta.json,test.log,probe.jsonl,input_events.jsonl}`.
    - Never write an ad-hoc capture driver that bypasses `ui-capture`. Its Input Event Contract requires each input class (pointer, keys, touches, gestures, device controls and motion) to reach the app through its real event path; accessibility actions are allowed only for typing text. Do not audit or bank a case whose `input_events.jsonl` shows a non-text `accessibility` input, or whose case failed with `hardware_input_unavailable`; report the gap instead.
 2. **Deterministically Slice Native Frames & Plan Audit Jobs.**
    - **MUST NOT** resample by wall-clock intervals (`-r fps`) or apply hardcoded pixel-diff anomaly thresholds.
-   - When frames were already sliced inside an external `exclusive` worker and extracted to `$run_dir`, run `python3 {{SCRIPT_PREFIX}}/prepare_audit_jobs.py --rebase-only --run-dir "$run_dir"` (zero `ffmpeg`, unqueued). Otherwise run `python3 {{SCRIPT_PREFIX}}/prepare_audit_jobs.py --run-dir "$run_dir"` (self-queued on the local `test` queue; maps `CLOCK_UPTIME_RAW` intervals onto decoded I/P/B frames into `slices/` and `audit_plan.json`; fall back to `extract_frames.py` for legacy single-video captures without `cases/`).
+   - When frames were already sliced inside an external `exclusive` worker and extracted to `$run_dir`, run `python3 {{SCRIPT_PREFIX}}/prepare_audit_jobs.py --rebase-only --run-dir "$run_dir"`. Otherwise run `python3 {{SCRIPT_PREFIX}}/prepare_audit_jobs.py --run-dir "$run_dir"` (fall back to `extract_frames.py` for legacy single-video captures without `cases/`).
    - On the first capture of a `path_id`, save its initial baseline via `exploration_map.py record-baseline` so retries never overwrite Before state.
 3. **Infer Continuity Semantics & Fan Out Blind `visual-auditor` Jobs (1 PNG Per Turn).**
    - Inspect target UI source code per job in `audit_plan.json` to infer visual states and motion continuity invariants.
@@ -87,15 +87,15 @@ python3 {{SCRIPT_PREFIX}}/refine_controller.py check --session-dir "$session_dir
      python3 {{SCRIPT_PREFIX}}/exploration_map.py validate --map "$session_dir/exploration_map.json"
      python3 {{SCRIPT_PREFIX}}/build_report.py --session-dir "$session_dir"
      ```
-   - Archive verified frames and prune raw dumps via `archive_wave.py` (never deleting `$session_dir/report/` or `$session_dir/exploration_map.json`), update `playtest-ledger.md`, run `static_check_command` and `full_test_command` (in the external `exclusive` worker when offloaded, or via `work_queue.py` `test` queue when local), commit the verified wave, land on a shared branch only through that branch's `merge-<hash>` queue (`work_queue.py run --merge-target`), record the checkpoint via `refine_controller.py record-wave`, and re-boot simulators if shut down. Follow [./references/work-queue.md](./references/work-queue.md) and never add custom locks.
+   - Archive verified frames and prune raw dumps via `archive_wave.py` (never deleting `$session_dir/report/` or `$session_dir/exploration_map.json`), update `playtest-ledger.md`, run `static_check_command` and `full_test_command` (in the external `exclusive` worker when offloaded, or via `work_queue.py` `test` queue when local), commit the verified wave, land on a shared branch only through that branch's `merge-<hash>` queue (`work_queue.py run --merge-target`), record the checkpoint via `refine_controller.py record-wave`, and run the `preflight` skill again before the next wave if a capture fails with `failed bootstatus precheck`. Follow [./references/work-queue.md](./references/work-queue.md) and never add custom locks.
 
 ## Step 4: Wrap-Up
 
 1. Near cutoff, document late systemic multi-module gaps in `playtest-ledger.md` under Deferred Architectural Follow-Ups instead of rushing an unstable rewrite, and mark unresolved defects/paths `deferred` in `exploration_map.json`.
 2. Run `static_check_command` and `full_test_command` and confirm a clean VCS working tree.
 3. Run `deploy_command` if configured and a target device is attached.
-4. Finalize the **100% offline Before/After comparison report**, ensure the singleton per-project streaming server, and collect consolidated status JSON:
+4. Finalize the **100% offline Before/After comparison report** and collect consolidated status JSON:
    ```bash
    python3 {{SCRIPT_PREFIX}}/refine_controller.py finalize-session --session-dir "$session_dir"
    ```
-   (Runs `exploration_map.py validate`, `build_report.py`, `serve_reports.py ensure`, `refine_controller.py status`, and `exploration_map.py summary` together.) Read `playtest-ledger.md` and deliver a concise final report containing the completion timestamp, exploration path coverage, fixed issues summary, test results, commits, deploy status, the **direct session streaming URL** (`/runs/<session_id>/`), the **Project Sessions Hub URL** (`/`), and clickable links to `"$session_dir/report/index.html"`, `"$session_dir/report/summary.md"`, and `playtest-ledger.md`.
+   Read `playtest-ledger.md` and deliver a concise final report containing the completion timestamp, exploration path coverage, fixed issues summary, test results, commits, deploy status, the **direct session streaming URL** (`/runs/<session_id>/`), the **Project Sessions Hub URL** (`/`), and clickable links to `"$session_dir/report/index.html"`, `"$session_dir/report/summary.md"`, and `playtest-ledger.md`.
