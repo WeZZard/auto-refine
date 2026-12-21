@@ -13,11 +13,20 @@ from __future__ import annotations
 import argparse
 from collections import deque
 import datetime as dt
+import importlib
 import json
 import os
 import re
 import sys
 from typing import Any
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
+def _load_interaction_pairs() -> Any:
+    if SCRIPT_DIR not in sys.path:
+        sys.path.insert(0, SCRIPT_DIR)
+    return importlib.import_module("interaction_pairs")
 
 MAP_VERSION = 1
 VALID_PRIORITIES = ("P0", "P1", "P2")
@@ -684,6 +693,8 @@ def validate_map_data(data: dict[str, Any]) -> dict[str, Any]:
     if screen_ids and wcc != 1:
         errors.append(f"Expected 1 connected component rooted at '{root_screen}', found {wcc}.")
 
+    errors.extend(_load_interaction_pairs().validate_pairs_and_divergences_in_map(data))
+
     # Deduplicate error messages preserving order
     dedup_errors: list[str] = []
     seen_err: set[str] = set()
@@ -708,6 +719,32 @@ def validate_map_data(data: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _merge_carried_divergences_into_map(map_path: str, payload: dict[str, Any]) -> None:
+    """Import `<map_dir>/carried_divergences.json` produced by `sync-diff` when present."""
+    map_dir = os.path.dirname(os.path.abspath(map_path))
+    staged_path = os.path.join(map_dir, "carried_divergences.json")
+    if not os.path.isfile(staged_path):
+        return
+    try:
+        with open(staged_path, "r", encoding="utf-8") as fh:
+            staged = json.load(fh)
+    except (OSError, ValueError):
+        return
+    incoming = [d for d in (staged.get("divergences") or []) if isinstance(d, dict) and d.get("divergence_id")]
+    if not incoming:
+        return
+    existing = {
+        str(d.get("divergence_id")): d
+        for d in (payload.get("divergences") or [])
+        if isinstance(d, dict) and d.get("divergence_id")
+    }
+    for div in incoming:
+        did = str(div["divergence_id"])
+        if did not in existing:
+            existing[did] = div
+    payload["divergences"] = list(existing.values())
+
+
 def init_exploration_map(
     map_path: str,
     session_id: str,
@@ -716,14 +753,32 @@ def init_exploration_map(
     root_screen: str,
     root_title: str | None = None,
     discovery_sources: list[str] | None = None,
+    force: bool = False,
 ) -> dict[str, Any]:
-    """Initialize `<session_dir>/exploration_map.json` with a required canonical `root_screen`."""
+    """
+    Initialize `<session_dir>/exploration_map.json` with a required canonical `root_screen`.
+    Idempotent unless `force=True`, and automatically imports `carried_divergences.json`
+    written by an earlier `interaction_pairs.py sync-diff` step.
+    """
     root_sid = validate_screen_id(root_screen, "root_screen")
     now = utc_now_iso()
     sources = [s.strip() for s in (discovery_sources or []) if s.strip()]
     if not sources:
         sources = ["accessibility_tree", "design_spec", "source_code"]
-    payload: dict[str, Any] = {
+
+    if os.path.isfile(map_path) and not force:
+        payload = load_map(map_path)
+        payload["session_id"] = session_id or payload.get("session_id") or ""
+        payload["app_name"] = app_name or payload.get("app_name") or ""
+        payload["platform"] = platform or payload.get("platform") or ""
+        if not payload.get("root_screen"):
+            payload["root_screen"] = root_sid
+        _ensure_screen(payload, str(payload["root_screen"]), title=root_title)
+        _merge_carried_divergences_into_map(map_path, payload)
+        save_map(map_path, payload)
+        return payload
+
+    payload = {
         "version": MAP_VERSION,
         "session_id": session_id,
         "app_name": app_name,
@@ -737,6 +792,7 @@ def init_exploration_map(
         "rounds": [],
     }
     _ensure_screen(payload, root_sid, title=root_title)
+    _merge_carried_divergences_into_map(map_path, payload)
     save_map(map_path, payload)
     return payload
 
@@ -898,7 +954,7 @@ def _normalize_steps(raw_steps: list[dict[str, Any]]) -> list[dict[str, Any]]:
             raise ValueError(f"Step {idx} must be a JSON object.")
         u = validate_screen_id(raw.get("from_screen"), f"steps[{idx}].from_screen")
         v = validate_screen_id(raw.get("to_screen"), f"steps[{idx}].to_screen")
-        step = {
+        step: dict[str, Any] = {
             "step_index": idx,
             "from_screen": u,
             "to_screen": v,
@@ -906,6 +962,12 @@ def _normalize_steps(raw_steps: list[dict[str, Any]]) -> list[dict[str, Any]]:
             "accessibility_target": str(raw.get("accessibility_target") or "").strip(),
             "expected_outcome": str(raw.get("expected_outcome") or "").strip(),
         }
+        if raw.get("reference_scenario"):
+            step["reference_scenario"] = str(raw["reference_scenario"]).strip()
+        if raw.get("interaction_pair") is not None:
+            step["interaction_pair"] = _load_interaction_pairs().normalize_interaction_pair(
+                raw["interaction_pair"], f"steps[{idx}].interaction_pair"
+            )
         normalized.append(step)
     return normalized
 
@@ -1097,6 +1159,23 @@ def upsert_path(
         cand_existing["steps"] = effective_steps
         entry = cand_existing
 
+    # Auto-promote any previously unmatched_interactions whose pair_id is now wired onto effective_steps.
+    wired_pair_ids = {
+        str(st["interaction_pair"]["pair_id"])
+        for st in effective_steps
+        if isinstance(st.get("interaction_pair"), dict) and st["interaction_pair"].get("pair_id")
+    }
+    if wired_pair_ids and isinstance(candidate.get("unmatched_interactions"), list):
+        candidate["unmatched_interactions"] = [
+            u
+            for u in candidate["unmatched_interactions"]
+            if not (isinstance(u, dict) and str(u.get("pair_id") or "") in wired_pair_ids)
+        ]
+
+    pair_errors = _load_interaction_pairs().validate_pairs_and_divergences_in_map(candidate)
+    if pair_errors:
+        raise ValueError("; ".join(pair_errors))
+
     # Ensure updating this path does not strand any downstream non-direct_entry path
     reachable_after = _reachable_from_root(candidate, root_screen, solid_only=False)
     for other in cand_paths:
@@ -1134,6 +1213,8 @@ def record_baseline(
     note: str = "",
     force: bool = False,
     round_id: str | None = None,
+    source_frame: str | None = None,
+    source_note: str = "",
 ) -> dict[str, Any]:
     """
     Record the initial entrance overview baseline snapshot.
@@ -1143,14 +1224,26 @@ def record_baseline(
     """
     data = load_map(map_path)
     path_entry = _find_path(data, path_id)
+    now = utc_now_iso()
+    if source_frame:
+        anchor_dir = os.path.dirname(os.path.abspath(map_path))
+        _load_interaction_pairs().validate_image_reference(
+            source_frame, anchor_dir=anchor_dir, field_name="source_frame"
+        )
+        path_entry["source_reference"] = {
+            "overview_frame": source_frame,
+            "note": source_note,
+            "recorded_at": now,
+        }
     if path_entry.get("baseline") is not None and not force:
+        if source_frame:
+            save_map(map_path, data)
         return {
             "preserved": True,
             "path_id": path_id,
             "baseline": path_entry["baseline"],
         }
 
-    now = utc_now_iso()
     cleaned_round = str(round_id).strip() if round_id and str(round_id).strip() else None
     snapshot: dict[str, Any] = {
         "run_dir": run_dir,
@@ -1309,6 +1402,8 @@ def record_defect(
     overwrite_before: bool = False,
     round_id: str | None = None,
     wave: int | None = None,
+    source_frame: str | None = None,
+    source_note: str | None = None,
 ) -> dict[str, Any]:
     """
     Record or update a defect with paired before/after evidence on an exploration path.
@@ -1418,6 +1513,12 @@ def record_defect(
             defect_obj["round_id"] = cleaned_round
         if wave is not None:
             defect_obj["wave"] = wave
+        if source_frame:
+            anchor_dir = os.path.dirname(os.path.abspath(map_path))
+            _load_interaction_pairs().validate_image_reference(
+                source_frame, anchor_dir=anchor_dir, field_name="source_frame"
+            )
+            defect_obj["source_reference"] = {"frame": source_frame, "note": source_note or ""}
         defects.append(defect_obj)
     else:
         prev_title = str(existing.get("title") or "")
@@ -1474,6 +1575,13 @@ def record_defect(
             existing["changed_files"] = list(changed_files)
         if annotations is not None:
             existing["annotations"] = _normalize_annotations(annotations)
+        if source_frame is not None:
+            if source_frame:
+                anchor_dir = os.path.dirname(os.path.abspath(map_path))
+                _load_interaction_pairs().validate_image_reference(
+                    source_frame, anchor_dir=anchor_dir, field_name="source_frame"
+                )
+            existing["source_reference"] = {"frame": source_frame, "note": source_note or ""}
         existing["updated_at"] = now
         defect_obj = existing
         if defect_obj.get("status") == "fixed":
@@ -1556,7 +1664,7 @@ def summarize_map(map_path: str) -> dict[str, Any]:
                 round_ids_seen.add(drid)
                 refined_round_ids.add(drid)
 
-    return {
+    summary_out: dict[str, Any] = {
         "session_id": data.get("session_id", ""),
         "app_name": data.get("app_name", ""),
         "platform": data.get("platform", ""),
@@ -1578,6 +1686,12 @@ def summarize_map(map_path: str) -> dict[str, Any]:
         "rounds_refined": len(refined_round_ids),
         "next_pending_path": next_pending,
     }
+    pair_cov = _load_interaction_pairs().summarize_pairs_in_map(data)
+    if pair_cov is not None:
+        summary_out["pair_coverage"] = pair_cov
+    if data.get("divergences"):
+        summary_out["divergence_count"] = len(data["divergences"])
+    return summary_out
 
 
 def _parse_json_list_arg(raw: str | None, flag_name: str = "--steps-json") -> list[dict[str, Any]] | None:
@@ -1630,6 +1744,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--root-screen", required=True, help="Canonical slug of the single app launch screen.")
     p_init.add_argument("--root-title", default=None, help="Optional display title for root_screen.")
     p_init.add_argument("--discovery-source", action="append", default=[])
+    p_init.add_argument("--force", action="store_true", help="Overwrite an existing exploration_map.json.")
 
     p_root = sub.add_parser("set-root-screen", help="Switch root_screen while preserving connectivity.")
     p_root.add_argument("--map", required=True)
@@ -1700,6 +1815,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_base.add_argument("--note", default="")
     p_base.add_argument("--force", action="store_true")
     p_base.add_argument("--round-id", default=None, help="Optional refinement round ID recording this baseline.")
+    p_base.add_argument("--source-frame", default=None, help="Optional source/wireframe reference frame for Entrance Overview.")
+    p_base.add_argument("--source-note", default="", help="Optional note for --source-frame.")
 
     p_fin = sub.add_parser("record-final", help="Record entrance overview verified final snapshot.")
     p_fin.add_argument("--map", required=True)
@@ -1771,6 +1888,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_def.add_argument("--overwrite-before", action="store_true")
     p_def.add_argument("--round-id", default=None, help="Optional refinement round ID that discovered/fixed this defect.")
     p_def.add_argument("--wave", type=int, default=None, help="Optional wave index associated with this defect.")
+    p_def.add_argument("--source-frame", default=None, help="Optional source/wireframe reference frame for 3-way comparison.")
+    p_def.add_argument("--source-note", default=None, help="Optional note for --source-frame.")
 
     p_val = sub.add_parser("validate", help="Validate single-root connectivity and schema invariants.")
     p_val.add_argument("--map", required=True)
@@ -1795,6 +1914,7 @@ def main() -> int:
                 root_screen=args.root_screen,
                 root_title=args.root_title,
                 discovery_sources=args.discovery_source,
+                force=args.force,
             )
             print(json.dumps(out, indent=2))
             return 0
@@ -1869,6 +1989,8 @@ def main() -> int:
                 note=args.note,
                 force=args.force,
                 round_id=args.round_id,
+                source_frame=args.source_frame,
+                source_note=args.source_note,
             )
             print(json.dumps(out, indent=2))
             return 0
@@ -1946,6 +2068,8 @@ def main() -> int:
                 overwrite_before=args.overwrite_before,
                 round_id=args.round_id,
                 wave=args.wave,
+                source_frame=args.source_frame,
+                source_note=args.source_note,
             )
             print(json.dumps(out, indent=2))
             return 0

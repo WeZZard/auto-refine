@@ -8,6 +8,16 @@ description: >-
 
 Resolve `SKILL_SCRIPTS` via Claude Code's plugin root (`SKILL_SCRIPTS="${CLAUDE_PLUGIN_ROOT}/skills/auto-refine/scripts"`), while keeping `.auto-refine/...` paths relative to the target repository root.
 
+## 0. Source & Target Capture Capability Gate (Fail Closed)
+
+When `<session_dir>/brief.json` exists, verify that both the source artifact (when distinct from the target app, e.g., Playwright + Chromium for HTML prototypes) and the target application platform have a working real-input driver and synchronized screen recorder before building or starting waves (passing `--workspace-dir "$PWD"` when the target project has not been scaffolded yet):
+
+```bash
+python3 ${CLAUDE_PLUGIN_ROOT}/skills/auto-refine/scripts/session_brief.py check-capabilities --session-dir "$session_dir" --workspace-dir "$PWD" --skip-live-doctor
+```
+
+- **Exit `12` (unsupported target platform or missing driver/recorder, e.g., Android/Windows or missing Playwright):** Tell the user plainly which capability is missing and **stop the process immediately** (never improvise screenshot-only or accessibility-action fallbacks). Note that `--skip-live-doctor` records `verified: false` (preliminary check only); after resolving any external `exclusive` execution target and completing the platform setup checks below, re-run `check-capabilities` without `--skip-live-doctor` inside the execution target to persist `verified: true` in `brief.json`, then return to the remaining `auto-refine` Step 2 substeps (2.4–2.6) before starting Step 3 waves.
+
 ## Pre-Run External Capability, Exclusivity & Environment Gate (`macos`, `ios`, `ipados`)
 
 Do not assume test execution must run on the local machine; discover external execution capabilities openly from the session's available tools against a **capabilities + whole-host exclusivity** gate (full rules in [./references/continuity-probe.md](./references/continuity-probe.md) and [./references/work-queue.md](./references/work-queue.md)):

@@ -3,12 +3,12 @@
   "owner": {
     "name": "WeZZard"
   },
-  "description": "Autonomous multi-round visual and interactive UI refinement with explicit project configuration, programmatic round/deadline control, hybrid VFR/CFR frame extraction, and sequential multimodal auditing.",
+  "description": "Convert HTML prototypes or wireframes into native apps, sync prototype edits, and run autonomous multi-round visual and interactive UI refinement with locked source snapshots, versioned official platform guidelines, blind behavior comparison, and sequential multimodal auditing.",
   "plugins": [
     {
       "name": "auto-refine",
       "source": "./plugins/claude-code",
-      "description": "Autonomous multi-round visual and interactive UI refinement with explicit project configuration, programmatic round/deadline control, hybrid VFR/CFR frame extraction, and sequential multimodal auditing."
+      "description": "Convert HTML prototypes or wireframes into native apps, sync prototype edits, and run autonomous multi-round visual and interactive UI refinement with locked source snapshots, versioned official platform guidelines, blind behavior comparison, and sequential multimodal auditing."
     }
   ]
 }

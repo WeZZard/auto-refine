@@ -1,7 +1,7 @@
 {
   "name": "auto-refine",
   "version": "0.2.0",
-  "description": "Autonomous multi-round visual and interactive UI refinement with explicit project configuration, programmatic round/deadline control, hybrid VFR/CFR frame extraction, and sequential multimodal auditing.",
+  "description": "Convert HTML prototypes or wireframes into native apps, sync prototype edits, and run autonomous multi-round visual and interactive UI refinement with locked source snapshots, versioned official platform guidelines, blind behavior comparison, and sequential multimodal auditing.",
   "author": {
     "name": "WeZZard",
     "url": "https://github.com/WeZZard"
@@ -10,6 +10,8 @@
   "repository": "https://github.com/WeZZard/auto-refine",
   "license": "LicenseRef-Apache-2.0-NC",
   "keywords": [
+    "prototype-to-app",
+    "wireframe",
     "ui-qa",
     "visual-testing",
     "playtesting",
@@ -21,8 +23,8 @@
   "skills": "./skills/",
   "interface": {
     "displayName": "Auto Refine",
-    "shortDescription": "Autonomous frame-by-frame visual QA & UI refinement",
-    "longDescription": "Run bounded multi-round visual QA loops across desktop, mobile, and web apps. Establishes project design principles, records screen video, extracts passthrough frames via sorted PTS and pixel diffs, delegates single-frame sequential audits to a read-only visual-auditor subagent, fixes defects, and checkpoints waves with full regression tests.",
+    "shortDescription": "Prototype-to-app conversion & autonomous frame-by-frame UI refinement",
+    "longDescription": "Build native apps from HTML prototypes or wireframes, synchronize prototype edits without losing app-only fixes, or run bounded multi-round visual QA loops across existing desktop, mobile, and web apps. Locks source artifacts, caches versioned official vendor design guidelines, captures real-input interactions and animations, compares observed behaviors via blind two-judge multimodal audits, fixes defects, and checkpoints waves with full regression tests.",
     "developerName": "WeZZard",
     "category": "Developer Tools",
     "capabilities": [
@@ -32,9 +34,9 @@
     ],
     "websiteURL": "https://github.com/WeZZard/auto-refine",
     "defaultPrompt": [
-      "Run 20 rounds of autonomous visual QA refinement across my app",
-      "Playtest and fix UI regressions continuously until 07:00 CST",
-      "Audit rotation and transition animations using 3-frame motion bursts"
+      "I have an HTML wireframe. Build a macOS app based on this and refine it",
+      "I changed the wireframe. Bring the app up to date without losing app fixes",
+      "Run 20 rounds of autonomous visual QA refinement across my app"
     ],
     "brandColor": "#0F172A",
     "composerIcon": "./assets/logo.svg",

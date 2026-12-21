@@ -32,6 +32,7 @@ if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
 import exploration_map  # noqa: E402
+import report_product_a  # noqa: E402
 
 
 def _find_repo_root(session_dir: str) -> str:
@@ -1271,6 +1272,10 @@ def _render_summary_markdown(model: dict[str, Any]) -> str:
             fix_cell = f"{r['defects_fixed']}/{r['defects_total']}" if r["defects_total"] > 0 else "Clean pass"
             lines.append(f"| {r['label']} (`{r['round_id']}`) | {wave_cell} | {path_cell} | {r['status']} | {fix_cell} |")
         lines.append("")
+    src_md = report_product_a.render_markdown_sections(model)
+    if src_md:
+        lines.append(src_md.strip())
+        lines.append("")
     lines.append("## Exploration Path Coverage")
     lines.append("")
     lines.append("| Path | Priority | Status | Fixed Issues | Entrance Overview |")
@@ -1329,12 +1334,21 @@ def _render_summary_markdown(model: dict[str, Any]) -> str:
                 lines.append(f"- **Motion Clips:** {' | '.join(vparts)}")
 
             if d["before"]["frame_rel"] or d["after"]["frame_rel"]:
-                lines.append("")
-                lines.append("| Before | After |")
-                lines.append("| --- | --- |")
-                b_cell = f"![Before]({d['before']['frame_rel']})" if d["before"]["frame_rel"] else "_No frame_"
-                a_cell = f"![After]({d['after']['frame_rel']})" if d["after"]["frame_rel"] else "_No frame_"
-                lines.append(f"| {b_cell} | {a_cell} |")
+                src_ctx = model.get("source_context")
+                three_way = (
+                    report_product_a.render_defect_three_way_table(d, src_ctx["source_label"])
+                    if isinstance(src_ctx, dict)
+                    else None
+                )
+                if three_way:
+                    lines.extend(three_way)
+                else:
+                    lines.append("")
+                    lines.append("| Before | After |")
+                    lines.append("| --- | --- |")
+                    b_cell = f"![Before]({d['before']['frame_rel']})" if d["before"]["frame_rel"] else "_No frame_"
+                    a_cell = f"![After]({d['after']['frame_rel']})" if d["after"]["frame_rel"] else "_No frame_"
+                    lines.append(f"| {b_cell} | {a_cell} |")
             lines.append("")
 
     return "\n".join(lines).rstrip() + "\n"
@@ -7877,6 +7891,7 @@ def build_report(
     out_dir: str | None = None,
     latest_pointer: str | None = None,
     stitch_videos: bool = True,
+    include_raw_instructions: bool = False,
 ) -> dict[str, Any]:
     """Build self-contained offline Before/After comparison report for `session_dir`."""
     session_abs = os.path.abspath(session_dir)
@@ -7977,6 +7992,15 @@ def build_report(
             }
         )
 
+    source_context = report_product_a.package_source_context(
+        session_dir=session_abs,
+        raw_map=raw_map,
+        packaged_paths=packaged_paths,
+        repo_root=repo_root,
+        out_dir=resolved_out,
+        include_raw_instructions=include_raw_instructions,
+    )
+
     packaged_media_files = 0
     media_root = os.path.join(resolved_out, "media")
     for _, _, files in os.walk(media_root):
@@ -8028,13 +8052,15 @@ def build_report(
             "packaged_media_files": packaged_media_files,
         },
     }
+    if source_context is not None:
+        model["source_context"] = source_context
 
     index_path = os.path.join(resolved_out, "index.html")
     summary_path = os.path.join(resolved_out, "summary.md")
     manifest_path = os.path.join(resolved_out, "manifest.json")
 
     with open(index_path, "w", encoding="utf-8") as fh:
-        fh.write(_render_offline_html(model))
+        fh.write(report_product_a.inject_source_html(_render_offline_html(model), model))
     with open(summary_path, "w", encoding="utf-8") as fh:
         fh.write(_render_summary_markdown(model))
 
@@ -8074,6 +8100,11 @@ def main() -> int:
     parser.add_argument("--out-dir", default=None, help="Output report directory (default: <session_dir>/report).")
     parser.add_argument("--latest-pointer", default=None, help="Optional HTML redirect path (e.g. .auto-refine/latest-report.html).")
     parser.add_argument("--no-video-stitch", action="store_true", help="Copy videos as-is without ffmpeg trimming or side-by-side stitching.")
+    parser.add_argument(
+        "--include-raw-instructions",
+        action="store_true",
+        help="Opt in to rendering verbatim user conversation quotes inside report HTML/Markdown.",
+    )
     args = parser.parse_args()
 
     result = build_report(
@@ -8082,6 +8113,7 @@ def main() -> int:
         out_dir=args.out_dir,
         latest_pointer=args.latest_pointer,
         stitch_videos=not args.no_video_stitch,
+        include_raw_instructions=args.include_raw_instructions,
     )
     print(json.dumps(result, indent=2))
     return 0

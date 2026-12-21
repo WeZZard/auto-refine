@@ -1,114 +1,106 @@
 ---
 name: auto-refine
 description: >-
-  Run autonomous multi-round visual and interactive UI refinement bounded by a target round count or wall-clock deadline. Establishes explicit project configuration and design principles, records screen video, extracts passthrough frames via sorted PTS + pixel diffs, delegates single-frame sequential audits to a read-only visual auditor, fixes defects, and checkpoints waves with full regression tests. Use when asked to iteratively playtest an app, audit animations frame by frame, run overnight visual QA, or polish UI fidelity.
+  Convert an HTML prototype or wireframe into a native application, synchronize prototype edits into an existing app, or run autonomous multi-round visual and interactive UI refinement bounded by observed behavior completion, a target round count, or a wall-clock deadline. Locks source artifacts, resolves official versioned platform design guidelines, records real-input video, observes behaviors blindly, dispatches read-only visual auditors, fixes defects, and checkpoints waves with full regression tests.
 ---
 
 # Auto Refine
 
-Act as maintainer and custodian of the target application, protecting both the maintainer's design philosophy and platform UI guidelines through iterative recorded playtesting and frame-level visual QA.
+Act as builder, maintainer, and custodian of the target application—translating prototypes or wireframes into native apps, synchronizing prototype changes, or polishing an existing app through recorded real-input playtesting, blind behavior comparison, and frame-level visual QA.
 
 Resolve `SKILL_SCRIPTS` to the `scripts/` directory adjacent to this `SKILL.md` file (for example, `SKILL_SCRIPTS="/path/to/auto-refine/skills/auto-refine/scripts"`), while keeping `.auto-refine/...` paths relative to the target repository root.
 
-Store per-session playtest artifacts under `.auto-refine/runs/<session_id>/` inside the target repository (and ensure `.auto-refine/` is gitignored). Run each `(task-name, product-name, platform)` tuple (e.g., `ios`, `ipados`, `macos`) in an isolated `auto-refine` instance with its own `<task-name>-<product-name>-<platform>-<YYYYMMDD>T<HHMMSS><tz>/` directory holding `state.json`, `exploration_map.json`, and `run-1/`, `run-2/`, ....
+Store per-session artifacts under `.auto-refine/runs/<session_id>/` inside the target repository (and ensure `.auto-refine/` is gitignored). Run each `(task-name, product-name, platform)` tuple (e.g., `ios`, `ipados`, `macos`) in an isolated `auto-refine` instance with its own `<task-name>-<product-name>-<platform>-<YYYYMMDD>T<HHMMSS><tz>/` directory holding `state.json`, `brief.json`, optional `behaviors.json`, `exploration_map.json`, and `run-1/`, `run-2/`, ....
 
-## Step 1: Establish Stop Condition & Session Identity
+## Step 1: Understand User Intent, Internal Brief & Stop Condition
 
-Determine session identity (`task-name`, `product-name`, `platform`, `tz`) and the stop boundary before Round 1. **MUST NOT** ask the user to review or confirm exploration paths; discover and prioritize them autonomously in Step 2 so refinement begins immediately. If no stop boundary was given, ask immediately (asking the user directly before executing Round 1):
+Read the user's request in their own words (for example: *"I have an HTML wireframe. I want to build a macOS app based on this"*, *"I changed the wireframe. Bring the app up to date"*, or *"Here is my app. Keep refining it"*). Follow [./references/product-a-to-product-b.md](./references/product-a-to-product-b.md):
 
-1. **Fixed Round Count (`rounds`)** — Stop after `N` passing rounds (e.g., `10`, `20`, `30`).
-2. **Wall-Clock Deadline (`until`)** — Run until a local clock time and timezone (e.g., `07:00 Asia/Shanghai`), reserving a wrap-up buffer (default `20` min) for final regression tests, commits, optional device deploy, and reporting.
-3. **Hybrid (`hybrid`)** — Complete at least `N` rounds, then keep adding waves until the wall-clock cutoff if time remains.
+- **Never** ask the user to name "Product A" or "Product B" and **never** expose the internal brief schema in conversation; speak in the user's own terms (*"your wireframe"*, *"your prototype"*, *"your app"*).
+- **MUST NOT** ask the user to review or confirm exploration paths; discover and prioritize them autonomously in Step 2.
+- Infer every internal brief slot (`source_kind`, `source_path`, verbatim `instructions`, `named_references`, target `platform` + `version` + `ui_technology`, target project path, and previous session when syncing) from the user's message and workspace, asking once (asking the user directly before executing Round 1) only for missing facts that cannot be determined reliably (including the stop boundary if none was given):
+  1. **Fixed Round Count (`rounds`)** — Run at least `N` passing rounds (e.g., `10`, `20`, `30`), and when observed source behaviors are tracked in `behaviors.json`, continue until every observed behavior is `implemented`.
+  2. **Wall-Clock Deadline (`until`)** — Run until a local clock time and timezone (e.g., `07:00 Asia/Shanghai`), reserving a wrap-up buffer (default `20` min). If the cutoff arrives before all observed behaviors are implemented, stop cleanly, commit verified work, and report the session `incomplete` with the missing behaviors listed.
+  3. **Hybrid (`hybrid`)** — Complete at least `N` rounds and all observed behaviors (or keep refining until the wall-clock cutoff).
+  - Use `refine_controller.py extend --session-dir "$session_dir" [--until ... | --hours ... | --add-rounds ...]` whenever the user extends an active session without losing recorded rounds or waves.
 
-## Step 2: Initialize Project Config, Controller, Exploration Map & Ledger
+## Step 2: Lock Source, Resolve Guidelines, Run Preflight, Observe Behaviors & Bootstrap App
 
-1. **Create or validate `.auto-refine/config.json`.**
-   - Read [./references/project-config-schema.md](./references/project-config-schema.md).
-   - Infer required and optional fields (`app_name`, `platform`, `target_devices`, `hig_standard`, `design_principles`, `auditor_model`, `auditor_reasoning_effort`, `record_command`, `ui_test_command`, `full_test_command`, `static_check_command`, `deploy_command`, `ledger_path`) from workspace docs (`AGENTS.md`, README, CI/test scripts, scheme configs), asking the user only for fields that cannot be determined reliably.
-   - Persist and validate via `refine_controller.py init-config` and `validate-config`:
-
-     ```bash
-     python3 $SKILL_SCRIPTS/refine_controller.py init-config --config .auto-refine/config.json [--ledger-target <target>] ...
-     python3 $SKILL_SCRIPTS/refine_controller.py validate-config --config .auto-refine/config.json
-     ```
-
-2. **Bootstrap the session directory & run controller (`state.json`).**
-   - Allocate `<session_dir>/run-1/`, write `$session_dir/state.json` + `.auto-refine/active_session.json`, and (when `<root_screen>` is already known) initialize `$session_dir/exploration_map.json` in one call:
+1. **Bootstrap session state, internal brief (`brief.json`) & locked source (`product-a/`).**
+   - When an app project already exists, create or validate `.auto-refine/config.json` per [./references/project-config-schema.md](./references/project-config-schema.md) via `refine_controller.py init-config` / `validate-config`, then run `bootstrap-session` (passing `--source-path`, `--source-kind`, `--source-label`, repeatable verbatim `--instruction`, `--target-version`, `--ui-technology`, and optional `--previous-session-dir` so `brief.json` is written and the source artifact is copied and SHA-256-locked into `$session_dir/product-a/`):
 
      ```bash
      python3 $SKILL_SCRIPTS/refine_controller.py bootstrap-session \
        --config .auto-refine/config.json --task "<task-name>" \
-       --mode rounds --rounds 20 [--root-screen <root_screen>]
+       --mode rounds --rounds 20 [--source-path <path> --source-kind html_wireframe] \
+       [--instruction "<verbatim user quote>"] [--target-version "<ver>" --ui-technology "<tech>"]
      ```
 
-     Also supports `--mode until --until 07:00 --tz Asia/Shanghai --buffer-minutes 20` or `--mode hybrid`.
-3. **Autonomously Discover Exploration Paths (`exploration_map.json`).**
+   - When **no app project exists yet** (building from a prototype from scratch), freeze the session deadline and lock the source immediately at intake via `refine_controller.py bootstrap-session --allow-pending-config --product "<AppName>" --platform "<platform>" ...`, then populate `.auto-refine/config.json` via `init-config` right after scaffolding the project in substep 5.
+   - Always keep the user's instructions **word for word** in `brief.json` and in `playtest-ledger.md`—never paraphrase them into agent-invented summaries. All inspections and captures of a separate source artifact MUST read the locked copy under `$session_dir/product-a/`.
+2. **Search & Save Official Versioned Platform Design Guidelines.**
+   - Dynamically search the platform vendor's official documentation for the exact `(platform, version, ui_technology)` target (e.g., macOS 27 Liquid Glass vs. macOS 26, or macOS HIG + Mac Catalyst docs for Mac Catalyst; reuse matching pages cached under `.auto-refine/guidelines/`).
+   - Persist retrieved official pages with URL, retrieval timestamp, version, and SHA-256 via `python3 $SKILL_SCRIPTS/session_brief.py save-guideline ...`, and gather any `named_references` example images under `$session_dir/references/` with source attributions.
+3. **Run the `preflight` skill (Fail-Closed Capability & Environment Gate).**
+   - Confirm both the source artifact (when distinct) and the target app platform have a working real-input driver and synchronized recorder (`session_brief.py check-capabilities`). If either side cannot be driven and recorded, **tell the user and stop the process immediately**.
+4. **Operate Source & Record Observed Behaviors (`behaviors.json`) [Prototype Conversion & Sync].**
+   - Follow [./references/product-a-to-product-b.md](./references/product-a-to-product-b.md) Section 5: operate the locked source with real input (HTML via `node $SKILL_SCRIPTS/product_a_capture/html_capture.mjs` in `inventory`, `static`, and `interaction` modes; non-HTML via `ui-capture`), read the recording, and record every observed behavior (plus behaviors stated explicitly in the prototype document) in `Given` / `When` / `Then` user-visible plain language via `interaction_pairs.py init-behaviors` and `upsert-behavior`.
+   - When syncing an edited prototype against a prior session, run `interaction_pairs.py sync-diff` so unchanged scenarios keep their `implemented` verdicts, edited/new behaviors reopen as `pending`, and prior app-only `divergences` are preserved.
+5. **Build Target App From Scratch (When No App Exists Yet).**
+   - Follow [./references/product-a-to-product-b.md](./references/product-a-to-product-b.md) Section 6: create the native project and build every screen from the locked source, verbatim instructions, saved vendor guidelines, named references, and optional `data-*` native hints, including DEBUG-only fixture data mirroring the prototype and scenario launch flags (e.g., `-AutoRefineScenario <id>`, appearance, window size, Reduce Motion). Smoke-verify every scenario launches cleanly, then write `.auto-refine/config.json` and `state.json`.
+6. **Autonomously Discover Exploration Paths (`exploration_map.json`) & Initialize Ledger.**
    - Follow [./references/exploration-path-discovery.md](./references/exploration-path-discovery.md) and [./references/comparison-report.md](./references/comparison-report.md).
-   - If not initialized during `bootstrap-session`, run `$SKILL_SCRIPTS/exploration_map.py init --root-screen <root_screen>` at the single launch screen.
-   - Inspect the live **Accessibility Tree** (macOS via `cua-driver` including `AXMenuBar` / `AXMenuItem` shortcuts and `AXMain` / `AXFocused` / `AXFocusedUIElement` focus attributes; iOS/iPadOS via `XCTest`; Web via Playwright/DevTools), supplemented by design specs, navigation source code, and existing tests.
-   - On `macos`, explicitly seed desktop keyboard-ergonomics paths exercising `Cmd+,`, `Cmd+W`, `Esc`, `Return`, `Space`, `Tab` / `Shift+Tab` focus-loop traversal, and arrow-key container navigation alongside pointer flows.
-   - Seed prioritized connected paths via `upsert-path` (canonical snake_case `screen_id` slugs, non-empty `steps`, `--conditions-json` / `--tags` for device/orientation/Dark Mode/Dynamic Type variants, `--focus-screen` for `Entrance Overview`, and `--direct-entry` only for direct non-root launches lacking prior solid steps; never pre-register unlinked `upsert-screen` nodes), run `$SKILL_SCRIPTS/exploration_map.py validate --map "$session_dir/exploration_map.json"`, begin optimizing the highest-priority path immediately without user confirmation, and expand connected paths incrementally mid-run.
-4. **Initialize the playtest ledger (`ledger_path`).**
-   - Create or resume `playtest-ledger.md` per [./references/ledger-template.md](./references/ledger-template.md), recording the Design Charter from `design_principles` and `hig_standard`.
-5. **Run the `preflight` skill before Step 3.**
+   - Initialize `$session_dir/exploration_map.json` at the single `--root-screen`, inspect the live Accessibility Tree (including macOS keyboard-ergonomics paths `Cmd+,`, `Cmd+W`, `Esc`, `Return`, `Space`, `Tab`/`Shift+Tab`, and arrow keys), attach `interaction_pair` metadata on paired steps (and log unbuilt source interactions via `interaction_pairs.py upsert-unmatched`), run `exploration_map.py validate`, and initialize `playtest-ledger.md` per [./references/ledger-template.md](./references/ledger-template.md).
 
 ## Step 3: Gated Wave Loop
 
-Organize runs into waves (default `5` distinct rounds per wave, escalating from core flows to edge/empty/error states, viewport/orientation shifts, keyboard/input ergonomics, and all media/content types). Gate each wave via `refine_controller.py check` (and gate each individual round without `--for-wave` whenever `estimated_additional_rounds <= 2`):
+Organize runs into waves (default `5` distinct rounds per wave, escalating from core flows and unimplemented behaviors to edge/empty/error states, viewport/orientation shifts, keyboard ergonomics, and media types). Gate each wave via `refine_controller.py check --for-wave` (and gate each round without `--for-wave` whenever `estimated_additional_rounds <= 2`):
 
 ```bash
 python3 $SKILL_SCRIPTS/refine_controller.py check --session-dir "$session_dir" --for-wave
 ```
 
-- **Exit `0` (`continue`)**: Execute up to `recommended_wave_size` rounds, binding each `<session_dir>/run-<N>` to an active `path_id` (preferring `exploration_map.py summary`'s `next_pending_path`).
+- **Exit `0` (`continue`)**: Execute up to `recommended_wave_size` rounds, binding each `<session_dir>/run-<N>` to an active `path_id`.
 - **Exit `10` (`wrap_up`)**: Stop starting rounds and jump to **Step 4: Wrap-Up**.
 
 1. **Delegate Execution & Capture via Isolated Subagent (`ui-capture` skill).**
-   - Follow [./references/recording-pitfalls.md](./references/recording-pitfalls.md), [./references/continuity-probe.md](./references/continuity-probe.md) (read Section 3 when capture runs on an external `exclusive` worker), and [./references/work-queue.md](./references/work-queue.md).
-   - Delegate test execution, instrumentation, and synchronized recording to an isolated subagent (or verified `exclusive` external worker) equipped with `ui-capture`, and confirm `run_manifest.json` plus `cases/<case_id>/{video.mp4,recording_meta.json,test.log,probe.jsonl,input_events.jsonl}`.
-   - Never write an ad-hoc capture driver that bypasses `ui-capture`. Do not audit or bank a case whose `input_events.jsonl` shows a non-text `accessibility` input, or whose case failed with `hardware_input_unavailable`; report the gap instead.
+   - Follow [./references/recording-pitfalls.md](./references/recording-pitfalls.md), [./references/continuity-probe.md](./references/continuity-probe.md), and [./references/work-queue.md](./references/work-queue.md).
+   - Delegate test execution, instrumentation, and synchronized recording to an isolated subagent (or verified `exclusive` external worker) equipped with `ui-capture`, confirming `run_manifest.json`, `cases/<case_id>/{video.mp4,recording_meta.json,test.log,probe.jsonl,input_events.jsonl}`, and passing `verify_capture_integrity.py` (`check-inputs` and `check-stale`).
+   - Never write an ad-hoc capture driver that bypasses `ui-capture`. Do not audit or bank any case that used a non-text `accessibility` test input or failed with `hardware_input_unavailable` or `capture_stale`.
 2. **Deterministically Slice Native Frames & Plan Audit Jobs.**
    - **MUST NOT** resample by wall-clock intervals (`-r fps`) or apply hardcoded pixel-diff anomaly thresholds.
-   - When frames were already sliced inside an external `exclusive` worker and extracted to `$run_dir`, run `python3 $SKILL_SCRIPTS/prepare_audit_jobs.py --rebase-only --run-dir "$run_dir"`. Otherwise run `python3 $SKILL_SCRIPTS/prepare_audit_jobs.py --run-dir "$run_dir"` (fall back to `extract_frames.py` for legacy single-video captures without `cases/`).
-   - On the first capture of a `path_id`, save its initial baseline via `exploration_map.py record-baseline` so retries never overwrite Before state.
-3. **Infer Continuity Semantics & Fan Out Blind `visual-auditor` Jobs (1 PNG Per Turn).**
-   - Inspect target UI source code per job in `audit_plan.json` to infer visual states and motion continuity invariants.
-   - On `macos`, include explicit desktop **Intentional Design Context** in every auditor prompt—stating whether the main window should be active and key or intentionally dimmed behind a modal sheet or secondary window, and which controls hold keyboard focus targets during `Tab` / `Shift+Tab` traversal.
-   - Dispatch read-only blind `visual-auditor` instances (never passing target source code to the auditor):
+   - Run `prepare_audit_jobs.py --rebase-only --run-dir "$run_dir"` (when sliced on an external `exclusive` worker) or `prepare_audit_jobs.py --run-dir "$run_dir"`.
+   - On the first capture of a `path_id`, save its initial baseline via `exploration_map.py record-baseline` (attaching `--source-frame` when a source prototype frame exists).
+3. **Run Blind Observation & `visual-auditor` Judging (1 PNG Per Turn).**
+   - **Paired sessions (`product_a.self_reference == false`):** Do **not** infer expected motion from the app's source code before judging (use app source code only to locate defects after judges report them). Run `pair_audit_jobs.py prepare --session-dir "$session_dir" --source-captures "$session_dir/product-a/captures" --app-run-dir "$run_dir"`, dispatch the isolated blind app observer (`pair_jobs/observer/<job_id>/observe_app_prompt.md`, seeing ONLY `app_*` frames and opaque `obs_NN` trigger tokens), record its observation via `interaction_pairs.py record-app-observation`, re-run `pair_audit_jobs.py prepare` to emit the gated judge prompts (`pair_jobs/judges/<job_id>/judge_{1,2}_prompt.md`), dispatch **two independent** read-only `visual-auditor` judges, and reconcile via `pair_audit_jobs.py reconcile` (citing frame filenames in judge notes and running `judge_tiebreaker_prompt.md` at most once on split `exit 11`).
+   - **App-only refinement sessions (`self_reference == true`):** Inspect target UI source code per job in `audit_plan.json` to infer visual states and motion continuity invariants (including explicit macOS desktop active/key vs. dimmed window state and keyboard focus targets), and dispatch read-only blind `visual-auditor` instances (never passing target source code to the auditor):
 - Spawn a read-only isolated subagent using the prompt in [./references/visual-auditor-prompt.md](./references/visual-auditor-prompt.md) (or target the `visual-auditor` role directly if `codex-agents/visual-auditor.toml` is installed under `~/.codex/agents/` or `.codex/agents/`), preserving `model_reasoning_effort: high` and read-only sandboxing.
 - Up to 2–3 isolated auditor subagents MAY run in parallel when auditing batch-recorded scenarios or independent focus ranges within a round.
 - Pass explicit **Intentional Design Context** in every auditor prompt so deliberate platform or layout behaviors are never misflagged.
 - Require the auditor to inspect **strictly one PNG per turn** via `view_image` (full detail) and return exact frame filenames, `PASS`/`FAIL`, `FRAME MISMATCH` alerts, and pixel evidence.
 4. **Capture Before Evidence, Fix, Re-Record & Capture After Evidence.**
-   - Follow [./references/comparison-report.md](./references/comparison-report.md) Section 1: **before** editing code, record each auditor-confirmed defect via `exploration_map.py record-defect --status open --round-id <round_id>` (`static|motion`, canonical `--scene-screen`, valid `--step-index`, `--before-frame`, normalized `--annotations-json` preferring Accessibility Tree bounds over auditor boxes, plus `--before-video`/`--before-start`/`--before-end` for `motion`).
-   - Fix, log optional `--status fail` retries, and re-audit until passing.
-   - Record verified `after` evidence via `record-defect --status fixed` with `1–3` concise, grammatically complete, plain-language `--what-changed` bullets in **Change-First, Condition-After** order (excluding `Verified PASS`, `run-N`, `frame_NNNNN.png`, raw enum suffixes, and source symbols; put code details in `--fix-summary` and `--changed-files`), then call `record-final`, `set-path-status --status passed`, and `refine_controller.py record-round`:
-
-     ```bash
-     python3 $SKILL_SCRIPTS/refine_controller.py record-round \
-       --session-dir "$session_dir" --wave 1 --round-id round_01 --path-id "<path_id>" \
-       --status pass --duration-sec 95 --audited-frames <csv_paths>
-     ```
-
+   - Follow [./references/comparison-report.md](./references/comparison-report.md) Section 1: **before** editing code, record each confirmed defect or missing behavior via `exploration_map.py record-defect --status open --round-id <round_id>` (attaching `--source-frame` when comparing against a prototype, plus `--before-frame`, `--annotations-json`, and `--before-video`/`--before-start`/`--before-end` for `motion`).
+   - Fix, re-record, and re-judge until passing (and when an app-only fix intentionally differs from a prototype, record it via `interaction_pairs.py record-divergence` so future syncs preserve it and list it for prototype back-porting).
+   - Record verified `after` evidence via `record-defect --status fixed` with `1–3` plain-language `--what-changed` bullets in **Change-First, Condition-After** order, then call `record-final`, `set-path-status --status passed`, and `refine_controller.py record-round`.
 5. **Bank Each Passed Wave & Refresh Comparison Report.**
-   - Validate the single-root map and rebuild the offline comparison report **before** pruning so `report/media/` copies all frames and clips:
+   - Validate the single-root map and rebuild the offline report **before** pruning:
 
      ```bash
      python3 $SKILL_SCRIPTS/exploration_map.py validate --map "$session_dir/exploration_map.json"
      python3 $SKILL_SCRIPTS/build_report.py --session-dir "$session_dir"
      ```
 
-   - Archive verified frames and prune raw dumps via `archive_wave.py` (never deleting `$session_dir/report/` or `$session_dir/exploration_map.json`), update `playtest-ledger.md`, run `static_check_command` and `full_test_command` (in the external `exclusive` worker when offloaded, or via `work_queue.py` `test` queue when local), commit the verified wave, land on a shared branch only through that branch's `merge-<hash>` queue (`work_queue.py run --merge-target`), record the checkpoint via `refine_controller.py record-wave`, and run the `preflight` skill again before the next wave if a capture fails with `failed bootstatus precheck`. Follow [./references/work-queue.md](./references/work-queue.md) and never add custom locks.
+   - Archive verified frames and prune raw dumps via `archive_wave.py`, update `playtest-ledger.md`, run `static_check_command` and `full_test_command` (in the external `exclusive` worker or via `work_queue.py` `test` queue), commit, land on shared branches through `work_queue.py run --merge-target`, record the wave via `refine_controller.py record-wave`, and re-run `preflight` if a capture fails with `failed bootstatus precheck`.
 
 ## Step 4: Wrap-Up
 
-1. Near cutoff, document late systemic multi-module gaps in `playtest-ledger.md` under Deferred Architectural Follow-Ups instead of rushing an unstable rewrite, and mark unresolved defects/paths `deferred` in `exploration_map.json`.
+1. Near cutoff, document late systemic multi-module gaps in `playtest-ledger.md` under Deferred Architectural Follow-Ups and mark unresolved defects/paths `deferred` in `exploration_map.json`. If the deadline stopped the session before all observed behaviors in `behaviors.json` were implemented, preserve their `pending`/`missing`/`unresolved` status so the session reports itself `incomplete` with every remaining behavior listed.
 2. Run `static_check_command` and `full_test_command` and confirm a clean VCS working tree.
 3. Run `deploy_command` if configured and a target device is attached.
-4. Finalize the **100% offline Before/After comparison report** and collect consolidated status JSON:
+4. Finalize the **100% offline comparison report** and collect consolidated status JSON:
 
    ```bash
    python3 $SKILL_SCRIPTS/refine_controller.py finalize-session --session-dir "$session_dir"
    ```
 
-   Read `playtest-ledger.md` and deliver a concise final report containing the completion timestamp, exploration path coverage, fixed issues summary, test results, commits, deploy status, the **direct session streaming URL** (`/runs/<session_id>/`), the **Project Sessions Hub URL** (`/`), and clickable links to `"$session_dir/report/index.html"`, `"$session_dir/report/summary.md"`, and `playtest-ledger.md`.
+   Read `playtest-ledger.md` and deliver a concise final report in the user's own terms containing the completion timestamp, behavior completion status (`complete` vs. `incomplete` + any missing behaviors and two-judge agreement rate), exploration path coverage, fixed issues summary, app-only prototype back-port items (if any), test results, commits, deploy status, the **direct session streaming URL** (`/runs/<session_id>/`), the **Project Sessions Hub URL** (`/`), and clickable links to `"$session_dir/report/index.html"`, `"$session_dir/report/summary.md"`, and `playtest-ledger.md`.

@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Devices Workspace Fixture (Animated Slide Panel)</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, sans-serif; background: #f3f4f6; color: #111827; }
+  .app-window {
+    position: relative; width: 960px; height: 600px; margin: 20px auto;
+    background: #ffffff; border: 1px solid #d1d5db; border-radius: 12px; overflow: hidden;
+  }
+  .toolbar {
+    height: 48px; display: flex; align-items: center; justify-content: space-between;
+    padding: 0 16px; border-bottom: 1px solid #e5e7eb; background: #f9fafb;
+  }
+  .canvas { padding: 40px; }
+  .device-node {
+    padding: 16px 20px; border-radius: 10px; border: 1px solid #9ca3af;
+    background: #ffffff; cursor: pointer; font-size: 14px; font-weight: 600;
+  }
+  .inspector {
+    position: absolute; top: 56px; right: 12px; bottom: 12px; width: 300px;
+    background: #ffffff; border: 1px solid #d1d5db; border-radius: 10px; padding: 16px;
+    box-shadow: 0 10px 24px rgba(0, 0, 0, 0.08);
+    transform: translateX(calc(100% + 24px)); opacity: 0; pointer-events: none;
+    transition: transform 280ms cubic-bezier(0.22, 1, 0.36, 1), opacity 200ms ease-out;
+  }
+  .inspector.is-open {
+    transform: translateX(0); opacity: 1; pointer-events: auto;
+  }
+  .inspector-header { display: flex; align-items: center; justify-content: space-between; }
+  .close-btn { border: 1px solid #d1d5db; background: #f9fafb; border-radius: 6px; padding: 4px 10px; cursor: pointer; }
+</style>
+</head>
+<body>
+  <div class="app-window" data-appkit="NSWindow · Devices Workspace">
+    <div class="toolbar" data-appkit="NSToolbar">
+      <span>Devices</span>
+      <span id="statusLabel">Online · 1 Mac</span>
+    </div>
+    <div class="canvas">
+      <button id="macAirBtn" class="device-node" type="button" onclick="openInspector()">MacBook-Air</button>
+    </div>
+    <aside id="detailPanel" class="inspector is-open" aria-label="Device Inspector" data-appkit="NSGlassEffectView · Inspector">
+      <div class="inspector-header">
+        <strong>MacBook-Air</strong>
+        <button id="closePanelBtn" class="close-btn" type="button" aria-label="Close Inspector" onclick="closeInspector()">Close</button>
+      </div>
+      <p>Role: Manager</p>
+      <p>Max concurrent workers: 4</p>
+    </aside>
+  </div>
+  <script>
+    function openInspector() {
+      document.getElementById('detailPanel').classList.add('is-open');
+    }
+    function closeInspector() {
+      document.getElementById('detailPanel').classList.remove('is-open');
+    }
+  </script>
+</body>
+</html>

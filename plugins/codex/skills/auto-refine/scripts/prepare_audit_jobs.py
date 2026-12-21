@@ -255,24 +255,44 @@ def schedule_audit_jobs(
     return jobs
 
 
+def _is_failed_manifest_case(item: dict[str, Any]) -> bool:
+    if str(item.get("status") or "").strip().lower() == "failed":
+        return True
+    if item.get("failure_reason"):
+        return True
+    if item.get("integrity_verified") is False:
+        return True
+    exit_code = item.get("exit_code")
+    if exit_code is not None and int(exit_code) != 0:
+        return True
+    return False
+
+
 def _discover_cases(run_dir: str) -> list[dict[str, Any]]:
     cases_by_id: dict[str, dict[str, Any]] = {}
     ordered_ids: list[str] = []
+    skipped_failed_ids: set[str] = set()
 
     manifest_path = os.path.join(run_dir, "run_manifest.json")
     if os.path.isfile(manifest_path):
         with open(manifest_path, "r", encoding="utf-8") as fh:
             manifest = json.load(fh)
         for item in manifest.get("cases") or []:
+            if not isinstance(item, dict):
+                continue
             cid = str(item.get("case_id", ""))
-            if cid:
-                cases_by_id[cid] = item
-                ordered_ids.append(cid)
+            if not cid:
+                continue
+            if _is_failed_manifest_case(item):
+                skipped_failed_ids.add(cid)
+                continue
+            cases_by_id[cid] = item
+            ordered_ids.append(cid)
 
     cases_root = os.path.join(run_dir, "cases")
     if os.path.isdir(cases_root):
         for entry in sorted(os.listdir(cases_root)):
-            if entry in cases_by_id:
+            if entry in cases_by_id or entry in skipped_failed_ids:
                 continue
             cdir = os.path.join(cases_root, entry)
             vid = os.path.join(cdir, "video.mp4")

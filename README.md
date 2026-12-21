@@ -1,6 +1,6 @@
 # Auto Refine (`auto-refine`)
 
-An autonomous multi-round visual and interactive UI refinement plugin built from a single source of truth (`core/`) and compiled into three native, lossless plugin bundles for **Antigravity**, **Claude Code**, and **OpenAI Codex**.
+An autonomous prototype-to-native conversion, prototype synchronization, and multi-round visual/interactive UI refinement plugin built from a single source of truth (`core/`) and compiled into three native, lossless plugin bundles for **Antigravity**, **Claude Code**, and **OpenAI Codex**.
 
 ## Installation
 
@@ -30,9 +30,9 @@ Edit only `core/` and regenerate the committed platform bundles via `tools/build
 - `core/` — Single source of truth:
   - `plugin.meta.json` — Shared identity, version, author, license, keywords, and suggested prompts.
   - `assets/` — Shared square PNG (`icon.png`, 512x512) and vector SVG (`logo.svg`).
-  - `scripts/` — Shared Python 3 stdlib scripts (`refine_controller.py`, `exploration_map.py`, `build_report.py`, `extract_frames.py`, `prepare_audit_jobs.py`, `record_ios_probe.py`, `record_macos_probe.py`, `archive_wave.py`).
-  - `references/` — Shared project config schema, autonomous exploration path discovery (`exploration-path-discovery.md`), offline Before/After comparison report spec (`comparison-report.md`), continuity probe contract, ledger template, and recording pitfalls guide.
-  - `prompts/` — Canonical skill workflows (`auto-refine.skill.md`, `ui-capture.skill.md`) and auditor rubric (`visual-auditor.body.md`).
+  - `scripts/` — Shared Python 3 stdlib scripts (`refine_controller.py`, `session_brief.py`, `interaction_pairs.py`, `pair_audit_jobs.py`, `verify_capture_integrity.py`, `report_product_a.py`, `exploration_map.py`, `build_report.py`, `extract_frames.py`, `prepare_audit_jobs.py`, `record_ios_probe.py`, `record_macos_probe.py`, `archive_wave.py`, `work_queue.py`, `stage_workspace.py`, `serve_reports.py`) plus the workspace-Playwright HTML prototype capture adapter (`product_a_capture/html_capture.mjs`).
+  - `references/` — Shared project config schema, prototype-to-app & behavior-driven refinement runbook (`product-a-to-product-b.md`), autonomous exploration path discovery (`exploration-path-discovery.md`), offline Before/After comparison report spec (`comparison-report.md`), continuity probe contract, work-queue guide, macOS VM setup guide, ledger template, and recording pitfalls guide.
+  - `prompts/` — Canonical skill workflows (`auto-refine.skill.md`, `preflight.skill.md`, `ui-capture.skill.md`) and auditor rubric (`visual-auditor.body.md`).
   - `adapters/` — Thin platform adapters (`antigravity.json`, `claude-code.json`, `codex.json`).
 - `tools/build_plugins.py` — Deterministic generator (`--check` verifies zero drift between `core/` and generated outputs).
 - `plugins/antigravity/` — Native Antigravity plugin (`.antigravity-plugin/plugin.json`, `agents/visual-auditor.md` with `model: pro` + `commandExecutionPolicy: sandbox` + `read_file`, and `skills/auto-refine/`).

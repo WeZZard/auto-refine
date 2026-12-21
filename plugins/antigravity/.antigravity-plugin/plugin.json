@@ -2,7 +2,7 @@
   "name": "auto-refine",
   "displayName": "Auto Refine",
   "version": "0.2.0",
-  "description": "Autonomous multi-round visual and interactive UI refinement with explicit project configuration, programmatic round/deadline control, hybrid VFR/CFR frame extraction, and sequential multimodal auditing.",
+  "description": "Convert HTML prototypes or wireframes into native apps, sync prototype edits, and run autonomous multi-round visual and interactive UI refinement with locked source snapshots, versioned official platform guidelines, blind behavior comparison, and sequential multimodal auditing.",
   "logo": "assets/logo.svg",
   "author": {
     "name": "WeZZard",
@@ -12,6 +12,8 @@
   "repository": "https://github.com/WeZZard/auto-refine",
   "license": "LicenseRef-Apache-2.0-NC",
   "keywords": [
+    "prototype-to-app",
+    "wireframe",
     "ui-qa",
     "visual-testing",
     "playtesting",
@@ -21,8 +23,8 @@
     "autonomous-refinement"
   ],
   "suggestedPrompts": [
-    "Run 20 rounds of autonomous visual QA refinement across my app",
-    "Playtest and fix UI regressions continuously until 07:00 CST",
-    "Audit rotation and transition animations using 3-frame motion bursts"
+    "I have an HTML wireframe. Build a macOS app based on this and refine it",
+    "I changed the wireframe. Bring the app up to date without losing app fixes",
+    "Run 20 rounds of autonomous visual QA refinement across my app"
   ]
 }

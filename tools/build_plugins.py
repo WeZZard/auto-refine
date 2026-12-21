@@ -78,18 +78,26 @@ def write_json(path: str, payload: dict[str, Any]) -> None:
     write_text(path, json.dumps(payload, indent=2) + "\n")
 
 
+EXEC_MODE_BITS = stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH
+SCRIPT_EXTENSIONS = (".py", ".mjs", ".sh")
+
+
 def copy_dir_files(src_dir: str, dst_dir: str, executable: bool = False) -> None:
     os.makedirs(dst_dir, exist_ok=True)
     for name in sorted(os.listdir(src_dir)):
+        if name in ("__pycache__", ".DS_Store") or name.endswith(".pyc"):
+            continue
         src = os.path.join(src_dir, name)
         dst = os.path.join(dst_dir, name)
         if os.path.isdir(src):
             copy_dir_files(src, dst, executable=executable)
         else:
             shutil.copy2(src, dst)
-            if executable or name.endswith(".py"):
-                mode = os.stat(dst).st_mode
-                os.chmod(dst, mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+            mode = os.stat(dst).st_mode
+            if executable or name.endswith(SCRIPT_EXTENSIONS):
+                os.chmod(dst, mode | EXEC_MODE_BITS)
+            else:
+                os.chmod(dst, mode & ~EXEC_MODE_BITS)
 
 
 def render_template(template_text: str, mapping: dict[str, str], label: str) -> str:
@@ -158,7 +166,7 @@ def build_into(target_root: str) -> None:
         enforce_skill_body_budget(skill_md, label)
         write_text(os.path.join(skill_dir, "SKILL.md"), skill_md)
         copy_dir_files(refs_dir, os.path.join(skill_dir, "references"))
-        copy_dir_files(scripts_dir, os.path.join(skill_dir, "scripts"), executable=True)
+        copy_dir_files(scripts_dir, os.path.join(skill_dir, "scripts"))
         if os.path.isdir(probes_dir):
             copy_dir_files(probes_dir, os.path.join(skill_dir, "probes"))
 
@@ -396,18 +404,19 @@ def build_into(target_root: str) -> None:
     )
 
 
-def collect_managed_files(root: str) -> dict[str, bytes]:
+def collect_managed_files(root: str) -> dict[str, tuple[bytes, bool]]:
     managed_rel_paths = [
         os.path.join("plugins"),
         os.path.join(".claude-plugin", "marketplace.json"),
         os.path.join(".agents", "plugins", "marketplace.json"),
     ]
-    files: dict[str, bytes] = {}
+    files: dict[str, tuple[bytes, bool]] = {}
     for rel in managed_rel_paths:
         full = os.path.join(root, rel)
         if os.path.isfile(full):
+            is_exec = bool(os.stat(full).st_mode & EXEC_MODE_BITS)
             with open(full, "rb") as fh:
-                files[rel] = fh.read()
+                files[rel] = (fh.read(), is_exec)
         elif os.path.isdir(full):
             for dirpath, _, filenames in os.walk(full):
                 for fn in filenames:
@@ -415,8 +424,9 @@ def collect_managed_files(root: str) -> dict[str, bytes]:
                         continue
                     fp = os.path.join(dirpath, fn)
                     rel_fp = os.path.relpath(fp, root)
+                    is_exec = bool(os.stat(fp).st_mode & EXEC_MODE_BITS)
                     with open(fp, "rb") as fh:
-                        files[rel_fp] = fh.read()
+                        files[rel_fp] = (fh.read(), is_exec)
     return files
 
 
@@ -432,8 +442,12 @@ def check_drift(repo_root: str) -> list[str]:
             diffs.append(f"MISSING: {path}")
         elif path not in expected:
             diffs.append(f"EXTRA:   {path}")
-        elif expected[path] != actual[path]:
+        elif expected[path][0] != actual[path][0]:
             diffs.append(f"DRIFT:   {path}")
+        elif expected[path][1] != actual[path][1]:
+            diffs.append(
+                f"MODE:    {path} (expected executable={expected[path][1]}, got executable={actual[path][1]})"
+            )
     return diffs
 
 
