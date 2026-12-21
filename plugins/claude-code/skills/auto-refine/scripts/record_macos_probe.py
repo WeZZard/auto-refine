@@ -2394,7 +2394,7 @@ def main() -> int:
             cmd = cmd[1:]
         if not cmd:
             parser.error("record-case requires a target command after `--`.")
-        # Test-time work runs through the machine-local `test` queue (AR-14).
+        # Test-time work runs through the machine-local `test` queue.
         import work_queue  # noqa: E402
         work_queue.ensure_queued(label=f"record_macos_probe record-case {args.case_id}")
         res = record_macos_case(

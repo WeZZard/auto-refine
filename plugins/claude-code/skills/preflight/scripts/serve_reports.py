@@ -475,7 +475,7 @@ def _format_run_timestamp(iso_str: str) -> str:
 
 
 def _render_hub_html(runs_root: str, runs: List[Dict[str, Any]]) -> str:
-    """Render a zero-dependency Project Sessions Hub page (`RG-6`, `UX-7`)."""
+    """Render a zero-dependency Project Sessions Hub page."""
     project_name = os.path.basename(os.path.dirname(os.path.abspath(runs_root)))
     if project_name in (".auto-refine", "", "/"):
         parent = os.path.basename(os.path.dirname(os.path.dirname(os.path.abspath(runs_root))))

@@ -47,7 +47,7 @@ Each `(task-name, product-name, platform)` tuple runs in its own isolated `auto-
 
 ## 3. Capability- & Exclusivity-Gated External Offload (`macos`, `ios`, `ipados`)
 
-Do not assume test execution must run on the local control machine. Discover external execution capabilities openly from the session's available tools (MCP servers, subagents, skills, or machine-local configuration) against a strict **capabilities + whole-host exclusivity** gate (aligned with `mcp-relay` `DC-97`–`DC-99`, without hardcoding any single provider inside Python scripts):
+Do not assume test execution must run on the local control machine. Discover external execution capabilities openly from the session's available tools (MCP servers, subagents, skills, or machine-local configuration) against a strict **capabilities + whole-host exclusivity** gate (without hardcoding any single provider inside Python scripts):
 
 - **Platform capability requests:**
   - **`ios` / `ipados` Simulator:** `require: ["xcode", "simctl", "ci-idle"]` with `isolation: "exclusive"` (supports scarcity-aware placement across `durable` Macs and `virtual` macOS VMs; verified via read-only `record_ios_probe.py doctor --platform <ios|ipados>`).

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Symlink-safe workspace source packer and safe unpacker for external test offload (AR-16).
+Symlink-safe workspace source packer and safe unpacker for external test offload.
 
 Creates a single regular `.tar.gz` archive of a repository working tree excluding
 `.git/`, `.auto-refine/`, `.auto-refine-runtime/`, `DerivedData/`, `.build/`,

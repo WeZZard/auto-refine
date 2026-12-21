@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""One-slot, first-in-first-out work queues for auto-refine (AR-14).
+"""One-slot, first-in-first-out work queues for auto-refine.
 
 Two kinds of queue share one implementation:
 

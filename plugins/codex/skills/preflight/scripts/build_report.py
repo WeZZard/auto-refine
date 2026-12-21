@@ -835,7 +835,7 @@ def _reconstruct_session_rounds(
 ) -> tuple[list[dict[str, Any]], bool]:
     """
     Reconstruct per-round isolated metadata across `state.json`, `exploration_map.json`,
-    explicit `defect.round_id`, `run-<N>` capture paths, and round timestamps (`AR-15`).
+    explicit `defect.round_id`, `run-<N>` capture paths, and round timestamps.
     """
     state_data: dict[str, Any] = {}
     state_path = os.path.join(session_dir, "state.json")

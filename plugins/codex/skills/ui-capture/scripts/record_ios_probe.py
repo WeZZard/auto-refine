@@ -671,7 +671,7 @@ def run_ios_doctor(
     device: str = "",
     require_booted: bool = False,
 ) -> tuple[int, dict[str, Any]]:
-    """Strictly read-only diagnostic check for iOS/iPadOS Simulator capture readiness (AR-16)."""
+    """Strictly read-only diagnostic check for iOS/iPadOS Simulator capture readiness."""
     import work_queue  # noqa: E402
 
     plat_norm = (platform or "ios").strip().lower()
@@ -919,7 +919,7 @@ def main() -> int:
             cmd = cmd[1:]
         if not cmd:
             parser.error("record-case requires a test command after `--`.")
-        # Test-time work runs through the machine-local `test` queue (AR-14).
+        # Test-time work runs through the machine-local `test` queue.
         import work_queue  # noqa: E402
         work_queue.ensure_queued(label=f"record_ios_probe record-case {args.case_id}")
         res = record_ios_case(

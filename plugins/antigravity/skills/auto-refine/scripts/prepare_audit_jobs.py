@@ -825,7 +825,7 @@ def main() -> int:
         print(json.dumps(summary, indent=2))
         return 0
 
-    # Test-time work runs through the machine-local `test` queue (AR-14).
+    # Test-time work runs through the machine-local `test` queue.
     import work_queue  # noqa: E402
     work_queue.ensure_queued(label=f"prepare_audit_jobs {os.path.basename(os.path.normpath(args.run_dir))}")
 

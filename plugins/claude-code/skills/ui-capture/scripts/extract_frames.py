@@ -732,7 +732,7 @@ def main() -> int:
         help="Align UI log timestamps against final frame (tail) or first frame (head).",
     )
     args = parser.parse_args()
-    # Test-time work runs through the machine-local `test` queue (AR-14).
+    # Test-time work runs through the machine-local `test` queue.
     import work_queue  # noqa: E402
     work_queue.ensure_queued(label=f"extract_frames {os.path.basename(args.video)}")
 
