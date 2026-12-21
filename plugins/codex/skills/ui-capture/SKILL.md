@@ -29,18 +29,18 @@ Drive the target only through its real event path, as a person or the device wou
 
 | Input class | Allowed path |
 | - | - |
-| Pointer (macOS) | Pixel-path clicks, drags and scrolls (`cua-driver` `click` / `drag` / `scroll` with `x`, `y`); never `element_index` or `element_token` presses. Prefer `scope: "desktop"` with screen coordinates, which routes through global input; window-scoped pixel clicks were refused or never reached the app on macOS 27 guests. |
+| Pointer (macOS) | Pixel-path clicks, drags and scrolls (`cua-driver` `click` / `drag` / `scroll` with `x`, `y`); never `element_index` or `element_token` presses. Prefer `scope: "desktop"` with screen coordinates. |
 | Keys | Key events (`cua-driver` `press_key` / `hotkey`, XCUITest `typeKey`, Playwright `page.keyboard`). |
 | Touches and gestures (iOS, iPadOS) | XCUITest event synthesis on `XCUIElement` or `XCUICoordinate`: tap, double tap, press and drag, swipe with velocity, multi-finger taps, pinch, rotate. |
 | Trackpad gestures (macOS) | Synthesized gesture or scroll events with phases. When a gesture cannot be synthesized, fail the case. |
-| Device controls and motion (Simulator) | The simulator's own controls, operated by the agent: DeviceHub's Controls menu (Shake, Action Button, App Switcher, Siri, Rotate Left/Right, Lock, Home, Screenshot, Record Screen) or `XCUIDevice` (`orientation`, `pressButton:`, `location`, appearance). These deliver real system events to the app. |
+| Device controls and motion (Simulator) | The simulator's own controls, operated by the agent: DeviceHub's Controls menu (Shake, Action Button, App Switcher, Siri, Rotate Left/Right, Lock, Home, Screenshot, Record Screen) or `XCUIDevice` (`orientation`, `pressButton:`, `location`, appearance). |
 | Browsers | Playwright `page.mouse`, `locator.click()` / `tap()`, `page.keyboard`. |
 | Typing text | The only exception: accessibility value setting (`type_text`, `set_value`) is allowed when a key-by-key event stream is not the behaviour under test. |
 
 - **Never** use accessibility actions on the app under test (`AXPress`, `AXShowMenu`, `AXPick`, `AXConfirm`, `AXCancel`, `AXOpen`) or direct state entry in place of an interaction. A launch scenario may set the starting state; the interaction under test must use an allowed path.
 - **Record every input** in `cases/<case_id>/input_events.jsonl`, one line per input: `t` (`CLOCK_UPTIME_RAW` seconds), `class` (from the table), `path` (`hardware`, `xcuitest`, `simulator_control`, `browser`, or `accessibility`), the target description, and the driver's raw result.
-- **Verify delivery.** Run interaction cases with the probe attached. Each input must have a matching probe interval (`mouse`, `keyboard`, `touch`, `gesture`, `scroll`). When one is missing, the input never reached the app. The probes do not record motion events (shake) yet; verify those on video and say so in `test.log`.
-- **Fail closed.** When an input class cannot reach the target on the current host (for example, a guest without an Accessibility-trusted input injector), mark the case `failed` with reason `hardware_input_unavailable` in `test.log` and `run_manifest.json`. Do not fall back to accessibility actions; report the gap to the caller.
+- **Verify delivery.** Run interaction cases with the probe attached. Each input must have a matching probe interval (`mouse`, `keyboard`, `touch`, `gesture`, `scroll`). When one is missing, apply **Fail closed** below. The probes do not record motion events (shake) yet; verify those on video and say so in `test.log`.
+- **Fail closed.** When an input class cannot reach the target on the current host, mark the case `failed` with reason `hardware_input_unavailable` in `test.log` and `run_manifest.json`. Do not fall back to accessibility actions; report the gap to the caller.
 
 ## Workflow
 
