@@ -10,6 +10,13 @@ Execute UI test suites or scripted playtest commands in an isolated execution co
 
 Resolve `SKILL_SCRIPTS` via Claude Code's plugin root (`SKILL_SCRIPTS="${CLAUDE_PLUGIN_ROOT}/skills/auto-refine/scripts"`), while keeping `.auto-refine/...` paths relative to the target repository root.
 
+## Closed Resource Lifecycle Contract
+
+Always run `ui-capture` inside a single ephemeral lifecycle-owning execution context (such as a `relay-operator` subagent for guest VMs, a `gui-operator` subagent for desktop GUI automation, a `browser` subagent for live web apps, or an isolated general subagent for local iOS Simulator runs):
+
+- Acquire any external VM lease, GUI driver session, or `work_queue.py` `test` slot at the start of the capture task and tear it down unconditionally (`try / finally` — e.g., `relay_finish` / `relay_release` or `end_session`) before returning to the parent orchestrator.
+- Never leak open VM leases, background recorder processes, or bulky raw frame dumps into the parent orchestrator conversation; hand off strictly on-disk artifacts under `.auto-refine/runs/<session_id>/run-<N>/`.
+
 ## On-Disk Output Contract
 
 Every capture run MUST populate `.auto-refine/runs/<session_id>/run-<N>/`:
@@ -19,9 +26,10 @@ Every capture run MUST populate `.auto-refine/runs/<session_id>/run-<N>/`:
 - Required outputs per `run-<N>/`:
   - `run_manifest.json` (`session_id`, `run_index`, `platform`, `device`, `cases[]`)
   - `cases/<case_id>/video.mp4`
-  - `cases/<case_id>/recording_meta.json` (`record_start_media_time`, `clock_domain`, `video_file`)
+  - `cases/<case_id>/recording_meta.json` (`record_start_media_time`, `target_fps`, `clock_domain`, `video_file`)
   - `cases/<case_id>/test.log`
   - `cases/<case_id>/probe.jsonl` (produced whenever instrumentation is attached)
+  - `cases/<case_id>/input_events.jsonl` (required for every interactive test case)
 
 ## Input Event Contract
 
@@ -115,7 +123,7 @@ Drive the target only through its real event path, as a person or the device wou
      Pass `--probe-mode harness` when `<test_command...>` is a Python/UI driver script that spawns the `.app` with `DYLD_INSERT_LIBRARIES=$AUTO_REFINE_PROBE_DYLIB` and `AUTO_REFINE_PROBE_LOG`.
      - **Keyboard ergonomics (`macos`):** When the bound exploration path tests macOS keyboard ergonomics or focus traversal, drive the app with `cua-driver` `hotkey` / `press_key` actions—exercising `Cmd+W`, `Cmd+,`, `Esc`, `Tab` / `Shift+Tab`, `Return`, `Space`, and arrow keys (`Up`/`Down`/`Left`/`Right`)—so `AutoRefineMacContinuityProbe` records `key` events in `probe.jsonl` alongside the synchronized frames.
      - **Relay extraction contract (`mcp-relay v0.23+`)**: Prefer declaring `run-<N>` directly as a directory extraction on `relay_acquire` rather than wrapping it in a tarball.
-   - **HTML prototypes / wireframes & Web targets**: capture locked HTML prototypes via `node ${CLAUDE_PLUGIN_ROOT}/skills/auto-refine/scripts/product_a_capture/html_capture.mjs --session-dir "$session_dir" --spec <spec.json> --out <out_dir> --mode <inventory|static|interaction>` (which enforces locked snapshot containment, delivers real Playwright clicks/keys, steps finite animations from `document.getAnimations()` across their full `endTime` without artificial duration caps, purges stale capture files, and writes `motion.json` + `input_events.jsonl`). For standalone Web app targets, write the standard `cases/<case_id>/` files (`video.mp4`, `recording_meta.json`, `test.log`, `input_events.jsonl`, and optional `probe.jsonl`) and register them in `run_manifest.json`.
+   - **HTML prototypes / wireframes & Web targets**: capture locked HTML prototypes via `node ${CLAUDE_PLUGIN_ROOT}/skills/auto-refine/scripts/web_capture/html_capture.mjs --session-dir "$session_dir" --spec <spec.json> --out <out_dir> --mode <inventory|static|interaction>` (which enforces locked snapshot containment, delivers real Playwright clicks/keys, steps finite animations from `document.getAnimations()` across their full `endTime` without artificial duration caps, purges stale capture files, and writes `motion.json` + `input_events.jsonl`). For standalone Web app targets, write the standard `cases/<case_id>/` files (`video.mp4`, `recording_meta.json` with positive `target_fps`, `test.log`, `input_events.jsonl`, and optional `probe.jsonl`) and register them in `run_manifest.json`.
 
 4. **Slice Remotely (When Offloaded) & Return Compact Handoff**
    - When running inside a verified `exclusive` external worker, run `prepare_audit_jobs.py --run-dir "$run_dir"` inside the guest so the host only runs `prepare_audit_jobs.py --rebase-only --run-dir "$host_run_dir"` after extraction.

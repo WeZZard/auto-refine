@@ -1,0 +1,137 @@
+"""Unit tests for atomic source locking, HTML asset discovery, and symlink boundaries."""
+
+from __future__ import annotations
+
+import os
+import tempfile
+import unittest
+
+from _autorefine.session import lock_source_artifact
+
+from tests.support.builders import SessionBuilder
+from tests.support.files import read_text, write_bytes, write_text
+
+
+class SourceLockTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = self.enterContext(tempfile.TemporaryDirectory())
+        self.builder = SessionBuilder(self.tmp)
+
+    def _build_html_prototype_with_assets(self, folder_name: str = "proto") -> tuple[str, str]:
+        proto_dir = self.builder.path(folder_name)
+        write_text(os.path.join(proto_dir, "bundle.js"), "window.READY = 1;")
+        write_text(os.path.join(proto_dir, "icon.svg"), "<svg></svg>")
+        write_bytes(os.path.join(proto_dir, "hero 2x.png"), b"\x89PNG\r\n\x1a\n")
+        write_bytes(os.path.join(proto_dir, "fonts", "ui.woff2"), b"WOFF2")
+        write_text(os.path.join(proto_dir, ".build", "gen.js"), "1;")
+        write_text(os.path.join(proto_dir, "styles.css"), '@font-face { src: url("fonts/ui.woff2?v=2"); }')
+        html_file = write_text(
+            os.path.join(proto_dir, "index.html"),
+            '<link rel="stylesheet" href="styles.css?v=9">'
+            '<script src="bundle.js?v=1"></script>'
+            '<script src=".build/gen.js"></script>'
+            '<img src="icon.svg#mark" srcset="hero%202x.png 2x">',
+        )
+        return proto_dir, html_file
+
+    def test_failed_relock_keeps_existing_evidence(self) -> None:
+        config_path = self.builder.project()
+        repo_dir = os.path.dirname(os.path.dirname(config_path))
+        good_html = write_text(os.path.join(repo_dir, "good.html"), "<p>Good</p>")
+        boot = self.builder.bootstrap(
+            config_path,
+            "--mode", "rounds", "--rounds", "2",
+            "--source-path", good_html, "--source-kind", "html_wireframe",
+            "--instruction", "Build.",
+        )
+        session_dir = boot["session_dir"]
+        scenarios_file = write_text(os.path.join(session_dir, "product-a", "scenarios.json"), "{}")
+
+        with self.assertRaises(FileNotFoundError):
+            lock_source_artifact(
+                session_dir=session_dir,
+                source_path=os.path.join(repo_dir, "missing.html"),
+            )
+
+        self.assertTrue(os.path.isfile(scenarios_file))
+        self.assertEqual(
+            read_text(os.path.join(session_dir, "product-a", "snapshot", "good.html")),
+            "<p>Good</p>",
+        )
+
+    def test_reference_app_is_copied_and_hashed_by_content(self) -> None:
+        source_app = self.builder.path("RefApp.app")
+        plist_path = write_text(os.path.join(source_app, "Info.plist"), "v1")
+        fixed_commit = "a" * 40
+
+        first_lock = lock_source_artifact(
+            session_dir=self.builder.path("session_one"),
+            source_path=source_app,
+            kind="app",
+            git_commit=fixed_commit,
+        )
+        self.assertNotEqual(first_lock["locked_path"], os.path.abspath(source_app))
+
+        write_text(plist_path, "v2-uncommitted")
+        self.assertEqual(read_text(os.path.join(first_lock["locked_path"], "Info.plist")), "v1")
+
+        second_lock = lock_source_artifact(
+            session_dir=self.builder.path("session_two"),
+            source_path=source_app,
+            kind="app",
+            git_commit=fixed_commit,
+        )
+        self.assertNotEqual(first_lock["sha256"], second_lock["sha256"])
+
+    def test_html_lock_copies_referenced_assets(self) -> None:
+        _, html_file = self._build_html_prototype_with_assets()
+        lock_meta = lock_source_artifact(
+            session_dir=self.builder.path("session"),
+            source_path=html_file,
+            kind="html_wireframe",
+        )
+        snapshot_dir = lock_meta["locked_path"]
+        for rel_path in (
+            "bundle.js",
+            "icon.svg",
+            "hero 2x.png",
+            "styles.css",
+            "fonts/ui.woff2",
+            ".build/gen.js",
+        ):
+            self.assertTrue(
+                os.path.isfile(os.path.join(snapshot_dir, rel_path)),
+                f"Missing locked asset: {rel_path}",
+            )
+
+    def test_html_lock_hashes_every_copied_asset(self) -> None:
+        proto_dir, html_file = self._build_html_prototype_with_assets()
+        first_lock = lock_source_artifact(
+            session_dir=self.builder.path("session_one"),
+            source_path=html_file,
+            kind="html_wireframe",
+        )
+        write_text(os.path.join(proto_dir, ".build", "gen.js"), "2;")
+        second_lock = lock_source_artifact(
+            session_dir=self.builder.path("session_two"),
+            source_path=html_file,
+            kind="html_wireframe",
+        )
+        self.assertNotEqual(first_lock["sha256"], second_lock["sha256"])
+
+    def test_symlink_outside_prototype_is_rejected(self) -> None:
+        proto_dir = self.builder.path("proto")
+        os.makedirs(proto_dir)
+        secret_file = write_text(self.builder.path("secret.js"), "SECRET")
+        os.symlink(secret_file, os.path.join(proto_dir, "leak.js"))
+        html_file = write_text(os.path.join(proto_dir, "index.html"), '<script src="leak.js"></script>')
+
+        with self.assertRaises(ValueError):
+            lock_source_artifact(
+                session_dir=self.builder.path("session"),
+                source_path=html_file,
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

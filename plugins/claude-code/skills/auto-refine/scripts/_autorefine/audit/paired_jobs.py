@@ -1,0 +1,300 @@
+"""Paired blind-observer (`observer/<job_id>/`) and gated two-judge (`judges/<job_id>/`) job planner."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import shutil
+from typing import Any
+
+from _autorefine.audit.frame_staging import collect_capture_dir_frames, collect_native_run_frames
+from _autorefine.audit.prompts import (
+    build_judge_prompt_text,
+    build_observer_prompt_text,
+    extract_verbatim_quotes,
+    fence_untrusted_evidence,
+    format_behavior_for_judge,
+    format_guidelines_block,
+    format_named_refs_block,
+    resolve_default_read_tool,
+)
+from _autorefine.common import link_or_copy_file, load_json, save_json, sha256_file
+from _autorefine.session.pacing import evaluate_state
+
+
+def _should_schedule_regression_pass(session_abs: str) -> bool:
+    """Return True when all behaviors are currently implemented but `state.json` still requires more rounds/time."""
+    state_path = os.path.join(session_abs, "state.json")
+    if not os.path.isfile(state_path):
+        return False
+    try:
+        state = load_json(state_path)
+        ev = evaluate_state(state, for_wave=True, session_dir=session_abs)
+        return ev.get("action") == "continue"
+    except Exception:
+        return False
+
+
+def prepare_pair_jobs(
+    *,
+    session_dir: str,
+    source_captures_dir: str,
+    app_run_dir: str | None = None,
+    app_captures_dir: str | None = None,
+    out_dir: str | None = None,
+    include_implemented: bool = False,
+    read_tool_name: str | None = None,
+) -> dict[str, Any]:
+    """Build isolated blind app-observation jobs and gated two-judge paired comparison jobs."""
+    if not app_run_dir and not app_captures_dir:
+        raise ValueError("Either --app-run-dir or --app-captures is required.")
+
+    effective_read_tool = resolve_default_read_tool(read_tool_name)
+    session_abs = os.path.abspath(session_dir)
+    brief_path = os.path.join(session_abs, "brief.json")
+    behaviors_path = os.path.join(session_abs, "behaviors.json")
+    brief = load_json(brief_path) if os.path.isfile(brief_path) else {}
+    b_data = load_json(behaviors_path) if os.path.isfile(behaviors_path) else {"behaviors": []}
+
+    prod_a = brief.get("product_a") or {}
+    is_paired = not bool(prod_a.get("self_reference", False))
+    quotes = extract_verbatim_quotes(brief, require_non_empty=is_paired)
+    instructions_txt = json.dumps(quotes, indent=2)
+
+    all_behaviors = [b for b in (b_data.get("behaviors") or []) if isinstance(b, dict)]
+    if not all_behaviors:
+        raise ValueError(f"No behaviors recorded in {behaviors_path}; record source behaviors first.")
+
+    active_behaviors = [
+        b for b in all_behaviors if include_implemented or str(b.get("status") or "pending") != "implemented"
+    ]
+    regression_pass = False
+    if not active_behaviors and _should_schedule_regression_pass(session_abs):
+        active_behaviors = list(all_behaviors)
+        regression_pass = True
+
+    jobs_root = os.path.abspath(out_dir or os.path.join(session_abs, "pair_jobs"))
+    observer_root = os.path.join(jobs_root, "observer")
+    judges_root = os.path.join(jobs_root, "judges")
+    os.makedirs(observer_root, exist_ok=True)
+    os.makedirs(judges_root, exist_ok=True)
+
+    source_label = str(b_data.get("source_label") or prod_a.get("label") or "wireframe")
+    source_kind = str(prod_a.get("kind") or "html_wireframe")
+    app_label = str(b_data.get("app_label") or (brief.get("product_b_target") or {}).get("label") or "app")
+    guidelines_txt = format_guidelines_block(brief)
+    named_refs_txt = format_named_refs_block(brief)
+
+    grouped: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for beh in active_behaviors:
+        sid = str(beh.get("scenario_id") or "default")
+        pid = str(beh.get("pair_id") or "")
+        grouped.setdefault((sid, pid), []).append(beh)
+
+    jobs: list[dict[str, Any]] = []
+    internal_jobs: dict[str, dict[str, Any]] = {}
+
+    for idx, ((sid, pid), beh_list) in enumerate(sorted(grouped.items()), start=1):
+        suffix = f"__{pid}" if pid and pid != sid else ""
+        job_id = f"pair_{idx:03d}_{sid}{suffix}"
+
+        src_raw = collect_capture_dir_frames(source_captures_dir, sid, input_id=pid or None)
+        if not src_raw:
+            raise ValueError(
+                f"Zero source frames found for scenario '{sid}'"
+                + (f" (pair '{pid}')" if pid else "")
+                + f" under '{source_captures_dir}'."
+            )
+
+        capture_notes: list[str] = []
+        if app_captures_dir:
+            app_raw = collect_capture_dir_frames(app_captures_dir, sid, input_id=pid or None)
+        else:
+            assert app_run_dir is not None
+            app_raw, capture_notes = collect_native_run_frames(app_run_dir, sid, pair_id=pid or None)
+        if not app_raw:
+            raise ValueError(
+                f"Zero verified app frames found for scenario '{sid}'" + (f" (pair '{pid}')" if pid else "") + "."
+            )
+
+        obs_job_dir = os.path.join(observer_root, job_id)
+        if os.path.exists(obs_job_dir):
+            shutil.rmtree(obs_job_dir)
+        obs_frames_dir = os.path.join(obs_job_dir, "frames")
+        os.makedirs(obs_frames_dir, exist_ok=True)
+
+        obs_staged_app: list[str] = []
+        attempt_hasher = hashlib.sha256()
+        for f_i, (_lbl, src_p) in enumerate(src_raw):
+            attempt_hasher.update(f"src:{f_i}:{sha256_file(src_p)}\n".encode("utf-8"))
+        for f_i, (lbl, app_p) in enumerate(app_raw):
+            safe_lbl = re.sub(r"[^a-zA-Z0-9_+-]+", "_", lbl)
+            dst_obs = os.path.join(obs_frames_dir, f"app_{f_i:02d}_{safe_lbl}.png")
+            os.makedirs(os.path.dirname(dst_obs), exist_ok=True)
+            link_or_copy_file(app_p, dst_obs)
+            obs_staged_app.append(dst_obs)
+            attempt_hasher.update(f"app:{f_i}:{sha256_file(app_p)}\n".encode("utf-8"))
+
+        obs_token_map: dict[str, str] = {}
+        trigger_lines: list[str] = []
+        for t_i, b in enumerate(beh_list, start=1):
+            tok = f"obs_{t_i:02d}"
+            obs_token_map[tok] = str(b["behavior_id"])
+            trigger_lines.append(
+                f"- `{tok}`: Given {fence_untrusted_evidence(str(b['given']))} — "
+                f"When {fence_untrusted_evidence(str(b['when']))}"
+            )
+            attempt_hasher.update(f"beh:{b['behavior_id']}:{b.get('then_source', '')}\n".encode("utf-8"))
+        attempt_token = attempt_hasher.hexdigest()
+
+        obs_prompt = build_observer_prompt_text(
+            read_tool_name=effective_read_tool,
+            staged_app_frames=obs_staged_app,
+            trigger_lines=trigger_lines,
+        )
+        obs_prompt_path = os.path.join(obs_job_dir, "observe_app_prompt.md")
+        with open(obs_prompt_path, "w", encoding="utf-8") as fh:
+            fh.write(obs_prompt)
+
+        all_observed = all(
+            isinstance(b.get("app_observation"), dict)
+            and bool(str((b.get("app_observation") or {}).get("then_app") or "").strip())
+            for b in beh_list
+        )
+
+        judge_job_dir = os.path.join(judges_root, job_id)
+        if os.path.exists(judge_job_dir):
+            shutil.rmtree(judge_job_dir)
+
+        judge_1_path: str | None = None
+        judge_2_path: str | None = None
+        staged_source: list[str] = []
+        staged_app: list[str] = list(obs_staged_app)
+        phase = "awaiting_app_observation"
+        tb_text = ""
+
+        if all_observed:
+            phase = "ready_for_judges"
+            judge_frames_dir = os.path.join(judge_job_dir, "frames")
+            os.makedirs(judge_frames_dir, exist_ok=True)
+            for f_i, (lbl, src_p) in enumerate(src_raw):
+                safe_lbl = re.sub(r"[^a-zA-Z0-9_+-]+", "_", lbl)
+                dst_p = os.path.join(judge_frames_dir, f"source_{f_i:02d}_{safe_lbl}.png")
+                link_or_copy_file(src_p, dst_p)
+                staged_source.append(dst_p)
+            staged_app = []
+            for f_i, (lbl, app_p) in enumerate(app_raw):
+                safe_lbl = re.sub(r"[^a-zA-Z0-9_+-]+", "_", lbl)
+                dst_p = os.path.join(judge_frames_dir, f"app_{f_i:02d}_{safe_lbl}.png")
+                link_or_copy_file(app_p, dst_p)
+                staged_app.append(dst_p)
+
+            beh_lines = [format_behavior_for_judge(b, source_label=source_label, app_label=app_label) for b in beh_list]
+            all_frames_ordered = staged_source + staged_app
+            notes_txt = (
+                "\n".join(f"- {n}" for n in capture_notes)
+                if capture_notes
+                else "- Frames are ordered chronologically around the input."
+            )
+            std_schema = (
+                "Cite exact `source_NN` / `app_NN` frame filenames in every `note`. "
+                'Return structured JSON with `verdicts`: `[{"behavior_id": "...", '
+                '"verdict": "implemented" | "missing" | "capture_mismatch", '
+                '"note": "concrete frame evidence", "annotations": [{"x": 0.0, "y": 0.0, "w": 0.2, "h": 0.2, '
+                '"label": "...", "side": "both"}]}]`.'
+            )
+
+            for judge_num in (1, 2):
+                jp_text = build_judge_prompt_text(
+                    role_header=f"You are independent blind Judge #{judge_num}",
+                    verdict_schema=std_schema,
+                    source_label=source_label,
+                    source_kind=source_kind,
+                    app_label=app_label,
+                    read_tool_name=effective_read_tool,
+                    all_frames_ordered=all_frames_ordered,
+                    instructions_txt=instructions_txt,
+                    guidelines_txt=guidelines_txt,
+                    named_refs_txt=named_refs_txt,
+                    notes_txt=notes_txt,
+                    beh_lines=beh_lines,
+                )
+                jp_path = os.path.join(judge_job_dir, f"judge_{judge_num}_prompt.md")
+                with open(jp_path, "w", encoding="utf-8") as fh:
+                    fh.write(jp_text)
+                if judge_num == 1:
+                    judge_1_path = jp_path
+                else:
+                    judge_2_path = jp_path
+
+            tb_text = build_judge_prompt_text(
+                role_header="You are the independent blind Tiebreaker Judge",
+                verdict_schema=(
+                    "Cite exact `source_NN` / `app_NN` frame filenames in every `note`. "
+                    'Return structured JSON with `verdicts`: `[{"behavior_id": "...", '
+                    '"verdict": "implemented" | "missing" | "inconclusive" | "capture_mismatch", '
+                    '"note": "concrete frame evidence", "annotations": []}]`.'
+                ),
+                source_label=source_label,
+                source_kind=source_kind,
+                app_label=app_label,
+                read_tool_name=effective_read_tool,
+                all_frames_ordered=all_frames_ordered,
+                instructions_txt=instructions_txt,
+                guidelines_txt=guidelines_txt,
+                named_refs_txt=named_refs_txt,
+                notes_txt=notes_txt,
+                beh_lines=beh_lines,
+            )
+
+        jobs.append(
+            {
+                "job_id": job_id,
+                "scenario_id": sid,
+                "pair_id": pid or None,
+                "phase": phase,
+                "read_tool": effective_read_tool,
+                "regression_pass": regression_pass,
+                "behavior_ids": [str(b["behavior_id"]) for b in beh_list],
+                "observer_trigger_map": obs_token_map,
+                "source_frame_count": len(src_raw),
+                "app_frame_count": len(app_raw),
+                "source_frames": staged_source,
+                "app_frames": staged_app,
+                "observe_app_prompt": obs_prompt_path,
+                "judge_1_prompt": judge_1_path,
+                "judge_2_prompt": judge_2_path,
+            }
+        )
+
+        for b in beh_list:
+            internal_jobs[str(b["behavior_id"])] = {
+                "job_id": job_id,
+                "phase": phase,
+                "attempt_token": attempt_token,
+                "judge_job_dir": judge_job_dir,
+                "tiebreaker_prompt_body": tb_text,
+            }
+
+    save_json(
+        os.path.join(jobs_root, "internal_plan.json"),
+        {
+            "session_dir": session_abs,
+            "jobs_root": jobs_root,
+            "regression_pass": regression_pass,
+            "behaviors": internal_jobs,
+        },
+    )
+
+    plan = {
+        "session_dir": session_abs,
+        "jobs_root": jobs_root,
+        "regression_pass": regression_pass,
+        "job_count": len(jobs),
+        "jobs": jobs,
+    }
+    plan_path = os.path.join(jobs_root, "pair_audit_plan.json")
+    save_json(plan_path, plan)
+    return {"plan_path": plan_path, **plan}

@@ -929,6 +929,7 @@ static void hooked_sendEvent(id self, SEL _cmd, UIEvent *event) {
     BOOL touchEndedOrCancel = NO;
     BOOL pointerActive = NO;
     BOOL pointerEnded = NO;
+    BOOL keyPressEvent = NO;
 
     if (event && event.type == UIEventTypeTouches) {
         os_unfair_lock_lock(&gProbeLock);
@@ -971,6 +972,8 @@ static void hooked_sendEvent(id self, SEL _cmd, UIEvent *event) {
             }
             os_unfair_lock_unlock(&gProbeLock);
         }
+    } else if (event && event.type == UIEventTypePresses) {
+        keyPressEvent = YES;
     }
 
     if (gOrigSendEvent) {
@@ -980,6 +983,9 @@ static void hooked_sendEvent(id self, SEL _cmd, UIEvent *event) {
     if (touchDownOrMove || touchEndedOrCancel || pointerActive || pointerEnded) {
         ProbeScanResult scan = scanActiveSceneActivityMainThread();
         recordActivityEvent(@"touch", scan, YES, NO);
+    } else if (keyPressEvent) {
+        ProbeScanResult scan = scanActiveSceneActivityMainThread();
+        recordActivityEvent(@"keyboard", scan, YES, NO);
     }
 }
 
@@ -1414,6 +1420,21 @@ static void autoRefineContinuityProbeInit(void) {
                 attachUpdateLinkToScene(win.windowScene);
             }
         }
+    }];
+
+    [nc addObserverForName:UITextFieldTextDidChangeNotification
+                    object:nil
+                     queue:[NSOperationQueue mainQueue]
+                usingBlock:^(__unused NSNotification *note) {
+        ProbeScanResult scan = scanActiveSceneActivityMainThread();
+        recordActivityEvent(@"keyboard", scan, YES, NO);
+    }];
+    [nc addObserverForName:UITextViewTextDidChangeNotification
+                    object:nil
+                     queue:[NSOperationQueue mainQueue]
+                usingBlock:^(__unused NSNotification *note) {
+        ProbeScanResult scan = scanActiveSceneActivityMainThread();
+        recordActivityEvent(@"keyboard", scan, YES, NO);
     }];
 
     dispatch_async(dispatch_get_main_queue(), ^{

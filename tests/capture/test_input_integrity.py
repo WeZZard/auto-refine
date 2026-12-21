@@ -1,0 +1,148 @@
+"""Unit tests for fail-closed capture input-event verification."""
+
+from __future__ import annotations
+
+import os
+import tempfile
+import unittest
+
+from _autorefine.capture.integrity import check_input_events
+from tests.support.files import write_jsonl
+
+
+class InputIntegrityTests(unittest.TestCase):
+    def test_missing_setup_only_or_failed_input_logs_fail_closed(self) -> None:
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+
+        with self.subTest("missing_input_events"):
+            res_missing = check_input_events(os.path.join(tmp, "nope.jsonl"))
+            self.assertFalse(res_missing["ok"])
+            self.assertEqual(res_missing["failure_reason"], "hardware_input_unavailable")
+
+        with self.subTest("setup_only_without_test_events"):
+            setup_only = write_jsonl(
+                os.path.join(tmp, "setup_only.jsonl"),
+                [{"t": 1.0, "phase": "setup", "class": "pointer", "path": "hardware", "target": "front", "result": "ok"}],
+            )
+            res_setup = check_input_events(setup_only)
+            self.assertFalse(res_setup["ok"])
+            self.assertEqual(res_setup["failure_reason"], "hardware_input_unavailable")
+
+        with self.subTest("missing_requested_probe_jsonl"):
+            valid_ev = write_jsonl(
+                os.path.join(tmp, "valid_ev.jsonl"),
+                [{"t": 1.0, "phase": "test", "class": "pointer", "path": "hardware", "target": "btn", "result": "ok"}],
+            )
+            res_noprobe = check_input_events(
+                valid_ev,
+                probe_jsonl_path=os.path.join(tmp, "missing_probe.jsonl"),
+            )
+            self.assertFalse(res_noprobe["ok"])
+            self.assertEqual(res_noprobe["failure_reason"], "hardware_input_unavailable")
+
+        with self.subTest("failed_driver_result"):
+            err_ev = write_jsonl(
+                os.path.join(tmp, "err_ev.jsonl"),
+                [
+                    {
+                        "t": 1.0,
+                        "phase": "test",
+                        "class": "pointer",
+                        "path": "browser",
+                        "target": "btn",
+                        "result": {"error": "Element not clickable"},
+                    }
+                ],
+            )
+            res_err = check_input_events(err_ev)
+            self.assertFalse(res_err["ok"])
+            self.assertEqual(res_err["failure_reason"], "hardware_input_unavailable")
+
+    def test_accessibility_pointer_in_test_phase_fails_closed(self) -> None:
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        probe_file = write_jsonl(
+            os.path.join(tmp, "probe.jsonl"),
+            [
+                {"type": "probe_init", "media_time": 100.0},
+                {"type": "window_start", "window_id": 1, "media_time": 105.0, "reason": "mouse"},
+                {
+                    "type": "window_end",
+                    "window_id": 1,
+                    "start_media_time": 105.0,
+                    "end_media_time": 105.4,
+                    "reasons": ["mouse"],
+                },
+            ],
+        )
+        valid_events = write_jsonl(
+            os.path.join(tmp, "valid_events.jsonl"),
+            [
+                {
+                    "t": 101.0,
+                    "phase": "setup",
+                    "class": "pointer",
+                    "path": "accessibility",
+                    "target": "bring_to_front",
+                    "result": "ok",
+                },
+                {
+                    "t": 105.1,
+                    "phase": "test",
+                    "class": "pointer",
+                    "path": "hardware",
+                    "target": "click(320,240)",
+                    "result": "ok",
+                },
+                {
+                    "t": 106.0,
+                    "phase": "test",
+                    "class": "typing_text",
+                    "path": "accessibility",
+                    "target": "Search field",
+                    "result": "ok",
+                },
+            ],
+        )
+        res_ok = check_input_events(valid_events, probe_jsonl_path=probe_file)
+        self.assertTrue(res_ok["ok"], res_ok["violations"])
+
+        bad_events = write_jsonl(
+            os.path.join(tmp, "bad_events.jsonl"),
+            [
+                {
+                    "t": 105.1,
+                    "phase": "test",
+                    "class": "pointer",
+                    "path": "accessibility",
+                    "target": "AXPress button",
+                    "result": "ok",
+                }
+            ],
+        )
+        res_bad = check_input_events(bad_events, probe_jsonl_path=probe_file)
+        self.assertFalse(res_bad["ok"])
+        self.assertEqual(res_bad["failure_reason"], "hardware_input_unavailable")
+
+    def test_xcuitest_keys_are_accepted(self) -> None:
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        probe_file = write_jsonl(
+            os.path.join(tmp, "probe.jsonl"),
+            [
+                {"type": "window_start", "window_id": 1, "media_time": 50.0, "reason": "touch"},
+                {
+                    "type": "window_end",
+                    "window_id": 1,
+                    "start_media_time": 50.0,
+                    "end_media_time": 50.3,
+                    "reasons": ["touch", "uiview_anim"],
+                },
+            ],
+        )
+        events_file = write_jsonl(
+            os.path.join(tmp, "input_events.jsonl"),
+            [{"t": 50.1, "phase": "test", "class": "keys", "path": "xcuitest", "target": "Return", "result": "ok"}],
+        )
+        res = check_input_events(events_file, probe_jsonl_path=probe_file)
+        self.assertTrue(res["ok"], res["violations"])
+        self.assertIsNone(res["failure_reason"])
+        self.assertEqual(res["test_events"], 1)

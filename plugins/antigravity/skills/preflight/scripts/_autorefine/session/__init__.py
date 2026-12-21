@@ -1,0 +1,71 @@
+"""Session brief, source locking, guidelines, capabilities, config, and pacing (Layer 1)."""
+
+from __future__ import annotations
+
+from _autorefine.session.brief_store import VALID_SOURCE_KINDS, init_or_update_brief
+from _autorefine.session.capabilities import (
+    canonical_platform_token,
+    check_session_capabilities,
+    classify_runtime_family,
+)
+from _autorefine.session.config_schema import (
+    OPTIONAL_STRING_KEYS,
+    REQUIRED_CONFIG_KEYS,
+    ensure_auto_refine_gitignore,
+    init_config_payload,
+    resolve_active_session_state_path,
+    resolve_config_path_for_status,
+    validate_config_dict,
+    write_active_session_pointer,
+)
+from _autorefine.session.guidelines import guideline_matches_target, save_guideline_page
+from _autorefine.session.lifecycle_ops import (
+    WRAP_UP_EXIT_CODE,
+    bootstrap_session_state,
+    build_initial_state,
+    extend_session_state,
+    record_round_state,
+    record_wave_state,
+    start_round_state,
+    validate_policy_args,
+)
+from _autorefine.session.pacing import (
+    SessionIntegrityError,
+    compute_avg_round_sec,
+    evaluate_session_completion,
+    evaluate_state,
+    inspect_session_artifacts,
+)
+from _autorefine.session.source_lock import lock_source_artifact
+
+__all__ = [
+    "OPTIONAL_STRING_KEYS",
+    "REQUIRED_CONFIG_KEYS",
+    "SessionIntegrityError",
+    "VALID_SOURCE_KINDS",
+    "WRAP_UP_EXIT_CODE",
+    "bootstrap_session_state",
+    "build_initial_state",
+    "canonical_platform_token",
+    "check_session_capabilities",
+    "classify_runtime_family",
+    "compute_avg_round_sec",
+    "ensure_auto_refine_gitignore",
+    "evaluate_session_completion",
+    "evaluate_state",
+    "extend_session_state",
+    "guideline_matches_target",
+    "init_config_payload",
+    "init_or_update_brief",
+    "inspect_session_artifacts",
+    "lock_source_artifact",
+    "record_round_state",
+    "record_wave_state",
+    "resolve_active_session_state_path",
+    "resolve_config_path_for_status",
+    "save_guideline_page",
+    "start_round_state",
+    "validate_config_dict",
+    "validate_policy_args",
+    "write_active_session_pointer",
+]

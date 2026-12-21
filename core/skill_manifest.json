@@ -1,0 +1,117 @@
+{
+  "skills": {
+    "auto-refine": {
+      "prompt": "auto-refine.skill.md",
+      "scripts": [
+        "refine_controller.py",
+        "session_brief.py",
+        "interaction_pairs.py",
+        "pair_audit_jobs.py",
+        "exploration_map.py",
+        "prepare_audit_jobs.py",
+        "verify_capture_integrity.py",
+        "extract_frames.py",
+        "build_report.py",
+        "serve_reports.py",
+        "archive_wave.py",
+        "work_queue.py",
+        "web_capture/html_capture.mjs"
+      ],
+      "packages": [
+        "common",
+        "ledger",
+        "map",
+        "session",
+        "capture",
+        "audit",
+        "report",
+        "workflows",
+        "templates"
+      ],
+      "include_probes": false,
+      "references": [
+        "prototype-conversion.md",
+        "project-config-schema.md",
+        "exploration-path-discovery.md",
+        "comparison-report.md",
+        "continuity-probe.md",
+        "recording-pitfalls.md",
+        "work-queue.md",
+        "ledger-template.md"
+      ],
+      "codex_interface": {
+        "from_plugin_meta": true
+      }
+    },
+    "preflight": {
+      "prompt": "preflight.skill.md",
+      "scripts": [
+        "session_brief.py",
+        "record_ios_probe.py",
+        "record_macos_probe.py"
+      ],
+      "packages": [
+        "common",
+        "ledger",
+        "map",
+        "session",
+        "capture"
+      ],
+      "include_probes": false,
+      "references": [
+        "continuity-probe.md",
+        "macos-vm-setup.md",
+        "work-queue.md"
+      ],
+      "codex_interface": {
+        "display_name": "Preflight",
+        "short_description": "Detect and initialize the test execution environment before auto-refine records.",
+        "default_prompt": "Check and prepare the test execution environment for auto-refine."
+      }
+    },
+    "ui-capture": {
+      "prompt": "ui-capture.skill.md",
+      "scripts": [
+        "build_ios_probe.py",
+        "build_macos_probe.py",
+        "record_ios_probe.py",
+        "record_macos_probe.py",
+        "verify_capture_integrity.py",
+        "prepare_audit_jobs.py",
+        "extract_frames.py",
+        "stage_workspace.py",
+        "work_queue.py",
+        "web_capture/html_capture.mjs"
+      ],
+      "packages": [
+        "common",
+        "capture"
+      ],
+      "include_probes": true,
+      "references": [
+        "continuity-probe.md",
+        "recording-pitfalls.md",
+        "work-queue.md"
+      ],
+      "codex_interface": {
+        "display_name": "UI Capture",
+        "short_description": "Run UI tests with synchronized video capture and runtime probe instrumentation.",
+        "default_prompt": "Execute UI tests with probe instrumentation and write synchronized run artifacts."
+      }
+    }
+  },
+  "agents": [
+    {
+      "name": "visual-auditor",
+      "prompt": "visual-auditor.body.md"
+    },
+    {
+      "name": "behavior-observer",
+      "prompt": "behavior-observer.body.md"
+    },
+    {
+      "name": "behavior-judge",
+      "prompt": "behavior-judge.body.md"
+    }
+  ]
+}

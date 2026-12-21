@@ -1,0 +1,92 @@
+"""Exploration map: single-rooted path graph, interaction pairs, divergences, and Before/After evidence."""
+
+from __future__ import annotations
+
+from _autorefine.map.evidence import (
+    record_baseline,
+    record_defect,
+    record_final,
+    upsert_round,
+)
+from _autorefine.map.mutations import (
+    delete_path,
+    delete_screen,
+    init_exploration_map,
+    set_path_status,
+    set_root_screen,
+    upsert_path,
+    upsert_screen,
+)
+from _autorefine.map.pairs import (
+    VALID_INPUT_KINDS,
+    VALID_INPUT_PATHS,
+    VALID_PAIR_MODES,
+    VALID_PAIR_STATES,
+    aggregate_pair_verdict_onto_map,
+    normalize_interaction_pair,
+    record_divergence,
+    summarize_pairs_in_map,
+    upsert_unmatched_interaction,
+    validate_pairs_and_divergences_in_map,
+)
+from _autorefine.map.schema import (
+    MAP_VERSION,
+    VALID_ANNOTATION_SIDES,
+    VALID_ANNOTATION_SOURCES,
+    VALID_DEFECT_CATEGORIES,
+    VALID_DEFECT_SEVERITIES,
+    VALID_DEFECT_STATUSES,
+    VALID_PATH_STATUSES,
+    VALID_PRIORITIES,
+    VALID_ROUND_STATUSES,
+    load_map,
+    normalize_and_validate_what_changed,
+    normalize_annotations,
+    save_map,
+    validate_human_defect_text,
+    validate_screen_id,
+)
+from _autorefine.map.summary import summarize_map
+from _autorefine.map.validation import validate_map, validate_map_data
+
+__all__ = [
+    "MAP_VERSION",
+    "VALID_ANNOTATION_SIDES",
+    "VALID_ANNOTATION_SOURCES",
+    "VALID_DEFECT_CATEGORIES",
+    "VALID_DEFECT_SEVERITIES",
+    "VALID_DEFECT_STATUSES",
+    "VALID_INPUT_KINDS",
+    "VALID_INPUT_PATHS",
+    "VALID_PAIR_MODES",
+    "VALID_PAIR_STATES",
+    "VALID_PATH_STATUSES",
+    "VALID_PRIORITIES",
+    "VALID_ROUND_STATUSES",
+    "aggregate_pair_verdict_onto_map",
+    "delete_path",
+    "delete_screen",
+    "init_exploration_map",
+    "load_map",
+    "normalize_and_validate_what_changed",
+    "normalize_annotations",
+    "normalize_interaction_pair",
+    "record_baseline",
+    "record_defect",
+    "record_divergence",
+    "record_final",
+    "save_map",
+    "set_path_status",
+    "set_root_screen",
+    "summarize_map",
+    "summarize_pairs_in_map",
+    "upsert_path",
+    "upsert_round",
+    "upsert_screen",
+    "upsert_unmatched_interaction",
+    "validate_human_defect_text",
+    "validate_map",
+    "validate_map_data",
+    "validate_pairs_and_divergences_in_map",
+    "validate_screen_id",
+]

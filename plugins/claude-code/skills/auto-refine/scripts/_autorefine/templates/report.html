@@ -1,0 +1,284 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>{{TITLE_ESCAPED}}</title>
+<style>
+/*__REPORT_CSS__*/
+</style>
+</head>
+<body>
+  <header class="mobile-topbar" id="mobile-topbar"></header>
+
+  <div class="app-shell">
+    <div id="drawer-backdrop" class="drawer-backdrop hidden"></div>
+
+    <aside class="nav-drawer" id="nav-drawer" aria-label="Report Navigation">
+      <div class="sheet-grab">
+        <span class="sheet-grab-title">Navigate Report</span>
+        <button id="sheet-close-btn" class="btn icon-btn sheet-close-btn" type="button" aria-label="Close navigation">&times;</button>
+      </div>
+      <div class="sidebar-head" id="sidebar-head"></div>
+      <div class="sidebar-controls">
+        <button id="nav-map-btn" class="map-trigger-btn" type="button">
+          <span class="map-trigger-left">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="3 6 9 3 15 6 21 3 21 18 15 21 9 18 3 21"/><line x1="9" y1="3" x2="9" y2="18"/><line x1="15" y1="6" x2="15" y2="21"/></svg>
+            <span>Exploration Map</span>
+          </span>
+          <span class="map-trigger-count" id="nav-map-count"></span>
+        </button>
+        <div class="segmented" role="tablist" aria-label="Report Navigation Mode">
+          <button id="mode-round-btn" class="seg-btn active" type="button" role="tab" aria-selected="true">By Round</button>
+          <button id="mode-path-btn" class="seg-btn" type="button" role="tab" aria-selected="false">By Path</button>
+          <button id="mode-issues-btn" class="seg-btn" type="button" role="tab" aria-selected="false">All Issues</button>
+        </div>
+      </div>
+      <div class="sidebar-scroll">
+        <div id="nav-round-section">
+          <div class="round-filter-bar" id="round-filter-bar">
+            <div class="round-filter-chips" role="group" aria-label="Filter rounds">
+              <button id="round-filter-refined" class="round-chip active" type="button">Refined</button>
+              <button id="round-filter-all" class="round-chip" type="button">All</button>
+            </div>
+            <span class="round-kbd-hint" title="Use Up and Down arrow keys to step across items">&uarr;/&darr;</span>
+          </div>
+          <div class="path-list" id="round-sidebar"></div>
+        </div>
+        <div id="nav-path-section" class="hidden">
+          <div class="path-list" id="path-sidebar"></div>
+        </div>
+        <div id="nav-issues-section" class="hidden">
+          <div class="filters-bar">
+            <input id="filter-search" class="filter-search" type="search" placeholder="Search issues..." />
+            <div class="filters-row">
+              <select id="filter-category" aria-label="Filter by category">
+                <option value="all">All Categories</option>
+                <option value="static">Static</option>
+                <option value="motion">Motion</option>
+              </select>
+              <select id="filter-status" aria-label="Filter by status">
+                <option value="all">All Statuses</option>
+                <option value="fixed">Fixed</option>
+                <option value="open">Open</option>
+                <option value="deferred">Deferred</option>
+              </select>
+            </div>
+            <select id="filter-round" aria-label="Filter by round">
+              <option value="all">All Rounds</option>
+            </select>
+            <select id="filter-path" aria-label="Filter by exploration path">
+              <option value="all">All Exploration Paths</option>
+            </select>
+          </div>
+          <div class="path-list" id="issues-nav-list"></div>
+        </div>
+      </div>
+    </aside>
+
+    <main class="stage-pane" id="stage-pane">
+      <div id="review-view" class="stage-inner">
+        <div class="stage-topbar" id="stage-topbar"></div>
+        <div id="stage-review-content"></div>
+      </div>
+
+      <section id="map-view" class="map-view hidden" aria-label="Exploration Map">
+        <div class="pip-resize-handle pip-resize-nw" data-pip-resize="nw" title="Drag corner to resize map"></div>
+        <div class="pip-resize-handle pip-resize-w" data-pip-resize="w" title="Drag edge to resize width"></div>
+        <div class="pip-resize-handle pip-resize-n" data-pip-resize="n" title="Drag edge to resize height"></div>
+        <div class="map-toolbar">
+          <div class="map-toolbar-left">
+            <span class="section-heading" style="margin:0;">Exploration Map</span>
+            <span class="map-mobile-meta" id="map-mobile-meta"></span>
+            <select id="map-path-select" aria-label="Highlight exploration path"></select>
+          </div>
+          <div class="map-mobile-actions">
+            <button id="map-mobile-legend-btn" class="btn icon-btn" type="button" aria-label="Toggle map legend and gesture guide" title="Map legend">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" y1="7" x2="10" y2="7"/><line x1="14" y1="7" x2="20" y2="7"/><line x1="4" y1="12" x2="10" y2="12" stroke-dasharray="2 2"/><line x1="14" y1="12" x2="20" y2="12"/><line x1="4" y1="17" x2="10" y2="17" stroke-dasharray="1 2"/><line x1="14" y1="17" x2="20" y2="17"/></svg>
+            </button>
+          </div>
+          <div class="map-toolbar-right">
+            <button id="map-zoom-out" class="btn" type="button" aria-label="Zoom out">&minus;</button>
+            <button id="map-zoom-fit" class="btn map-scale-btn" type="button" title="Reset zoom to fit">100%</button>
+            <button id="map-zoom-in" class="btn" type="button" aria-label="Zoom in">+</button>
+            <button id="map-expand-btn" class="btn map-expand-btn" type="button" aria-label="Expand map to fullscreen" title="Expand to fullscreen">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
+              <span>Full</span>
+            </button>
+            <button id="map-pip-btn" class="btn" type="button" title="Switch to picture-in-picture">PiP</button>
+            <button id="map-hide-btn" class="btn icon-btn" type="button" aria-label="Hide exploration map" title="Hide map">&times;</button>
+          </div>
+        </div>
+        <div class="map-viewport" id="map-viewport">
+          <div class="map-stage-transform" id="map-stage-transform">
+            <svg id="exploration-svg" width="900" height="300" aria-label="Visual Exploration Map"></svg>
+          </div>
+          <div id="map-mobile-legend-popover" class="map-mobile-legend-popover hidden" aria-label="Mobile map legend and gestures">
+            <div class="micro-label">Edge Legend</div>
+            <span class="map-legend-item"><span class="map-legend-swatch solid"></span>Transition</span>
+            <span class="map-legend-item"><span class="map-legend-swatch direct"></span>Direct Entry</span>
+            <span class="map-legend-item"><span class="map-legend-swatch ret"></span>Return / Loop</span>
+            <div class="map-mobile-legend-gestures">
+              <span>Tap node to inspect &middot; Double-tap to focus</span>
+              <span>Double-tap canvas to zoom &middot; Hold &amp; drag on 2nd tap</span>
+            </div>
+          </div>
+          <div id="map-node-sheet" class="map-node-sheet sheet-hidden" aria-label="Selected Screen Inspector">
+            <div class="map-sheet-head">
+              <div class="map-sheet-head-main">
+                <div class="micro-label" id="map-sheet-kicker">Screen</div>
+                <h4 class="map-sheet-title" id="map-sheet-title"></h4>
+                <div class="meta-row" id="map-sheet-meta" style="margin-top:3px;font-size:12px;"></div>
+              </div>
+              <button id="map-sheet-close" class="btn icon-btn map-sheet-close" type="button" aria-label="Dismiss screen card">&times;</button>
+            </div>
+            <div class="map-sheet-route" id="map-sheet-path-title"></div>
+            <div class="map-sheet-actions">
+              <button id="map-sheet-focus" class="btn" type="button">Focus</button>
+              <button id="map-sheet-cycle" class="btn" type="button">Next Path</button>
+              <button id="map-sheet-open" class="btn btn-ink" type="button">Open Path &rarr;</button>
+            </div>
+          </div>
+          <div class="map-hint-float">Drag to pan &middot; Scroll or +/&minus; to zoom &middot; Click node to cycle paths</div>
+          <div class="map-legend-float" aria-label="Exploration map edge legend">
+            <span class="map-legend-item"><span class="map-legend-swatch solid"></span>Transition</span>
+            <span class="map-legend-item"><span class="map-legend-swatch direct"></span>Direct Entry</span>
+            <span class="map-legend-item"><span class="map-legend-swatch ret"></span>Return / Loop</span>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <aside class="steps-drawer" id="steps-drawer" aria-label="Exploration Steps">
+      <div class="steps-head">
+        <div>
+          <div class="micro-label">Navigation Flow</div>
+          <h3 style="margin-top:2px;">Exploration Steps</h3>
+          <div class="steps-head-meta" id="steps-panel-subtitle"></div>
+        </div>
+        <button id="steps-close-btn" class="btn icon-btn" type="button" aria-label="Toggle exploration steps panel" title="Hide or dock Exploration Steps">&times;</button>
+      </div>
+      <div class="steps-scroll steps-drawer-list" id="steps-panel-body"></div>
+    </aside>
+  </div>
+
+  <nav class="mobile-dock" id="mobile-dock" aria-label="Mobile Quick Navigation">
+    <div id="dock-review-controls" class="dock-review-grid">
+      <button id="dock-prev" class="btn dock-btn" type="button" aria-label="Previous item">&lsaquo;</button>
+      <button id="dock-picker" class="btn dock-picker" type="button" aria-label="Open navigation list">
+        <span class="dock-picker-text" id="dock-picker-text">Select Path</span>
+        <span aria-hidden="true">&#9652;</span>
+      </button>
+      <button id="dock-map" class="btn dock-btn" type="button" aria-label="Open exploration map">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="3 6 9 3 15 6 21 3 21 18 15 21 9 18 3 21"/><line x1="9" y1="3" x2="9" y2="18"/><line x1="15" y1="6" x2="15" y2="21"/></svg>
+      </button>
+      <button id="dock-next" class="btn dock-btn" type="button" aria-label="Next item">&rsaquo;</button>
+    </div>
+    <div id="dock-map-controls" class="dock-map-grid hidden">
+      <button id="dock-zoom-out" class="btn dock-btn" type="button" aria-label="Zoom out">&minus;</button>
+      <button id="dock-scale-fit" class="btn dock-scale-btn" type="button" aria-label="Reset map zoom to fit">100%</button>
+      <button id="dock-zoom-in" class="btn dock-btn" type="button" aria-label="Zoom in">+</button>
+      <button id="dock-map-back" class="btn dock-back-btn" type="button">&larr; Back to Review</button>
+    </div>
+  </nav>
+
+  <div id="info-modal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-label="Session Information">
+    <div class="modal-dialog">
+      <div class="modal-head">
+        <h3>Session Overview</h3>
+        <button id="info-close-btn" class="btn icon-btn" type="button" aria-label="Close session info">&times;</button>
+      </div>
+      <div id="info-modal-body"></div>
+    </div>
+  </div>
+
+  <div id="calibration-modal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-label="Display Physical Size Calibration">
+    <div class="modal-dialog">
+      <div class="modal-head">
+        <div>
+          <div class="micro-label">Per-Display Calibration</div>
+          <h3 style="margin-top:2px;">Physical Device Sizing</h3>
+        </div>
+        <button id="cal-close-btn" class="btn icon-btn" type="button" aria-label="Close calibration">&times;</button>
+      </div>
+      <div id="cal-device-summary" class="muted"></div>
+      <div class="cal-section">
+        <div class="micro-label">Sizing Mode</div>
+        <div class="segmented segmented-sm" role="group" aria-label="Media Sizing Mode">
+          <button id="cal-mode-physical" class="seg-btn active" type="button" data-cal-mode="physical">Physical Bounded</button>
+          <button id="cal-mode-fit" class="seg-btn" type="button" data-cal-mode="fit">Fit Stage Width</button>
+        </div>
+      </div>
+      <div class="cal-section">
+        <div class="micro-label">Display Density Preset</div>
+        <div class="cal-presets" id="cal-presets">
+          <button class="btn" type="button" data-cal-pxpin="127.2">14&Prime;/16&Prime; MBP (127 px/in)</button>
+          <button class="btn" type="button" data-cal-pxpin="110.0">Default Retina (110 px/in)</button>
+          <button class="btn" type="button" data-cal-pxpin="108.8">27&Prime; Studio (109 px/in)</button>
+          <button class="btn" type="button" data-cal-pxpin="81.5">27&Prime; 4K @1080p (82 px/in)</button>
+          <button class="btn" type="button" data-cal-pxpin="112.0">32&Prime; 6K XDR (112 px/in)</button>
+        </div>
+      </div>
+      <div class="cal-section">
+        <div style="display:flex; justify-content:space-between; font-size:12px;">
+          <span>Match card ruler (85.60 mm):</span>
+          <span id="cal-pxpin-readout" class="mono">110.0 px/in</span>
+        </div>
+        <input id="cal-pxpin-slider" class="cal-slider" type="range" min="65" max="155" step="0.5" value="110" aria-label="Calibrate CSS pixels per inch" />
+        <div id="cal-card-ruler" class="cal-card-ruler">
+          <span>85.60 mm card width</span>
+          <span id="cal-card-px">371 px</span>
+        </div>
+      </div>
+      <div class="cal-actions">
+        <button id="cal-reset-btn" class="btn" type="button">Reset Default</button>
+        <button id="cal-done-btn" class="btn" type="button">Done</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="lightbox" class="lightbox hidden" role="dialog" aria-modal="true" aria-label="Image Lightbox">
+    <div class="lightbox-header">
+      <div class="lightbox-title-pill">
+        <div class="lightbox-caption" id="lightbox-caption">Image Preview</div>
+      </div>
+      <div class="lightbox-header-actions">
+        <div id="lightbox-side-switch" class="lb-seg hidden" role="group" aria-label="Before and After preview switch">
+          <button id="lightbox-side-before" class="lb-seg-btn" type="button" data-lb-side="before">Before</button>
+          <button id="lightbox-side-after" class="lb-seg-btn" type="button" data-lb-side="after">After</button>
+        </div>
+        <button id="lightbox-ann-audit-btn" class="lb-btn ann-toggle-btn active" type="button" data-toggle-ann="audit" aria-pressed="true" title="Toggle AI Audit annotations">
+          <span class="ann-toggle-dot" aria-hidden="true"></span>
+          <span>Audit</span>
+        </button>
+        <button id="lightbox-ann-diff-btn" class="lb-btn ann-toggle-btn" type="button" data-toggle-ann="diff" aria-pressed="false" title="Toggle Pixel Diff annotations">
+          <span class="ann-toggle-dot-diff" aria-hidden="true"></span>
+          <span>Pixel Diff</span>
+        </button>
+        <button id="lightbox-close" class="lb-btn lb-icon-btn" type="button" aria-label="Close preview">&times;</button>
+      </div>
+    </div>
+    <div class="lightbox-viewport" id="lightbox-viewport">
+      <div class="lightbox-transform" id="lightbox-transform">
+        <div class="lightbox-stage" id="lightbox-stage">
+          <img id="lightbox-img" src="" alt="Zoomed preview" draggable="false" />
+          <div id="lightbox-ann-layer" class="ann-layer"></div>
+        </div>
+      </div>
+    </div>
+    <div class="lightbox-footer">
+      <div class="lightbox-hud-pill">
+        <button id="lightbox-zoom-out" class="lb-btn lb-icon-btn" type="button" aria-label="Zoom out">&minus;</button>
+        <button id="lightbox-zoom-reset" class="lb-btn lb-scale-btn" type="button" title="Reset zoom to fit">100%</button>
+        <button id="lightbox-zoom-in" class="lb-btn lb-icon-btn" type="button" aria-label="Zoom in">+</button>
+        <button id="lightbox-footer-close" class="lb-btn lb-close-pill" type="button">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+  const MODEL = {{PAYLOAD_JSON}};
+/*__REPORT_JS__*/
+  </script>
+</body>
+</html>

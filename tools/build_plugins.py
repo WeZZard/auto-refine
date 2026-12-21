@@ -2,16 +2,16 @@
 """
 Deterministic single-source-of-truth builder for auto-refine native plugins.
 
-Reads `core/` (`plugin.meta.json`, `assets/`, `scripts/`, `references/`,
-`prompts/`, `adapters/`) and generates:
+Reads `core/` (`plugin.meta.json`, `skill_manifest.json`, `assets/`, `scripts/`,
+`references/`, `prompts/`, `adapters/`) and generates per-skill sliced bundles:
   - `plugins/antigravity/`
   - `plugins/claude-code/`
   - `plugins/codex/`
   - `.claude-plugin/marketplace.json`
   - `.agents/plugins/marketplace.json`
 
-Use `--check` in CI and unit tests to fail if any generated file has drifted
-from `core/`.
+Use `--check` in CI and unit tests to fail if any generated file or mode bit
+has drifted from `core/`.
 """
 
 from __future__ import annotations
@@ -31,6 +31,8 @@ CORE_DIR = os.path.join(REPO_ROOT, "core")
 
 PLACEHOLDER_RE = re.compile(r"\{\{[A-Z0-9_]+\}\}")
 SKILL_BODY_MAX_BYTES = 24000
+EXEC_MODE_BITS = stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH
+SCRIPT_EXTENSIONS = (".py", ".mjs", ".sh")
 
 
 def measure_skill_body_bytes(skill_md: str) -> int:
@@ -42,17 +44,11 @@ def measure_skill_body_bytes(skill_md: str) -> int:
     return len(skill_md.strip().encode("utf-8"))
 
 
-def enforce_skill_body_budget(
-    skill_md: str,
-    label: str,
-    max_bytes: int = SKILL_BODY_MAX_BYTES,
-) -> int:
+def enforce_skill_body_budget(skill_md: str, label: str, max_bytes: int = SKILL_BODY_MAX_BYTES) -> int:
     """Fail closed when a rendered SKILL.md body exceeds the cross-platform byte ceiling."""
     body_bytes = measure_skill_body_bytes(skill_md)
     if body_bytes > max_bytes:
-        raise ValueError(
-            f"{label} body is {body_bytes} bytes, exceeding strict limit of {max_bytes} bytes"
-        )
+        raise ValueError(f"{label} body is {body_bytes} bytes, exceeding strict limit of {max_bytes} bytes")
     return body_bytes
 
 
@@ -69,20 +65,29 @@ def write_text(path: str, content: str, executable: bool = False) -> None:
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w", encoding="utf-8", newline="\n") as fh:
         fh.write(content)
+    mode = os.stat(path).st_mode
     if executable:
-        mode = os.stat(path).st_mode
-        os.chmod(path, mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        os.chmod(path, mode | EXEC_MODE_BITS)
+    else:
+        os.chmod(path, mode & ~EXEC_MODE_BITS)
 
 
 def write_json(path: str, payload: dict[str, Any]) -> None:
     write_text(path, json.dumps(payload, indent=2) + "\n")
 
 
-EXEC_MODE_BITS = stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH
-SCRIPT_EXTENSIONS = (".py", ".mjs", ".sh")
+def copy_file_normalized(src_file: str, dst_file: str, executable: bool | None = None) -> None:
+    os.makedirs(os.path.dirname(dst_file), exist_ok=True)
+    shutil.copy2(src_file, dst_file)
+    mode = os.stat(dst_file).st_mode
+    should_exec = executable if executable is not None else os.path.basename(dst_file).endswith(SCRIPT_EXTENSIONS)
+    if should_exec:
+        os.chmod(dst_file, mode | EXEC_MODE_BITS)
+    else:
+        os.chmod(dst_file, mode & ~EXEC_MODE_BITS)
 
 
-def copy_dir_files(src_dir: str, dst_dir: str, executable: bool = False) -> None:
+def copy_dir_files(src_dir: str, dst_dir: str, executable: bool | None = None) -> None:
     os.makedirs(dst_dir, exist_ok=True)
     for name in sorted(os.listdir(src_dir)):
         if name in ("__pycache__", ".DS_Store") or name.endswith(".pyc"):
@@ -92,12 +97,7 @@ def copy_dir_files(src_dir: str, dst_dir: str, executable: bool = False) -> None
         if os.path.isdir(src):
             copy_dir_files(src, dst, executable=executable)
         else:
-            shutil.copy2(src, dst)
-            mode = os.stat(dst).st_mode
-            if executable or name.endswith(SCRIPT_EXTENSIONS):
-                os.chmod(dst, mode | EXEC_MODE_BITS)
-            else:
-                os.chmod(dst, mode & ~EXEC_MODE_BITS)
+            copy_file_normalized(src, dst, executable=executable)
 
 
 def render_template(template_text: str, mapping: dict[str, str], label: str) -> str:
@@ -136,56 +136,118 @@ def toml_escape_multiline(value: str) -> str:
     return f'"""\n{escaped.rstrip()}\n"""'
 
 
-def build_into(target_root: str) -> None:
-    meta = read_json(os.path.join(CORE_DIR, "plugin.meta.json"))
-    skill_tmpl = read_text(os.path.join(CORE_DIR, "prompts", "auto-refine.skill.md"))
-    capture_tmpl_path = os.path.join(CORE_DIR, "prompts", "ui-capture.skill.md")
-    capture_tmpl = read_text(capture_tmpl_path) if os.path.isfile(capture_tmpl_path) else None
-    preflight_tmpl = read_text(os.path.join(CORE_DIR, "prompts", "preflight.skill.md"))
-    auditor_tmpl = read_text(os.path.join(CORE_DIR, "prompts", "visual-auditor.body.md"))
-
+def _populate_sliced_skill(
+    *,
+    skill_name: str,
+    spec: dict[str, Any],
+    skill_dir: str,
+    adapter: dict[str, Any],
+    meta: dict[str, Any],
+) -> None:
+    prompts_dir = os.path.join(CORE_DIR, "prompts")
     scripts_dir = os.path.join(CORE_DIR, "scripts")
     refs_dir = os.path.join(CORE_DIR, "references")
-    assets_dir = os.path.join(CORE_DIR, "assets")
     probes_dir = os.path.join(CORE_DIR, "probes")
 
-    def render_skill_text(tmpl: str, adapter: dict[str, Any], label: str) -> str:
-        return render_template(
-            tmpl,
+    tmpl_text = read_text(os.path.join(prompts_dir, str(spec["prompt"])))
+    label = f"plugins/{adapter['platform']}/skills/{skill_name}/SKILL.md"
+    skill_md = render_template(
+        tmpl_text,
+        {
+            "SCRIPT_ROOT_NOTE": adapter["script_root_note"],
+            "SCRIPT_PREFIX": adapter["script_prefix"],
+            "ASK_USER_NOTE": adapter["ask_user_note"],
+            "ASK_PICKER_NOTE": adapter["ask_picker_note"],
+            "PAIRED_DISPATCH_BLOCK": adapter["paired_dispatch_block"],
+            "AUDITOR_DISPATCH_BLOCK": adapter["auditor_dispatch_block"],
+        },
+        label,
+    )
+    enforce_skill_body_budget(skill_md, label)
+    write_text(os.path.join(skill_dir, "SKILL.md"), skill_md)
+
+    for ref_rel in spec.get("references") or []:
+        src_ref = os.path.join(refs_dir, ref_rel)
+        if not os.path.isfile(src_ref):
+            raise FileNotFoundError(f"Manifest reference missing for skill '{skill_name}': {src_ref}")
+        copy_file_normalized(src_ref, os.path.join(skill_dir, "references", ref_rel), executable=False)
+
+    dst_scripts = os.path.join(skill_dir, "scripts")
+    for script_rel in spec.get("scripts") or []:
+        src_script = os.path.join(scripts_dir, script_rel)
+        if not os.path.isfile(src_script):
+            raise FileNotFoundError(f"Manifest script missing for skill '{skill_name}': {src_script}")
+        copy_file_normalized(src_script, os.path.join(dst_scripts, script_rel), executable=True)
+
+    packages = list(spec.get("packages") or [])
+    if packages:
+        src_pkg_root = os.path.join(scripts_dir, "_autorefine")
+        dst_pkg_root = os.path.join(dst_scripts, "_autorefine")
+        copy_file_normalized(os.path.join(src_pkg_root, "__init__.py"), os.path.join(dst_pkg_root, "__init__.py"), executable=False)
+        write_json(
+            os.path.join(dst_pkg_root, "adapter_runtime.json"),
             {
-                "SCRIPT_ROOT_NOTE": adapter["script_root_note"],
-                "SCRIPT_PREFIX": adapter["script_prefix"],
-                "ASK_USER_NOTE": adapter["ask_user_note"],
-                "ASK_PICKER_NOTE": adapter["ask_picker_note"],
-                "AUDITOR_DISPATCH_BLOCK": adapter["auditor_dispatch_block"],
+                "platform": adapter["platform"],
+                "read_image_tool": adapter["raw_read_image_tool"],
             },
-            label,
+        )
+        for subpkg in packages:
+            src_sub = os.path.join(src_pkg_root, subpkg)
+            if not os.path.isdir(src_sub):
+                raise FileNotFoundError(f"Manifest package missing for skill '{skill_name}': {src_sub}")
+            copy_dir_files(src_sub, os.path.join(dst_pkg_root, subpkg), executable=False)
+
+        # Each Python entrypoint launches `_autorefine/cli/<name>.py`; copy only the ones this skill ships.
+        src_cli = os.path.join(src_pkg_root, "cli")
+        dst_cli = os.path.join(dst_pkg_root, "cli")
+        copy_file_normalized(os.path.join(src_cli, "__init__.py"), os.path.join(dst_cli, "__init__.py"), executable=False)
+        for script_rel in spec.get("scripts") or []:
+            if "/" in script_rel or not script_rel.endswith(".py"):
+                continue
+            src_cli_module = os.path.join(src_cli, script_rel)
+            if not os.path.isfile(src_cli_module):
+                raise FileNotFoundError(f"CLI module missing for entrypoint '{script_rel}': {src_cli_module}")
+            copy_file_normalized(src_cli_module, os.path.join(dst_cli, script_rel), executable=False)
+
+    if spec.get("include_probes") and os.path.isdir(probes_dir):
+        copy_dir_files(probes_dir, os.path.join(skill_dir, "probes"), executable=False)
+
+    if adapter["platform"] == "codex":
+        c_iface = spec.get("codex_interface") or {}
+        if c_iface.get("from_plugin_meta"):
+            d_name = meta["displayName"]
+            s_desc = meta["shortDescription"]
+            d_prompt = meta["suggestedPrompts"][0]
+        else:
+            d_name = c_iface["display_name"]
+            s_desc = c_iface["short_description"]
+            d_prompt = c_iface["default_prompt"]
+        write_text(
+            os.path.join(skill_dir, "agents", "openai.yaml"),
+            "\n".join(
+                [
+                    "interface:",
+                    f'  display_name: "{d_name}"',
+                    f'  short_description: "{s_desc}"',
+                    f'  default_prompt: "{d_prompt}"',
+                    "",
+                ]
+            ),
         )
 
-    def populate_skill_dir(skill_dir: str, skill_md: str, label: str) -> None:
-        enforce_skill_body_budget(skill_md, label)
-        write_text(os.path.join(skill_dir, "SKILL.md"), skill_md)
-        copy_dir_files(refs_dir, os.path.join(skill_dir, "references"))
-        copy_dir_files(scripts_dir, os.path.join(skill_dir, "scripts"))
-        if os.path.isdir(probes_dir):
-            copy_dir_files(probes_dir, os.path.join(skill_dir, "probes"))
 
-    def render_skill(adapter: dict[str, Any]) -> str:
-        return render_skill_text(skill_tmpl, adapter, f"skill auto-refine ({adapter['platform']})")
+def build_into(target_root: str) -> None:
+    meta = read_json(os.path.join(CORE_DIR, "plugin.meta.json"))
+    manifest = read_json(os.path.join(CORE_DIR, "skill_manifest.json"))
+    prompts_dir = os.path.join(CORE_DIR, "prompts")
+    assets_dir = os.path.join(CORE_DIR, "assets")
 
-    def render_capture_skill(adapter: dict[str, Any]) -> str:
-        assert capture_tmpl is not None
-        return render_skill_text(capture_tmpl, adapter, f"skill ui-capture ({adapter['platform']})")
+    agent_specs: list[dict[str, str]] = list(manifest.get("agents") or [])
+    skill_specs: dict[str, dict[str, Any]] = dict(manifest.get("skills") or {})
 
-    def render_preflight_skill(adapter: dict[str, Any]) -> str:
-        return render_skill_text(preflight_tmpl, adapter, f"skill preflight ({adapter['platform']})")
-
-    def render_auditor_body(adapter: dict[str, Any]) -> str:
-        return render_template(
-            auditor_tmpl,
-            {"READ_IMAGE_TOOL": adapter["read_image_tool"]},
-            f"auditor ({adapter['platform']})",
-        )
+    def _render_agent_body(prompt_name: str, adapter: dict[str, Any], agent_name: str) -> str:
+        raw = read_text(os.path.join(prompts_dir, prompt_name))
+        return render_template(raw, {"READ_IMAGE_TOOL": adapter["read_image_tool"]}, f"{agent_name} ({adapter['platform']})")
 
     # 1. Antigravity plugin
     agy_adapter = read_json(os.path.join(CORE_DIR, "adapters", "antigravity.json"))
@@ -206,24 +268,19 @@ def build_into(target_root: str) -> None:
             "suggestedPrompts": meta["suggestedPrompts"],
         },
     )
-    os.makedirs(os.path.join(agy_root, "assets"), exist_ok=True)
-    shutil.copy2(os.path.join(assets_dir, "logo.svg"), os.path.join(agy_root, "assets", "logo.svg"))
-    write_text(
-        os.path.join(agy_root, "agents", "visual-auditor.md"),
-        format_frontmatter(agy_adapter["auditor_frontmatter"]) + render_auditor_body(agy_adapter),
-    )
-    agy_skill = os.path.join(agy_root, "skills", "auto-refine")
-    populate_skill_dir(agy_skill, render_skill(agy_adapter), "plugins/antigravity/skills/auto-refine/SKILL.md")
-    populate_skill_dir(
-        os.path.join(agy_root, "skills", "preflight"),
-        render_preflight_skill(agy_adapter),
-        "plugins/antigravity/skills/preflight/SKILL.md",
-    )
-    if capture_tmpl is not None:
-        populate_skill_dir(
-            os.path.join(agy_root, "skills", "ui-capture"),
-            render_capture_skill(agy_adapter),
-            "plugins/antigravity/skills/ui-capture/SKILL.md",
+    copy_file_normalized(os.path.join(assets_dir, "logo.svg"), os.path.join(agy_root, "assets", "logo.svg"), executable=False)
+    for ag in agent_specs:
+        ag_name = ag["name"]
+        ag_fm = agy_adapter["agents"][ag_name]["frontmatter"]
+        ag_body = _render_agent_body(ag["prompt"], agy_adapter, ag_name)
+        write_text(os.path.join(agy_root, "agents", f"{ag_name}.md"), format_frontmatter(ag_fm) + ag_body)
+    for sk_name, sk_spec in skill_specs.items():
+        _populate_sliced_skill(
+            skill_name=sk_name,
+            spec=sk_spec,
+            skill_dir=os.path.join(agy_root, "skills", sk_name),
+            adapter=agy_adapter,
+            meta=meta,
         )
 
     # 2. Claude Code plugin
@@ -242,26 +299,19 @@ def build_into(target_root: str) -> None:
             "keywords": meta["keywords"],
         },
     )
-    shutil.copy2(
-        os.path.join(assets_dir, "icon.png"),
-        os.path.join(cc_root, ".claude-plugin", "icon.png"),
-    )
-    write_text(
-        os.path.join(cc_root, "agents", "visual-auditor.md"),
-        format_frontmatter(cc_adapter["auditor_frontmatter"]) + render_auditor_body(cc_adapter),
-    )
-    cc_skill = os.path.join(cc_root, "skills", "auto-refine")
-    populate_skill_dir(cc_skill, render_skill(cc_adapter), "plugins/claude-code/skills/auto-refine/SKILL.md")
-    populate_skill_dir(
-        os.path.join(cc_root, "skills", "preflight"),
-        render_preflight_skill(cc_adapter),
-        "plugins/claude-code/skills/preflight/SKILL.md",
-    )
-    if capture_tmpl is not None:
-        populate_skill_dir(
-            os.path.join(cc_root, "skills", "ui-capture"),
-            render_capture_skill(cc_adapter),
-            "plugins/claude-code/skills/ui-capture/SKILL.md",
+    copy_file_normalized(os.path.join(assets_dir, "icon.png"), os.path.join(cc_root, ".claude-plugin", "icon.png"), executable=False)
+    for ag in agent_specs:
+        ag_name = ag["name"]
+        ag_fm = cc_adapter["agents"][ag_name]["frontmatter"]
+        ag_body = _render_agent_body(ag["prompt"], cc_adapter, ag_name)
+        write_text(os.path.join(cc_root, "agents", f"{ag_name}.md"), format_frontmatter(ag_fm) + ag_body)
+    for sk_name, sk_spec in skill_specs.items():
+        _populate_sliced_skill(
+            skill_name=sk_name,
+            spec=sk_spec,
+            skill_dir=os.path.join(cc_root, "skills", sk_name),
+            adapter=cc_adapter,
+            meta=meta,
         )
 
     # 3. OpenAI Codex plugin
@@ -294,79 +344,36 @@ def build_into(target_root: str) -> None:
             },
         },
     )
-    os.makedirs(os.path.join(codex_root, "assets"), exist_ok=True)
-    shutil.copy2(os.path.join(assets_dir, "icon.png"), os.path.join(codex_root, "assets", "icon.png"))
-    shutil.copy2(os.path.join(assets_dir, "logo.svg"), os.path.join(codex_root, "assets", "logo.svg"))
+    copy_file_normalized(os.path.join(assets_dir, "icon.png"), os.path.join(codex_root, "assets", "icon.png"), executable=False)
+    copy_file_normalized(os.path.join(assets_dir, "logo.svg"), os.path.join(codex_root, "assets", "logo.svg"), executable=False)
 
-    codex_auditor_body = render_auditor_body(codex_adapter)
-    toml_meta = codex_adapter["auditor_toml"]
-    toml_content = "\n".join(
-        [
-            f'name = "{toml_escape_basic(toml_meta["name"])}"',
-            f'description = "{toml_escape_basic(toml_meta["description"])}"',
-            f'model_reasoning_effort = "{toml_escape_basic(toml_meta["model_reasoning_effort"])}"',
-            f'sandbox_mode = "{toml_escape_basic(toml_meta["sandbox_mode"])}"',
-            f"developer_instructions = {toml_escape_multiline(codex_auditor_body)}",
-            "",
-        ]
-    )
-    write_text(os.path.join(codex_root, "codex-agents", "visual-auditor.toml"), toml_content)
+    for sk_name, sk_spec in skill_specs.items():
+        _populate_sliced_skill(
+            skill_name=sk_name,
+            spec=sk_spec,
+            skill_dir=os.path.join(codex_root, "skills", sk_name),
+            adapter=codex_adapter,
+            meta=meta,
+        )
 
-    codex_skill = os.path.join(codex_root, "skills", "auto-refine")
-    populate_skill_dir(codex_skill, render_skill(codex_adapter), "plugins/codex/skills/auto-refine/SKILL.md")
-    write_text(
-        os.path.join(codex_skill, "agents", "openai.yaml"),
-        "\n".join(
+    codex_ar_refs = os.path.join(codex_root, "skills", "auto-refine", "references")
+    for ag in agent_specs:
+        ag_name = ag["name"]
+        toml_meta = codex_adapter["agents"][ag_name]["toml"]
+        ag_body = _render_agent_body(ag["prompt"], codex_adapter, ag_name)
+        toml_content = "\n".join(
             [
-                "interface:",
-                f'  display_name: "{meta["displayName"]}"',
-                f'  short_description: "{meta["shortDescription"]}"',
-                f'  default_prompt: "{meta["suggestedPrompts"][0]}"',
+                f'name = "{toml_escape_basic(toml_meta["name"])}"',
+                f'description = "{toml_escape_basic(toml_meta["description"])}"',
+                f'model_reasoning_effort = "{toml_escape_basic(toml_meta["model_reasoning_effort"])}"',
+                f'sandbox_mode = "{toml_escape_basic(toml_meta["sandbox_mode"])}"',
+                f"developer_instructions = {toml_escape_multiline(ag_body)}",
                 "",
             ]
-        ),
-    )
-    write_text(
-        os.path.join(codex_skill, "references", "visual-auditor-prompt.md"),
-        "# Visual Auditor Subagent Prompt\n\n" + codex_auditor_body,
-    )
-    codex_preflight_skill = os.path.join(codex_root, "skills", "preflight")
-    populate_skill_dir(
-        codex_preflight_skill,
-        render_preflight_skill(codex_adapter),
-        "plugins/codex/skills/preflight/SKILL.md",
-    )
-    write_text(
-        os.path.join(codex_preflight_skill, "agents", "openai.yaml"),
-        "\n".join(
-            [
-                "interface:",
-                '  display_name: "Preflight"',
-                '  short_description: "Detect and initialize the test execution environment before auto-refine records."',
-                '  default_prompt: "Check and prepare the test execution environment for auto-refine."',
-                "",
-            ]
-        ),
-    )
-    if capture_tmpl is not None:
-        codex_capture_skill = os.path.join(codex_root, "skills", "ui-capture")
-        populate_skill_dir(
-            codex_capture_skill,
-            render_capture_skill(codex_adapter),
-            "plugins/codex/skills/ui-capture/SKILL.md",
         )
-        write_text(
-            os.path.join(codex_capture_skill, "agents", "openai.yaml"),
-            "\n".join(
-                [
-                    "interface:",
-                    '  display_name: "UI Capture"',
-                    '  short_description: "Run UI tests with synchronized video capture and runtime probe instrumentation."',
-                    '  default_prompt: "Execute UI tests with probe instrumentation and write synchronized run artifacts."',
-                    "",
-                ]
-            ),
-        )
+        write_text(os.path.join(codex_root, "codex-agents", f"{ag_name}.toml"), toml_content)
+        title = " ".join(part.capitalize() for part in ag_name.split("-"))
+        write_text(os.path.join(codex_ar_refs, f"{ag_name}-prompt.md"), f"# {title} Subagent Prompt\n\n{ag_body}")
 
     # 4. Root Marketplace manifests
     write_json(
@@ -375,13 +382,7 @@ def build_into(target_root: str) -> None:
             "name": meta["name"],
             "owner": {"name": meta["author"]["name"]},
             "description": meta["description"],
-            "plugins": [
-                {
-                    "name": meta["name"],
-                    "source": "./plugins/claude-code",
-                    "description": meta["description"],
-                }
-            ],
+            "plugins": [{"name": meta["name"], "source": "./plugins/claude-code", "description": meta["description"]}],
         },
     )
     write_json(
@@ -393,10 +394,7 @@ def build_into(target_root: str) -> None:
                 {
                     "name": meta["name"],
                     "source": {"source": "local", "path": "./plugins/codex"},
-                    "policy": {
-                        "installation": "AVAILABLE",
-                        "authentication": "ON_INSTALL",
-                    },
+                    "policy": {"installation": "AVAILABLE", "authentication": "ON_INSTALL"},
                     "category": meta["category"],
                 }
             ],
