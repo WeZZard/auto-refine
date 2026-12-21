@@ -26,17 +26,21 @@ Determine session identity (`task-name`, `product-name`, `platform`, `tz`) and t
    - Read [./references/project-config-schema.md](./references/project-config-schema.md).
    - Infer required and optional fields (`app_name`, `platform`, `target_devices`, `hig_standard`, `design_principles`, `auditor_model`, `auditor_reasoning_effort`, `record_command`, `ui_test_command`, `full_test_command`, `static_check_command`, `deploy_command`, `ledger_path`) from workspace docs (`AGENTS.md`, README, CI/test scripts, scheme configs), asking the user only for fields that cannot be determined reliably.
    - Persist and validate via `refine_controller.py init-config` and `validate-config`:
+
      ```bash
      python3 ${CLAUDE_PLUGIN_ROOT}/skills/auto-refine/scripts/refine_controller.py init-config --config .auto-refine/config.json [--ledger-target <target>] ...
      python3 ${CLAUDE_PLUGIN_ROOT}/skills/auto-refine/scripts/refine_controller.py validate-config --config .auto-refine/config.json
      ```
+
 2. **Bootstrap the session directory & run controller (`state.json`).**
    - Allocate `<session_dir>/run-1/`, write `$session_dir/state.json` + `.auto-refine/active_session.json`, and (when `<root_screen>` is already known) initialize `$session_dir/exploration_map.json` in one call:
+
      ```bash
      python3 ${CLAUDE_PLUGIN_ROOT}/skills/auto-refine/scripts/refine_controller.py bootstrap-session \
        --config .auto-refine/config.json --task "<task-name>" \
        --mode rounds --rounds 20 [--root-screen <root_screen>]
      ```
+
      Also supports `--mode until --until 07:00 --tz Asia/Shanghai --buffer-minutes 20` or `--mode hybrid`.
 3. **Autonomously Discover Exploration Paths (`exploration_map.json`).**
    - Follow [./references/exploration-path-discovery.md](./references/exploration-path-discovery.md) and [./references/comparison-report.md](./references/comparison-report.md).
@@ -79,17 +83,21 @@ python3 ${CLAUDE_PLUGIN_ROOT}/skills/auto-refine/scripts/refine_controller.py ch
    - Follow [./references/comparison-report.md](./references/comparison-report.md) Section 1: **before** editing code, record each auditor-confirmed defect via `exploration_map.py record-defect --status open --round-id <round_id>` (`static|motion`, canonical `--scene-screen`, valid `--step-index`, `--before-frame`, normalized `--annotations-json` preferring Accessibility Tree bounds over auditor boxes, plus `--before-video`/`--before-start`/`--before-end` for `motion`).
    - Fix, log optional `--status fail` retries, and re-audit until passing.
    - Record verified `after` evidence via `record-defect --status fixed` with `1–3` concise, grammatically complete, plain-language `--what-changed` bullets in **Change-First, Condition-After** order (excluding `Verified PASS`, `run-N`, `frame_NNNNN.png`, raw enum suffixes, and source symbols; put code details in `--fix-summary` and `--changed-files`), then call `record-final`, `set-path-status --status passed`, and `refine_controller.py record-round`:
+
      ```bash
      python3 ${CLAUDE_PLUGIN_ROOT}/skills/auto-refine/scripts/refine_controller.py record-round \
        --session-dir "$session_dir" --wave 1 --round-id round_01 --path-id "<path_id>" \
        --status pass --duration-sec 95 --audited-frames <csv_paths>
      ```
+
 5. **Bank Each Passed Wave & Refresh Comparison Report.**
    - Validate the single-root map and rebuild the offline comparison report **before** pruning so `report/media/` copies all frames and clips:
+
      ```bash
      python3 ${CLAUDE_PLUGIN_ROOT}/skills/auto-refine/scripts/exploration_map.py validate --map "$session_dir/exploration_map.json"
      python3 ${CLAUDE_PLUGIN_ROOT}/skills/auto-refine/scripts/build_report.py --session-dir "$session_dir"
      ```
+
    - Archive verified frames and prune raw dumps via `archive_wave.py` (never deleting `$session_dir/report/` or `$session_dir/exploration_map.json`), update `playtest-ledger.md`, run `static_check_command` and `full_test_command` (in the external `exclusive` worker when offloaded, or via `work_queue.py` `test` queue when local), commit the verified wave, land on a shared branch only through that branch's `merge-<hash>` queue (`work_queue.py run --merge-target`), record the checkpoint via `refine_controller.py record-wave`, and run the `preflight` skill again before the next wave if a capture fails with `failed bootstatus precheck`. Follow [./references/work-queue.md](./references/work-queue.md) and never add custom locks.
 
 ## Step 4: Wrap-Up
@@ -98,7 +106,9 @@ python3 ${CLAUDE_PLUGIN_ROOT}/skills/auto-refine/scripts/refine_controller.py ch
 2. Run `static_check_command` and `full_test_command` and confirm a clean VCS working tree.
 3. Run `deploy_command` if configured and a target device is attached.
 4. Finalize the **100% offline Before/After comparison report** and collect consolidated status JSON:
+
    ```bash
    python3 ${CLAUDE_PLUGIN_ROOT}/skills/auto-refine/scripts/refine_controller.py finalize-session --session-dir "$session_dir"
    ```
+
    Read `playtest-ledger.md` and deliver a concise final report containing the completion timestamp, exploration path coverage, fixed issues summary, test results, commits, deploy status, the **direct session streaming URL** (`/runs/<session_id>/`), the **Project Sessions Hub URL** (`/`), and clickable links to `"$session_dir/report/index.html"`, `"$session_dir/report/summary.md"`, and `playtest-ledger.md`.

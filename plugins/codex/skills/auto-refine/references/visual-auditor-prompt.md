@@ -47,6 +47,7 @@ Return a concise, structured report:
 1. **Overall Verdict per Job / Item:** `PASS` or `FAIL` (or `FRAME MISMATCH` where appropriate).
 2. **Frame-by-Frame Findings:** List every exact filename (`frame_XXXXX.png`), per-frame verdict, and observed visual evidence.
 3. **Structured Annotations JSON (REQUIRED for every `FAIL`):** For every reported visual or motion defect, emit a structured JSON array of normalized bounding boxes (`x, y, w, h` in `0.0–1.0`, top-left origin, `side`: `"before" | "after" | "both"`, and short human `label`):
+
    ```json
    [{"x": 0.31, "y": 0.02, "w": 0.36, "h": 0.05, "label": "Short description", "side": "both"}]
    ```

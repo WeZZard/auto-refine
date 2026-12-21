@@ -28,7 +28,7 @@ Every capture run MUST populate `.auto-refine/runs/<session_id>/run-<N>/`:
 Drive the target only through its real event path, as a person or the device would: `-[NSApplication sendEvent:]` on macOS, the touch and motion event pipeline on iOS and iPadOS, trusted DOM events in browsers. How a target is located does not matter; how the input reaches the app does.
 
 | Input class | Allowed path |
-|---|---|
+| - | - |
 | Pointer (macOS) | Pixel-path clicks, drags and scrolls (`cua-driver` `click` / `drag` / `scroll` with `x`, `y`); never `element_index` or `element_token` presses. Prefer `scope: "desktop"` with screen coordinates, which routes through global input; window-scoped pixel clicks were refused or never reached the app on macOS 27 guests. |
 | Keys | Key events (`cua-driver` `press_key` / `hotkey`, XCUITest `typeKey`, Playwright `page.keyboard`). |
 | Touches and gestures (iOS, iPadOS) | XCUITest event synthesis on `XCUIElement` or `XCUICoordinate`: tap, double tap, press and drag, swipe with velocity, multi-finger taps, pinch, rotate. |
@@ -48,6 +48,7 @@ Drive the target only through its real event path, as a person or the device wou
    - When executing on an external worker, verify both the required platform capabilities (`xcode`, `simctl`, `ci-idle` for `ios`/`ipados`; `virtual`, `xcode`, `cua-driver`, `ci-idle` for `macos`) and whole-host `isolation: "exclusive"` were granted (wait `retryAfterSeconds` on `CAPACITY_BUSY`; fall back to the local `test` queue on `CAPABILITY_UNAVAILABLE` or unisolated providers), stage sources cleanly via `stage_workspace.py pack` / `unpack`, and confirm `record_ios_probe.py doctor` (`ios`/`ipados`) or `record_macos_probe.py doctor` (`macos`) exits `0` before recording.
    - When the caller passes an existing `--run-dir` or `--session-dir`, use it directly.
    - Otherwise allocate the next `run-<N>` directory cleanly:
+
      ```bash
      python3 {{SCRIPT_PREFIX}}/record_ios_probe.py init-session \
        --runs-root .auto-refine/runs \
@@ -59,17 +60,22 @@ Drive the target only through its real event path, as a person or the device wou
 
 2. **Build Probe Instrumentation (iOS / iPadOS or macOS)**
    - For iOS/iPadOS Simulator or device targets:
+
      ```bash
      python3 {{SCRIPT_PREFIX}}/build_ios_probe.py --sdk iphonesimulator --arch arm64
      ```
+
    - For macOS AppKit targets (`mouse`, `keyboard`, `gesture`, `scroll`, `appkit_anim`, `ca_anim`, `window`, `metal_draw`):
+
      ```bash
      python3 {{SCRIPT_PREFIX}}/build_macos_probe.py --sdk macosx --arch arm64
      ```
+
      Note: `ui-capture` NEVER downloads, compiles, installs, or requests permissions for `~/Library/Application Support/AutoRefine/AutoRefineMacRecorder.app`. When `record_macos_probe.py doctor` or `record_macos_probe.py record-case` exits non-zero, stop and report its exit code and output to the parent agent.
 
 3. **Run Test Command with Synchronized Recording & Instrumentation**
    - **iOS / iPadOS Simulator runs**: invoke `record_ios_probe.py record-case`:
+
      ```bash
      python3 {{SCRIPT_PREFIX}}/record_ios_probe.py record-case \
        --run-dir "$run_dir" \
@@ -79,8 +85,10 @@ Drive the target only through its real event path, as a person or the device wou
        --auto-build-probe \
        -- <test_command...>
      ```
+
      - All probe environment variables MUST use the unified `AUTO_REFINE_*` prefix (never `AUTOREFINE_*`).
      - In `xcuitest` mode (default whenever `<test_command...>` does not directly invoke `simctl launch`), `record_ios_probe.py` exports `AUTO_REFINE_*` and `TEST_RUNNER_AUTO_REFINE_*` and NEVER exports `SIMCTL_CHILD_DYLD_INSERT_LIBRARIES` or `TEST_RUNNER_DYLD_INSERT_LIBRARIES`. Forward them inside `XCTestCase` via:
+
        ```swift
        let env = ProcessInfo.processInfo.environment
        if let dylib = env["AUTO_REFINE_PROBE_DYLIB"], !dylib.isEmpty {
@@ -90,8 +98,10 @@ Drive the target only through its real event path, as a person or the device wou
            if let val = env[key], !val.isEmpty { app.launchEnvironment[key] = val }
        }
        ```
+
      - Only direct `simctl launch --terminate-running-process` invocations use `--probe-mode direct`.
    - **macOS AppKit runs**: invoke `record_macos_probe.py record-case`:
+
      ```bash
      python3 {{SCRIPT_PREFIX}}/record_macos_probe.py record-case \
        --run-dir "$run_dir" \
@@ -100,6 +110,7 @@ Drive the target only through its real event path, as a person or the device wou
        --auto-build-probe \
        -- <test_command...>
      ```
+
      Pass `--probe-mode harness` when `<test_command...>` is a Python/UI driver script that spawns the `.app` with `DYLD_INSERT_LIBRARIES=$AUTO_REFINE_PROBE_DYLIB` and `AUTO_REFINE_PROBE_LOG`.
      - **Keyboard ergonomics (`macos`):** When the bound exploration path tests macOS keyboard ergonomics or focus traversal, drive the app with `cua-driver` `hotkey` / `press_key` actions—exercising `Cmd+W`, `Cmd+,`, `Esc`, `Tab` / `Shift+Tab`, `Return`, `Space`, and arrow keys (`Up`/`Down`/`Left`/`Right`)—so `AutoRefineMacContinuityProbe` records `key` events in `probe.jsonl` alongside the synchronized frames.
      - **Relay extraction contract (`mcp-relay v0.23+`)**: Prefer declaring `run-<N>` directly as a directory extraction on `relay_acquire` rather than wrapping it in a tarball.
