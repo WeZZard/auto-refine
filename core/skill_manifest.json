@@ -100,7 +100,7 @@
       }
     }
   },
-  "agents": [
+  "evaluator_prompts": [
     {
       "name": "visual-auditor",
       "prompt": "visual-auditor.body.md"

@@ -37,6 +37,24 @@ def _should_schedule_regression_pass(session_abs: str) -> bool:
         return False
 
 
+_NEUTRAL_OBSERVER_LABEL_RE = re.compile(
+    r"^(?:before|after|settled|initial|end|final|t_?\d+ms|[+-]?\d+ms|frame_?\d+)$",
+    re.IGNORECASE,
+)
+
+
+def _sanitize_observer_frame_label(label: str) -> str:
+    safe_lbl = re.sub(r"[^a-zA-Z0-9_+-]+", "_", label or "").strip("_")
+    if safe_lbl and _NEUTRAL_OBSERVER_LABEL_RE.match(safe_lbl):
+        return safe_lbl
+    return "frame"
+
+
+def _stable_observer_job_id(scenario_id: str, pair_id: str) -> str:
+    digest = hashlib.sha256(f"{scenario_id}\0{pair_id}".encode("utf-8")).hexdigest()[:12]
+    return f"obs_{digest}"
+
+
 def prepare_pair_jobs(
     *,
     session_dir: str,
@@ -119,7 +137,8 @@ def prepare_pair_jobs(
                 f"Zero verified app frames found for scenario '{sid}'" + (f" (pair '{pid}')" if pid else "") + "."
             )
 
-        obs_job_dir = os.path.join(observer_root, job_id)
+        obs_job_id = _stable_observer_job_id(sid, pid)
+        obs_job_dir = os.path.join(observer_root, obs_job_id)
         if os.path.exists(obs_job_dir):
             shutil.rmtree(obs_job_dir)
         obs_frames_dir = os.path.join(obs_job_dir, "frames")
@@ -130,8 +149,8 @@ def prepare_pair_jobs(
         for f_i, (_lbl, src_p) in enumerate(src_raw):
             attempt_hasher.update(f"src:{f_i}:{sha256_file(src_p)}\n".encode("utf-8"))
         for f_i, (lbl, app_p) in enumerate(app_raw):
-            safe_lbl = re.sub(r"[^a-zA-Z0-9_+-]+", "_", lbl)
-            dst_obs = os.path.join(obs_frames_dir, f"app_{f_i:02d}_{safe_lbl}.png")
+            obs_lbl = _sanitize_observer_frame_label(lbl)
+            dst_obs = os.path.join(obs_frames_dir, f"app_{f_i:02d}_{obs_lbl}.png")
             os.makedirs(os.path.dirname(dst_obs), exist_ok=True)
             link_or_copy_file(app_p, dst_obs)
             obs_staged_app.append(dst_obs)

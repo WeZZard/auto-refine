@@ -119,8 +119,8 @@ def validate_config_dict(cfg: dict[str, Any]) -> list[str]:
             val = cfg[key]
             if not isinstance(val, str):
                 errors.append(f"'{key}' must be a string or null when provided")
-            elif key == "record_command" and not val.strip():
-                errors.append("'record_command' must be a non-empty string or null")
+            elif key in ("record_command", "auditor_reasoning_effort") and not val.strip():
+                errors.append(f"'{key}' must be a non-empty string or null")
     return errors
 
 
@@ -131,8 +131,8 @@ def init_config_payload(
     target_devices: str,
     hig_standard: str,
     principles: list[str],
-    auditor_model: str,
-    auditor_reasoning_effort: str,
+    auditor_model: str | None,
+    auditor_reasoning_effort: str | None,
     record_command: str | None,
     ui_test_command: str,
     full_test_command: str,
@@ -146,14 +146,22 @@ def init_config_payload(
         if ledger_path
         else (f"playtest-ledger-{slugify(ledger_target, 'target')}.md" if ledger_target else "playtest-ledger.md")
     )
+    normalized_auditor_model = (
+        auditor_model.strip() if isinstance(auditor_model, str) and auditor_model.strip() else None
+    )
+    normalized_effort = (
+        auditor_reasoning_effort.strip()
+        if isinstance(auditor_reasoning_effort, str) and auditor_reasoning_effort.strip()
+        else None
+    )
     return {
         "app_name": app_name,
         "platform": platform,
         "target_devices": [x.strip() for x in target_devices.split(",") if x.strip()],
         "hig_standard": hig_standard,
         "design_principles": [p for p in principles if p.strip()],
-        "auditor_model": auditor_model,
-        "auditor_reasoning_effort": auditor_reasoning_effort,
+        "auditor_model": normalized_auditor_model,
+        "auditor_reasoning_effort": normalized_effort,
         "record_command": record_command,
         "ui_test_command": ui_test_command,
         "full_test_command": full_test_command,

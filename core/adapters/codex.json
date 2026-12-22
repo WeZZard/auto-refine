@@ -6,32 +6,6 @@
   "ask_picker_note": "(presenting a concise numbered choice list)",
   "script_root_note": "Resolve `SKILL_SCRIPTS` to the `scripts/` directory adjacent to this `SKILL.md` file (for example, `SKILL_SCRIPTS=\"/path/to/auto-refine/skills/auto-refine/scripts\"`), while keeping `.auto-refine/...` paths relative to the target repository root.",
   "script_prefix": "$SKILL_SCRIPTS",
-  "agents": {
-    "visual-auditor": {
-      "toml": {
-        "name": "visual-auditor",
-        "description": "Read-only multimodal visual QA auditor for single-application UI playtest frames. Inspects extracted PNG frames strictly one image per turn, evaluates settled states and motion continuity against intentional design context and human interface guidelines, and returns PASS/FAIL/FRAME MISMATCH verdicts with normalized bounding boxes.",
-        "model_reasoning_effort": "high",
-        "sandbox_mode": "read-only"
-      }
-    },
-    "behavior-observer": {
-      "toml": {
-        "name": "behavior-observer",
-        "description": "Strictly blind, read-only, non-judgmental camera-eye behavior observer for recorded target-application frames. Inspects staged app_NN_*.png frames strictly one image per turn without access to prototype assets or source code and returns plain-language observations JSON.",
-        "model_reasoning_effort": "high",
-        "sandbox_mode": "read-only"
-      }
-    },
-    "behavior-judge": {
-      "toml": {
-        "name": "behavior-judge",
-        "description": "Independent blind read-only paired behavior judge comparing source prototype frames and target application frames against verbatim user instructions and saved official platform design guidelines. Returns structured implemented/missing/capture_mismatch verdicts JSON.",
-        "model_reasoning_effort": "high",
-        "sandbox_mode": "read-only"
-      }
-    }
-  },
-  "paired_dispatch_block": "- Spawn an isolated read-only `behavior-observer` subagent using [./references/behavior-observer-prompt.md](./references/behavior-observer-prompt.md) (or `codex-agents/behavior-observer.toml`) for `observe_app_prompt.md`, then spawn two independent read-only `behavior-judge` subagents using [./references/behavior-judge-prompt.md](./references/behavior-judge-prompt.md) (or `codex-agents/behavior-judge.toml`) for `judge_1_prompt.md` and `judge_2_prompt.md` (and one fresh `behavior-judge` for `judge_tiebreaker_prompt.md` on split `exit 11`).",
-  "auditor_dispatch_block": "- Spawn a read-only isolated subagent using the prompt in [./references/visual-auditor-prompt.md](./references/visual-auditor-prompt.md) (or target the `visual-auditor` role directly if `codex-agents/visual-auditor.toml` is installed under `~/.codex/agents/` or `.codex/agents/`), preserving `model_reasoning_effort: high` and read-only sandboxing.\n- Up to 2–3 isolated auditor subagents MAY run in parallel when auditing batch-recorded scenarios or independent focus ranges within a round.\n- Pass explicit **Intentional Design Context** in every auditor prompt so deliberate platform or layout behaviors are never misflagged.\n- Require the auditor to inspect **strictly one PNG per turn** via `view_image` (full detail) and return exact frame filenames, `PASS`/`FAIL`, `FRAME MISMATCH` alerts, and pixel evidence."
+  "paired_dispatch_block": "- Resolve `model` once from `auditor_model` in `.auto-refine/config.json` when non-null and valid for Codex (ignoring Antigravity tier names like `pro`; default: inherit session model) and reasoning effort from `auditor_reasoning_effort` when non-null and supported by the active Codex model (default `high`), and apply both to **every** spawned `explorer` thread (observer, Judge 1, Judge 2, and tiebreaker).\n- Because Codex `explorer` has no native text-file reader when shell and MCP are prohibited, the parent MUST inline the full text of the role prompt and generated job prompt (which already includes verified cached guideline content) into each spawn message, passing filesystem paths only for `.png` frames read via `view_image`. Spawn a brand-new, non-forked built-in `explorer` subagent inlining [./references/behavior-observer-prompt.md](./references/behavior-observer-prompt.md) and `observe_app_prompt.md`, then spawn two independent brand-new, non-forked `explorer` subagents (explicitly overriding any explorer-reuse or deduplication behavior; never reuse a prior thread) inlining [./references/behavior-judge-prompt.md](./references/behavior-judge-prompt.md) with `judge_1_prompt.md` and `judge_2_prompt.md` (and one brand-new, non-forked `explorer` with the same model and effort for `judge_tiebreaker_prompt.md` on split `exit 11`), closing completed threads after collecting results.",
+  "auditor_dispatch_block": "- Resolve `model` from `auditor_model` in `.auto-refine/config.json` when non-null and valid for Codex (ignoring Antigravity tier names like `pro`; default: inherit session model) and reasoning effort from `auditor_reasoning_effort` when non-null and supported by the active Codex model (default `high`). Because Codex `explorer` has no native text-file reader when shell and MCP are prohibited, inline the full text of [./references/visual-auditor-prompt.md](./references/visual-auditor-prompt.md) and the audit job instructions directly into a brand-new, non-forked built-in `explorer` spawn message (passing paths only for `.png` frames read via `view_image`, strictly read-only with no file edits, shell commands, or MCP calls).\n- Up to 2–3 independent brand-new, non-forked `explorer` auditor subagents MAY run in parallel when auditing batch-recorded scenarios or independent focus ranges within a round (never reusing a prior explorer thread across independent audits).\n- Pass explicit **Intentional Design Context** in every auditor prompt so deliberate platform or layout behaviors are never misflagged.\n- Require the auditor to inspect **strictly one PNG per turn** via `view_image` (full detail) and return exact frame filenames, `PASS`/`FAIL`, `FRAME MISMATCH` alerts, and pixel evidence."
 }

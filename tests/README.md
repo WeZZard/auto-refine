@@ -26,6 +26,6 @@ python3 -m unittest discover -s tests/ledger -t . -v
 - `workflows/` contains in-process unit tests for `_autorefine.workflows` covering session finalization and prototype re-sync.
 - `web_capture/` runs `core/scripts/web_capture/html_capture.mjs` through Node and Playwright to verify session-lock enforcement, path traversal safety, transition frame capture, control inventory, and live HTML fixtures.
 - `cli/` verifies process exit codes, `--help` flags, and JSON standard-output contracts across the `core/scripts/*.py` command-line entrypoints.
-- `packaging/` verifies generated plugin bundles under `plugins/` covering manifest-driven skill slicing, executable file modes, read-only subagent definitions, adapter runtime bindings, and zero generator drift.
+- `packaging/` verifies generated plugin bundles under `plugins/` covering manifest-driven skill slicing, executable file modes, runtime-assembled evaluator prompts, adapter runtime bindings, and zero generator drift.
 - `architecture/` enforces static rules across the source tree covering subpackage dependency ranks, the 500-line module ceiling, 15-line thin entrypoints, behavior-descriptive test names, and subprocess-free domain unit tests.
 - `e2e/` exercises complete multi-step command-line workflows covering refine-only sessions, prototype-to-app conversion with re-sync, and capture integrity enforcement.

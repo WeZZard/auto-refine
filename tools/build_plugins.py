@@ -110,30 +110,23 @@ def render_template(template_text: str, mapping: dict[str, str], label: str) -> 
     return rendered
 
 
-def format_frontmatter(fields: dict[str, Any]) -> str:
-    lines = ["---"]
-    for key, val in fields.items():
-        if isinstance(val, bool):
-            lines.append(f"{key}: {'true' if val else 'false'}")
-        elif isinstance(val, str):
-            if len(val) > 78:
-                lines.append(f"{key}: >-")
-                lines.append("  " + " ".join(val.split()))
-            else:
-                lines.append(f"{key}: {val}")
-        else:
-            lines.append(f"{key}: {json.dumps(val)}")
-    lines.append("---")
-    return "\n".join(lines) + "\n\n"
-
-
-def toml_escape_basic(value: str) -> str:
-    return value.replace("\\", "\\\\").replace('"', '\\"')
-
-
-def toml_escape_multiline(value: str) -> str:
-    escaped = value.replace("\\", "\\\\").replace('"""', '\\"\\"\\"')
-    return f'"""\n{escaped.rstrip()}\n"""'
+def _render_evaluator_prompts(
+    *,
+    evaluator_prompts: list[dict[str, str]],
+    prompts_dir: str,
+    adapter: dict[str, Any],
+    refs_dir: str,
+) -> None:
+    for spec in evaluator_prompts:
+        role_name = spec["name"]
+        raw = read_text(os.path.join(prompts_dir, spec["prompt"]))
+        body = render_template(
+            raw,
+            {"READ_IMAGE_TOOL": adapter["read_image_tool"]},
+            f"{role_name} ({adapter['platform']})",
+        )
+        title = " ".join(part.capitalize() for part in role_name.split("-"))
+        write_text(os.path.join(refs_dir, f"{role_name}-prompt.md"), f"# {title} Subagent Prompt\n\n{body}")
 
 
 def _populate_sliced_skill(
@@ -242,12 +235,8 @@ def build_into(target_root: str) -> None:
     prompts_dir = os.path.join(CORE_DIR, "prompts")
     assets_dir = os.path.join(CORE_DIR, "assets")
 
-    agent_specs: list[dict[str, str]] = list(manifest.get("agents") or [])
+    evaluator_prompts: list[dict[str, str]] = list(manifest.get("evaluator_prompts") or [])
     skill_specs: dict[str, dict[str, Any]] = dict(manifest.get("skills") or {})
-
-    def _render_agent_body(prompt_name: str, adapter: dict[str, Any], agent_name: str) -> str:
-        raw = read_text(os.path.join(prompts_dir, prompt_name))
-        return render_template(raw, {"READ_IMAGE_TOOL": adapter["read_image_tool"]}, f"{agent_name} ({adapter['platform']})")
 
     # 1. Antigravity plugin
     agy_adapter = read_json(os.path.join(CORE_DIR, "adapters", "antigravity.json"))
@@ -269,11 +258,6 @@ def build_into(target_root: str) -> None:
         },
     )
     copy_file_normalized(os.path.join(assets_dir, "logo.svg"), os.path.join(agy_root, "assets", "logo.svg"), executable=False)
-    for ag in agent_specs:
-        ag_name = ag["name"]
-        ag_fm = agy_adapter["agents"][ag_name]["frontmatter"]
-        ag_body = _render_agent_body(ag["prompt"], agy_adapter, ag_name)
-        write_text(os.path.join(agy_root, "agents", f"{ag_name}.md"), format_frontmatter(ag_fm) + ag_body)
     for sk_name, sk_spec in skill_specs.items():
         _populate_sliced_skill(
             skill_name=sk_name,
@@ -282,6 +266,12 @@ def build_into(target_root: str) -> None:
             adapter=agy_adapter,
             meta=meta,
         )
+    _render_evaluator_prompts(
+        evaluator_prompts=evaluator_prompts,
+        prompts_dir=prompts_dir,
+        adapter=agy_adapter,
+        refs_dir=os.path.join(agy_root, "skills", "auto-refine", "references"),
+    )
 
     # 2. Claude Code plugin
     cc_adapter = read_json(os.path.join(CORE_DIR, "adapters", "claude-code.json"))
@@ -300,11 +290,6 @@ def build_into(target_root: str) -> None:
         },
     )
     copy_file_normalized(os.path.join(assets_dir, "icon.png"), os.path.join(cc_root, ".claude-plugin", "icon.png"), executable=False)
-    for ag in agent_specs:
-        ag_name = ag["name"]
-        ag_fm = cc_adapter["agents"][ag_name]["frontmatter"]
-        ag_body = _render_agent_body(ag["prompt"], cc_adapter, ag_name)
-        write_text(os.path.join(cc_root, "agents", f"{ag_name}.md"), format_frontmatter(ag_fm) + ag_body)
     for sk_name, sk_spec in skill_specs.items():
         _populate_sliced_skill(
             skill_name=sk_name,
@@ -313,6 +298,12 @@ def build_into(target_root: str) -> None:
             adapter=cc_adapter,
             meta=meta,
         )
+    _render_evaluator_prompts(
+        evaluator_prompts=evaluator_prompts,
+        prompts_dir=prompts_dir,
+        adapter=cc_adapter,
+        refs_dir=os.path.join(cc_root, "skills", "auto-refine", "references"),
+    )
 
     # 3. OpenAI Codex plugin
     codex_adapter = read_json(os.path.join(CORE_DIR, "adapters", "codex.json"))
@@ -355,25 +346,12 @@ def build_into(target_root: str) -> None:
             adapter=codex_adapter,
             meta=meta,
         )
-
-    codex_ar_refs = os.path.join(codex_root, "skills", "auto-refine", "references")
-    for ag in agent_specs:
-        ag_name = ag["name"]
-        toml_meta = codex_adapter["agents"][ag_name]["toml"]
-        ag_body = _render_agent_body(ag["prompt"], codex_adapter, ag_name)
-        toml_content = "\n".join(
-            [
-                f'name = "{toml_escape_basic(toml_meta["name"])}"',
-                f'description = "{toml_escape_basic(toml_meta["description"])}"',
-                f'model_reasoning_effort = "{toml_escape_basic(toml_meta["model_reasoning_effort"])}"',
-                f'sandbox_mode = "{toml_escape_basic(toml_meta["sandbox_mode"])}"',
-                f"developer_instructions = {toml_escape_multiline(ag_body)}",
-                "",
-            ]
-        )
-        write_text(os.path.join(codex_root, "codex-agents", f"{ag_name}.toml"), toml_content)
-        title = " ".join(part.capitalize() for part in ag_name.split("-"))
-        write_text(os.path.join(codex_ar_refs, f"{ag_name}-prompt.md"), f"# {title} Subagent Prompt\n\n{ag_body}")
+    _render_evaluator_prompts(
+        evaluator_prompts=evaluator_prompts,
+        prompts_dir=prompts_dir,
+        adapter=codex_adapter,
+        refs_dir=os.path.join(codex_root, "skills", "auto-refine", "references"),
+    )
 
     # 4. Root Marketplace manifests
     write_json(

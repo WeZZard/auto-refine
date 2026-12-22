@@ -1,16 +1,118 @@
-"""Unit tests for blind observer prompt isolation and judge prompt gating."""
+"""Unit tests for blind observer prompt isolation, stable opaque staging, and judge prompt gating."""
 
 from __future__ import annotations
 
+import json
 import os
 import tempfile
 import unittest
 
 from tests.support.builders import SessionBuilder
 from tests.support.files import read_text
+from tests.support.media import make_png
 
 
 class ObserverIsolationTests(unittest.TestCase):
+    def test_observer_paths_hide_matching_behavior_pair_and_scenario_ids(self) -> None:
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        sb = SessionBuilder(tmp)
+        sdir = sb.paired_session("session")
+        src_caps = os.path.join(tmp, "src_caps")
+        app_caps = os.path.join(tmp, "app_caps")
+        src_img = os.path.join(src_caps, "panel_open", "device_panel_open", "before.png")
+        app_img = os.path.join(app_caps, "panel_open", "device_panel_open", "before.png")
+        make_png(src_img)
+        make_png(app_img)
+        sb.behavior(
+            sdir,
+            "device_panel_open",
+            scenario_id="panel_open",
+            pair_id="device_panel_open",
+            frames=[src_img],
+            title="Device panel opens",
+            given="Canvas visible.",
+            when="Click device row.",
+            then_source="Panel slides in.",
+        )
+
+        plan = sb.prepare(sdir, src_caps, app_caps)
+        obs_prompt_path = plan["jobs"][0]["observe_app_prompt"]
+        obs_text = read_text(obs_prompt_path)
+
+        self.assertNotIn("device_panel_open", obs_prompt_path)
+        self.assertNotIn("panel_open", obs_prompt_path)
+        self.assertNotIn("device_panel_open", obs_text)
+        self.assertNotIn("panel_open", obs_text)
+        self.assertRegex(obs_prompt_path, r"observer/obs_[0-9a-f]{12}/observe_app_prompt\.md$")
+
+    def test_observer_staging_preserves_recorded_frames_across_rounds(self) -> None:
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        sb = SessionBuilder(tmp)
+        sdir = sb.paired_session("session")
+        src_caps = os.path.join(tmp, "src_caps")
+        app_caps = os.path.join(tmp, "app_caps")
+        make_png(os.path.join(src_caps, "sc_a.png"), color="red")
+        make_png(os.path.join(app_caps, "sc_a.png"), color="red")
+        make_png(os.path.join(src_caps, "sc_b.png"), color="blue")
+        make_png(os.path.join(app_caps, "sc_b.png"), color="blue")
+        sb.behavior(sdir, "beh_a", scenario_id="sc_a", frames=[os.path.join(src_caps, "sc_a.png")])
+        sb.behavior(sdir, "beh_b", scenario_id="sc_b", frames=[os.path.join(src_caps, "sc_b.png")])
+
+        plan1 = sb.prepare(sdir, src_caps, app_caps)
+        job_a = next(j for j in plan1["jobs"] if j["scenario_id"] == "sc_a")
+        job_b_before = next(j for j in plan1["jobs"] if j["scenario_id"] == "sc_b")
+        a_staged_frame = job_a["app_frames"][0]
+        with open(a_staged_frame, "rb") as fh:
+            a_original_bytes = fh.read()
+
+        sb.observation(sdir, "beh_a", frames=[a_staged_frame], then_app="Red panel appears.")
+        sb.prepare(sdir, src_caps, app_caps)
+        sb.reconcile(
+            sdir,
+            "beh_a",
+            judge1_verdict="implemented",
+            judge1_note="Verified source_00_sc_a.png and app_00_sc_a.png.",
+            judge2_verdict="implemented",
+            judge2_note="Verified source_00_sc_a.png and app_00_sc_a.png.",
+        )
+
+        # Scenario A is now implemented, so only Scenario B is active in the next prepare pass.
+        plan2 = sb.prepare(sdir, src_caps, app_caps)
+        self.assertEqual([j["scenario_id"] for j in plan2["jobs"]], ["sc_b"])
+        job_b_after = plan2["jobs"][0]
+        self.assertEqual(job_b_after["observe_app_prompt"], job_b_before["observe_app_prompt"])
+        self.assertNotEqual(os.path.dirname(job_b_after["observe_app_prompt"]), os.path.dirname(job_a["observe_app_prompt"]))
+        with open(a_staged_frame, "rb") as fh:
+            self.assertEqual(fh.read(), a_original_bytes, "Preparing B must not overwrite A's recorded observer frame")
+
+    def test_observer_sanitizes_descriptive_frame_basenames(self) -> None:
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        sb = SessionBuilder(tmp)
+        sdir = sb.paired_session("session")
+        src_caps = os.path.join(tmp, "src_caps")
+        app_caps = os.path.join(tmp, "app_caps")
+        for root in (src_caps, app_caps):
+            folder = os.path.join(root, "sc1", "p1")
+            make_png(os.path.join(folder, "panel_opens.png"))
+            make_png(os.path.join(folder, "before.png"))
+            make_png(os.path.join(folder, "t_0120ms.png"))
+            with open(os.path.join(folder, "motion.json"), "w", encoding="utf-8") as fh:
+                json.dump({"frames": ["panel_opens.png", "before.png", "t_0120ms.png"]}, fh)
+        sb.behavior(
+            sdir,
+            "b1",
+            scenario_id="sc1",
+            pair_id="p1",
+            frames=[os.path.join(src_caps, "sc1", "p1", "before.png")],
+        )
+
+        plan = sb.prepare(sdir, src_caps, app_caps)
+        obs_text = read_text(plan["jobs"][0]["observe_app_prompt"])
+        self.assertNotIn("panel_opens", obs_text)
+        self.assertIn("app_00_frame.png", obs_text)
+        self.assertIn("app_01_before.png", obs_text)
+        self.assertIn("app_02_+120ms.png", obs_text)
+
     def test_observer_prompt_hides_behavior_ids_and_source_frames(self) -> None:
         tmp = self.enterContext(tempfile.TemporaryDirectory())
         sb = SessionBuilder(tmp)

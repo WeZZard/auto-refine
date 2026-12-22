@@ -15,7 +15,7 @@
 
 ## The Refinement Loop
 
-Auto Refine discovers reachable screens and paths, drives your app with real input, inspects the recorded frames through blind read-only subagents, fixes confirmed defects, and refreshes the comparison report on every pass until your goal or deadline is reached.
+Auto Refine discovers reachable screens and paths, drives your app with real input, inspects the recorded frames through isolated subagents under blind, read-only instructions, fixes confirmed defects, and refreshes the comparison report on every pass until your goal or deadline is reached.
 
 ```mermaid
 flowchart LR
@@ -57,7 +57,7 @@ State your goal in plain language. Auto Refine detects whether you are building 
 
 - **Real-input interaction only:** Interactive tests drive the target through real input paths (such as hardware pointer and keyboard events on macOS, XCUITest touch and gesture synthesis on iOS and iPadOS, or Playwright browser events on web apps) rather than accessibility shortcuts.
 - **Synchronized continuity capture:** Native runtime probes log input, animation, and drawing intervals alongside recorded video so frame slicing focuses on real transitions instead of fixed wall-clock polling.
-- **Blind, read-only visual auditing:** Three isolated read-only subagents (`visual-auditor`, `behavior-observer`, and `behavior-judge`) inspect recorded frames from disk without seeing the app's source code, and paired behaviors require two-judge agreement.
+- **Blind visual auditing:** Isolated subagents assembled at runtime (`visual-auditor`, `behavior-observer`, and `behavior-judge`) inspect staged frames from disk under blind, read-only instructions (with host-dependent tool enforcement: Antigravity disables write and MCP tools, Claude Code uses `Explore`, and Codex inherits the parent sandbox), and paired behaviors require two-judge agreement.
 - **Fail-closed verification gates:** Sessions stop cleanly when a target lacks a real-input driver or synchronized recorder, when recorded frames go stale, or when a wall-clock deadline arrives before every observed behavior is implemented.
 
 ## Stop Conditions
@@ -85,9 +85,6 @@ agy plugin install https://github.com/WeZZard/auto-refine/tree/main/plugins/anti
 codex plugin marketplace add WeZZard/auto-refine
 codex plugin add auto-refine@auto-refine
 ```
-
-> [!TIP]
-> On OpenAI Codex, you can optionally copy `plugins/codex/codex-agents/*.toml` into `~/.codex/agents/` or `.codex/agents/` to register `visual-auditor`, `behavior-observer`, and `behavior-judge` as named custom subagent roles. Without that step, the skill still dispatches isolated read-only subagents using its bundled reference prompts.
 
 ### Claude Code
 

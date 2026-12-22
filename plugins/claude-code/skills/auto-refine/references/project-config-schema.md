@@ -4,7 +4,7 @@ Every target workspace uses `.auto-refine/config.json` as its explicit, versione
 
 ## Artifact & Run Directory Convention
 
-Store round recordings, logs, extracted frames, audited PNGs, locked source snapshots (`<session_dir>/product-a/`), internal session briefs (`<session_dir>/brief.json`), observed behavior ledgers (`<session_dir>/behaviors.json`), and cached official vendor design guidelines (`.auto-refine/guidelines/<platform>-<version>/`) inside the workspace-local `.auto-refine/` directory (gitignored via `.gitignore` in the target project, or kept outside VCS staging). Keeping frames and cached guidelines inside the target repository guarantees that read-only sandboxed subagents across Antigravity, Claude Code, and Codex can inspect `.png` and `.md` files without host-path sandbox rejections.
+Store round recordings, logs, extracted frames, audited PNGs, locked source snapshots (`<session_dir>/product-a/`), internal session briefs (`<session_dir>/brief.json`), observed behavior ledgers (`<session_dir>/behaviors.json`), and cached official vendor design guidelines (`.auto-refine/guidelines/<platform>-<version>/`) inside the workspace-local `.auto-refine/` directory (gitignored via `.gitignore` in the target project, or kept outside VCS staging). Keeping frames and cached guidelines inside the target repository guarantees that subagents across Antigravity, Claude Code, and Codex can access staged `.png` frames without host-path sandbox rejections, while the parent orchestrator inlines verified cached `.md` guideline content directly into judge prompts.
 
 ## Fields
 
@@ -18,8 +18,8 @@ Store round recordings, logs, extracted frames, audited PNGs, locked source snap
 | `record_command` | Optional | `string \| null` | Separate screen-capture command (`{{VIDEO_PATH}}`); omit or set `null` when `ui_test_command` records video natively (e.g., Playwright) |
 | `target_devices` | Optional | `string[]` | Simulator, emulator, device, or viewport targets |
 | `hig_standard` | Optional | `string` | External design guideline bar (e.g., `Apple HIG`, `WCAG AA`) |
-| `auditor_model` | Optional | `string` | Visual auditor model override (defaults: Antigravity `pro`, Claude Code `opus`, Codex session model) |
-| `auditor_reasoning_effort` | Optional | `string` | Reasoning effort bar (defaults: Claude Code `effort: high`, Codex `model_reasoning_effort: "high"`, advisory on Antigravity) |
+| `auditor_model` | Optional | `string \| null` | Visual auditor model override (`null` uses host default: Antigravity `pro`, Claude Code `opus`, Codex session model) |
+| `auditor_reasoning_effort` | Optional | `string \| null` | Reasoning effort override (`null` uses host default: `high` on Claude Code and Codex; ignored on Antigravity where reasoning tier is part of `auditor_model`) |
 | `static_check_command` | Optional | `string` | Repository static invariant gate (e.g., prohibited APIs, i18n/language check, linter) |
 | `deploy_command` | Optional | `string \| null` | Physical device or staging smoke deploy command for final wrap-up |
 | `ledger_path` | Optional | `string` | Path to persistent playtest ledger (default `"playtest-ledger.md"`, or `"playtest-ledger-<target>.md"` via `--ledger-target <target>`) |
@@ -37,8 +37,8 @@ Store round recordings, logs, extracted frames, audited PNGs, locked source snap
     "Preserve asymmetric 0.618 primary splits in landscape containers.",
     "Clear notches, dynamic islands, status bars, and home indicators in every modal."
   ],
-  "auditor_model": "pro",
-  "auditor_reasoning_effort": "high",
+  "auditor_model": null,
+  "auditor_reasoning_effort": null,
   "record_command": "xcrun simctl io $UDID recordVideo --codec=h264 --force {{VIDEO_PATH}}",
   "ui_test_command": "TEST_RUNNER_SCENARIO={{SCENARIO_ID}} xcodebuild test-without-building ... > {{LOG_PATH}} 2>&1",
   "full_test_command": "python3 utils/run-tests.py --full",
