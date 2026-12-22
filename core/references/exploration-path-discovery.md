@@ -1,7 +1,5 @@
 # Autonomous Exploration Path Discovery (`exploration_map.py`)
 
-Use this reference to discover and track **exploration paths** autonomously—without asking the user to review or confirm application flows beforehand.
-
 ## 1. Core Principle: Zero-Confirmation Autonomous Discovery
 
 - **Never block the user to confirm exploration paths.** Users launch `auto-refine` expecting immediate progress, not hours of upfront manual path review.

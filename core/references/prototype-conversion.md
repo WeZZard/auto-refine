@@ -1,7 +1,5 @@
 # Prototype-to-App Conversion, Prototype Sync & Behavior-Driven Refinement
 
-Use this runbook whenever a session converts a prototype or wireframe into an app, syncs edits from an updated prototype into an existing app, or refines an app while preserving its observed behaviors.
-
 Internally, every `auto-refine` session follows one general model: **Source Artifact (`product_a` JSON field) + Verbatim Instructions → Target App (`product_b_target` JSON field)**. Refining an existing app without a separate prototype is the special case where the source artifact is the app's own initial state (`self_reference: true`) and the instruction is to improve it.
 
 ---

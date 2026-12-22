@@ -1,7 +1,5 @@
 # UI Capture Contract & Probe Frame Alignment
 
-Use this reference when recording UI interactions with runtime instrumentation and preparing lossless frame slices for blind `visual-auditor` inspection.
-
 ## 1. Session & Run Directory Layout
 
 Each `(task-name, product-name, platform)` tuple runs in its own isolated `auto-refine` instance and stores artifacts under:

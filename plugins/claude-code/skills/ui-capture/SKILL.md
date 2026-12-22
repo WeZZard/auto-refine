@@ -12,7 +12,7 @@ Resolve `SKILL_SCRIPTS` via Claude Code's plugin root (`SKILL_SCRIPTS="${CLAUDE_
 
 ## Closed Resource Lifecycle Contract
 
-Always run `ui-capture` inside a single ephemeral lifecycle-owning execution context (such as a dedicated host subagent for remote/VM workers, desktop GUI automation, web browser sessions, or local iOS Simulator runs):
+Own every external resource acquired during this capture run from start to finish:
 
 - Acquire any external VM lease, GUI driver session, or `work_queue.py` `test` slot at the start of the capture task and tear it down unconditionally (`try / finally`, closing every acquired VM lease, GUI driver session, or queue slot) before returning to the parent orchestrator.
 - Never leak open VM leases, background recorder processes, or bulky raw frame dumps into the parent orchestrator conversation; hand off strictly on-disk artifacts under `.auto-refine/runs/<session_id>/run-<N>/`.
@@ -56,10 +56,10 @@ Drive the target only through its real event path, as a person or the device wou
 1. **Initialize or Reuse Run Directory & Verify Target Readiness**
    - When executing on an external worker or VM, confirm single-tenant isolation and required platform tools (falling back to the local `test` queue if no isolated external worker is available, or waiting non-blockingly when temporarily busy), stage sources cleanly via `stage_workspace.py pack` / `unpack`, and confirm `record_ios_probe.py doctor` (`ios`/`ipados`) or `record_macos_probe.py doctor` (`macos`) exits `0` before recording.
    - When the caller passes an existing `--run-dir` or `--session-dir`, use it directly.
-   - Otherwise allocate the next `run-<N>` directory cleanly:
+   - Otherwise allocate the next `run-<N>` directory using `record_ios_probe.py init-session` (`ios`/`ipados`) or `record_macos_probe.py init-session` (`macos`):
 
      ```bash
-     python3 ${CLAUDE_PLUGIN_ROOT}/skills/auto-refine/scripts/record_ios_probe.py init-session \
+     python3 ${CLAUDE_PLUGIN_ROOT}/skills/auto-refine/scripts/record_<ios|macos>_probe.py init-session \
        --runs-root .auto-refine/runs \
        --task "<task-name>" \
        --product "<product-name>" \
@@ -80,7 +80,7 @@ Drive the target only through its real event path, as a person or the device wou
      python3 ${CLAUDE_PLUGIN_ROOT}/skills/auto-refine/scripts/build_macos_probe.py --sdk macosx --arch arm64
      ```
 
-     Note: `ui-capture` NEVER downloads, compiles, installs, or requests permissions for `~/Library/Application Support/AutoRefine/AutoRefineMacRecorder.app`. When `record_macos_probe.py doctor` or `record_macos_probe.py record-case` exits non-zero, stop and report its exit code and output to the parent agent.
+     Never download, compile, install, or request permissions for `~/Library/Application Support/AutoRefine/AutoRefineMacRecorder.app` during capture. When `record_macos_probe.py doctor` or `record_macos_probe.py record-case` exits non-zero, stop and report its exit code and output to the parent agent.
 
 3. **Run Test Command with Synchronized Recording & Instrumentation**
    - **iOS / iPadOS Simulator runs**: invoke `record_ios_probe.py record-case`:
