@@ -174,9 +174,9 @@ jobs:
           import json
           import sys
           sys.path.insert(0, "core/scripts")
-          import record_macos_probe
+          from _autorefine.capture.macos_signature import verify_recorder_app_signature
 
-          info = record_macos_probe.verify_recorder_app_signature(
+          info = verify_recorder_app_signature(
               sys.argv[1],
               bundle_id=sys.argv[2],
               require_release=True,
@@ -194,11 +194,9 @@ jobs:
         run: |
           set -euo pipefail
           python3 tools/build_plugins.py --check
-          if [[ -d "tests" ]]; then
-            python3 -m unittest \
-              tests.test_macos_ergonomics_and_backlog_contracts \
-              tests.test_pipeline_contracts.MacosSetupLifecycleTests
-          elif [[ -n "${AUTO_REFINE_TESTS_TOKEN:-}" ]]; then
+          python3 -m unittest discover -s tests/packaging -t .
+          python3 -m unittest discover -s tests/architecture -t .
+          if [[ -n "${AUTO_REFINE_TESTS_TOKEN:-}" ]]; then
             git clone --depth 1 \
               "https://x-access-token:${AUTO_REFINE_TESTS_TOKEN}@github.com/${GITHUB_REPOSITORY}-tests.git" \
               "${AUTO_REFINE_TESTS_DIR}"
