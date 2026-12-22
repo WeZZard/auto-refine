@@ -1,7 +1,7 @@
 ---
 name: ui-capture
 description: >-
-  Execute UI tests or interactive playtest runs with synchronized screen recording and runtime animation/gesture instrumentation, writing standardized artifacts to `.auto-refine/runs/<session_id>/run-<N>/` for isolated context execution (local subagents or remote relay guests).
+  Execute UI tests or interactive playtest runs with synchronized screen recording and runtime animation/gesture instrumentation, writing standardized artifacts to `.auto-refine/runs/<session_id>/run-<N>/` for isolated context execution (local subagents or isolated remote/VM workers).
 ---
 
 # UI Capture
@@ -12,9 +12,9 @@ Resolve `SKILL_SCRIPTS` via Claude Code's plugin root (`SKILL_SCRIPTS="${CLAUDE_
 
 ## Closed Resource Lifecycle Contract
 
-Always run `ui-capture` inside a single ephemeral lifecycle-owning execution context (such as a `relay-operator` subagent for guest VMs, a `gui-operator` subagent for desktop GUI automation, a `browser` subagent for live web apps, or an isolated general subagent for local iOS Simulator runs):
+Always run `ui-capture` inside a single ephemeral lifecycle-owning execution context (such as a dedicated host subagent for remote/VM workers, desktop GUI automation, web browser sessions, or local iOS Simulator runs):
 
-- Acquire any external VM lease, GUI driver session, or `work_queue.py` `test` slot at the start of the capture task and tear it down unconditionally (`try / finally` — e.g., `relay_finish` / `relay_release` or `end_session`) before returning to the parent orchestrator.
+- Acquire any external VM lease, GUI driver session, or `work_queue.py` `test` slot at the start of the capture task and tear it down unconditionally (`try / finally`, closing every acquired VM lease, GUI driver session, or queue slot) before returning to the parent orchestrator.
 - Never leak open VM leases, background recorder processes, or bulky raw frame dumps into the parent orchestrator conversation; hand off strictly on-disk artifacts under `.auto-refine/runs/<session_id>/run-<N>/`.
 
 ## On-Disk Output Contract
@@ -54,7 +54,7 @@ Drive the target only through its real event path, as a person or the device wou
 ## Workflow
 
 1. **Initialize or Reuse Run Directory & Verify Target Readiness**
-   - When executing on an external worker, verify both the required platform capabilities (`xcode`, `simctl`, `ci-idle` for `ios`/`ipados`; `virtual`, `xcode`, `cua-driver`, `ci-idle` for `macos`) and whole-host `isolation: "exclusive"` were granted (wait `retryAfterSeconds` on `CAPACITY_BUSY`; fall back to the local `test` queue on `CAPABILITY_UNAVAILABLE` or unisolated providers), stage sources cleanly via `stage_workspace.py pack` / `unpack`, and confirm `record_ios_probe.py doctor` (`ios`/`ipados`) or `record_macos_probe.py doctor` (`macos`) exits `0` before recording.
+   - When executing on an external worker or VM, confirm single-tenant isolation and required platform tools (falling back to the local `test` queue if no isolated external worker is available, or waiting non-blockingly when temporarily busy), stage sources cleanly via `stage_workspace.py pack` / `unpack`, and confirm `record_ios_probe.py doctor` (`ios`/`ipados`) or `record_macos_probe.py doctor` (`macos`) exits `0` before recording.
    - When the caller passes an existing `--run-dir` or `--session-dir`, use it directly.
    - Otherwise allocate the next `run-<N>` directory cleanly:
 
@@ -122,9 +122,8 @@ Drive the target only through its real event path, as a person or the device wou
 
      Pass `--probe-mode harness` when `<test_command...>` is a Python/UI driver script that spawns the `.app` with `DYLD_INSERT_LIBRARIES=$AUTO_REFINE_PROBE_DYLIB` and `AUTO_REFINE_PROBE_LOG`.
      - **Keyboard ergonomics (`macos`):** When the bound exploration path tests macOS keyboard ergonomics or focus traversal, drive the app with `cua-driver` `hotkey` / `press_key` actions—exercising `Cmd+W`, `Cmd+,`, `Esc`, `Tab` / `Shift+Tab`, `Return`, `Space`, and arrow keys (`Up`/`Down`/`Left`/`Right`)—so `AutoRefineMacContinuityProbe` records `key` events in `probe.jsonl` alongside the synchronized frames.
-     - **Relay extraction contract (`mcp-relay v0.23+`)**: Prefer declaring `run-<N>` directly as a directory extraction on `relay_acquire` rather than wrapping it in a tarball.
    - **HTML prototypes / wireframes & Web targets**: capture locked HTML prototypes via `node ${CLAUDE_PLUGIN_ROOT}/skills/auto-refine/scripts/web_capture/html_capture.mjs --session-dir "$session_dir" --spec <spec.json> --out <out_dir> --mode <inventory|static|interaction>` (which enforces locked snapshot containment, delivers real Playwright clicks/keys, steps finite animations from `document.getAnimations()` across their full `endTime` without artificial duration caps, purges stale capture files, and writes `motion.json` + `input_events.jsonl`). For standalone Web app targets, write the standard `cases/<case_id>/` files (`video.mp4`, `recording_meta.json` with positive `target_fps`, `test.log`, `input_events.jsonl`, and optional `probe.jsonl`) and register them in `run_manifest.json`.
 
 4. **Slice Remotely (When Offloaded) & Return Compact Handoff**
-   - When running inside a verified `exclusive` external worker, run `prepare_audit_jobs.py --run-dir "$run_dir"` inside the guest so the host only runs `prepare_audit_jobs.py --rebase-only --run-dir "$host_run_dir"` after extraction.
-   - Report ONLY `session_id`, `run_index`, `run_dir`, `run_manifest.json` path, every delivered extraction's exact host `destination` path returned by `relay_finish` (when running via `relay-operator`, never omit `destination` or leave the parent agent to guess paths with `find -name`), recorded `case_id` list, and pass/fail exit codes to the parent agent. Keep noisy build/xcodebuild logs in `test.log`.
+   - When running inside an isolated external worker or VM, run `prepare_audit_jobs.py --run-dir "$run_dir"` inside the guest so the host only runs `prepare_audit_jobs.py --rebase-only --run-dir "$host_run_dir"` after retrieving the artifacts.
+   - Report ONLY `session_id`, `run_index`, `run_dir`, `run_manifest.json` path, the exact host destination path of any retrieved `run-<N>/` artifact directory (never leaving the parent agent to guess paths with `find -name`), recorded `case_id` list, and pass/fail exit codes to the parent agent. Keep noisy build/xcodebuild logs in `test.log`.
