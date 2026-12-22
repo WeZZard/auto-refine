@@ -63,6 +63,19 @@ class ResyncWorkflowTests(unittest.TestCase):
         curr_map_data = read_json(curr_map)
         self.assertEqual(len(curr_map_data.get("divergences") or []), 1)
         self.assertEqual(curr_map_data["divergences"][0]["divergence_id"], "div_toolbar")
+        self.assertFalse(os.path.exists(os.path.join(curr_dir, "carried_divergences.json")))
+
+        # Deleting the divergence and re-running idempotent map init does not resurrect it.
+        curr_map_data["divergences"] = []
+        write_json(curr_map, curr_map_data)
+        init_exploration_map(
+            curr_map,
+            session_id="curr",
+            app_name="TestApp",
+            platform="macOS",
+            root_screen="home",
+        )
+        self.assertEqual(read_json(curr_map).get("divergences") or [], [])
 
     def test_resync_requires_capture_dirs(self) -> None:
         prev_dir = self.builder.path("prev")

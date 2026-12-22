@@ -21,6 +21,7 @@ def cmd_check_stale(args: argparse.Namespace) -> int:
         max_block_l1=args.max_block_l1,
         run_dir=args.run_dir,
         case_id=args.case_id,
+        update_manifest=not args.no_update_manifest,
     )
     print(json.dumps(res, indent=2))
     return 0 if res["ok"] else EXIT_CAPTURE_STALE
@@ -34,6 +35,7 @@ def cmd_check_inputs(args: argparse.Namespace) -> int:
         run_dir=args.run_dir,
         case_id=args.case_id,
         allow_static=args.allow_static,
+        update_manifest=not args.no_update_manifest,
     )
     print(json.dumps(res, indent=2))
     return 0 if res["ok"] else EXIT_INPUT_UNAVAILABLE
@@ -53,6 +55,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_st.add_argument("--max-block-l1", type=float, default=28.0)
     p_st.add_argument("--run-dir", default=None)
     p_st.add_argument("--case-id", default=None)
+    p_st.add_argument(
+        "--no-update-manifest",
+        action="store_true",
+        help="Run a pure read-only freshness check without mutating run_manifest.json.",
+    )
     p_st.set_defaults(func=cmd_check_stale)
 
     p_in = sub.add_parser(
@@ -68,6 +75,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--allow-static",
         action="store_true",
         help="Allow static-only inspection cases with zero test input events.",
+    )
+    p_in.add_argument(
+        "--no-update-manifest",
+        action="store_true",
+        help="Run a pure read-only input-event check without mutating run_manifest.json.",
     )
     p_in.set_defaults(func=cmd_check_inputs)
 

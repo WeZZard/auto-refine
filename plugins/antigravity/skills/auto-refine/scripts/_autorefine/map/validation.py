@@ -7,6 +7,7 @@ from typing import Any
 
 from _autorefine.map.pairs import validate_pairs_and_divergences_in_map
 from _autorefine.map.schema import (
+    check_path_passed_preconditions,
     load_map,
     normalize_and_validate_what_changed,
     normalize_round_status,
@@ -241,6 +242,7 @@ def validate_map_data(data: dict[str, Any]) -> dict[str, Any]:
             if d.get("round_id") is not None and not isinstance(d.get("round_id"), str):
                 errors.append(f"Defect '{did}' on path '{pid}': round_id must be a string when provided.")
 
+        errors.extend(check_path_passed_preconditions(p))
         valid_path_entries.append((pid, entry, steps, is_direct, path_screens))
 
     known_path_ids = {pid for pid, _, _, _, _ in valid_path_entries if pid and pid != "<unknown>"}

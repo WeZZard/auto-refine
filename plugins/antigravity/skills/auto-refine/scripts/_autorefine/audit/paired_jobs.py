@@ -66,7 +66,10 @@ def _observation_matches_capture(
         return False
     recorded_frames = [str(f).strip() for f in (obs.get("frames") or []) if str(f).strip()]
     if not recorded_frames:
-        return True
+        return False
+    stored_hashes = [str(h).strip() for h in (obs.get("frame_sha256s") or []) if str(h).strip()]
+    if stored_hashes and not set(stored_hashes).issubset(current_app_hashes):
+        return False
     for raw_frame in recorded_frames:
         resolved = raw_frame if os.path.isabs(raw_frame) else os.path.join(session_abs, raw_frame)
         if not os.path.isfile(resolved):

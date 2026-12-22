@@ -219,14 +219,21 @@ def aggregate_pair_verdict_onto_map(
                 for j in (b.get("judges") or [])
                 if isinstance(j, dict)
             ]
+            all_have_app_obs = all(
+                isinstance(b.get("app_observation"), dict)
+                and bool(str((b.get("app_observation") or {}).get("then_app") or "").strip())
+                for b in linked
+            )
             if all(s == "implemented" for s in statuses):
                 ip["state"], ip["verdict"] = "judged", "implemented"
             elif any(s == "missing" for s in statuses):
                 ip["state"], ip["verdict"] = "judged", "missing"
             elif any(s == "unresolved" for s in statuses):
                 ip["state"], ip["verdict"] = "judged", "unresolved"
-            else:
+            elif any(s == "under_review" for s in statuses) or all_have_app_obs:
                 ip["state"], ip["verdict"] = "captured", None
+            else:
+                ip["state"], ip["verdict"] = "not_captured", None
             ip["judges"] = combined_judges
             changed = True
     if changed:

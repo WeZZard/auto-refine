@@ -143,10 +143,12 @@ def _update_manifest_case(
     *,
     failed_reason: str | None = None,
     check_key: str | None = None,
+    update_manifest: bool = True,
 ) -> None:
-    if not run_dir or not case_id:
+    if not update_manifest or not run_dir or not case_id:
         return
-    manifest_path = os.path.join(os.path.abspath(run_dir), "run_manifest.json")
+    run_abs = os.path.abspath(run_dir)
+    manifest_path = os.path.join(run_abs, "run_manifest.json")
     if not os.path.isfile(manifest_path):
         return
     try:
@@ -166,7 +168,12 @@ def _update_manifest_case(
             elif check_key:
                 entry[check_key] = True
                 if entry.get("status") != "failed" and not entry.get("failure_reason"):
-                    entry["integrity_verified"] = True
+                    entry_cid = str(entry.get("case_id") or case_id)
+                    settle_png = os.path.join(run_abs, "cases", entry_cid, "settle_check.png")
+                    stale_required = bool(entry.get("stale_check_required")) or os.path.isfile(settle_png)
+                    inputs_ok = bool(entry.get("inputs_check_passed"))
+                    stale_ok = (not stale_required) or bool(entry.get("stale_check_passed"))
+                    entry["integrity_verified"] = bool(inputs_ok and stale_ok)
             changed = True
     if changed:
         tmp = f"{manifest_path}.{os.getpid()}.tmp"
@@ -206,12 +213,13 @@ def check_stale_frame(
     max_block_l1: float = 28.0,
     run_dir: str | None = None,
     case_id: str | None = None,
+    update_manifest: bool = True,
 ) -> dict[str, Any]:
     """Compare the true final frame of `video_path` against `reference_image_path`."""
     with tempfile.TemporaryDirectory() as tmp:
         last_png = os.path.join(tmp, "last_video_frame.png")
         if not _extract_last_video_frame(video_path, last_png):
-            _update_manifest_case(run_dir, case_id, failed_reason="capture_stale")
+            _update_manifest_case(run_dir, case_id, failed_reason="capture_stale", update_manifest=update_manifest)
             return {
                 "ok": False,
                 "mean_l1": None,
@@ -222,7 +230,7 @@ def check_stale_frame(
         rgb_vid = _decode_rgb_96(last_png)
         rgb_ref = _decode_rgb_96(reference_image_path)
         if rgb_vid is None or rgb_ref is None:
-            _update_manifest_case(run_dir, case_id, failed_reason="capture_stale")
+            _update_manifest_case(run_dir, case_id, failed_reason="capture_stale", update_manifest=update_manifest)
             return {
                 "ok": False,
                 "mean_l1": None,
@@ -235,7 +243,7 @@ def check_stale_frame(
         mean_l1 = round(total_diff / len(rgb_vid), 3)
         max_tile_l1 = _compute_max_tile_l1_96(rgb_vid, rgb_ref, tiles=8)
         if mean_l1 > max_mean_l1 or max_tile_l1 > max_block_l1:
-            _update_manifest_case(run_dir, case_id, failed_reason="capture_stale")
+            _update_manifest_case(run_dir, case_id, failed_reason="capture_stale", update_manifest=update_manifest)
             return {
                 "ok": False,
                 "mean_l1": mean_l1,
@@ -248,7 +256,7 @@ def check_stale_frame(
                     f"(mean L1 {mean_l1} vs {max_mean_l1}, max tile L1 {max_tile_l1} vs {max_block_l1})."
                 ),
             }
-        _update_manifest_case(run_dir, case_id, check_key="stale_check_passed")
+        _update_manifest_case(run_dir, case_id, check_key="stale_check_passed", update_manifest=update_manifest)
         return {
             "ok": True,
             "mean_l1": mean_l1,
@@ -319,15 +327,16 @@ def check_input_events(
     run_dir: str | None = None,
     case_id: str | None = None,
     allow_static: bool = False,
+    update_manifest: bool = True,
 ) -> dict[str, Any]:
     """Fail-closed validation of `input_events.jsonl` against the Input Event Contract."""
     violations: list[str] = []
     if not os.path.isfile(input_events_path):
         if allow_static:
-            _update_manifest_case(run_dir, case_id, check_key="inputs_check_passed")
+            _update_manifest_case(run_dir, case_id, check_key="inputs_check_passed", update_manifest=update_manifest)
             return {"ok": True, "setup_events": 0, "test_events": 0, "failure_reason": None, "violations": []}
         violations.append(f"Missing input_events.jsonl at '{input_events_path}'.")
-        _update_manifest_case(run_dir, case_id, failed_reason="hardware_input_unavailable")
+        _update_manifest_case(run_dir, case_id, failed_reason="hardware_input_unavailable", update_manifest=update_manifest)
         return {
             "ok": False,
             "setup_events": 0,
@@ -419,7 +428,7 @@ def check_input_events(
                 )
 
     if violations:
-        _update_manifest_case(run_dir, case_id, failed_reason="hardware_input_unavailable")
+        _update_manifest_case(run_dir, case_id, failed_reason="hardware_input_unavailable", update_manifest=update_manifest)
         return {
             "ok": False,
             "setup_events": setup_count,
@@ -428,7 +437,7 @@ def check_input_events(
             "violations": violations,
         }
 
-    _update_manifest_case(run_dir, case_id, check_key="inputs_check_passed")
+    _update_manifest_case(run_dir, case_id, check_key="inputs_check_passed", update_manifest=update_manifest)
     return {
         "ok": True,
         "setup_events": setup_count,

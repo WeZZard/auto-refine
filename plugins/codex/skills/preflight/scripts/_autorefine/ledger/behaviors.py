@@ -7,8 +7,10 @@ import os
 from typing import Any
 
 from _autorefine.common import (
+    is_real_image_file,
     load_json,
     save_json,
+    sha256_file,
     sha256_text,
     utc_now_iso,
     validate_image_reference,
@@ -20,6 +22,31 @@ VALID_BEHAVIOR_STATUSES = ("pending", "under_review", "implemented", "missing", 
 CLI_MUTABLE_BEHAVIOR_STATUSES = ("pending", "missing", "unresolved")
 VALID_BEHAVIOR_ORIGINS = ("recorded_operation", "explicit_document")
 VALID_BEHAVIOR_ASPECTS = ("presence", "placement", "motion", "copy", "state", "composite")
+
+
+def _resolve_frame_digests(
+    frames: list[str],
+    anchor_dir: str,
+    *,
+    require_existing: bool,
+    field_name: str,
+) -> list[str]:
+    digests: list[str] = []
+    for ref in frames:
+        resolved: str | None = None
+        for cand in (ref, os.path.join(anchor_dir, ref)):
+            if os.path.isfile(cand):
+                if not is_real_image_file(cand):
+                    raise ValueError(f"{field_name} '{ref}' is not a valid raster image file.")
+                resolved = cand
+                break
+        if resolved is None:
+            if require_existing:
+                raise ValueError(f"{field_name} '{ref}' does not exist on disk.")
+            digests.append(f"ref:{ref}")
+        else:
+            digests.append(sha256_file(resolved))
+    return digests
 
 
 def init_behaviors_file(
@@ -108,6 +135,12 @@ def upsert_behavior(
     data = load_json(behaviors_path) if os.path.isfile(behaviors_path) else init_behaviors_file(behaviors_path)
     behaviors: list[dict[str, Any]] = data.setdefault("behaviors", [])
     now = utc_now_iso()
+    frame_sha256s = _resolve_frame_digests(
+        validated_frames,
+        anchor,
+        require_existing=False,
+        field_name="source_frames",
+    )
 
     computed_fp = source_fingerprint.strip() or sha256_text(
         json.dumps(
@@ -118,6 +151,7 @@ def upsert_behavior(
                 "then_source": clean_then,
                 "motion_summary": clean_motion,
                 "document_ref": clean_doc_ref,
+                "frame_sha256s": frame_sha256s,
             },
             sort_keys=True,
         )
@@ -131,6 +165,7 @@ def upsert_behavior(
 
     evidence = {
         "frames": validated_frames,
+        "frame_sha256s": frame_sha256s,
         "document_ref": clean_doc_ref,
         "motion_summary": clean_motion,
         "fingerprint": computed_fp,
@@ -205,6 +240,14 @@ def record_app_observation(
         for f in (app_frames or [])
         if str(f).strip()
     ]
+    if not validated_frames:
+        raise ValueError("record_app_observation requires at least one verified image in --app-frames.")
+    frame_sha256s = _resolve_frame_digests(
+        validated_frames,
+        anchor,
+        require_existing=True,
+        field_name="app_frames",
+    )
     data = load_json(behaviors_path)
     now = utc_now_iso()
 
@@ -213,6 +256,7 @@ def record_app_observation(
             item["app_observation"] = {
                 "then_app": clean_then_app,
                 "frames": validated_frames,
+                "frame_sha256s": frame_sha256s,
                 "observer_id": observer_id.strip() or "blind-app-observer",
                 "observed_at": now,
             }

@@ -201,6 +201,45 @@ class RefineControllerCliTests(unittest.TestCase):
         )
         self.assertNotEqual(proc.returncode, 0)
 
+    def test_active_session_resolution_rejects_concurrent_or_finalized_sessions(self) -> None:
+        config_path = self.builder.project("ambient_repo")
+        repo_dir = os.path.dirname(os.path.dirname(config_path))
+        runs_root = os.path.join(repo_dir, ".auto-refine", "runs")
+
+        boot_mac = run_cli_json(
+            "refine_controller.py",
+            "bootstrap-session",
+            "--config", config_path,
+            "--runs-root", runs_root,
+            "--task", "mac-polish",
+            "--mode", "rounds",
+            "--rounds", "1",
+        )
+        boot_ios = run_cli_json(
+            "refine_controller.py",
+            "bootstrap-session",
+            "--config", config_path,
+            "--runs-root", runs_root,
+            "--task", "ios-polish",
+            "--platform", "iOS",
+            "--mode", "rounds",
+            "--rounds", "1",
+        )
+
+        # Two unfinalized sessions make unqualified CWD resolution fail closed with exit 2.
+        ambig = run_cli("refine_controller.py", "check", "--for-wave", cwd=repo_dir)
+        self.assertEqual(ambig.returncode, 2, ambig.stderr)
+        self.assertIn("Multiple unfinalized sessions", ambig.stderr)
+
+        # Finalizing both sessions marks state.json finalized_at and blocks unqualified check.
+        run_cli_json("refine_controller.py", "finalize-session", "--session-dir", boot_mac["session_dir"], "--no-serve")
+        run_cli_json("refine_controller.py", "finalize-session", "--session-dir", boot_ios["session_dir"], "--no-serve")
+        self.assertIn("finalized_at", read_json(boot_ios["state_path"]))
+
+        closed = run_cli("refine_controller.py", "check", "--for-wave", cwd=repo_dir)
+        self.assertEqual(closed.returncode, 2, closed.stderr)
+        self.assertIn("already finalized", closed.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

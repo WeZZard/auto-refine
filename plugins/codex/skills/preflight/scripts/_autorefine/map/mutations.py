@@ -17,32 +17,33 @@ from _autorefine.map.schema import (
     load_map,
     path_traversed_screens,
     save_map,
+    validate_path_status_transition,
     validate_screen_id,
 )
 from _autorefine.map.validation import reachable_from_root, validate_map_data
 
 
-def _merge_carried_divergences_into_map(map_path: str, payload: dict[str, Any]) -> None:
+def _merge_carried_divergences_into_map(map_path: str, payload: dict[str, Any]) -> str | None:
     """Import `<map_dir>/carried_divergences.json` produced by `sync-diff` when present."""
     staged_path = os.path.join(os.path.dirname(os.path.abspath(map_path)), "carried_divergences.json")
     if not os.path.isfile(staged_path):
-        return
+        return None
     try:
         with open(staged_path, "r", encoding="utf-8") as fh:
             staged = json.load(fh)
     except (OSError, ValueError):
-        return
+        return None
     incoming = [d for d in (staged.get("divergences") or []) if isinstance(d, dict) and d.get("divergence_id")]
-    if not incoming:
-        return
-    existing = {
-        str(d["divergence_id"]): d
-        for d in (payload.get("divergences") or [])
-        if isinstance(d, dict) and d.get("divergence_id")
-    }
-    for div in incoming:
-        existing.setdefault(str(div["divergence_id"]), div)
-    payload["divergences"] = list(existing.values())
+    if incoming:
+        existing = {
+            str(d["divergence_id"]): d
+            for d in (payload.get("divergences") or [])
+            if isinstance(d, dict) and d.get("divergence_id")
+        }
+        for div in incoming:
+            existing.setdefault(str(div["divergence_id"]), div)
+        payload["divergences"] = list(existing.values())
+    return staged_path
 
 
 def init_exploration_map(
@@ -72,8 +73,13 @@ def init_exploration_map(
         if not payload.get("root_screen"):
             payload["root_screen"] = root_sid
         ensure_screen(payload, str(payload["root_screen"]), title=root_title)
-        _merge_carried_divergences_into_map(map_path, payload)
+        consumed_stage = _merge_carried_divergences_into_map(map_path, payload)
         save_map(map_path, payload)
+        if consumed_stage:
+            try:
+                os.unlink(consumed_stage)
+            except OSError:
+                pass
         return payload
 
     payload = {
@@ -90,8 +96,13 @@ def init_exploration_map(
         "rounds": [],
     }
     ensure_screen(payload, root_sid, title=root_title)
-    _merge_carried_divergences_into_map(map_path, payload)
+    consumed_stage = _merge_carried_divergences_into_map(map_path, payload)
     save_map(map_path, payload)
+    if consumed_stage:
+        try:
+            os.unlink(consumed_stage)
+        except OSError:
+            pass
     return payload
 
 
@@ -442,16 +453,18 @@ def upsert_path(
                 f"(entry_screen '{other_entry}' becomes unreachable from root_screen '{root_screen}')."
             )
 
+    validate_path_status_transition(entry)
     save_map(map_path, candidate)
     return entry
 
 
 def set_path_status(map_path: str, path_id: str, status: str) -> dict[str, Any]:
-    """Update the status of an exploration path."""
+    """Update the status of an exploration path after verifying precondition guards."""
     if status not in VALID_PATH_STATUSES:
         raise ValueError(f"Invalid status '{status}'; expected one of {VALID_PATH_STATUSES}")
     data = load_map(map_path)
     path_entry = find_path(data, path_id)
     path_entry["status"] = status
+    validate_path_status_transition(path_entry)
     save_map(map_path, data)
     return path_entry

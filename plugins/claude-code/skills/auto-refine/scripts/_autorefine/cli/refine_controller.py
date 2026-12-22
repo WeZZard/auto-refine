@@ -13,6 +13,7 @@ from _autorefine.session import (
     WRAP_UP_EXIT_CODE,
     bootstrap_session_state,
     build_initial_state,
+    clear_pending_config_for_sessions,
     ensure_auto_refine_gitignore,
     evaluate_state,
     extend_session_state,
@@ -62,6 +63,7 @@ def cmd_init_config(args: argparse.Namespace) -> int:
         return 1
     save_json(args.config, cfg)
     ensure_auto_refine_gitignore(args.config)
+    clear_pending_config_for_sessions(args.config)
     print(json.dumps({"valid": True, "config": os.path.abspath(args.config), **cfg}, indent=2))
     return 0
 
@@ -272,6 +274,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ext.add_argument("--until", default=None)
     p_ext.add_argument("--hours", type=float, default=None)
     p_ext.add_argument("--add-rounds", type=int, default=None)
+    p_ext.add_argument("--mode", choices=["rounds", "until", "hybrid"], default=None)
     p_ext.add_argument("--buffer-minutes", type=int, default=None)
     p_ext.add_argument("--now", default=None)
     p_ext.set_defaults(func=cmd_extend)

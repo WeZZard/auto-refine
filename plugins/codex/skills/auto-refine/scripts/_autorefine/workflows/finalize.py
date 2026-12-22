@@ -5,11 +5,11 @@ from __future__ import annotations
 import os
 from typing import Any
 
-from _autorefine.common import load_json
+from _autorefine.common import load_json, locked_file, save_json
 from _autorefine.ledger import summarize_behaviors
 from _autorefine.map import summarize_map, validate_map
 from _autorefine.report import build_report, ensure_server
-from _autorefine.session import evaluate_state
+from _autorefine.session import evaluate_state, write_active_session_pointer
 
 
 class InvalidMapError(ValueError):
@@ -58,10 +58,33 @@ def finalize_session(
     completion_status = evaluation.get("completion_status") or (
         "complete" if evaluation["action"] == "wrap_up" else "in_progress"
     )
+    finalized_at = str(evaluation.get("now") or "")
+    with locked_file(state_path):
+        latest_state = load_json(state_path)
+        latest_state["finalized_at"] = finalized_at
+        latest_state["final_completion_status"] = completion_status
+        save_json(state_path, latest_state)
+        state = latest_state
+
+    auto_refine_dir = os.path.dirname(runs_root)
+    ptr_path = os.path.join(auto_refine_dir, "active_session.json")
+    if os.path.isfile(ptr_path):
+        try:
+            ptr_data = load_json(ptr_path)
+            raw_sp = ptr_data.get("state_path") if isinstance(ptr_data, dict) else None
+            if isinstance(raw_sp, str) and raw_sp.strip():
+                resolved_ptr = os.path.abspath(
+                    raw_sp if os.path.isabs(raw_sp) else os.path.join(auto_refine_dir, raw_sp)
+                )
+                if resolved_ptr == os.path.abspath(state_path):
+                    write_active_session_pointer(state_path, finalized_at, finalized=True)
+        except (OSError, ValueError):
+            pass
 
     summary: dict[str, Any] = {
         "session_id": session_id,
         "session_dir": session_dir,
+        "finalized_at": finalized_at,
         "completion_status": completion_status,
         "evaluation": evaluation,
         "waves": state.get("waves", []),

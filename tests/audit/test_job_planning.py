@@ -232,3 +232,38 @@ class JobPlanningTests(unittest.TestCase):
         reg_plan = prepare_pair_jobs(session_dir=sdir, source_captures_dir=src_caps, app_captures_dir=app_caps)
         self.assertTrue(reg_plan["regression_pass"])
         self.assertGreater(reg_plan["job_count"], 0)
+
+    def test_unmanifested_or_unverified_native_cases_are_rejected(self) -> None:
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        sb = SessionBuilder(tmp)
+        sdir = sb.paired_session("session")
+        src_caps = sb.path("src")
+        src_frame = sb.png("src", "sc1.png", color="green")
+        sb.behavior(sdir, "b1", scenario_id="sc1", frames=[src_frame])
+
+        run_dir = sb.path("session", "run-1")
+        sb.png("session", "run-1", "slices", "sc1", "window_1", "frame_00000.png", color="blue")
+        write_json(
+            os.path.join(run_dir, "cases", "sc1", "recording_meta.json"),
+            {"case_id": "sc1", "target_fps": 60, "record_start_media_time": 10.0},
+        )
+
+        # Without run_manifest.json, bare slices/ and cases/ directories never resolve.
+        with self.assertRaisesRegex(ValueError, "Zero verified app frames"):
+            prepare_pair_jobs(session_dir=sdir, source_captures_dir=src_caps, app_run_dir=run_dir)
+
+        # Manifest entries lacking integrity_verified=True fail closed.
+        write_json(
+            os.path.join(run_dir, "run_manifest.json"),
+            {"session_id": "s1", "run_index": 1, "cases": [{"case_id": "sc1", "exit_code": 0}]},
+        )
+        with self.assertRaisesRegex(ValueError, "Refusing to audit unverified capture case"):
+            prepare_pair_jobs(session_dir=sdir, source_captures_dir=src_caps, app_run_dir=run_dir)
+
+        # Slicing ignores unmanifested sibling case folders when run_manifest.json exists.
+        orphan_dir = os.path.join(run_dir, "cases", "orphan_case")
+        make_mp4(os.path.join(orphan_dir, "video.mp4"), "color=c=blue:s=160x120:r=30:d=0.3")
+        write_json(os.path.join(orphan_dir, "recording_meta.json"), {"case_id": "orphan_case", "target_fps": 30})
+        write_json(os.path.join(run_dir, "run_manifest.json"), {"session_id": "s1", "run_index": 1, "cases": []})
+        sliced = prepare_audit_jobs(run_dir=run_dir)
+        self.assertEqual(sliced["case_count"], 0)

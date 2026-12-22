@@ -75,30 +75,33 @@ def is_native_run_dir(root: str) -> bool:
 
 
 def resolve_native_case_id(run_abs: str, scenario_id: str, pair_id: str | None = None) -> str | None:
-    """Resolve a scenario/pair identifier to a verified native `case_id`, rejecting failed manifest cases."""
+    """Resolve a scenario/pair identifier strictly from `run_manifest.json`, rejecting failed or unverified cases."""
     candidates = slug_variants(pair_id) + slug_variants(scenario_id)
     cand_set = set(candidates)
 
     manifest_path = os.path.join(run_abs, "run_manifest.json")
-    if os.path.isfile(manifest_path):
-        manifest = load_json(manifest_path)
-        for item in manifest.get("cases") or []:
-            if not isinstance(item, dict):
-                continue
-            cid = str(item.get("case_id") or "")
-            raw_cid = str(item.get("raw_case_id") or "")
-            item_keys = set(slug_variants(cid) + slug_variants(raw_cid))
-            if item_keys & cand_set:
-                if is_failed_manifest_case(item):
-                    raise ValueError(
-                        f"Refusing to audit failed capture case '{cid}' "
-                        f"(reason: {item.get('failure_reason') or item.get('status') or item.get('exit_code')})."
-                    )
-                return cid
+    if not os.path.isfile(manifest_path):
+        return None
 
-    for cand in candidates:
-        if os.path.isdir(os.path.join(run_abs, "slices", cand)) or os.path.isdir(os.path.join(run_abs, "cases", cand)):
-            return cand
+    manifest = load_json(manifest_path)
+    for item in manifest.get("cases") or []:
+        if not isinstance(item, dict):
+            continue
+        cid = str(item.get("case_id") or "")
+        raw_cid = str(item.get("raw_case_id") or "")
+        item_keys = set(slug_variants(cid) + slug_variants(raw_cid))
+        if item_keys & cand_set:
+            if is_failed_manifest_case(item):
+                raise ValueError(
+                    f"Refusing to audit failed capture case '{cid}' "
+                    f"(reason: {item.get('failure_reason') or item.get('status') or item.get('exit_code')})."
+                )
+            if item.get("integrity_verified") is not True:
+                raise ValueError(
+                    f"Refusing to audit unverified capture case '{cid}' "
+                    "(run verify_capture_integrity.py check-inputs and check-stale first)."
+                )
+            return cid
     return None
 
 

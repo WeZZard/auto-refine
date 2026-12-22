@@ -11,8 +11,10 @@ from _autorefine.session import (
     SessionIntegrityError,
     bootstrap_session_state,
     build_initial_state,
+    clear_pending_config_for_sessions,
     evaluate_state,
     extend_session_state,
+    init_config_payload,
     record_round_state,
 )
 
@@ -207,6 +209,126 @@ class SessionPacingTests(unittest.TestCase):
         before_utc = dt.datetime.fromisoformat("2026-03-08T01:30:00-08:00").astimezone(dt.timezone.utc)
         after_utc = dt.datetime.fromisoformat(result["deadline"]).astimezone(dt.timezone.utc)
         self.assertEqual((after_utc - before_utc).total_seconds(), 7200.0)
+
+    def test_pending_config_blocks_round_recording_until_cleared(self) -> None:
+        repo_dir = self.builder.path("pending_guard_repo")
+        cfg_path = os.path.join(repo_dir, ".auto-refine", "config.json")
+        proto_html = write_text(os.path.join(repo_dir, "wireframe.html"), "<p>Wireframe</p>")
+        boot = bootstrap_session_state(
+            controller_args(
+                "bootstrap-session",
+                "--allow-pending-config",
+                "--config", cfg_path,
+                "--runs-root", os.path.join(repo_dir, ".auto-refine", "runs"),
+                "--task", "build-app",
+                "--product", "NewApp",
+                "--platform", "macOS 27",
+                "--mode", "rounds",
+                "--rounds", "2",
+                "--source-path", proto_html,
+                "--source-kind", "html_wireframe",
+                "--instruction", "Build a macOS app.",
+            )
+        )
+        with self.assertRaisesRegex(SessionIntegrityError, "still pending"):
+            record_round_state(
+                boot["state_path"],
+                controller_args(
+                    "record-round",
+                    "--session-dir", boot["session_dir"],
+                    "--wave", "1",
+                    "--round-id", "r1",
+                    "--status", "pass",
+                    "--duration-sec", "20",
+                ),
+            )
+
+        write_json(
+            cfg_path,
+            init_config_payload(
+                app_name="NewApp",
+                platform="macOS 27",
+                target_devices="",
+                hig_standard="",
+                principles=["Keep UI crisp."],
+                auditor_model=None,
+                auditor_reasoning_effort=None,
+                record_command=None,
+                ui_test_command="true",
+                full_test_command="true",
+                static_check_command=None,
+                deploy_command=None,
+                ledger_path=None,
+                ledger_target=None,
+            ),
+        )
+        cleared = clear_pending_config_for_sessions(cfg_path)
+        self.assertEqual(cleared, [boot["state_path"]])
+        self.assertFalse(read_json(boot["state_path"])["config_pending"])
+
+        rc, _ = record_round_state(
+            boot["state_path"],
+            controller_args(
+                "record-round",
+                "--session-dir", boot["session_dir"],
+                "--wave", "1",
+                "--round-id", "r1",
+                "--status", "pass",
+                "--duration-sec", "20",
+            ),
+        )
+        self.assertEqual(rc, 0)
+
+    def test_record_round_rejects_unregistered_exploration_path_and_audits_mode_change(self) -> None:
+        cfg_path = self.builder.project("map_sync_repo")
+        boot = self.builder.bootstrap(
+            cfg_path,
+            "--mode", "rounds",
+            "--rounds", "2",
+            "--root-screen", "home",
+            "--now", "2026-12-21T12:00:00Z",
+        )
+        with self.assertRaisesRegex(SessionIntegrityError, "not registered"):
+            record_round_state(
+                boot["state_path"],
+                controller_args(
+                    "record-round",
+                    "--session-dir", boot["session_dir"],
+                    "--wave", "1",
+                    "--round-id", "r1",
+                    "--path-id", "missing_path",
+                    "--status", "pass",
+                    "--duration-sec", "30",
+                ),
+            )
+        self.assertEqual(read_json(boot["state_path"])["rounds"], [])
+
+        ext = extend_session_state(
+            boot["state_path"],
+            controller_args(
+                "extend",
+                "--session-dir", boot["session_dir"],
+                "--hours", "1",
+                "--now", "2026-12-21T12:00:00Z",
+            ),
+        )
+        self.assertEqual(ext["previous_mode"], "rounds")
+        self.assertEqual(ext["mode"], "hybrid")
+        self.assertTrue(ext["mode_changed"])
+        self.assertEqual(len(read_json(boot["state_path"])["mode_transitions"]), 1)
+
+        explicit_until = extend_session_state(
+            boot["state_path"],
+            controller_args(
+                "extend",
+                "--session-dir", boot["session_dir"],
+                "--mode", "until",
+                "--now", "2026-12-21T12:05:00Z",
+            ),
+        )
+        self.assertEqual(explicit_until["previous_mode"], "hybrid")
+        self.assertEqual(explicit_until["mode"], "until")
+        self.assertIsNone(explicit_until["target_rounds"])
 
 
 if __name__ == "__main__":

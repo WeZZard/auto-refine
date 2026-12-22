@@ -5,10 +5,16 @@ from __future__ import annotations
 import tempfile
 import unittest
 
-from _autorefine.ledger import init_behaviors_file, record_behavior_verdict, upsert_behavior
+from _autorefine.ledger import (
+    init_behaviors_file,
+    record_app_observation,
+    record_behavior_verdict,
+    upsert_behavior,
+)
 
 from tests.support.builders import SessionBuilder
 from tests.support.files import read_json
+from tests.support.media import make_png
 
 
 class BehaviorLedgerTests(unittest.TestCase):
@@ -88,6 +94,30 @@ class BehaviorLedgerTests(unittest.TestCase):
         )
         self.assertEqual(entry["behavior_id"], "b_channel")
         self.assertEqual(entry["then_source"], 'The header title updates to "#general".')
+
+    def test_replacing_source_frame_bytes_invalidates_implemented_verdict(self) -> None:
+        src_frame = self.builder.png("source_panel.png", color="green")
+        app_frame = self.builder.png("app_panel.png", color="green")
+        first = self.builder.behavior(self.session_dir, "b_img", frames=[src_frame])
+        first_fp = first["source_evidence"]["fingerprint"]
+
+        record_app_observation(self.behaviors_path, behavior_id="b_img", then_app="Green panel shown.", app_frames=[app_frame])
+        record_behavior_verdict(
+            self.behaviors_path,
+            behavior_id="b_img",
+            status="implemented",
+            verdict_note="Verified in app_00.png.",
+            judges=[{"judge_id": "judge_1", "verdict": "implemented", "note": "app_00.png"}],
+            _internal_verified_reconcile=True,
+        )
+
+        # Overwrite source_panel.png in place with different pixels while keeping prose identical.
+        make_png(src_frame, color="red")
+        updated = self.builder.behavior(self.session_dir, "b_img", frames=[src_frame])
+        self.assertNotEqual(updated["source_evidence"]["fingerprint"], first_fp)
+        self.assertEqual(updated["status"], "pending")
+        self.assertIsNone(updated["app_observation"])
+        self.assertEqual(updated["judges"], [])
 
 
 if __name__ == "__main__":

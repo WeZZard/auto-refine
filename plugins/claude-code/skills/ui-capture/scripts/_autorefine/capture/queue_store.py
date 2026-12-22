@@ -187,15 +187,32 @@ def pid_alive(pid: int | None) -> bool:
     return True
 
 
-def runner_alive(item: dict[str, Any], now: float) -> bool:
+def heartbeat_stale(item: dict[str, Any], now: float | None = None) -> bool:
+    """Return True when an active work item's heartbeat file has aged past `HEARTBEAT_STALE_SEC`."""
+    if item.get("state") not in ("queued", "running"):
+        return False
+    ref_now = time.time() if now is None else now
     hb = item_paths(item["queue"], item["seq"])["hb"]
     try:
         last = hb.stat().st_mtime
     except OSError:
         last = None
     if item.get("runner_pid") is None or last is None:
-        return now - float(item.get("submitted_at", now)) < HEARTBEAT_STALE_SEC
-    return pid_alive(item["runner_pid"]) and now - last < HEARTBEAT_STALE_SEC
+        return (ref_now - float(item.get("submitted_at", ref_now))) >= HEARTBEAT_STALE_SEC
+    return (not pid_alive(item["runner_pid"])) or ((ref_now - last) >= HEARTBEAT_STALE_SEC)
+
+
+def runner_alive(item: dict[str, Any], now: float) -> bool:
+    """Return True while the runner process is alive in the OS process table (or still starting up)."""
+    rpid = item.get("runner_pid")
+    if rpid is not None:
+        return pid_alive(rpid)
+    return (now - float(item.get("submitted_at", now))) < HEARTBEAT_STALE_SEC
+
+
+def inspect_items(name: str) -> list[dict[str, Any]]:
+    """Read queue items without mutating item states, unlinking files, or signaling processes."""
+    return load_items(name)
 
 
 def prune(name: str, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -253,6 +270,7 @@ def public_view(item: dict[str, Any], position: int | None = None) -> dict[str, 
             "log",
         )
     }
+    view["heartbeat_stale"] = heartbeat_stale(item)
     if position is not None:
         view["position"] = position
     return view

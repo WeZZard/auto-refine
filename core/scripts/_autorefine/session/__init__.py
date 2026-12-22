@@ -11,6 +11,8 @@ from _autorefine.session.capabilities import (
 from _autorefine.session.config_schema import (
     OPTIONAL_STRING_KEYS,
     REQUIRED_CONFIG_KEYS,
+    SessionIntegrityError,
+    clear_pending_config_for_sessions,
     ensure_auto_refine_gitignore,
     init_config_payload,
     resolve_active_session_state_path,
@@ -49,6 +51,7 @@ __all__ = [
     "canonical_platform_token",
     "check_session_capabilities",
     "classify_runtime_family",
+    "clear_pending_config_for_sessions",
     "compute_avg_round_sec",
     "ensure_auto_refine_gitignore",
     "evaluate_session_completion",

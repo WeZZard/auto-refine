@@ -191,7 +191,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_obs.add_argument("--behaviors", default=None)
     p_obs.add_argument("--behavior-id", required=True)
     p_obs.add_argument("--then-app", required=True)
-    p_obs.add_argument("--app-frames", default="")
+    p_obs.add_argument(
+        "--app-frames",
+        required=True,
+        help="Comma-separated observed app image filenames or paths (at least one required).",
+    )
     p_obs.add_argument("--observer-id", default="blind-app-observer")
     p_obs.set_defaults(func=cmd_record_app_obs)
 

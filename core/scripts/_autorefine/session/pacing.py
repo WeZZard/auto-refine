@@ -10,10 +10,7 @@ from zoneinfo import ZoneInfo
 from _autorefine.common import load_json, parse_clock_or_iso, resolve_now
 from _autorefine.ledger import summarize_behaviors
 from _autorefine.map import summarize_pairs_in_map
-
-
-class SessionIntegrityError(RuntimeError):
-    """Raised when session ledgers or capability gates fail closed."""
+from _autorefine.session.config_schema import SessionIntegrityError
 
 
 def compute_avg_round_sec(

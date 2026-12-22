@@ -7,8 +7,9 @@ import os
 import tempfile
 import unittest
 
+from _autorefine.ledger import record_app_observation
 from tests.support.builders import SessionBuilder
-from tests.support.files import read_text
+from tests.support.files import read_json, read_text, write_json
 from tests.support.media import make_png
 
 
@@ -210,3 +211,21 @@ class ObserverIsolationTests(unittest.TestCase):
         self.assertEqual(job_after["phase"], "ready_for_judges")
         self.assertTrue(os.path.isfile(job_after["judge_1_prompt"]))
         self.assertTrue(os.path.isfile(job_after["judge_2_prompt"]))
+
+    def test_empty_observation_frames_are_rejected_and_never_unlock_judges(self) -> None:
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        sb = SessionBuilder(tmp)
+        sdir = sb.paired_session("session")
+        src_caps, app_caps = sb.capture_dirs("sc1")
+        sb.behavior(sdir, "b1", scenario_id="sc1", frames=[os.path.join(src_caps, "sc1.png")])
+
+        with self.assertRaisesRegex(ValueError, "at least one verified image"):
+            record_app_observation(sb.behaviors_path(sdir), behavior_id="b1", then_app="Panel opens.", app_frames=[])
+
+        beh_payload = read_json(sb.behaviors_path(sdir))
+        beh_payload["behaviors"][0]["app_observation"] = {"then_app": "Forged frameless observation.", "frames": []}
+        write_json(sb.behaviors_path(sdir), beh_payload)
+
+        plan = sb.prepare(sdir, src_caps, app_caps)
+        self.assertEqual(plan["jobs"][0]["phase"], "awaiting_app_observation")
+        self.assertIsNone(plan["jobs"][0]["judge_1_prompt"])

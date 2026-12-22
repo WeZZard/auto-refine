@@ -191,3 +191,54 @@ def normalize_annotations(raw_annotations: list[dict[str, Any]]) -> list[dict[st
             entry["note"] = note
         normalized.append(entry)
     return normalized
+
+
+def validate_defect_status_transition(defect_obj: dict[str, Any]) -> None:
+    """Enforce that a `fixed` defect includes verified `after.frame` or `after.video` evidence."""
+    status = str(defect_obj.get("status") or "open").strip().lower()
+    if status != "fixed":
+        return
+    after_obj = defect_obj.get("after")
+    has_media = isinstance(after_obj, dict) and (
+        bool(str(after_obj.get("frame") or "").strip())
+        or bool(str(after_obj.get("video") or "").strip())
+    )
+    if not has_media:
+        did = str(defect_obj.get("defect_id") or "<unknown>")
+        raise ValueError(
+            f"Defect '{did}' cannot transition to status='fixed' without verified after-frame or after-video evidence."
+        )
+
+
+def check_path_passed_preconditions(path_entry: dict[str, Any]) -> list[str]:
+    """Return precondition violations when an exploration path claims `status == 'passed'`."""
+    if str(path_entry.get("status") or "").strip().lower() != "passed":
+        return []
+    pid = str(path_entry.get("path_id") or "<unknown>")
+    errors: list[str] = []
+    for d in path_entry.get("defects") or []:
+        if not isinstance(d, dict):
+            continue
+        if str(d.get("status") or "open").strip().lower() == "open":
+            errors.append(
+                f"Path '{pid}' cannot have status='passed' while defect '{d.get('defect_id')}' has status='open'."
+            )
+    for st in path_entry.get("steps") or []:
+        ip = st.get("interaction_pair") if isinstance(st, dict) else None
+        if not isinstance(ip, dict):
+            continue
+        ip_state = str(ip.get("state") or "not_captured").strip().lower()
+        ip_verdict = ip.get("verdict")
+        if ip_state in ("not_captured", "unmatched") or ip_verdict in ("missing", "unresolved"):
+            errors.append(
+                f"Path '{pid}' cannot have status='passed' while interaction_pair '{ip.get('pair_id')}' "
+                f"has state='{ip_state}' and verdict={ip_verdict!r}."
+            )
+    return errors
+
+
+def validate_path_status_transition(path_entry: dict[str, Any]) -> None:
+    """Raise ValueError when an exploration path violates `status == 'passed'` preconditions."""
+    errors = check_path_passed_preconditions(path_entry)
+    if errors:
+        raise ValueError("; ".join(errors))

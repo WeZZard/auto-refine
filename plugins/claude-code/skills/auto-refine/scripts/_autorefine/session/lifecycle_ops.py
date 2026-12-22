@@ -22,7 +22,9 @@ from _autorefine.common import (
 from _autorefine.map import init_exploration_map, load_map, upsert_round
 from _autorefine.session.brief_store import init_or_update_brief
 from _autorefine.session.config_schema import (
+    SessionIntegrityError,
     ensure_auto_refine_gitignore,
+    resolve_config_path_for_status,
     validate_config_dict,
     write_active_session_pointer,
 )
@@ -216,9 +218,31 @@ def bootstrap_session_state(args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
+def _ensure_config_ready_for_mutation(state_path: str, state: dict[str, Any]) -> None:
+    """Verify pending project config has been initialized before recording rounds or waves."""
+    if not state.get("config_pending"):
+        return
+    resolved_cfg = resolve_config_path_for_status(state_path, state.get("config_path"))
+    if resolved_cfg and os.path.isfile(resolved_cfg):
+        try:
+            cfg = load_json(resolved_cfg)
+        except (OSError, ValueError) as exc:
+            raise SessionIntegrityError(f"Invalid pending config at {resolved_cfg}: {exc}") from exc
+        errors = validate_config_dict(cfg)
+        if errors:
+            raise SessionIntegrityError(f"Invalid pending config at {resolved_cfg}: {'; '.join(errors)}")
+        state["config_pending"] = False
+        return
+    raise SessionIntegrityError(
+        f"Project config is still pending at '{resolved_cfg or state.get('config_path')}'; "
+        "run refine_controller.py init-config before starting or recording rounds or waves."
+    )
+
+
 def start_round_state(state_path: str, args: argparse.Namespace) -> dict[str, Any]:
     with locked_file(state_path):
         state = load_json(state_path)
+        _ensure_config_ready_for_mutation(state_path, state)
         tz = ZoneInfo(state.get("timezone") or "UTC")
         now = resolve_now(args.now, tz)
         round_entry: dict[str, Any] = {"round_id": args.round_id, "wave": args.wave, "started_at": now.isoformat()}
@@ -243,14 +267,44 @@ def record_round_state(state_path: str, args: argparse.Namespace) -> tuple[int, 
         if missing:
             return (2, {"valid": False, "missing_audited_frames": missing})
 
+    sdir = os.path.dirname(os.path.abspath(state_path))
+    map_path = os.path.join(sdir, "exploration_map.json")
+
     with locked_file(state_path):
         state = load_json(state_path)
+        _ensure_config_ready_for_mutation(state_path, state)
         tz = ZoneInfo(state.get("timezone") or "UTC")
         now = resolve_now(args.now, tz)
         rounds: list[dict[str, Any]] = state.setdefault("rounds", [])
         active_rounds = state.get("active_rounds")
-        active_entry = active_rounds.pop(args.round_id, None) if isinstance(active_rounds, dict) else None
+        active_entry_peek = active_rounds.get(args.round_id) if isinstance(active_rounds, dict) else None
 
+        existing_idx = next((idx for idx, r in enumerate(rounds) if r.get("round_id") == args.round_id), None)
+        prev = rounds[existing_idx] if existing_idx is not None else {}
+
+        resolved_pid = (
+            str(args.path_id).strip()
+            if getattr(args, "path_id", None) and str(args.path_id).strip()
+            else str((active_entry_peek or {}).get("path_id") or prev.get("path_id") or "").strip()
+        )
+
+        has_map = os.path.isfile(map_path)
+        if has_map:
+            try:
+                map_data = load_map(map_path)
+            except (OSError, ValueError) as exc:
+                raise SessionIntegrityError(f"Corrupted exploration_map.json at {map_path}: {exc}") from exc
+            known_pids = {
+                str(p.get("path_id") or "")
+                for p in (map_data.get("paths") or [])
+                if isinstance(p, dict) and p.get("path_id")
+            }
+            if resolved_pid and resolved_pid not in known_pids:
+                raise SessionIntegrityError(
+                    f"Cannot record round '{args.round_id}': path_id '{resolved_pid}' is not registered in {map_path}."
+                )
+
+        active_entry = active_rounds.pop(args.round_id, None) if isinstance(active_rounds, dict) else None
         resolved_dur = args.duration_sec
         if resolved_dur is None and isinstance(active_entry, dict) and active_entry.get("started_at"):
             try:
@@ -260,8 +314,6 @@ def record_round_state(state_path: str, args: argparse.Namespace) -> tuple[int, 
             except ValueError:
                 pass
 
-        existing_idx = next((idx for idx, r in enumerate(rounds) if r.get("round_id") == args.round_id), None)
-        prev = rounds[existing_idx] if existing_idx is not None else {}
         attempts = (int(prev.get("attempts") or 1) + 1) if existing_idx is not None else 1
         prev_total = prev.get("total_duration_sec") if prev.get("total_duration_sec") is not None else prev.get("duration_sec")
         total_dur = (
@@ -270,11 +322,6 @@ def record_round_state(state_path: str, args: argparse.Namespace) -> tuple[int, 
             else (float(resolved_dur) if resolved_dur is not None else (float(prev_total) if prev_total is not None else None))
         )
 
-        resolved_pid = (
-            str(args.path_id).strip()
-            if getattr(args, "path_id", None) and str(args.path_id).strip()
-            else str((active_entry or {}).get("path_id") or prev.get("path_id") or "").strip()
-        )
         resolved_rdir = (
             str(args.run_dir).strip()
             if getattr(args, "run_dir", None) and str(args.run_dir).strip()
@@ -283,6 +330,23 @@ def record_round_state(state_path: str, args: argparse.Namespace) -> tuple[int, 
         defect_ids = [d.strip() for d in str(getattr(args, "defect_ids", "") or "").split(",") if d.strip()]
         if not defect_ids and isinstance(prev.get("defect_ids"), list):
             defect_ids = [str(d).strip() for d in prev["defect_ids"] if str(d).strip()]
+
+        if has_map:
+            try:
+                upsert_round(
+                    map_path=map_path,
+                    round_id=args.round_id,
+                    wave=args.wave,
+                    path_id=resolved_pid or None,
+                    status=args.status,
+                    duration_sec=total_dur if total_dur is not None else resolved_dur,
+                    run_dir=resolved_rdir or None,
+                    defect_ids=defect_ids or None,
+                    notes=args.notes or None,
+                    recorded_at=now.isoformat(),
+                )
+            except (OSError, ValueError, KeyError) as exc:
+                raise SessionIntegrityError(f"Failed to sync round '{args.round_id}' onto {map_path}: {exc}") from exc
 
         entry: dict[str, Any] = {
             "round_id": args.round_id,
@@ -308,31 +372,13 @@ def record_round_state(state_path: str, args: argparse.Namespace) -> tuple[int, 
             rounds.append(entry)
         save_json(state_path, state)
 
-    sdir = os.path.dirname(os.path.abspath(state_path))
-    map_path = os.path.join(sdir, "exploration_map.json")
-    if os.path.isfile(map_path):
-        try:
-            known_pids = {str(p.get("path_id") or "") for p in (load_map(map_path).get("paths") or []) if isinstance(p, dict)}
-            upsert_round(
-                map_path=map_path,
-                round_id=args.round_id,
-                wave=args.wave,
-                path_id=resolved_pid if resolved_pid in known_pids else None,
-                status=args.status,
-                duration_sec=total_dur if total_dur is not None else resolved_dur,
-                run_dir=resolved_rdir or None,
-                defect_ids=defect_ids or None,
-                notes=args.notes or None,
-                recorded_at=now.isoformat(),
-            )
-        except Exception:
-            pass
     return (0, evaluate_state(state, args.now, for_wave=True, session_dir=sdir))
 
 
 def record_wave_state(state_path: str, args: argparse.Namespace) -> dict[str, Any]:
     with locked_file(state_path):
         state = load_json(state_path)
+        _ensure_config_ready_for_mutation(state_path, state)
         tz = ZoneInfo(state.get("timezone") or "UTC")
         now = resolve_now(args.now, tz)
         waves: list[dict[str, Any]] = state.setdefault("waves", [])
@@ -354,11 +400,13 @@ def record_wave_state(state_path: str, args: argparse.Namespace) -> dict[str, An
 
 
 def extend_session_state(state_path: str, args: argparse.Namespace) -> dict[str, Any]:
-    if not args.until and args.hours is None and args.add_rounds is None:
-        raise SystemExit("extend requires at least one of --until, --hours, or --add-rounds")
+    explicit_mode = getattr(args, "mode", None)
+    if not args.until and args.hours is None and args.add_rounds is None and not explicit_mode:
+        raise SystemExit("extend requires at least one of --until, --hours, --add-rounds, or --mode")
 
     with locked_file(state_path):
         state = load_json(state_path)
+        prev_mode = str(state.get("mode") or "rounds")
         tz = ZoneInfo(state.get("timezone") or "UTC")
         now = resolve_now(args.now, tz)
         stored_buf = state.get("buffer_minutes")
@@ -367,6 +415,8 @@ def extend_session_state(state_path: str, args: argparse.Namespace) -> dict[str,
             raise SystemExit("--buffer-minutes must be >= 0")
 
         if args.until or args.hours is not None:
+            if explicit_mode == "rounds":
+                raise SystemExit("Cannot pass --mode rounds while extending --until or --hours.")
             old_iso = state.get("deadline")
             old_utc = dt.datetime.fromisoformat(old_iso).astimezone(dt.timezone.utc) if old_iso else None
             if args.until:
@@ -387,18 +437,49 @@ def extend_session_state(state_path: str, args: argparse.Namespace) -> dict[str,
             state["deadline"] = new_deadline.isoformat()
             state["cutoff"] = (new_utc - dt.timedelta(minutes=buf_min)).astimezone(tz).isoformat()
             state["buffer_minutes"] = buf_min
-            if state.get("mode") == "rounds":
+            if explicit_mode is None and state.get("mode") == "rounds":
                 state["mode"] = "hybrid"
 
         if args.add_rounds is not None:
+            if explicit_mode == "until":
+                raise SystemExit("Cannot pass --mode until while extending --add-rounds.")
             if int(args.add_rounds) <= 0:
                 raise SystemExit("--add-rounds must be a positive integer")
             passed_rounds = sum(1 for r in (state.get("rounds") or []) if r.get("status") == "pass")
             prev_target = state.get("target_rounds")
             base_rounds = max(int(prev_target), passed_rounds) if prev_target is not None else passed_rounds
             state["target_rounds"] = base_rounds + int(args.add_rounds)
-            if state.get("mode") == "until":
+            if explicit_mode is None and state.get("mode") == "until":
                 state["mode"] = "hybrid"
 
+        if explicit_mode is not None:
+            if explicit_mode == "rounds":
+                if state.get("target_rounds") is None:
+                    raise SystemExit("--mode rounds requires target_rounds (pass --add-rounds).")
+                state["deadline"] = None
+                state["cutoff"] = None
+                state["buffer_minutes"] = 0
+            elif explicit_mode == "until":
+                if not state.get("deadline"):
+                    raise SystemExit("--mode until requires an active deadline (pass --until or --hours).")
+                state["target_rounds"] = None
+            elif explicit_mode == "hybrid":
+                if state.get("target_rounds") is None or not state.get("deadline"):
+                    raise SystemExit("--mode hybrid requires both target_rounds and an active deadline.")
+            state["mode"] = explicit_mode
+
+        mode_changed = state.get("mode") != prev_mode
+        if mode_changed:
+            state.setdefault("mode_transitions", []).append(
+                {
+                    "from_mode": prev_mode,
+                    "to_mode": state["mode"],
+                    "changed_at": now.isoformat(),
+                }
+            )
+
         save_json(state_path, state)
-    return evaluate_state(state, args.now, for_wave=True, session_dir=os.path.dirname(os.path.abspath(state_path)))
+    ev = evaluate_state(state, args.now, for_wave=True, session_dir=os.path.dirname(os.path.abspath(state_path)))
+    ev["previous_mode"] = prev_mode
+    ev["mode_changed"] = mode_changed
+    return ev

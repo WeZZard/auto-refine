@@ -29,6 +29,7 @@ from _autorefine.capture.queue_store import (
     TERMINAL_STATES,
     TEST_QUEUE,
     QueueError,
+    inspect_items,
     item_paths,
     load_items,
     parse_item_id,
@@ -293,10 +294,10 @@ def run(
 
 
 def status(name: str | None, item_id: str | None, all_queues: bool) -> dict[str, Any]:
+    """Return a pure read-only snapshot of queue items without reaping or mutating disk state."""
     if item_id:
         qname, seq = parse_item_id(item_id)
-        with queue_lock(qname):
-            items = prune(qname, load_items(qname))
+        items = inspect_items(qname)
         item = next((it for it in items if it["seq"] == seq), None)
         if item is None:
             raise QueueError(f"unknown work item {item_id!r}")
@@ -309,8 +310,7 @@ def status(name: str | None, item_id: str | None, all_queues: bool) -> dict[str,
     )
     queues = []
     for qname in names:
-        with queue_lock(qname):
-            items = prune(qname, load_items(qname))
+        items = inspect_items(qname)
         pos = positions(items)
         meta_path = queue_dir(qname) / "meta.json"
         meta = {}
@@ -320,6 +320,28 @@ def status(name: str | None, item_id: str | None, all_queues: bool) -> dict[str,
             {
                 "queue": qname,
                 "target": meta or None,
+                "items": [public_view(it, pos.get(it["seq"])) for it in items],
+            }
+        )
+    return {"root": str(root), "queues": queues}
+
+
+def prune_queues(name: str | None, all_queues: bool) -> dict[str, Any]:
+    """Explicitly reap dead runners and purge expired terminal work-queue items."""
+    root = queue_root()
+    names = (
+        sorted(p.name for p in root.iterdir() if p.is_dir())
+        if all_queues and root.is_dir()
+        else [name or TEST_QUEUE]
+    )
+    queues = []
+    for qname in names:
+        with queue_lock(qname):
+            items = prune(qname, load_items(qname))
+        pos = positions(items)
+        queues.append(
+            {
+                "queue": qname,
                 "items": [public_view(it, pos.get(it["seq"])) for it in items],
             }
         )

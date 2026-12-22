@@ -18,6 +18,7 @@ from _autorefine.map.schema import (
     normalize_round_status,
     path_traversed_screens,
     save_map,
+    validate_defect_status_transition,
     validate_human_defect_text,
     validate_screen_id,
 )
@@ -375,7 +376,7 @@ def record_defect(
             "title": title.strip(),
             "category": category or "static",
             "severity": severity or "medium",
-            "status": status or ("fixed" if has_after else "open"),
+            "status": status or "open",
             "before": before_obj,
             "after": after_obj,
             "what_changed": list(cleaned_wc or []),
@@ -434,6 +435,7 @@ def record_defect(
         if defect_obj.get("status") == "fixed":
             prior_context = {"title": prev_title, "before_note": prev_before_note}
 
+    validate_defect_status_transition(defect_obj)
     eff_round = str(defect_obj.get("round_id") or "").strip()
     if eff_round:
         upsert_round_in_data(

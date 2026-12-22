@@ -60,6 +60,7 @@ def _discover_cases(run_dir: str) -> list[dict[str, Any]]:
                 continue
             cases_by_id[cid] = item
             ordered_ids.append(cid)
+        return [cases_by_id[cid] for cid in ordered_ids]
 
     cases_root = os.path.join(run_dir, "cases")
     if os.path.isdir(cases_root):

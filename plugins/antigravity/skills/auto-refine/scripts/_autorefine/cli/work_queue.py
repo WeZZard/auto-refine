@@ -10,6 +10,7 @@ import sys
 from _autorefine.capture.queue_runner import (
     cancel,
     note_stderr,
+    prune_queues,
     run,
     run_item,
     status,
@@ -83,6 +84,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("id", nargs="?")
     add_target(p)
     p.add_argument("--all", action="store_true", help="Show every queue under the queue root.")
+    p = sub.add_parser("prune", help="Reap dead runners and delete expired terminal items.")
+    add_target(p)
+    p.add_argument("--all", action="store_true", help="Prune every queue under the queue root.")
     p = sub.add_parser("cancel")
     p.add_argument("id")
     sub.add_parser("host-id", help="Print the canonical hardware host identifier as JSON without touching queues.")
@@ -102,6 +106,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "status":
             name = None if args.id else _resolve_queue(args)
             print(json.dumps(status(name, args.id, args.all), indent=2))
+            return 0
+        if args.cmd == "prune":
+            print(json.dumps(prune_queues(_resolve_queue(args), args.all), indent=2))
             return 0
         if args.cmd == "cancel":
             print(json.dumps(cancel(args.id), indent=2))
