@@ -1,17 +1,11 @@
-"""Command-line interface for synchronized macOS screen capture, doctor diagnostics, and VM cluster management."""
+"""Command-line interface for synchronized macOS screen capture, doctor diagnostics, and execution environment config."""
 
 from __future__ import annotations
 
 import argparse
 import json
 import os
-import sys
 
-from _autorefine.capture.macos_cluster import (
-    audit_cluster_sync,
-    format_cluster_sync_table,
-    rank_cluster_images,
-)
 from _autorefine.capture.macos_doctor import (
     check_probe_compatibility,
     request_screen_capture_permission,
@@ -35,13 +29,6 @@ from _autorefine.capture.macos_signature import (
 )
 from _autorefine.capture.queue_runner import ensure_queued
 from _autorefine.capture.run_layout import init_session_and_run, load_project_config_defaults
-
-
-def _read_json_arg(input_arg: str) -> object:
-    if input_arg == "-":
-        return json.loads(sys.stdin.read())
-    with open(input_arg, "r", encoding="utf-8") as fh:
-        return json.loads(fh.read())
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -126,18 +113,6 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_compat = sub.add_parser("check-probe-compat", help="Check clang, SIP, and Hardened Runtime compatibility.")
     p_compat.add_argument("--target-app", default=None)
-
-    p_rank = sub.add_parser("rank-images", help="Rank cluster VM image candidates.")
-    p_rank.add_argument("--input", required=True)
-    p_rank.add_argument("--required-os", default=None)
-
-    p_sync = sub.add_parser("audit-cluster-sync", help="Audit multi-node cluster image sync parity.")
-    p_sync.add_argument("--input", required=True)
-    p_sync.add_argument("--image", default=None)
-    p_sync.add_argument("--stale-hours", type=float, default=24.0)
-    p_sync.add_argument("--format", choices=["json", "table"], default="json")
-    p_sync.add_argument("--now", default=None)
-    p_sync.add_argument("--strict", action="store_true")
 
     p_req = sub.add_parser("request-permission", help="Register AutoRefineMacRecorder.app in Screen Recording.")
     p_req.add_argument("--recorder-app", default=None)
@@ -229,19 +204,6 @@ def main() -> int:
         info = check_probe_compatibility(target_app=args.target_app)
         print(json.dumps(info, indent=2))
         return 0 if info["compatible"] else EXIT_PROBE_COMPAT
-    if args.cmd == "rank-images":
-        ranked = rank_cluster_images(_read_json_arg(args.input), required_os=args.required_os)  # type: ignore[arg-type]
-        print(json.dumps({"required_os": args.required_os, "count": len(ranked), "images": ranked}, indent=2))
-        return 0
-    if args.cmd == "audit-cluster-sync":
-        sync_report = audit_cluster_sync(
-            _read_json_arg(args.input),  # type: ignore[arg-type]
-            image=args.image,
-            stale_hours=args.stale_hours,
-            now_utc=args.now,
-        )
-        print(format_cluster_sync_table(sync_report) if args.format == "table" else json.dumps(sync_report, indent=2))
-        return 1 if (args.strict and not sync_report["fully_synced"]) else 0
     if args.cmd == "request-permission":
         info = request_screen_capture_permission(recorder_app=args.recorder_app, open_settings=not args.no_open_settings)
         print(json.dumps(info, indent=2))

@@ -9,7 +9,6 @@ from typing import Any
 
 LOCAL_ENV_CONFIG_PATH = os.path.join("~", ".config", "auto-refine", "macos-env.json")
 LOCAL_ENV_CONFIG_ENV = "AUTO_REFINE_LOCAL_CONFIG"
-CLUSTER_PROVIDERS = frozenset({"mcp-relay", "relay", "cluster", "machctl", "machine-service"})
 
 
 def resolve_local_env_config_path(config_path: str | None = None) -> str:
@@ -28,23 +27,13 @@ def load_local_env_config(config_path: str | None = None) -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
-def _infer_provider_scope(mode: str, vm_provider: str | None = None) -> str:
-    if mode in ("local", "physical-mac"):
-        return mode
-    norm = (vm_provider or "").strip().lower()
-    if norm in CLUSTER_PROVIDERS or norm.startswith(("cluster", "relay", "mcp-relay")):
-        return "cluster"
-    return "single-host-vm"
-
-
 def _build_target_key(
     mode: str,
     vm_provider: str | None = None,
     vm_target: str | None = None,
     os_version: str | None = None,
 ) -> str:
-    scope = _infer_provider_scope(mode, vm_provider)
-    return f"{mode}:{scope}:{vm_provider or ''}:{vm_target or ''}:{os_version or ''}"
+    return f"{mode}:{vm_provider or ''}:{vm_target or ''}:{os_version or ''}"
 
 
 def save_local_env_config(
@@ -97,10 +86,6 @@ def save_local_env_config(
         )
 
     now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    provider_scope = _infer_provider_scope(resolved_mode, resolved_provider)
-    prev_scope = existing.get("provider_scope") or _infer_provider_scope(
-        str(existing.get("macos_execution_mode") or "local"), existing.get("vm_provider")
-    )
     target_key = _build_target_key(resolved_mode, resolved_provider, resolved_target, resolved_os_version)
     resolved_fp = (
         environment_fingerprint
@@ -115,43 +100,31 @@ def save_local_env_config(
     existing_targets = existing.get("targets")
     targets: dict[str, Any] = dict(existing_targets) if isinstance(existing_targets, dict) else {}
     prev_target = targets.get(target_key) if isinstance(targets.get(target_key), dict) else {}
-    scope_migrated = bool(
-        resolved_mode == "isolated-vm" and existing and prev_scope != provider_scope and target_key not in targets
-    )
     resolved_doctor_status = (
-        last_doctor_status
-        if last_doctor_status is not None
-        else (None if scope_migrated else prev_target.get("last_doctor_status"))
-    )
-    migration_recheck_required = (
-        False
-        if last_doctor_status is not None
-        else (True if scope_migrated else bool(prev_target.get("migration_recheck_required", False)))
+        last_doctor_status if last_doctor_status is not None else prev_target.get("last_doctor_status")
     )
 
     targets[target_key] = {
         "macos_execution_mode": resolved_mode,
-        "provider_scope": provider_scope,
         "vm_provider": resolved_provider,
         "vm_target": resolved_target,
         "os_version": resolved_os_version,
         "environment_fingerprint": resolved_fp,
         "last_doctor_status": resolved_doctor_status,
-        "migration_recheck_required": migration_recheck_required,
         "updated_at_utc": now_utc,
     }
 
     payload: dict[str, Any] = dict(existing)
+    payload.pop("provider_scope", None)
+    payload.pop("migration_recheck_required", None)
     payload.update(
         {
             "macos_execution_mode": resolved_mode,
-            "provider_scope": provider_scope,
             "vm_provider": resolved_provider,
             "vm_target": resolved_target,
             "os_version": resolved_os_version,
             "environment_fingerprint": resolved_fp,
             "last_doctor_status": resolved_doctor_status,
-            "migration_recheck_required": migration_recheck_required,
             "updated_at_utc": now_utc,
             "targets": targets,
         }
