@@ -1,6 +1,6 @@
 {
   "name": "auto-refine",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Convert HTML prototypes or wireframes into native apps, sync prototype edits, and run autonomous multi-round visual and interactive UI refinement with locked source snapshots, versioned official platform guidelines, blind behavior comparison, and sequential multimodal auditing.",
   "author": {
     "name": "WeZZard",
