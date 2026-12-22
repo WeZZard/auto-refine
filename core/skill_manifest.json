@@ -37,7 +37,10 @@
         "continuity-probe.md",
         "recording-pitfalls.md",
         "work-queue.md",
-        "ledger-template.md"
+        "ledger-template.md",
+        "visual-auditor-prompt.md",
+        "behavior-observer-prompt.md",
+        "behavior-judge-prompt.md"
       ],
       "codex_interface": {
         "from_plugin_meta": true
@@ -99,19 +102,5 @@
         "default_prompt": "Execute UI tests with probe instrumentation and write synchronized run artifacts."
       }
     }
-  },
-  "evaluator_prompts": [
-    {
-      "name": "visual-auditor",
-      "prompt": "visual-auditor.body.md"
-    },
-    {
-      "name": "behavior-observer",
-      "prompt": "behavior-observer.body.md"
-    },
-    {
-      "name": "behavior-judge",
-      "prompt": "behavior-judge.body.md"
-    }
-  ]
+  }
 }

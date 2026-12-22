@@ -11,11 +11,6 @@ from typing import Any
 from tests.support.files import read_json
 from tests.support.paths import CORE_DIR, PLATFORMS, PLUGINS_DIR, REPO_ROOT, TESTS_DIR
 
-EVALUATOR_PROMPTS = (
-    "visual-auditor-prompt.md",
-    "behavior-observer-prompt.md",
-    "behavior-judge-prompt.md",
-)
 FORBIDDEN_FIXTURE_NAMES = frozenset({"slide_panel.html", "instant_panel.html", "fixture_spec.json"})
 
 
@@ -85,8 +80,6 @@ class SkillSlicingTests(unittest.TestCase):
                 with self.subTest(platform=platform, skill=skill_name):
                     refs_root = os.path.join(PLUGINS_DIR, platform, "skills", skill_name, "references")
                     expected_refs = list(spec["references"])
-                    if skill_name == "auto-refine":
-                        expected_refs.extend(EVALUATOR_PROMPTS)
                     actual_refs = sorted(
                         fn
                         for fn in os.listdir(refs_root)

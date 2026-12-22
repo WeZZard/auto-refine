@@ -110,23 +110,14 @@ def render_template(template_text: str, mapping: dict[str, str], label: str) -> 
     return rendered
 
 
-def _render_evaluator_prompts(
-    *,
-    evaluator_prompts: list[dict[str, str]],
-    prompts_dir: str,
-    adapter: dict[str, Any],
-    refs_dir: str,
-) -> None:
-    for spec in evaluator_prompts:
-        role_name = spec["name"]
-        raw = read_text(os.path.join(prompts_dir, spec["prompt"]))
-        body = render_template(
-            raw,
-            {"READ_IMAGE_TOOL": adapter["read_image_tool"]},
-            f"{role_name} ({adapter['platform']})",
-        )
-        title = " ".join(part.capitalize() for part in role_name.split("-"))
-        write_text(os.path.join(refs_dir, f"{role_name}-prompt.md"), f"# {title} Subagent Prompt\n\n{body}")
+def _copy_or_render_reference(src_ref: str, dst_ref: str, adapter: dict[str, Any]) -> None:
+    if src_ref.endswith(".md"):
+        raw = read_text(src_ref)
+        if "{{READ_IMAGE_TOOL}}" in raw:
+            rendered = raw.replace("{{READ_IMAGE_TOOL}}", adapter["read_image_tool"])
+            write_text(dst_ref, rendered, executable=False)
+            return
+    copy_file_normalized(src_ref, dst_ref, executable=False)
 
 
 def _populate_sliced_skill(
@@ -163,7 +154,7 @@ def _populate_sliced_skill(
         src_ref = os.path.join(refs_dir, ref_rel)
         if not os.path.isfile(src_ref):
             raise FileNotFoundError(f"Manifest reference missing for skill '{skill_name}': {src_ref}")
-        copy_file_normalized(src_ref, os.path.join(skill_dir, "references", ref_rel), executable=False)
+        _copy_or_render_reference(src_ref, os.path.join(skill_dir, "references", ref_rel), adapter)
 
     dst_scripts = os.path.join(skill_dir, "scripts")
     for script_rel in spec.get("scripts") or []:
@@ -232,10 +223,8 @@ def _populate_sliced_skill(
 def build_into(target_root: str) -> None:
     meta = read_json(os.path.join(CORE_DIR, "plugin.meta.json"))
     manifest = read_json(os.path.join(CORE_DIR, "skill_manifest.json"))
-    prompts_dir = os.path.join(CORE_DIR, "prompts")
     assets_dir = os.path.join(CORE_DIR, "assets")
 
-    evaluator_prompts: list[dict[str, str]] = list(manifest.get("evaluator_prompts") or [])
     skill_specs: dict[str, dict[str, Any]] = dict(manifest.get("skills") or {})
 
     # 1. Antigravity plugin
@@ -266,12 +255,6 @@ def build_into(target_root: str) -> None:
             adapter=agy_adapter,
             meta=meta,
         )
-    _render_evaluator_prompts(
-        evaluator_prompts=evaluator_prompts,
-        prompts_dir=prompts_dir,
-        adapter=agy_adapter,
-        refs_dir=os.path.join(agy_root, "skills", "auto-refine", "references"),
-    )
 
     # 2. Claude Code plugin
     cc_adapter = read_json(os.path.join(CORE_DIR, "adapters", "claude-code.json"))
@@ -298,12 +281,6 @@ def build_into(target_root: str) -> None:
             adapter=cc_adapter,
             meta=meta,
         )
-    _render_evaluator_prompts(
-        evaluator_prompts=evaluator_prompts,
-        prompts_dir=prompts_dir,
-        adapter=cc_adapter,
-        refs_dir=os.path.join(cc_root, "skills", "auto-refine", "references"),
-    )
 
     # 3. OpenAI Codex plugin
     codex_adapter = read_json(os.path.join(CORE_DIR, "adapters", "codex.json"))
@@ -346,12 +323,6 @@ def build_into(target_root: str) -> None:
             adapter=codex_adapter,
             meta=meta,
         )
-    _render_evaluator_prompts(
-        evaluator_prompts=evaluator_prompts,
-        prompts_dir=prompts_dir,
-        adapter=codex_adapter,
-        refs_dir=os.path.join(codex_root, "skills", "auto-refine", "references"),
-    )
 
     # 4. Root Marketplace manifests
     write_json(
