@@ -9,24 +9,24 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Hosts-Antigravity%20%C2%B7%20Claude%20Code%20%C2%B7%20Codex-0F172A?labelColor=1E293B&color=0284C7" alt="Hosts: Antigravity, Claude Code, Codex">
-  <img src="https://img.shields.io/badge/Targets-macOS%20%C2%B7%20iOS%20%C2%B7%20iPadOS%20%C2%B7%20Web-0F172A?labelColor=1E293B&color=0284C7" alt="Targets: macOS, iOS, iPadOS, Web">
+  <img src="https://img.shields.io/badge/Hosts-Antigravity%20%C2%B7%20Codex%20%C2%B7%20Claude%20Code-0F172A?labelColor=1E293B&color=0284C7" alt="Hosts: Antigravity, Codex, Claude Code">
   <img src="https://img.shields.io/badge/License-Apache_2.0--NC-0F172A?labelColor=1E293B&color=0284C7" alt="License: Apache 2.0-NC">
 </p>
 
 ## The Refinement Loop
 
-Auto Refine drives your app with real input, inspects the recorded frames through blind read-only subagents, fixes confirmed defects, and refreshes the comparison report on every pass until your goal or deadline is reached.
+Auto Refine discovers reachable screens and paths, drives your app with real input, inspects the recorded frames through blind read-only subagents, fixes confirmed defects, and refreshes the comparison report on every pass until your goal or deadline is reached.
 
 ```mermaid
 flowchart LR
-  record["Record<br/>Real-input run &amp; video"]
-  audit["Audit<br/>Blind visual &amp; behavior QA"]
-  fix["Fix<br/>Patch defects &amp; re-verify"]
-  report["Report<br/>Diff viewer &amp; exploration map"]
+  map["Map<br/>Discover screens &amp; paths"]
+  record["Record<br/>Real input + video"]
+  audit["Audit<br/>Blind frame review"]
+  fix["Fix<br/>Patch &amp; verify"]
+  report["Report<br/>Diffs &amp; app map"]
 
-  record --> audit --> fix --> report
-  report -. "Next round until goal or deadline" .-> record
+  map --> record --> audit --> fix --> report
+  report -. "Repeat until done" .-> map
 ```
 
 ## Diff Viewer & Exploration Map
@@ -55,7 +55,7 @@ State your goal in plain language. Auto Refine detects whether you are building 
 
 ## Guarantees
 
-- **Real-input interaction only:** Interactive tests drive the app through hardware pointer and keyboard events on macOS, XCUITest touch and gesture synthesis on iOS and iPadOS, and Playwright browser events on web apps rather than accessibility shortcuts.
+- **Real-input interaction only:** Interactive tests drive the target through real input paths (such as hardware pointer and keyboard events on macOS, XCUITest touch and gesture synthesis on iOS and iPadOS, or Playwright browser events on web apps) rather than accessibility shortcuts.
 - **Synchronized continuity capture:** Native runtime probes log input, animation, and drawing intervals alongside recorded video so frame slicing focuses on real transitions instead of fixed wall-clock polling.
 - **Blind, read-only visual auditing:** Three isolated read-only subagents (`visual-auditor`, `behavior-observer`, and `behavior-judge`) inspect recorded frames from disk without seeing the app's source code, and paired behaviors require two-judge agreement.
 - **Fail-closed verification gates:** Sessions stop cleanly when a target lacks a real-input driver or synchronized recorder, when recorded frames go stale, or when a wall-clock deadline arrives before every observed behavior is implemented.
@@ -71,40 +71,40 @@ State your goal in plain language. Auto Refine detects whether you are building 
 > [!NOTE]
 > You can extend an active session at any time by asking for extra hours or additional rounds without losing recorded waves, exploration paths, or verified behavior verdicts.
 
-## Supported Platforms
-
-Requires `python3` and `ffmpeg` on the host machine, plus the platform prerequisites below.
-
-| Platform | Input & Capture Path | Prerequisites |
-| --- | --- | --- |
-| **macOS** | Hardware pointer and keyboard events with ScreenCaptureKit recording and AppKit continuity probe. | Xcode command-line tools, `cua-driver` or an isolated macOS VM worker, and Screen Recording permission. |
-| **iOS and iPadOS** | XCUITest touch, gesture, and simulator controls with synchronized Simulator video and UIKit continuity probe. | Xcode and iOS Simulator runtime. |
-| **Web and HTML prototypes** | Playwright pointer and keyboard events with Web Animations stepping and DOM inventory capture. | Node.js and Playwright with Chromium. |
-
 ## Installation
 
 ### Antigravity
 
 ```bash
-agy plugin install /path/to/auto-refine/plugins/antigravity
-```
-
-### Claude Code
-
-```bash
-claude plugin marketplace add /path/to/auto-refine
-claude plugin install auto-refine@auto-refine
+agy plugin install https://github.com/WeZZard/auto-refine/tree/main/plugins/antigravity
 ```
 
 ### OpenAI Codex
 
 ```bash
-codex plugin marketplace add /path/to/auto-refine
+codex plugin marketplace add WeZZard/auto-refine
 codex plugin add auto-refine@auto-refine
 ```
 
 > [!TIP]
 > On OpenAI Codex, you can optionally copy `plugins/codex/codex-agents/*.toml` into `~/.codex/agents/` or `.codex/agents/` to register `visual-auditor`, `behavior-observer`, and `behavior-judge` as named custom subagent roles. Without that step, the skill still dispatches isolated read-only subagents using its bundled reference prompts.
+
+### Claude Code
+
+```bash
+claude plugin marketplace add WeZZard/auto-refine
+claude plugin install auto-refine@auto-refine
+```
+
+## Prerequisites & Built-In Capture Drivers
+
+Auto Refine requires `python3` and `ffmpeg` on the host machine and works with any target platform that provides a real-input driver and synchronized video capture. Built-in probes and capture adapters are included for the targets below:
+
+| Built-In Driver | Input & Capture Path | Prerequisites |
+| --- | --- | --- |
+| **macOS** | Hardware pointer and keyboard events with ScreenCaptureKit recording and AppKit continuity probe. | Xcode command-line tools, `cua-driver` or an isolated macOS VM worker, and Screen Recording permission. |
+| **iOS and iPadOS** | XCUITest touch, gesture, and simulator controls with synchronized Simulator video and UIKit continuity probe. | Xcode and iOS Simulator runtime. |
+| **Web and HTML prototypes** | Playwright pointer and keyboard events with Web Animations stepping and DOM inventory capture. | Node.js and Playwright with Chromium. |
 
 ## License
 
