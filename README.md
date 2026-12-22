@@ -5,17 +5,20 @@ An autonomous prototype-to-native conversion, prototype synchronization, and mul
 ## Installation
 
 ### Antigravity
+
 ```bash
 agy plugin install /path/to/auto-refine/plugins/antigravity
 ```
 
 ### Claude Code
+
 ```bash
 claude plugin marketplace add /path/to/auto-refine
 claude plugin install auto-refine@auto-refine
 ```
 
 ### OpenAI Codex
+
 ```bash
 codex plugin marketplace add /path/to/auto-refine
 codex plugin add auto-refine@auto-refine
