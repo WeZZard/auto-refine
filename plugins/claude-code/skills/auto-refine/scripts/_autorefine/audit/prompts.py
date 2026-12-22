@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
+import stat
 from typing import Any
 
-from _autorefine.common import sha256_file
+from _autorefine.common import sha256_bytes
 
 ADAPTER_RUNTIME_PATH = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "adapter_runtime.json"))
 
@@ -50,6 +52,7 @@ def extract_verbatim_quotes(brief: dict[str, Any], *, require_non_empty: bool) -
 
 
 MAX_INLINE_GUIDELINE_CHARS = 65536
+MAX_INLINE_GUIDELINE_BYTES = MAX_INLINE_GUIDELINE_CHARS * 4
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
@@ -63,18 +66,48 @@ def _load_verified_guideline_content(guideline: dict[str, Any]) -> str:
         raise ValueError(f"Cached guideline '{title}' must not be a symlink: {saved_path}")
     if not saved_path.lower().endswith(".md"):
         raise ValueError(f"Cached guideline '{title}' must be a Markdown (.md) file: {saved_path}")
-    if not os.path.isfile(saved_path):
-        raise ValueError(f"Cached guideline file is missing for '{title}': {saved_path}")
     if not _SHA256_HEX_RE.match(expected_sha):
         raise ValueError(f"Cached guideline '{title}' is missing a valid 64-char SHA-256 digest in brief.json.")
-    actual_sha = sha256_file(saved_path)
+
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(saved_path, flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError(f"Cached guideline '{title}' must not be a symlink: {saved_path}") from exc
+        if exc.errno == errno.ENOENT:
+            raise ValueError(f"Cached guideline file is missing for '{title}': {saved_path}") from exc
+        raise ValueError(f"Failed to open cached guideline '{title}' ({saved_path}): {exc}") from exc
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Cached guideline '{title}' must be a regular file: {saved_path}")
+        chunks: list[bytes] = []
+        total = 0
+        limit = MAX_INLINE_GUIDELINE_BYTES + 1
+        while total < limit:
+            chunk = os.read(fd, min(65536, limit - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        raw_bytes = b"".join(chunks)
+    finally:
+        os.close(fd)
+
+    if len(raw_bytes) > MAX_INLINE_GUIDELINE_BYTES:
+        raise ValueError(
+            f"Cached guideline '{title}' exceeds maximum inline byte limit ({MAX_INLINE_GUIDELINE_BYTES} bytes); "
+            "store a concise excerpt via session_brief.py save-guideline."
+        )
+    actual_sha = sha256_bytes(raw_bytes)
     if actual_sha != expected_sha:
         raise ValueError(
             f"Cached guideline SHA-256 mismatch for '{title}' ({saved_path}): "
             f"expected {expected_sha}, got {actual_sha}."
         )
-    with open(saved_path, "r", encoding="utf-8") as fh:
-        content = fh.read().strip()
+    content = raw_bytes.decode("utf-8").strip()
     if not content:
         raise ValueError(f"Cached guideline file is empty for '{title}': {saved_path}")
     if len(content) > MAX_INLINE_GUIDELINE_CHARS:

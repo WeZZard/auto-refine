@@ -119,7 +119,7 @@ def validate_config_dict(cfg: dict[str, Any]) -> list[str]:
             val = cfg[key]
             if not isinstance(val, str):
                 errors.append(f"'{key}' must be a string or null when provided")
-            elif key in ("record_command", "auditor_reasoning_effort") and not val.strip():
+            elif key in ("record_command", "auditor_model", "auditor_reasoning_effort") and not val.strip():
                 errors.append(f"'{key}' must be a non-empty string or null")
     return errors
 

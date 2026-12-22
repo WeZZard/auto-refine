@@ -30,7 +30,7 @@ def label_for_interaction_frame(filename: str) -> str:
         return "settled"
     ms = _parse_ms_from_filename(base)
     if ms is not None:
-        return f"+{ms}ms"
+        return f"{ms:+d}ms"
     return os.path.splitext(base)[0]
 
 

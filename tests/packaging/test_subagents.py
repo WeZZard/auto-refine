@@ -61,6 +61,8 @@ class SubagentPackagingTests(unittest.TestCase):
                 self.assertIn("`EnableMCPTools` / `enable_mcp_tools: false`", section)
                 self.assertIn("`EnableSubagentTools` / `enable_subagent_tools: false`", section)
                 self.assertIn("auditor_model", section)
+                self.assertIn("exposed `invoke_subagent` model choices", section)
+                self.assertIn("ignoring foreign overrides like `opus`", section)
                 self.assertIn("no separate reasoning-effort parameter", section)
                 self.assertIn("AGENTS.md", section)
 
@@ -84,7 +86,7 @@ class SubagentPackagingTests(unittest.TestCase):
                 self.assertIn('subagent_type: "Explore"', section)
                 self.assertIn("ignoring Antigravity tier names like `pro`; default `opus`", section)
                 self.assertIn("auditor_reasoning_effort", section)
-                self.assertIn("`low`, `medium`, `high`, `max`; falling back to `high`", section)
+                self.assertIn("`low`, `medium`, `high`, `xhigh`, `max`; falling back to `high`", section)
                 self.assertIn("v2.1.292+", section)
                 self.assertIn("parallel-read batching", section)
 

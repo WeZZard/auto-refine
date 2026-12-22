@@ -50,9 +50,30 @@ def _sanitize_observer_frame_label(label: str) -> str:
     return "frame"
 
 
-def _stable_observer_job_id(scenario_id: str, pair_id: str) -> str:
-    digest = hashlib.sha256(f"{scenario_id}\0{pair_id}".encode("utf-8")).hexdigest()[:12]
-    return f"obs_{digest}"
+def _stable_observer_job_id(scenario_id: str, pair_id: str, capture_digest: str) -> str:
+    pair_digest = hashlib.sha256(f"{scenario_id}\0{pair_id}".encode("utf-8")).hexdigest()[:12]
+    return f"obs_{pair_digest}_{capture_digest[:8]}"
+
+
+def _observation_matches_capture(
+    beh: dict[str, Any],
+    *,
+    session_abs: str,
+    current_app_hashes: set[str],
+) -> bool:
+    obs = beh.get("app_observation")
+    if not isinstance(obs, dict) or not str(obs.get("then_app") or "").strip():
+        return False
+    recorded_frames = [str(f).strip() for f in (obs.get("frames") or []) if str(f).strip()]
+    if not recorded_frames:
+        return True
+    for raw_frame in recorded_frames:
+        resolved = raw_frame if os.path.isabs(raw_frame) else os.path.join(session_abs, raw_frame)
+        if not os.path.isfile(resolved):
+            return False
+        if sha256_file(resolved) not in current_app_hashes:
+            return False
+    return True
 
 
 def prepare_pair_jobs(
@@ -137,24 +158,32 @@ def prepare_pair_jobs(
                 f"Zero verified app frames found for scenario '{sid}'" + (f" (pair '{pid}')" if pid else "") + "."
             )
 
-        obs_job_id = _stable_observer_job_id(sid, pid)
+        app_frame_hashes: list[str] = []
+        capture_hasher = hashlib.sha256()
+        attempt_hasher = hashlib.sha256()
+        for f_i, (_lbl, src_p) in enumerate(src_raw):
+            attempt_hasher.update(f"src:{f_i}:{sha256_file(src_p)}\n".encode("utf-8"))
+        for f_i, (_lbl, app_p) in enumerate(app_raw):
+            f_sha = sha256_file(app_p)
+            app_frame_hashes.append(f_sha)
+            capture_hasher.update(f"{f_i}:{f_sha}\n".encode("utf-8"))
+            attempt_hasher.update(f"app:{f_i}:{f_sha}\n".encode("utf-8"))
+        capture_digest = capture_hasher.hexdigest()
+        current_app_hash_set = set(app_frame_hashes)
+
+        obs_job_id = _stable_observer_job_id(sid, pid, capture_digest)
         obs_job_dir = os.path.join(observer_root, obs_job_id)
-        if os.path.exists(obs_job_dir):
-            shutil.rmtree(obs_job_dir)
         obs_frames_dir = os.path.join(obs_job_dir, "frames")
         os.makedirs(obs_frames_dir, exist_ok=True)
 
         obs_staged_app: list[str] = []
-        attempt_hasher = hashlib.sha256()
-        for f_i, (_lbl, src_p) in enumerate(src_raw):
-            attempt_hasher.update(f"src:{f_i}:{sha256_file(src_p)}\n".encode("utf-8"))
         for f_i, (lbl, app_p) in enumerate(app_raw):
             obs_lbl = _sanitize_observer_frame_label(lbl)
             dst_obs = os.path.join(obs_frames_dir, f"app_{f_i:02d}_{obs_lbl}.png")
             os.makedirs(os.path.dirname(dst_obs), exist_ok=True)
-            link_or_copy_file(app_p, dst_obs)
+            if not os.path.isfile(dst_obs):
+                shutil.copy2(app_p, dst_obs)
             obs_staged_app.append(dst_obs)
-            attempt_hasher.update(f"app:{f_i}:{sha256_file(app_p)}\n".encode("utf-8"))
 
         obs_token_map: dict[str, str] = {}
         trigger_lines: list[str] = []
@@ -178,8 +207,7 @@ def prepare_pair_jobs(
             fh.write(obs_prompt)
 
         all_observed = all(
-            isinstance(b.get("app_observation"), dict)
-            and bool(str((b.get("app_observation") or {}).get("then_app") or "").strip())
+            _observation_matches_capture(b, session_abs=session_abs, current_app_hashes=current_app_hash_set)
             for b in beh_list
         )
 
@@ -205,8 +233,8 @@ def prepare_pair_jobs(
                 staged_source.append(dst_p)
             staged_app = []
             for f_i, (lbl, app_p) in enumerate(app_raw):
-                safe_lbl = re.sub(r"[^a-zA-Z0-9_+-]+", "_", lbl)
-                dst_p = os.path.join(judge_frames_dir, f"app_{f_i:02d}_{safe_lbl}.png")
+                obs_lbl = _sanitize_observer_frame_label(lbl)
+                dst_p = os.path.join(judge_frames_dir, f"app_{f_i:02d}_{obs_lbl}.png")
                 link_or_copy_file(app_p, dst_p)
                 staged_app.append(dst_p)
 

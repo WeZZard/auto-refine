@@ -138,12 +138,14 @@ class AdapterRuntimeTests(unittest.TestCase):
                 self.assertIsNone(cfg["auditor_model"])
                 self.assertIsNone(cfg["auditor_reasoning_effort"])
 
-                # Blank whitespace string in an existing config must fail validation, while arbitrary host tokens pass.
-                cfg["auditor_reasoning_effort"] = "   "
-                with open(cfg_path, "w", encoding="utf-8") as fh:
-                    json.dump(cfg, fh, indent=2)
-                proc_blank = run_python(controller, "validate-config", "--config", cfg_path)
-                self.assertNotEqual(proc_blank.returncode, 0, f"{platform} validate-config must reject blank effort")
+                # Blank whitespace strings in an existing config must fail validation, while arbitrary host tokens pass.
+                for blank_key in ("auditor_model", "auditor_reasoning_effort"):
+                    bad_cfg = dict(cfg)
+                    bad_cfg[blank_key] = "   "
+                    with open(cfg_path, "w", encoding="utf-8") as fh:
+                        json.dump(bad_cfg, fh, indent=2)
+                    proc_blank = run_python(controller, "validate-config", "--config", cfg_path)
+                    self.assertNotEqual(proc_blank.returncode, 0, f"{platform} validate-config must reject blank {blank_key}")
 
                 cfg["auditor_reasoning_effort"] = "persistent"
                 with open(cfg_path, "w", encoding="utf-8") as fh:
