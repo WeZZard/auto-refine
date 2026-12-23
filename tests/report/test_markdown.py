@@ -8,6 +8,7 @@ import unittest
 
 from _autorefine.ledger import init_behaviors_file
 from _autorefine.report import build_report
+from _autorefine.session import init_or_update_brief
 from tests.support.builders import SessionBuilder
 from tests.support.files import read_text
 
@@ -18,13 +19,22 @@ class ReportMarkdownTests(unittest.TestCase):
         sb = SessionBuilder(tmp)
         sdir = sb.path("session")
         sb.exploration_map(os.path.join(sdir, "exploration_map.json"))
+        init_or_update_brief(
+            os.path.join(sdir, "brief.json"),
+            source_kind="prototype",
+            source_paths=[sb.path("proto.html")],
+            instructions=["Build app."],
+            destination_name="destination_app",
+            destination_target="AppMac",
+            destination_platform="macOS",
+        )
         fpng = sb.png("f.png")
-        init_behaviors_file(sb.behaviors_path(sdir), source_label="Product A", app_label="Product B")
+        init_behaviors_file(sb.behaviors_path(sdir))
         sb.behavior(
             sdir,
             "b1",
             frames=[fpng],
-            scenario_id="sc1",
+            edge_id="e0",
             title="Toolbar status",
             given="Toolbar visible.",
             when="View header.",
@@ -34,10 +44,10 @@ class ReportMarkdownTests(unittest.TestCase):
         rep = build_report(session_dir=sdir)
         md_txt = read_text(rep["summary_md"])
         html_txt = read_text(rep["index_html"])
-        self.assertNotIn("Product A", md_txt)
-        self.assertNotIn("Product B", md_txt)
-        self.assertNotIn("Product A", html_txt)
-        self.assertNotIn("Product B", html_txt)
+        self.assertNotIn("source_artifact", md_txt)
+        self.assertNotIn("destination_app", md_txt)
+        self.assertNotIn("source_artifact", html_txt)
+        self.assertNotIn("destination_app", html_txt)
 
     def test_pipes_and_newlines_stay_in_one_row(self) -> None:
         tmp = self.enterContext(tempfile.TemporaryDirectory())
@@ -50,7 +60,7 @@ class ReportMarkdownTests(unittest.TestCase):
             sdir,
             "b_pipe",
             frames=[fpng],
-            scenario_id="sc1",
+            edge_id="e0",
             title="Status | Pill",
             given="Toolbar visible.",
             when="View header.",

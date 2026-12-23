@@ -14,21 +14,20 @@ from tests.support.media import make_png
 
 
 class ObserverIsolationTests(unittest.TestCase):
-    def test_observer_paths_hide_matching_behavior_pair_and_scenario_ids(self) -> None:
+    def test_observer_paths_hide_matching_behavior_and_edge_ids(self) -> None:
         tmp = self.enterContext(tempfile.TemporaryDirectory())
         sb = SessionBuilder(tmp)
         sdir = sb.paired_session("session")
         src_caps = os.path.join(tmp, "src_caps")
         app_caps = os.path.join(tmp, "app_caps")
-        src_img = os.path.join(src_caps, "panel_open", "device_panel_open", "before.png")
-        app_img = os.path.join(app_caps, "panel_open", "device_panel_open", "before.png")
+        src_img = os.path.join(src_caps, "device_panel_open", "before.png")
+        app_img = os.path.join(app_caps, "device_panel_open", "before.png")
         make_png(src_img)
         make_png(app_img)
         sb.behavior(
             sdir,
             "device_panel_open",
-            scenario_id="panel_open",
-            pair_id="device_panel_open",
+            edge_id="device_panel_open",
             frames=[src_img],
             title="Device panel opens",
             given="Canvas visible.",
@@ -41,9 +40,7 @@ class ObserverIsolationTests(unittest.TestCase):
         obs_text = read_text(obs_prompt_path)
 
         self.assertNotIn("device_panel_open", obs_prompt_path)
-        self.assertNotIn("panel_open", obs_prompt_path)
         self.assertNotIn("device_panel_open", obs_text)
-        self.assertNotIn("panel_open", obs_text)
         self.assertRegex(obs_prompt_path, r"observer/obs_[0-9a-f]{12}_[0-9a-f]{8}/observe_app_prompt\.md$")
 
     def test_observer_staging_preserves_recorded_frames_across_rounds(self) -> None:
@@ -52,16 +49,16 @@ class ObserverIsolationTests(unittest.TestCase):
         sdir = sb.paired_session("session")
         src_caps = os.path.join(tmp, "src_caps")
         app_caps = os.path.join(tmp, "app_caps")
-        make_png(os.path.join(src_caps, "sc_a.png"), color="red")
-        make_png(os.path.join(app_caps, "sc_a.png"), color="red")
-        make_png(os.path.join(src_caps, "sc_b.png"), color="blue")
-        make_png(os.path.join(app_caps, "sc_b.png"), color="blue")
-        sb.behavior(sdir, "beh_a", scenario_id="sc_a", frames=[os.path.join(src_caps, "sc_a.png")])
-        sb.behavior(sdir, "beh_b", scenario_id="sc_b", frames=[os.path.join(src_caps, "sc_b.png")])
+        make_png(os.path.join(src_caps, "e_a.png"), color="red")
+        make_png(os.path.join(app_caps, "e_a.png"), color="red")
+        make_png(os.path.join(src_caps, "e_b.png"), color="blue")
+        make_png(os.path.join(app_caps, "e_b.png"), color="blue")
+        sb.behavior(sdir, "beh_a", edge_id="e_a", frames=[os.path.join(src_caps, "e_a.png")])
+        sb.behavior(sdir, "beh_b", edge_id="e_b", frames=[os.path.join(src_caps, "e_b.png")])
 
         plan1 = sb.prepare(sdir, src_caps, app_caps)
-        job_a = next(j for j in plan1["jobs"] if j["scenario_id"] == "sc_a")
-        job_b_before = next(j for j in plan1["jobs"] if j["scenario_id"] == "sc_b")
+        job_a = next(j for j in plan1["jobs"] if j["edge_id"] == "e_a")
+        job_b_before = next(j for j in plan1["jobs"] if j["edge_id"] == "e_b")
         a_staged_frame = job_a["app_frames"][0]
         with open(a_staged_frame, "rb") as fh:
             a_original_bytes = fh.read()
@@ -72,32 +69,31 @@ class ObserverIsolationTests(unittest.TestCase):
             sdir,
             "beh_a",
             judge1_verdict="implemented",
-            judge1_note="Verified source_00_sc_a.png and app_00_sc_a.png.",
+            judge1_note="Verified source_00_settled.png and app_00_settled.png.",
             judge2_verdict="implemented",
-            judge2_note="Verified source_00_sc_a.png and app_00_sc_a.png.",
+            judge2_note="Verified source_00_settled.png and app_00_settled.png.",
         )
 
-        # Scenario A is now implemented, so only Scenario B is active in the next prepare pass.
         plan2 = sb.prepare(sdir, src_caps, app_caps)
-        self.assertEqual([j["scenario_id"] for j in plan2["jobs"]], ["sc_b"])
+        self.assertEqual([j["edge_id"] for j in plan2["jobs"]], ["e_b"])
         job_b_after = plan2["jobs"][0]
         self.assertEqual(job_b_after["observe_app_prompt"], job_b_before["observe_app_prompt"])
         self.assertNotEqual(os.path.dirname(job_b_after["observe_app_prompt"]), os.path.dirname(job_a["observe_app_prompt"]))
         with open(a_staged_frame, "rb") as fh:
-            self.assertEqual(fh.read(), a_original_bytes, "Preparing B must not overwrite A's recorded observer frame")
+            self.assertEqual(fh.read(), a_original_bytes)
 
-    def test_recapturing_shared_pair_preserves_completed_evidence_and_requires_fresh_observation(self) -> None:
+    def test_recapturing_shared_edge_preserves_completed_evidence_and_requires_fresh_observation(self) -> None:
         tmp = self.enterContext(tempfile.TemporaryDirectory())
         sb = SessionBuilder(tmp)
         sdir = sb.paired_session("session")
         src_caps = os.path.join(tmp, "src_caps")
         app_caps = os.path.join(tmp, "app_caps")
-        src_img = os.path.join(src_caps, "sc_shared", "p_shared", "before.png")
-        app_img = os.path.join(app_caps, "sc_shared", "p_shared", "before.png")
+        src_img = os.path.join(src_caps, "e_shared", "before.png")
+        app_img = os.path.join(app_caps, "e_shared", "before.png")
         make_png(src_img, color="red")
         make_png(app_img, color="red")
-        sb.behavior(sdir, "beh_1", scenario_id="sc_shared", pair_id="p_shared", frames=[src_img])
-        sb.behavior(sdir, "beh_2", scenario_id="sc_shared", pair_id="p_shared", frames=[src_img])
+        sb.behavior(sdir, "beh_1", edge_id="e_shared", frames=[src_img])
+        sb.behavior(sdir, "beh_2", edge_id="e_shared", frames=[src_img])
 
         plan1 = sb.prepare(sdir, src_caps, app_caps)
         red_staged_frame = plan1["jobs"][0]["app_frames"][0]
@@ -116,7 +112,6 @@ class ObserverIsolationTests(unittest.TestCase):
             judge2_note="Verified source_00_before.png and app_00_before.png.",
         )
 
-        # Recapture the same shared pair with blue pixels while beh_2 remains active.
         make_png(app_img, color="blue")
         plan2 = sb.prepare(sdir, src_caps, app_caps)
         job2 = plan2["jobs"][0]
@@ -124,7 +119,7 @@ class ObserverIsolationTests(unittest.TestCase):
         self.assertIsNone(job2["judge_1_prompt"])
         self.assertNotEqual(job2["app_frames"][0], red_staged_frame)
         with open(red_staged_frame, "rb") as fh:
-            self.assertEqual(fh.read(), red_bytes, "Completed beh_1 recorded frame must remain immutable after recapture")
+            self.assertEqual(fh.read(), red_bytes)
 
     def test_observer_sanitizes_descriptive_frame_basenames_and_matches_judge_filenames(self) -> None:
         tmp = self.enterContext(tempfile.TemporaryDirectory())
@@ -133,7 +128,7 @@ class ObserverIsolationTests(unittest.TestCase):
         src_caps = os.path.join(tmp, "src_caps")
         app_caps = os.path.join(tmp, "app_caps")
         for root in (src_caps, app_caps):
-            folder = os.path.join(root, "sc1", "p1")
+            folder = os.path.join(root, "e1")
             make_png(os.path.join(folder, "panel_opens.png"))
             make_png(os.path.join(folder, "before.png"))
             make_png(os.path.join(folder, "t_0120ms.png"))
@@ -143,9 +138,8 @@ class ObserverIsolationTests(unittest.TestCase):
         sb.behavior(
             sdir,
             "b1",
-            scenario_id="sc1",
-            pair_id="p1",
-            frames=[os.path.join(src_caps, "sc1", "p1", "before.png")],
+            edge_id="e1",
+            frames=[os.path.join(src_caps, "e1", "before.png")],
         )
 
         plan = sb.prepare(sdir, src_caps, app_caps)
@@ -166,13 +160,13 @@ class ObserverIsolationTests(unittest.TestCase):
         tmp = self.enterContext(tempfile.TemporaryDirectory())
         sb = SessionBuilder(tmp)
         sdir = sb.paired_session("session")
-        src_caps, app_caps = sb.capture_dirs("sc1")
+        src_caps, app_caps = sb.capture_dirs("e1")
         secret_id = "panel_slides_in_280ms_from_right"
         sb.behavior(
             sdir,
             secret_id,
-            scenario_id="sc1",
-            frames=[os.path.join(src_caps, "sc1.png")],
+            edge_id="e1",
+            frames=[os.path.join(src_caps, "e1.png")],
             title="Slide in",
             given="Canvas visible.",
             when="Click MacBook-Air.",
@@ -189,15 +183,15 @@ class ObserverIsolationTests(unittest.TestCase):
         self.assertNotIn("280 ms", obs_text)
         for _, _, files in os.walk(obs_dir):
             for fn in files:
-                self.assertFalse(fn.startswith("source_"), f"Source frame {fn} sits in observer directory")
-                self.assertFalse(fn.startswith("judge_"), f"Judge prompt {fn} sits in observer directory")
+                self.assertFalse(fn.startswith("source_"))
+                self.assertFalse(fn.startswith("judge_"))
 
     def test_judge_prompts_wait_for_observation(self) -> None:
         tmp = self.enterContext(tempfile.TemporaryDirectory())
         sb = SessionBuilder(tmp)
         sdir = sb.paired_session("session")
-        src_caps, app_caps = sb.capture_dirs("sc1")
-        sb.behavior(sdir, "b1", scenario_id="sc1", frames=[os.path.join(src_caps, "sc1.png")])
+        src_caps, app_caps = sb.capture_dirs("e1")
+        sb.behavior(sdir, "b1", edge_id="e1", frames=[os.path.join(src_caps, "e1.png")])
 
         before_obs = sb.prepare(sdir, src_caps, app_caps)
         job_before = before_obs["jobs"][0]
@@ -216,8 +210,8 @@ class ObserverIsolationTests(unittest.TestCase):
         tmp = self.enterContext(tempfile.TemporaryDirectory())
         sb = SessionBuilder(tmp)
         sdir = sb.paired_session("session")
-        src_caps, app_caps = sb.capture_dirs("sc1")
-        sb.behavior(sdir, "b1", scenario_id="sc1", frames=[os.path.join(src_caps, "sc1.png")])
+        src_caps, app_caps = sb.capture_dirs("e1")
+        sb.behavior(sdir, "b1", edge_id="e1", frames=[os.path.join(src_caps, "e1.png")])
 
         with self.assertRaisesRegex(ValueError, "at least one verified image"):
             record_app_observation(sb.behaviors_path(sdir), behavior_id="b1", then_app="Panel opens.", app_frames=[])

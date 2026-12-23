@@ -17,8 +17,8 @@ class ReconcileTests(unittest.TestCase):
         tmp = self.enterContext(tempfile.TemporaryDirectory())
         sb = SessionBuilder(tmp)
         sdir = sb.paired_session("session")
-        src_caps, app_caps = sb.capture_dirs("sc1")
-        sb.behavior(sdir, "b1", scenario_id="sc1", frames=[os.path.join(src_caps, "sc1.png")])
+        src_caps, app_caps = sb.capture_dirs("e1")
+        sb.behavior(sdir, "b1", edge_id="e1", frames=[os.path.join(src_caps, "e1.png")])
 
         with self.assertRaisesRegex(ValueError, "no prepared pair_audit_jobs plan"):
             sb.reconcile(sdir, "b1", judge1_verdict="implemented", judge2_verdict="implemented")
@@ -58,12 +58,12 @@ class ReconcileTests(unittest.TestCase):
         boot = sb.bootstrap(
             cfg,
             "--mode", "rounds", "--rounds", "1",
-            "--source-path", proto, "--source-kind", "html_wireframe",
+            "--source-path", proto, "--source-kind", "prototype",
             "--instruction", "Build macOS app.",
         )
         sdir = boot["session_dir"]
-        src_caps, app_caps = sb.capture_dirs("sc1")
-        sb.behavior(sdir, "b1", scenario_id="sc1", frames=[os.path.join(src_caps, "sc1.png")])
+        src_caps, app_caps = sb.capture_dirs("e1")
+        sb.behavior(sdir, "b1", edge_id="e1", frames=[os.path.join(src_caps, "e1.png")])
         sb.judged_ready(sdir, "b1", src_caps, app_caps)
 
         ok = sb.reconcile(
@@ -108,8 +108,8 @@ class ReconcileTests(unittest.TestCase):
         tmp = self.enterContext(tempfile.TemporaryDirectory())
         sb = SessionBuilder(tmp)
         sdir = sb.paired_session("session")
-        src_caps, app_caps = sb.capture_dirs("sc1")
-        sb.behavior(sdir, "b1", scenario_id="sc1", frames=[os.path.join(src_caps, "sc1.png")])
+        src_caps, app_caps = sb.capture_dirs("e1")
+        sb.behavior(sdir, "b1", edge_id="e1", frames=[os.path.join(src_caps, "e1.png")])
         sb.judged_ready(sdir, "b1", src_caps, app_caps)
 
         sb.reconcile(
@@ -139,8 +139,8 @@ class ReconcileTests(unittest.TestCase):
         tmp = self.enterContext(tempfile.TemporaryDirectory())
         sb = SessionBuilder(tmp)
         sdir = sb.paired_session("session")
-        src_caps, app_caps = sb.capture_dirs("sc1")
-        sb.behavior(sdir, "b1", scenario_id="sc1", frames=[os.path.join(src_caps, "sc1.png")])
+        src_caps, app_caps = sb.capture_dirs("e1")
+        sb.behavior(sdir, "b1", edge_id="e1", frames=[os.path.join(src_caps, "e1.png")])
         sb.judged_ready(sdir, "b1", src_caps, app_caps)
 
         sb.reconcile(
@@ -178,8 +178,8 @@ class ReconcileTests(unittest.TestCase):
         tmp = self.enterContext(tempfile.TemporaryDirectory())
         sb = SessionBuilder(tmp)
         sdir = sb.paired_session("session")
-        src_caps, app_caps = sb.capture_dirs("sc1")
-        sb.behavior(sdir, "b1", scenario_id="sc1", frames=[os.path.join(src_caps, "sc1.png")])
+        src_caps, app_caps = sb.capture_dirs("e1")
+        sb.behavior(sdir, "b1", edge_id="e1", frames=[os.path.join(src_caps, "e1.png")])
         sb.judged_ready(sdir, "b1", src_caps, app_caps)
 
         j1_payload = json.dumps(
@@ -208,8 +208,8 @@ class ReconcileTests(unittest.TestCase):
         tmp = self.enterContext(tempfile.TemporaryDirectory())
         sb = SessionBuilder(tmp)
         sdir = sb.paired_session("session")
-        src_caps, app_caps = sb.capture_dirs("sc1")
-        sb.behavior(sdir, "b1", scenario_id="sc1", frames=[os.path.join(src_caps, "sc1.png")])
+        src_caps, app_caps = sb.capture_dirs("e1")
+        sb.behavior(sdir, "b1", edge_id="e1", frames=[os.path.join(src_caps, "e1.png")])
         sb.judged_ready(sdir, "b1", src_caps, app_caps)
 
         mm_payload = json.dumps(

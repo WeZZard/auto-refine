@@ -1,81 +1,67 @@
-# Autonomous Exploration Path Discovery (`exploration_map.py`)
+# Autonomous Exploration State Graph & Interactive Discovery (`exploration_map.py`)
 
 ## 1. Core Principle: Zero-Confirmation Autonomous Discovery
 
-- **Never block the user to confirm exploration paths.** Users launch `auto-refine` expecting immediate progress, not hours of upfront manual path review.
-- Rely on live application inspection, available design specifications, navigation source code, existing tests, and general domain knowledge to map the app autonomously.
-- **Interleaved exploration and refinement:** Seed initial core paths right after launch, start optimizing the highest-priority path immediately, and expand `exploration_map.json` incrementally as new screens, sheets, menus, or controls are revealed.
+- **Never block the user to confirm exploration paths.** Seed initial launch states and high-priority edges autonomously, begin refining right away, and expand `exploration_map.json` as new screens, states, sheets, menus, or environment combinations are discovered.
 
-## 2. Discovering Actions from the Accessibility Tree
+## 2. Identifying Interactive Opportunities (`exploration_map.json` + `ui-capture`)
 
-Launch or inspect the running application and read its Accessibility Tree to understand both reachable screens and what actions each control supports:
+- At each state, discover controls from four surfaces:
+  1. **Accessibility Tree and menu bar:** macOS `cua-driver` (`AXButton`, `AXPopUpButton`, `AXTextField`, `AXTabGroup`, `AXScrollArea`, `AXOutline`, `AXTable`, `AXList`, `AXSheet`, `AXMenuBar`/`AXMenuItem` shortcuts, and focus attributes `AXMain`/`AXFocused`/`AXFocusedUIElement`); iOS/iPadOS `XCUIApplication().debugDescription`; Web Playwright accessibility snapshots.
+  2. **Responder chain and event handlers:** inspect `NSResponder` / `UIResponder`, `nextResponder`, target-action selectors, SwiftUI gestures/commands, or DOM event listeners to find interactive controls on custom views that lack accessibility labels.
+  3. **Keyboard shortcuts, focus loops, and arrow-key navigation:** exercise `Cmd+,`, `Cmd+W`, `Esc`, `Return`, `Space`, `Tab`/`Shift+Tab` key-view loops, and arrow keys (`Up`/`Down`/`Left`/`Right`) inside outline/table/list/tab containers.
+  4. **Runtime environment or dataset triggers:** exercise window resize handles, appearance toggles (`light`/`dark`), Reduce Motion, Simulator orientation/Dynamic Type controls, network toggles, and workspace or dataset switchers.
+- Use any surface to locate a target, but **always execute through real user input via `ui-capture`**—never `AXPress` or direct state injection.
+- Record every explored state and transition in `exploration_map.json` from the permanent virtual `entry` node using `launch`, `ui_action`, `environment_change`, and `dataset_change` edges.
 
-- **macOS (`cua-driver`)**: Snapshot the Accessibility Tree via `cua-driver` (`get_accessibility_tree` / `snapshot`) to inspect visible control roles (`AXButton`, `AXPopUpButton`, `AXTextField`, `AXTabGroup`, `AXScrollArea`, `AXOutline`, `AXTable`, `AXList`, `AXSheet`), titles, enabled states, and value attributes. Also inspect `AXMenuBar` / `AXMenuItem` (`AXMenuItemCmdChar`, `AXMenuItemCmdModifiers`) to discover menu-driven keyboard shortcuts alongside visible buttons, and read window/control focus attributes (`AXMain`, `AXFocused`, `AXFocusedUIElement`) to trace active window state and key-view focus order.
-- **iOS / iPadOS (`XCTest` / Simulator)**: Inspect `XCUIApplication().debugDescription` or accessibility identifiers/labels/traits (`button`, `tab`, `searchField`, `adjustable`, `sheet`) to enumerate interactive controls and navigation destinations.
-- **Web (Playwright / Chrome DevTools)**: Capture the accessibility snapshot (`role`, `name`, `expanded`, `selected`, `checked`, `disabled`, `href`) to trace routes, dialogs, forms, and interactive states.
+## 3. Managing `<session_dir>/exploration_map.json` (v2 Single-Root State Graph)
 
-Supplement the live Accessibility Tree with:
-1. Design specs or UI mockups (if present in the workspace).
-2. Navigation routers, view controllers, and window/sheet entry points in source code.
-3. Existing UI test scenarios.
-
-## 3. Managing `<session_dir>/exploration_map.json`
-
-Initialize the map once per session with the application's single launch screen (`--root-screen`):
+Initialize the map once per session (automatically seeded with the permanent virtual `{"id": "entry", "kind": "entry"}` node, which has no screen, no environment, and no dataset):
 
 ```bash
-python3 "$SKILL_SCRIPTS/exploration_map.py" init \
-  --map "$session_dir/exploration_map.json" \
-  --session-id "$session_id" \
-  --app-name "<AppName>" \
-  --platform "<Platform>" \
-  --root-screen "inbox_feed" \
-  --discovery-source accessibility_tree \
-  --discovery-source source_code
+python3 "$SKILL_SCRIPTS/exploration_map.py" init --map "$session_dir/exploration_map.json"
 ```
 
-### Canonical Ontology Rules (Screens vs. Paths vs. Defects)
+### Graph Ontology (`nodes[]` + `edges[]`)
 
-- **Canonical Screens (`screen_id`)**: Must match `^[a-z][a-z0-9_-]*$` and represent one logical UI destination or modal surface (`inbox_feed`, `image_detail`, `settings_sheet`). Never encode devices, orientations, Dark Mode, Dynamic Type sizes, test names, or prose descriptions into `screen_id`, `--entry-screen`, or `--scene-screen`.
-- **Do Not Pre-Register Unlinked Screens**: Only register screens via `upsert-path` steps (or immediately link any `upsert-screen` call in a path's `steps`) so `validate` and `build_report.py` never encounter orphan nodes. Use `delete-screen` or `delete-path` if you need to prune unused entries.
-- **Paths, Variants, and Direct Entry**: Every path MUST contain at least one step in `--steps-json` (use a self-step `root -> root` for root-only checks) with `entry_screen == steps[0].from_screen`. Represent device/orientation/appearance/Dynamic Type matrix runs via `--conditions-json` / `--tags` while reusing canonical screen IDs, and pass `--focus-screen` to showcase a destination scene in `Entrance Overview` without distorting `entry_screen`. If a test launches directly into a non-root screen not yet reached from `root_screen` by solid steps, pass `--direct-entry` so the graph draws a dashed bridge until solid steps connect it.
-- **Defect Scene Attribution**: `record-defect --scene-screen` never creates new screens; it MUST reference a canonical screen traversed by that `path_id` (and `--step-index` within `1..len(steps)`). Put orientation/state details in `--title` or `--before-note`.
-
-Register exploration paths (any screen referenced in `steps` is auto-registered if not yet present):
+- **Virtual entry node (`entry`):** Permanent root for every launch configuration (`launch` edges always start at `entry` and target a state node). Never attach `screen`, `environment`, or `dataset_id` to `entry`.
+- **State nodes (`kind: "state"`):** Self-contained `(screen, environment, dataset_id)` tuples. `screen` must be a canonical lowercase slug (`^[a-z][a-z0-9_-]*$`) naming one logical UI screen or modal (`devices_canvas`, `detail_panel`, `comment_sheet`).
+- **Typed edges (`edges[]`):**
+  - `launch`: `entry -> state` (initial launch under a chosen environment and dataset).
+  - `ui_action`: `state -> state` (click, tap, drag, keyboard shortcut, or responder-chain action; record `action` and `surface: {"kind": "...", "target": "..."}`).
+  - `environment_change`: `state -> state` (mid-flow appearance switch, window resize, rotation, or network change; record `delta: {...}`).
+  - `dataset_change`: `state -> state` (mid-flow dataset swap or child scenario dataset; record `dataset_id`).
+- **Captures & linkage:** Attach `source_capture`, `initial_capture`, and `final_capture` directly on each edge (`record-capture`), link `behavior_ids[]` to `behaviors.json`, and store defects separately in `<session_dir>/defects.json` referencing `node_ids[]`, `edge_ids[]`, and `behavior_ids[]`.
 
 ```bash
-python3 "$SKILL_SCRIPTS/exploration_map.py" upsert-path \
+python3 "$SKILL_SCRIPTS/exploration_map.py" upsert-node \
   --map "$session_dir/exploration_map.json" \
-  --path-id "open_detail_and_comment" \
-  --title "Open Artifact Detail & Add Comment" \
-  --priority P0 \
-  --entry-screen "inbox_feed" \
-  --focus-screen "artifact_detail" \
-  --conditions-json '{"device":"iPhone 18 Pro","orientation":"portrait","appearance":"light"}' \
-  --discovery-source accessibility_tree \
-  --steps-json '[
-    {"from_screen":"inbox_feed","to_screen":"artifact_detail","action":"Select artifact row","accessibility_target":"button: Artifact Row","expected_outcome":"Detail canvas opens"},
-    {"from_screen":"artifact_detail","to_screen":"comment_sheet","action":"Tap Comment button","accessibility_target":"button: Add Comment","expected_outcome":"Comment sheet rises cleanly"}
-  ]'
+  --node-id "s0" --screen "devices_canvas" --title "Devices" \
+  --environment-json '{"appearance":"light","window_size":"1280x800","network":"online"}' \
+  --dataset-id "standard_devices"
+
+python3 "$SKILL_SCRIPTS/exploration_map.py" upsert-edge \
+  --map "$session_dir/exploration_map.json" \
+  --edge-id "e0" --kind launch --from-node "entry" --to-node "s0" \
+  --behavior-ids "devices_list_loads" --status pending
+
+python3 "$SKILL_SCRIPTS/exploration_map.py" upsert-edge \
+  --map "$session_dir/exploration_map.json" \
+  --edge-id "e1" --kind ui_action --from-node "s0" --to-node "s1" \
+  --action "Select MacBook-Air" \
+  --surface-json '{"kind":"responder_chain","target":"selectDevice:"}' \
+  --behavior-ids "device_panel_open" --status pending
+
+python3 "$SKILL_SCRIPTS/exploration_map.py" upsert-edge \
+  --map "$session_dir/exploration_map.json" \
+  --edge-id "e2" --kind environment_change --from-node "s1" --to-node "s2" \
+  --delta-json '{"appearance":"dark","window_size":"760x800"}' \
+  --behavior-ids "detail_adapts_dark_compact" --status pending
 ```
 
-Validate single-root connectivity and check remaining work at any time (especially after initial seeding, before `build_report.py`, and after context compaction):
+Validate single-root reachability from `entry` and inspect summary coverage at any time:
 
 ```bash
 python3 "$SKILL_SCRIPTS/exploration_map.py" validate --map "$session_dir/exploration_map.json"
 python3 "$SKILL_SCRIPTS/exploration_map.py" summary --map "$session_dir/exploration_map.json"
 ```
-
-## 4. Desktop Keyboard Ergonomics & Focus Traversal Paths (`macos` / `web`)
-
-When targeting desktop applications (`macos` or desktop `web`), do not limit exploration paths to pointer clicks. Seed explicit keyboard-driven exploration paths and steps that exercise:
-
-- **Standard macOS Window & App Shortcuts:**
-  - `Cmd+,`: Open Settings/Preferences (when a Settings menu item or window exists) and verify window presentation and dismissal.
-  - `Cmd+W`: Close the active window or modal sheet and verify clean reopen or state retention afterward.
-  - `Esc`: Dismiss a modal sheet, popover, or menu, or cancel inline editing cleanly without leaving stranded focus rings or half-dismissed chrome.
-  - `Return` / `Enter`: Activate the default button or confirm focused submission/navigation.
-  - `Space`: Toggle focused buttons, checkboxes, disclosures, or segmented controls.
-- **Full Keyboard Focus Loop & Container Navigation:**
-  - `Tab` and `Shift+Tab` key-view traversal across toolbar, sidebar, and main content controls, verifying a predictable loop with zero focus traps and crisp unclipped focus rings.
-  - Arrow keys (`Up` / `Down` / `Left` / `Right`) inside `AXOutline`, `AXTable`, `AXList`, and `AXTabGroup` containers to validate selection tracking, scroll-into-view, and focus continuity.

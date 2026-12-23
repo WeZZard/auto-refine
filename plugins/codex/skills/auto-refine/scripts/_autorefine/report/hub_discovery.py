@@ -270,6 +270,8 @@ def discover_runs(runs_root: str) -> list[dict[str, Any]]:
 
         manifest = read_json_safe(os.path.join(session_dir, "report", "manifest.json")) or {}
         emap = read_json_safe(os.path.join(session_dir, "exploration_map.json")) or {}
+        brief = read_json_safe(os.path.join(session_dir, "brief.json")) or {}
+        defects_doc = read_json_safe(os.path.join(session_dir, "defects.json")) or {}
         state = read_json_safe(os.path.join(session_dir, "state.json")) or {}
         report_index = os.path.join(session_dir, "report", "index.html")
         try:
@@ -278,30 +280,20 @@ def discover_runs(runs_root: str) -> list[dict[str, Any]]:
             index_mtime = 0.0
 
         stats = manifest.get("stats") if isinstance(manifest.get("stats"), dict) else {}
-        session_id = str(manifest.get("session_id") or emap.get("session_id") or folder_id)
+        session_id = str(manifest.get("session_id") or folder_id)
         updated_at = str(
             emap.get("updated_at") or manifest.get("updated_at") or emap.get("created_at") or state.get("updated_at") or ""
         )
         created_at = str(emap.get("created_at") or manifest.get("created_at") or state.get("created_at") or updated_at)
 
-        paths = emap.get("paths") if isinstance(emap.get("paths"), list) else []
-        raw_defects = emap.get("defects")
-        if isinstance(raw_defects, list):
-            defects = [d for d in raw_defects if isinstance(d, dict)]
-        else:
-            defects = [
-                d
-                for p in paths
-                if isinstance(p, dict)
-                for d in (p.get("defects") if isinstance(p.get("defects"), list) else [])
-                if isinstance(d, dict)
-            ]
-        raw_screens = emap.get("screens")
-        screens_len = len(raw_screens) if isinstance(raw_screens, (list, dict)) else 0
+        edges = [e for e in (emap.get("edges") or []) if isinstance(e, dict)]
+        defects = [d for d in (defects_doc.get("defects") or []) if isinstance(d, dict)]
+        nodes = [n for n in (emap.get("nodes") or []) if isinstance(n, dict) and n.get("kind") == "state"]
+        screens_len = len({str(n.get("screen") or "") for n in nodes if n.get("screen")})
 
-        paths_total = int(stats.get("paths_total", len(paths)) or 0)
+        paths_total = int(stats.get("paths_total", len(edges)) or 0)
         paths_passed = int(
-            stats.get("paths_passed", sum(1 for p in paths if isinstance(p, dict) and p.get("status") == "passed")) or 0
+            stats.get("paths_passed", sum(1 for e in edges if e.get("status") == "passed")) or 0
         )
         defects_total = int(stats.get("defects_total", len(defects)) or 0)
         defects_fixed = int(stats.get("defects_fixed", sum(1 for d in defects if d.get("status") == "fixed")) or 0)
@@ -316,13 +308,14 @@ def discover_runs(runs_root: str) -> list[dict[str, Any]]:
         else:
             rounds_total, rounds_refined = _infer_legacy_round_stats(emap, state, defects)
 
+        dest = brief.get("destination") if isinstance(brief.get("destination"), dict) else {}
         q_folder = urllib.parse.quote(folder_id, safe="+-_.")
         discovered.append(
             {
                 "folder_id": folder_id,
                 "session_id": session_id,
-                "app_name": str(emap.get("app_name") or state.get("app_name") or "Auto Refine"),
-                "platform": str(emap.get("platform") or state.get("platform") or ""),
+                "app_name": str(dest.get("name") or dest.get("target") or state.get("app_name") or "Auto Refine"),
+                "platform": str(dest.get("platform") or state.get("platform") or ""),
                 "created_at": created_at,
                 "updated_at": updated_at,
                 "url_path": f"/runs/{q_folder}/",

@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from typing import Any
 
-from _autorefine.common import load_json, locked_file, save_json, slugify
+from _autorefine.common import ensure_auto_refine_gitignore, load_json, locked_file, save_json, slugify
 
 
 class SessionIntegrityError(RuntimeError):
@@ -39,23 +39,6 @@ def _find_auto_refine_root(path: str) -> str | None:
         if parent == cur:
             return None
         cur = parent
-
-
-def ensure_auto_refine_gitignore(path: str) -> str | None:
-    """Ensure `<auto_refine_root>/.gitignore` exists containing `*\\n` without overwriting custom rules."""
-    auto_refine_root = _find_auto_refine_root(path)
-    if auto_refine_root is None:
-        return None
-    os.makedirs(auto_refine_root, exist_ok=True)
-    gitignore_path = os.path.join(auto_refine_root, ".gitignore")
-    if os.path.lexists(gitignore_path):
-        return gitignore_path
-    try:
-        with open(gitignore_path, "x", encoding="utf-8") as fh:
-            fh.write("*\n")
-    except FileExistsError:
-        pass
-    return gitignore_path
 
 
 def write_active_session_pointer(

@@ -23,6 +23,7 @@ from _autorefine.common.io import load_json, locked_file, save_json
 from _autorefine.common.slugs import (
     SLUG_RE,
     allocate_session_and_run,
+    ensure_auto_refine_gitignore,
     slug_variants,
     slugify,
     validate_slug,
@@ -35,6 +36,7 @@ __all__ = [
     "allocate_session_and_run",
     "assert_within_real_root",
     "compute_tree_manifest",
+    "ensure_auto_refine_gitignore",
     "is_real_image_file",
     "link_or_copy_file",
     "load_json",

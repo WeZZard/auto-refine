@@ -1,4 +1,4 @@
-"""Fail-closed platform runtime classification and capture capability verification."""
+"""Fail-closed driver classification and capture capability verification (Web, macOS, iOS/iPadOS)."""
 
 from __future__ import annotations
 
@@ -11,49 +11,57 @@ from typing import Any
 from _autorefine.common import nearest_existing_dir, slugify, utc_now_iso
 
 SCRIPTS_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-
-WEB_UI_TECHNOLOGIES = {"react", "vue", "svelte", "angular", "solid", "nextjs", "next.js", "vite", "dom", "html", "css"}
 UNSUPPORTED_OS_TOKENS = ("android", "windows", "win32", "winui", "linux", "gtk", "flutter", "electron")
+WEB_EXTENSIONS = (".html", ".htm", ".xhtml", ".svg")
 
 
-def classify_runtime_family(platform: str, ui_technology: str = "", kind: str = "") -> str:
-    """
-    Classify `(platform, ui_technology, kind)` into a capture capability family,
-    evaluating `platform` before `ui_technology` so combinations like `Web` + `React`
-    resolve cleanly to `web_html`.
-    """
-    k = (kind or "").strip().lower()
-    if k in ("html_prototype", "html_wireframe"):
-        return "web_html"
-
-    p = (platform or "").strip().lower()
-    tech = (ui_technology or "").strip().lower()
-    combined = f"{p} {tech}".strip()
-
-    if any(tok in combined for tok in UNSUPPORTED_OS_TOKENS):
+def classify_runtime_family(
+    platform: str = "",
+    *,
+    paths: list[str] | None = None,
+    explicit_driver: str | None = None,
+) -> str:
+    """Resolve driver family (`web`, `macos`, `ipados`, `ios`, or `unsupported`) without tech enums."""
+    if explicit_driver:
+        d = explicit_driver.strip().lower()
+        if d in ("web", "web_html", "playwright", "browser"):
+            return "web"
+        if d in ("macos", "cua-driver", "cua"):
+            return "macos"
+        if d in ("ipados", "ipad"):
+            return "ipados"
+        if d in ("ios", "iphone", "ios-simulator", "simulator", "xcuitest"):
+            return "ios"
         return "unsupported"
 
-    if (
-        p in ("web", "webapp", "web app")
-        or any(tok in p for tok in ("web", "html", "playwright", "browser"))
-        or (not p and tech in WEB_UI_TECHNOLOGIES)
-    ):
-        return "web_html"
-
-    if "macos" in combined or "appkit" in combined or "catalyst" in combined or "mac os" in combined:
+    p = (platform or "").strip().lower()
+    if any(tok in p for tok in UNSUPPORTED_OS_TOKENS):
+        return "unsupported"
+    if p in ("web", "webapp", "web app") or any(tok in p for tok in ("web", "html", "playwright", "browser")):
+        return "web"
+    if "macos" in p or "mac os" in p or "catalyst" in p:
         return "macos"
-    if "ipados" in combined or "ipad" in combined:
+    if "ipados" in p or "ipad" in p:
         return "ipados"
-    if "ios" in combined or "iphone" in combined or "uikit" in combined:
+    if "ios" in p or "iphone" in p:
         return "ios"
-    if any(tok in tech for tok in ("playwright", "browser")) or tech in WEB_UI_TECHNOLOGIES:
-        return "web_html"
+
+    for raw in paths or []:
+        s = str(raw or "").strip().lower()
+        if s.startswith(("http://", "https://")) or s.endswith(WEB_EXTENSIONS):
+            return "web"
+        if s.endswith(".app"):
+            return "macos"
+        if os.path.isdir(raw):
+            for entry in ("index.html", "prototype.html", "wireframe.html", "package.json"):
+                if os.path.isfile(os.path.join(raw, entry)):
+                    return "web"
     return "unsupported"
 
 
-def canonical_platform_token(raw_platform: str, ui_technology: str = "") -> str:
-    """Return canonical platform family token for target matching."""
-    fam = classify_runtime_family(raw_platform, ui_technology=ui_technology)
+def canonical_platform_token(raw_platform: str) -> str:
+    """Return canonical platform token for target/guideline matching."""
+    fam = classify_runtime_family(raw_platform)
     if fam != "unsupported":
         return fam
     return slugify(raw_platform, "")
@@ -66,7 +74,7 @@ def _probe_playwright_available(workspace_dir: str | None = None, skip_live_doct
         return {
             "ready": False,
             "verified": False,
-            "family": "web_html",
+            "family": "web",
             "driver": "playwright",
             "recorder": "html_capture.mjs",
             "reason": "Node.js ('node') is not installed on PATH.",
@@ -110,7 +118,7 @@ def _probe_playwright_available(workspace_dir: str | None = None, skip_live_doct
         return {
             "ready": True,
             "verified": not skip_live_doctor,
-            "family": "web_html",
+            "family": "web",
             "driver": "playwright",
             "recorder": "html_capture.mjs",
             "node": node_bin,
@@ -126,7 +134,7 @@ def _probe_playwright_available(workspace_dir: str | None = None, skip_live_doct
     return {
         "ready": False,
         "verified": False,
-        "family": "web_html",
+        "family": "web",
         "driver": "playwright",
         "recorder": "html_capture.mjs",
         "reason": reason,
@@ -152,7 +160,7 @@ def _probe_platform_capability(
     workspace_dir: str | None = None,
     skip_live_doctor: bool = False,
 ) -> dict[str, Any]:
-    if family == "web_html":
+    if family == "web":
         return _probe_playwright_available(workspace_dir, skip_live_doctor=skip_live_doctor)
 
     if family in ("ios", "ipados"):
@@ -164,7 +172,7 @@ def _probe_platform_capability(
                 "ready": False,
                 "verified": False,
                 "family": family,
-                "driver": "xcuitest",
+                "driver": "ios-simulator",
                 "recorder": "record_ios_probe.py",
                 "reason": f"Missing required iOS/iPadOS capture tools: {', '.join(missing)}.",
             }
@@ -180,12 +188,12 @@ def _probe_platform_capability(
                     "ready": False,
                     "verified": False,
                     "family": family,
-                    "driver": "xcuitest",
+                    "driver": "ios-simulator",
                     "recorder": "record_ios_probe.py",
                     "doctor_exit_code": proc.returncode,
                     "reason": f"iOS/iPadOS capture preflight exited {proc.returncode}.",
                 }
-        return {"ready": True, "verified": not skip_live_doctor, "family": family, "driver": "xcuitest", "recorder": "record_ios_probe.py"}
+        return {"ready": True, "verified": not skip_live_doctor, "family": family, "driver": "ios-simulator", "recorder": "record_ios_probe.py"}
 
     if family == "macos":
         has_ffmpeg = bool(shutil.which("ffmpeg") and shutil.which("ffprobe"))
@@ -230,8 +238,8 @@ def _probe_platform_capability(
         "driver": None,
         "recorder": None,
         "reason": (
-            f"No hardware-input driver and synchronized screen recorder are available for target platform "
-            f"'{platform_label}'. Tell the user and stop the process."
+            f"No hardware-input driver and synchronized screen recorder are available for '{platform_label}'. "
+            "Supported drivers are Web (Playwright), macOS (cua-driver), and iOS/iPadOS (iOS Simulator)."
         ),
     }
 
@@ -240,38 +248,45 @@ def check_session_capabilities(
     brief: dict[str, Any],
     workspace_dir: str | None = None,
     skip_live_doctor: bool = False,
+    *,
+    source_driver: str | None = None,
+    destination_driver: str | None = None,
 ) -> dict[str, Any]:
-    """Fail-closed capability check for both source artifact and target application."""
-    prod_a = brief.get("product_a") or {}
-    target_b = brief.get("product_b_target") or {}
-    b_platform = str(target_b.get("platform") or "").strip()
-    b_tech = str(target_b.get("ui_technology") or "").strip()
-    b_label = f"{b_platform} {b_tech}".strip() or "unspecified"
-    b_family = classify_runtime_family(b_platform, ui_technology=b_tech)
-    b_res = _probe_platform_capability(b_family, b_label, workspace_dir=workspace_dir, skip_live_doctor=skip_live_doctor)
+    """Fail-closed capability check for both source and destination using NLU-selected or inferred drivers."""
+    source = brief.get("source") or {}
+    destination = brief.get("destination") or {}
+    dest_platform = str(destination.get("platform") or "").strip()
+    dest_label = dest_platform or "unspecified"
+    dest_family = classify_runtime_family(dest_platform, explicit_driver=destination_driver)
+    dest_res = _probe_platform_capability(
+        dest_family, dest_label, workspace_dir=workspace_dir, skip_live_doctor=skip_live_doctor
+    )
 
-    if bool(prod_a.get("self_reference", True)):
-        a_res = dict(b_res)
+    if bool(source.get("self_reference", False)):
+        src_res = dict(dest_res)
     else:
-        a_kind = str(prod_a.get("kind") or "html_wireframe")
-        a_plat = str(prod_a.get("platform") or a_kind)
-        a_family = classify_runtime_family(a_plat, kind=a_kind)
-        a_res = _probe_platform_capability(a_family, a_plat, workspace_dir=workspace_dir, skip_live_doctor=skip_live_doctor)
+        src_paths = [str(p) for p in (source.get("paths") or []) if str(p).strip()]
+        src_plat = str(source.get("platform") or "").strip()
+        src_family = classify_runtime_family(src_plat, paths=src_paths, explicit_driver=source_driver)
+        src_label = source_driver or src_plat or (src_paths[0] if src_paths else str(source.get("kind") or "prototype"))
+        src_res = _probe_platform_capability(
+            src_family, src_label, workspace_dir=workspace_dir, skip_live_doctor=skip_live_doctor
+        )
 
-    ready = bool(a_res.get("ready") and b_res.get("ready"))
-    verified = bool(ready and a_res.get("verified") and b_res.get("verified") and not skip_live_doctor)
+    ready = bool(src_res.get("ready") and dest_res.get("ready"))
+    verified = bool(ready and src_res.get("verified") and dest_res.get("verified") and not skip_live_doctor)
     reasons: list[str] = []
-    if not a_res.get("ready") and a_res.get("reason"):
-        reasons.append(f"Source artifact capture unavailable: {a_res['reason']}")
-    if not b_res.get("ready") and b_res.get("reason"):
-        reasons.append(f"Target app capture unavailable: {b_res['reason']}")
+    if not src_res.get("ready") and src_res.get("reason"):
+        reasons.append(f"Source capture unavailable: {src_res['reason']}")
+    if not dest_res.get("ready") and dest_res.get("reason"):
+        reasons.append(f"Destination capture unavailable: {dest_res['reason']}")
 
     return {
         "ready": ready,
         "verified": verified,
         "preliminary": bool(skip_live_doctor),
-        "product_a": a_res,
-        "product_b": b_res,
+        "source": src_res,
+        "destination": dest_res,
         "reasons": reasons,
         "checked_at": utc_now_iso(),
     }

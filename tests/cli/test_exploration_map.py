@@ -1,4 +1,4 @@
-"""CLI contract tests for core/scripts/exploration_map.py."""
+"""CLI contract tests for core/scripts/exploration_map.py (v2 single-root state graph)."""
 
 from __future__ import annotations
 
@@ -6,7 +6,6 @@ import tempfile
 import unittest
 
 from tests.support.builders import SessionBuilder
-from tests.support.files import read_json, write_text
 from tests.support.processes import run_cli, run_cli_json
 
 
@@ -16,30 +15,29 @@ class ExplorationMapCliTests(unittest.TestCase):
         self.builder = SessionBuilder(tmp)
         self.map_path = self.builder.exploration_map(self.builder.path("session", "exploration_map.json"))
 
-    def test_record_baseline_with_non_image_source_frame_exits_nonzero(self) -> None:
-        overview_png = self.builder.png("overview.png")
-        non_image = write_text(self.builder.path("notes.txt"), "not an image")
-
-        proc = run_cli(
+    def test_validate_and_record_capture_work_on_v2_edges(self) -> None:
+        png = self.builder.png("frame.png")
+        run_cli_json(
             "exploration_map.py",
-            "record-baseline",
-            "--map",
-            self.map_path,
-            "--path-id",
-            "p1",
-            "--overview-frame",
-            overview_png,
-            "--source-frame",
-            non_image,
+            "record-capture",
+            "--map", self.map_path,
+            "--edge-id", "e0",
+            "--slot", "initial_capture",
+            "--capture", png,
         )
-        self.assertEqual(proc.returncode, 2, proc.stderr)
-        self.assertIn("Error:", proc.stderr)
-        self.assertIsNone(read_json(self.map_path)["paths"][0]["baseline"])
+        dup = run_cli(
+            "exploration_map.py",
+            "record-capture",
+            "--map", self.map_path,
+            "--edge-id", "e0",
+            "--slot", "initial_capture",
+            "--capture", png,
+        )
+        self.assertEqual(dup.returncode, 2)
 
-    def test_validate_exits_zero_and_prints_json_for_connected_map(self) -> None:
         diagnostics = run_cli_json("exploration_map.py", "validate", "--map", self.map_path)
         self.assertTrue(diagnostics["valid"])
-        self.assertEqual(diagnostics["connected_components"], 1)
+        self.assertEqual(diagnostics["entry_node_id"], "entry")
 
 
 if __name__ == "__main__":

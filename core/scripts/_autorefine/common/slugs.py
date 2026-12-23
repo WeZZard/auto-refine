@@ -102,8 +102,11 @@ def allocate_next_run_dir(session_dir: str) -> tuple[int, str]:
             continue
 
 
+AUTO_REFINE_GITIGNORE_CONTENT = "*\n!.gitignore\n!baselines/\n!baselines/*.json\n"
+
+
 def ensure_auto_refine_gitignore(path: str) -> str | None:
-    """Create `<auto_refine_root>/.gitignore` containing `*\\n` if it does not already exist."""
+    """Create or upgrade `<auto_refine_root>/.gitignore` so ephemeral runs are ignored while `baselines/*.json` are tracked."""
     cur = os.path.abspath(path)
     auto_refine_root: str | None = None
     while True:
@@ -118,10 +121,18 @@ def ensure_auto_refine_gitignore(path: str) -> str | None:
     os.makedirs(auto_refine_root, exist_ok=True)
     gitignore_path = os.path.join(auto_refine_root, ".gitignore")
     if os.path.lexists(gitignore_path):
+        try:
+            with open(gitignore_path, "r", encoding="utf-8") as fh:
+                existing = fh.read()
+        except OSError:
+            return gitignore_path
+        if existing.strip() == "*":
+            with open(gitignore_path, "w", encoding="utf-8") as fh:
+                fh.write(AUTO_REFINE_GITIGNORE_CONTENT)
         return gitignore_path
     try:
         with open(gitignore_path, "x", encoding="utf-8") as fh:
-            fh.write("*\n")
+            fh.write(AUTO_REFINE_GITIGNORE_CONTENT)
     except FileExistsError:
         pass
     return gitignore_path

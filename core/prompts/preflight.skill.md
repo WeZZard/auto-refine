@@ -10,13 +10,13 @@ description: >-
 
 ## 1. Source & Target Capture Capability Gate (Fail Closed)
 
-When `<session_dir>/brief.json` exists, verify that both the source artifact (when distinct from the target app, e.g., Playwright + Chromium for HTML prototypes) and the target application platform have a working real-input driver and synchronized screen recorder before building or starting waves (passing `--workspace-dir "$PWD"` when the target project has not been scaffolded yet):
+When `<session_dir>/brief.json` exists, verify that both source (when distinct from destination, using the driver chosen by NLU from Web / Playwright, macOS / cua-driver, or iOS/iPadOS / Simulator) and destination have a working real-input driver and synchronized screen recorder before building or starting waves (passing `--workspace-dir "$PWD"` when the target project has not been scaffolded yet, and optional `--source-driver` / `--destination-driver` overrides):
 
 ```bash
 python3 {{SCRIPT_PREFIX}}/session_brief.py check-capabilities --session-dir "$session_dir" --workspace-dir "$PWD" --skip-live-doctor
 ```
 
-- **Exit `12` (unsupported target platform or missing driver/recorder, e.g., Android/Windows or missing Playwright):** Tell the user plainly which capability is missing and **stop the process immediately** (never improvise screenshot-only or accessibility-action fallbacks). Note that `--skip-live-doctor` records `verified: false` (preliminary check only); after resolving any isolated external execution target and completing the platform setup checks below, re-run `check-capabilities` without `--skip-live-doctor` inside the execution target to persist `verified: true` in `brief.json`, then return control to the caller.
+- **Exit `2` (unsupported platform or missing driver/recorder, e.g., Android/Windows or missing Playwright):** Tell the user plainly which capability is missing and **stop the process immediately** (never improvise screenshot-only or accessibility-action fallbacks). Note that `--skip-live-doctor` records `verified: false` (preliminary check only); after resolving any isolated external execution target and completing the platform setup checks below, re-run `check-capabilities` without `--skip-live-doctor` inside the execution target to persist `verified: true` in `brief.json`, then return control to the caller.
 
 ## 2. Execution Environment & Isolation Gate (`macos`, `ios`, `ipados`)
 

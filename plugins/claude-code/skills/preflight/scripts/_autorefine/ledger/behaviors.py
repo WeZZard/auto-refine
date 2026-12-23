@@ -1,4 +1,4 @@
-"""Observed behavior ledger (`<session_dir>/behaviors.json`) operations."""
+"""Observed behavior ledger (`<session_dir>/behaviors.json`) — single BDD source of truth."""
 
 from __future__ import annotations
 
@@ -18,10 +18,9 @@ from _autorefine.common import (
 )
 from _autorefine.ledger.plain_language import validate_plain_behavior_text
 
+BEHAVIORS_SCHEMA_VERSION = 2
 VALID_BEHAVIOR_STATUSES = ("pending", "under_review", "implemented", "missing", "unresolved")
 CLI_MUTABLE_BEHAVIOR_STATUSES = ("pending", "missing", "unresolved")
-VALID_BEHAVIOR_ORIGINS = ("recorded_operation", "explicit_document")
-VALID_BEHAVIOR_ASPECTS = ("presence", "placement", "motion", "copy", "state", "composite")
 
 
 def _resolve_frame_digests(
@@ -51,8 +50,6 @@ def _resolve_frame_digests(
 
 def init_behaviors_file(
     behaviors_path: str,
-    source_label: str = "wireframe",
-    app_label: str = "app",
     *,
     force_reset: bool = False,
 ) -> dict[str, Any]:
@@ -62,22 +59,16 @@ def init_behaviors_file(
         existing = load_json(behaviors_path)
         if not isinstance(existing.get("behaviors"), list):
             raise ValueError(f"Malformed 'behaviors' field in {behaviors_path}")
-        if source_label.strip() and (source_label.strip() != "wireframe" or not existing.get("source_label")):
-            existing["source_label"] = source_label.strip()
-        if app_label.strip() and (app_label.strip() != "app" or not existing.get("app_label")):
-            existing["app_label"] = app_label.strip()
-        existing.setdefault("schema_version", 1)
+        existing["schema_version"] = BEHAVIORS_SCHEMA_VERSION
         existing.setdefault("created_at", now)
         existing["updated_at"] = now
         save_json(behaviors_path, existing)
         return existing
 
     payload: dict[str, Any] = {
-        "schema_version": 1,
+        "schema_version": BEHAVIORS_SCHEMA_VERSION,
         "created_at": now,
         "updated_at": now,
-        "source_label": source_label.strip() or "wireframe",
-        "app_label": app_label.strip() or "app",
         "behaviors": [],
     }
     save_json(behaviors_path, payload)
@@ -88,27 +79,24 @@ def upsert_behavior(
     behaviors_path: str,
     *,
     behavior_id: str,
-    scenario_id: str,
+    edge_id: str,
     title: str,
     given: str,
     when: str,
     then_source: str,
-    origin: str = "recorded_operation",
-    aspect: str = "composite",
-    pair_id: str | None = None,
+    environment: dict[str, Any] | None = None,
+    dataset_id: str | None = None,
     source_frames: list[str] | None = None,
-    document_ref: str = "",
     motion_summary: str = "",
     source_fingerprint: str = "",
 ) -> dict[str, Any]:
-    """Insert or update an observed behavior in `<session_dir>/behaviors.json` with verified provenance."""
+    """Insert or update an observed BDD behavior grounded in an `exploration_map.json` edge."""
     bid = validate_slug(behavior_id, "behavior_id")
-    sid = validate_slug(scenario_id, "scenario_id")
-    pid = validate_slug(pair_id, "pair_id") if pair_id else None
-    if origin not in VALID_BEHAVIOR_ORIGINS:
-        raise ValueError(f"origin '{origin}' must be one of {VALID_BEHAVIOR_ORIGINS}")
-    if aspect not in VALID_BEHAVIOR_ASPECTS:
-        raise ValueError(f"aspect '{aspect}' must be one of {VALID_BEHAVIOR_ASPECTS}")
+    eid = validate_slug(edge_id, "edge_id")
+    env_dict = dict(environment or {})
+    if not isinstance(environment, (dict, type(None))):
+        raise ValueError("environment must be a JSON object when provided.")
+    ds_id = str(dataset_id).strip() if dataset_id is not None and str(dataset_id).strip() else None
 
     clean_title = validate_plain_behavior_text(title, "title")
     clean_given = validate_plain_behavior_text(given, "given")
@@ -122,15 +110,8 @@ def upsert_behavior(
         for f in (source_frames or [])
         if str(f).strip()
     ]
-    clean_doc_ref = (document_ref or "").strip()
-    if origin == "recorded_operation" and not validated_frames:
-        raise ValueError(
-            "Behaviors with origin='recorded_operation' require at least one image in --source-frames."
-        )
-    if origin == "explicit_document" and not (clean_doc_ref or validated_frames):
-        raise ValueError(
-            "Behaviors with origin='explicit_document' require --document-ref (or --source-frames)."
-        )
+    if not validated_frames:
+        raise ValueError("Behaviors require at least one image in source_frames.")
 
     data = load_json(behaviors_path) if os.path.isfile(behaviors_path) else init_behaviors_file(behaviors_path)
     behaviors: list[dict[str, Any]] = data.setdefault("behaviors", [])
@@ -145,28 +126,27 @@ def upsert_behavior(
     computed_fp = source_fingerprint.strip() or sha256_text(
         json.dumps(
             {
-                "scenario_id": sid,
+                "edge_id": eid,
+                "environment": env_dict,
+                "dataset_id": ds_id,
                 "given": clean_given,
                 "when": clean_when,
                 "then_source": clean_then,
                 "motion_summary": clean_motion,
-                "document_ref": clean_doc_ref,
                 "frame_sha256s": frame_sha256s,
             },
             sort_keys=True,
         )
     )
 
-    existing: dict[str, Any] | None = None
-    for item in behaviors:
-        if isinstance(item, dict) and item.get("behavior_id") == bid:
-            existing = item
-            break
+    existing: dict[str, Any] | None = next(
+        (item for item in behaviors if isinstance(item, dict) and item.get("behavior_id") == bid),
+        None,
+    )
 
     evidence = {
         "frames": validated_frames,
         "frame_sha256s": frame_sha256s,
-        "document_ref": clean_doc_ref,
         "motion_summary": clean_motion,
         "fingerprint": computed_fp,
     }
@@ -174,10 +154,9 @@ def upsert_behavior(
     if existing is None:
         entry: dict[str, Any] = {
             "behavior_id": bid,
-            "scenario_id": sid,
-            "pair_id": pid,
-            "origin": origin,
-            "aspect": aspect,
+            "edge_id": eid,
+            "environment": env_dict,
+            "dataset_id": ds_id,
             "title": clean_title,
             "given": clean_given,
             "when": clean_when,
@@ -196,10 +175,9 @@ def upsert_behavior(
         prev_fp = str((existing.get("source_evidence") or {}).get("fingerprint") or "")
         existing.update(
             {
-                "scenario_id": sid,
-                "pair_id": pid if pid is not None else existing.get("pair_id"),
-                "origin": origin,
-                "aspect": aspect,
+                "edge_id": eid,
+                "environment": env_dict,
+                "dataset_id": ds_id,
                 "title": clean_title,
                 "given": clean_given,
                 "when": clean_when,
@@ -211,13 +189,13 @@ def upsert_behavior(
         if prev_fp and prev_fp != computed_fp:
             existing["status"] = "pending"
             existing["app_observation"] = None
-            existing.pop("carried_from_session", None)
             existing.pop("review_state", None)
             existing["judges"] = []
             existing["annotations"] = []
             existing["verdict_note"] = ""
         entry = existing
 
+    data["schema_version"] = BEHAVIORS_SCHEMA_VERSION
     data["updated_at"] = now
     save_json(behaviors_path, data)
     return entry
@@ -231,7 +209,7 @@ def record_app_observation(
     app_frames: list[str] | None = None,
     observer_id: str = "blind-app-observer",
 ) -> dict[str, Any]:
-    """Record what a blind observer saw on the app for `behavior_id`."""
+    """Record what a blind observer saw on the destination product for `behavior_id`."""
     bid = validate_slug(behavior_id, "behavior_id")
     clean_then_app = validate_plain_behavior_text(then_app, "then_app")
     anchor = os.path.dirname(os.path.abspath(behaviors_path))
@@ -241,7 +219,7 @@ def record_app_observation(
         if str(f).strip()
     ]
     if not validated_frames:
-        raise ValueError("record_app_observation requires at least one verified image in --app-frames.")
+        raise ValueError("record_app_observation requires at least one verified image in app_frames.")
     frame_sha256s = _resolve_frame_digests(
         validated_frames,
         anchor,
@@ -340,7 +318,7 @@ def summarize_behaviors(behaviors_path: str) -> dict[str, Any] | None:
         behaviors.append(b)
 
     counts = {k: 0 for k in VALID_BEHAVIOR_STATUSES}
-    missing_list: list[dict[str, str]] = []
+    missing_list: list[dict[str, Any]] = []
     judged_pairs = 0
     initial_agreements = 0
 
@@ -351,8 +329,13 @@ def summarize_behaviors(behaviors_path: str) -> dict[str, Any] | None:
             missing_list.append(
                 {
                     "behavior_id": str(b.get("behavior_id") or ""),
-                    "scenario_id": str(b.get("scenario_id") or ""),
+                    "edge_id": str(b.get("edge_id") or ""),
                     "title": str(b.get("title") or ""),
+                    "given": str(b.get("given") or ""),
+                    "when": str(b.get("when") or ""),
+                    "then_source": str(b.get("then_source") or ""),
+                    "environment": dict(b.get("environment") or {}),
+                    "dataset_id": b.get("dataset_id"),
                     "status": st,
                     "verdict_note": str(b.get("verdict_note") or ""),
                 }
@@ -365,8 +348,7 @@ def summarize_behaviors(behaviors_path: str) -> dict[str, Any] | None:
 
     total = len(behaviors)
     return {
-        "source_label": data.get("source_label") or "wireframe",
-        "app_label": data.get("app_label") or "app",
+        "schema_version": int(data.get("schema_version") or BEHAVIORS_SCHEMA_VERSION),
         "total": total,
         "by_status": counts,
         "implemented_count": counts["implemented"],

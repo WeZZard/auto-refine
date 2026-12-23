@@ -8,7 +8,7 @@ import os
 from typing import Any
 
 from _autorefine.common import utc_now_iso
-from _autorefine.map import load_map, validate_map_data
+from _autorefine.map import load_map, validate_map
 from _autorefine.report.display_profile import resolve_session_display_profile
 from _autorefine.report.graph_layout import compute_layered_graph_layout
 from _autorefine.report.media_packager import (
@@ -27,6 +27,8 @@ from _autorefine.report.source_alignment import (
     render_markdown_sections,
     sanitize_display_label,
 )
+from _autorefine.report.v2_projection import project_v2_session_for_report
+from _autorefine.session import write_session_manifest
 
 TEMPLATES_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "templates"))
 
@@ -242,16 +244,17 @@ def build_report(
     os.makedirs(os.path.join(resolved_out, "media"), exist_ok=True)
 
     raw_map = load_map(resolved_map)
-    diag = validate_map_data(raw_map)
+    diag = validate_map(resolved_map)
     if not diag["valid"]:
         raise ValueError("Invalid exploration_map.json (single-root validation failed): " + "; ".join(diag["errors"]))
-    root_screen = str(diag["root_screen"] or "")
+    projected = project_v2_session_for_report(session_abs, raw_map)
+    root_screen = str(projected["root_screen"] or "")
     repo_root = find_repo_root(session_abs)
 
     packaged_paths: list[dict[str, Any]] = []
     total_defects = fixed_defects = static_defects = motion_defects = passed_paths = 0
 
-    for p in raw_map.get("paths", []):
+    for p in projected.get("paths", []):
         pid = str(p["path_id"])
         path_media_dir = os.path.join(resolved_out, "media", pid)
         base_pkg = package_snapshot_media(
@@ -303,7 +306,7 @@ def build_report(
 
     source_context = package_source_context(
         session_dir=session_abs,
-        raw_map=raw_map,
+        raw_map=projected,
         packaged_paths=packaged_paths,
         repo_root=repo_root,
         out_dir=resolved_out,
@@ -311,24 +314,24 @@ def build_report(
     )
 
     packaged_media_files = sum(len(files) for _, _, files in os.walk(os.path.join(resolved_out, "media")))
-    packaged_rounds, rounds_explicit = reconstruct_session_rounds(session_abs, raw_map, packaged_paths)
-    display_profile = resolve_session_display_profile(session_abs, raw_map, packaged_paths)
+    packaged_rounds, rounds_explicit = reconstruct_session_rounds(session_abs, projected, packaged_paths)
+    display_profile = resolve_session_display_profile(session_abs, projected, packaged_paths)
     graph_layout = compute_layered_graph_layout(
-        list(raw_map.get("screens") or []), packaged_paths, root_screen=root_screen or None
+        list(projected.get("screens") or []), packaged_paths, root_screen=root_screen or None
     )
-    screens_total = len(raw_map.get("screens") or [])
+    screens_total = len(projected.get("screens") or [])
     if len(graph_layout["nodes"]) != screens_total:
         raise AssertionError(f"Graph layout node count ({len(graph_layout['nodes'])}) != screens_total ({screens_total}).")
 
     model: dict[str, Any] = {
-        "session_id": raw_map.get("session_id") or os.path.basename(session_abs),
-        "app_name": sanitize_display_label(raw_map.get("app_name") or "Application", "Application"),
-        "platform": raw_map.get("platform") or "",
+        "session_id": projected.get("session_id") or os.path.basename(session_abs),
+        "app_name": sanitize_display_label(projected.get("app_name") or "Application", "Application"),
+        "platform": projected.get("platform") or "",
         "root_screen": root_screen,
-        "discovery_sources": list(raw_map.get("discovery_sources") or []),
+        "discovery_sources": list(projected.get("discovery_sources") or []),
         "generated_at": utc_now_iso(),
         "device_display": display_profile,
-        "screens": list(raw_map.get("screens") or []),
+        "screens": list(projected.get("screens") or []),
         "paths": packaged_paths,
         "rounds": packaged_rounds,
         "rounds_explicit": rounds_explicit,
@@ -368,6 +371,8 @@ def build_report(
     with open(manifest_path, "w", encoding="utf-8") as fh:
         json.dump(manifest, fh, indent=2)
         fh.write("\n")
+
+    write_session_manifest(session_abs)
 
     resolved_pointer: str | None = None
     if latest_pointer:

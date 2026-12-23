@@ -1,4 +1,4 @@
-"""Unit tests for behavior ledger persistence, provenance, and verdict guards in _autorefine.ledger."""
+"""Unit tests for v2 behavior ledger persistence, provenance, and verdict guards in _autorefine.ledger."""
 
 from __future__ import annotations
 
@@ -37,23 +37,23 @@ class BehaviorLedgerTests(unittest.TestCase):
     def test_init_behaviors_keeps_existing_behaviors(self) -> None:
         frame = self.builder.png("frame.png")
         init_behaviors_file(self.behaviors_path)
-        self.builder.behavior(self.session_dir, "b1", frames=[frame], scenario_id="s1")
+        self.builder.behavior(self.session_dir, "b1", frames=[frame], edge_id="e1")
 
         init_behaviors_file(self.behaviors_path)
 
         stored = read_json(self.behaviors_path)
         self.assertEqual(len(stored["behaviors"]), 1)
         self.assertEqual(stored["behaviors"][0]["behavior_id"], "b1")
+        self.assertEqual(stored["behaviors"][0]["edge_id"], "e1")
 
-    def test_recorded_operation_requires_source_frames(self) -> None:
+    def test_upsert_behavior_requires_source_frames(self) -> None:
         init_behaviors_file(self.behaviors_path)
 
         with self.assertRaises(ValueError):
             upsert_behavior(
                 self.behaviors_path,
                 behavior_id="b_no_ev",
-                scenario_id="sc1",
-                origin="recorded_operation",
+                edge_id="e1",
                 title="No frames",
                 given="Ready.",
                 when="Click.",
@@ -69,7 +69,7 @@ class BehaviorLedgerTests(unittest.TestCase):
             upsert_behavior(
                 self.behaviors_path,
                 behavior_id="b_motion_leak",
-                scenario_id="sc1",
+                edge_id="e1",
                 title="Open panel",
                 given="Screen ready.",
                 when="Click item.",
@@ -85,7 +85,9 @@ class BehaviorLedgerTests(unittest.TestCase):
         entry = upsert_behavior(
             self.behaviors_path,
             behavior_id="b_channel",
-            scenario_id="sc1",
+            edge_id="e1",
+            environment={"appearance": "dark"},
+            dataset_id="standard_devices",
             title="Select channel",
             given="Sidebar is visible.",
             when='You click the "#general" channel row.',
@@ -93,7 +95,8 @@ class BehaviorLedgerTests(unittest.TestCase):
             source_frames=[frame],
         )
         self.assertEqual(entry["behavior_id"], "b_channel")
-        self.assertEqual(entry["then_source"], 'The header title updates to "#general".')
+        self.assertEqual(entry["dataset_id"], "standard_devices")
+        self.assertEqual(entry["environment"], {"appearance": "dark"})
 
     def test_replacing_source_frame_bytes_invalidates_implemented_verdict(self) -> None:
         src_frame = self.builder.png("source_panel.png", color="green")
@@ -111,7 +114,6 @@ class BehaviorLedgerTests(unittest.TestCase):
             _internal_verified_reconcile=True,
         )
 
-        # Overwrite source_panel.png in place with different pixels while keeping prose identical.
         make_png(src_frame, color="red")
         updated = self.builder.behavior(self.session_dir, "b_img", frames=[src_frame])
         self.assertNotEqual(updated["source_evidence"]["fingerprint"], first_fp)

@@ -121,13 +121,12 @@ def _load_verified_guideline_content(guideline: dict[str, Any]) -> str:
 def format_guidelines_block(brief: dict[str, Any]) -> str:
     guidelines = [g for g in (brief.get("guidelines") or []) if isinstance(g, dict)]
     if not guidelines:
-        target = brief.get("product_b_target") or {}
+        target = brief.get("destination") or {}
         plat = " ".join(
             x
             for x in [
                 str(target.get("platform") or ""),
                 str(target.get("version") or ""),
-                str(target.get("ui_technology") or ""),
             ]
             if x
         ).strip()
@@ -194,8 +193,15 @@ def format_behavior_for_judge(
     src_obs = fence_untrusted_evidence(str(beh.get("then_source") or ""))
     motion_note = str((beh.get("source_evidence") or {}).get("motion_summary") or "").strip()
     mot_clause = f"\n  Observed source motion timing: {fence_untrusted_evidence(motion_note)}" if motion_note else ""
+    env_dict = beh.get("environment") if isinstance(beh.get("environment"), dict) else {}
+    env_clause = f"\n  Environment: {fence_untrusted_evidence(json.dumps(env_dict, sort_keys=True))}" if env_dict else ""
+    ds_id = str(beh.get("dataset_id") or "").strip()
+    ds_clause = f"\n  Dataset: {fence_untrusted_evidence(ds_id)}" if ds_id else ""
+    edge_id = str(beh.get("edge_id") or "").strip()
+    edge_clause = f" [edge: `{edge_id}`]" if edge_id else ""
     return (
-        f"- `{beh['behavior_id']}` ({fence_untrusted_evidence(str(beh.get('title') or ''))}):\n"
+        f"- `{beh['behavior_id']}`{edge_clause} ({fence_untrusted_evidence(str(beh.get('title') or ''))}):"
+        f"{env_clause}{ds_clause}\n"
         f"  Given: {fence_untrusted_evidence(str(beh.get('given') or ''))}\n"
         f"  When: {fence_untrusted_evidence(str(beh.get('when') or ''))}\n"
         f"  Observed on {source_label}: {src_obs}{mot_clause}\n"

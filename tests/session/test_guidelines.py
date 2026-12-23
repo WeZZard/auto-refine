@@ -1,4 +1,4 @@
-"""Unit tests for content-addressed design guideline caching and target version matching."""
+"""Unit tests for content-addressed design guideline caching and `(platform, version)` matching."""
 
 from __future__ import annotations
 
@@ -37,7 +37,6 @@ class GuidelinesTests(unittest.TestCase):
             guidelines_root=self.guidelines_root,
             platform="macOS",
             version="26",
-            ui_technology="AppKit",
             title="Materials",
             slug="materials",
             url="https://developer.apple.com/design/human-interface-guidelines/materials",
@@ -50,7 +49,6 @@ class GuidelinesTests(unittest.TestCase):
             guidelines_root=self.guidelines_root,
             platform="macOS",
             version="26",
-            ui_technology="AppKit",
             title="Materials",
             slug="materials",
             url="https://developer.apple.com/design/human-interface-guidelines/materials",
@@ -60,7 +58,6 @@ class GuidelinesTests(unittest.TestCase):
             guidelines_root=self.guidelines_root,
             platform="macOS",
             version="26",
-            ui_technology="AppKit",
             title="Materials",
             slug="materials",
             url="https://developer.apple.com/design/human-interface-guidelines/materials",
@@ -73,26 +70,25 @@ class GuidelinesTests(unittest.TestCase):
         brief_path = self.builder.path("session", "brief.json")
         brief = init_or_update_brief(
             brief_path,
+            source_kind="product",
             self_reference=True,
-            target_platform="macOS",
-            target_version="26",
-            ui_technology="AppKit",
+            destination_platform="macOS",
+            destination_version="26",
         )
         entry = save_guideline_page(
             guidelines_root=self.guidelines_root,
             platform="macOS",
             version="26",
-            ui_technology="AppKit",
             title="Materials",
             slug="materials",
             url="https://developer.apple.com/design/human-interface-guidelines/materials",
             content="Materials guidance for macOS 26",
         )
-        self.assertTrue(guideline_matches_target(entry, brief["product_b_target"]))
+        self.assertTrue(guideline_matches_target(entry, brief["destination"]))
         brief["guidelines"] = [entry]
         write_json(brief_path, brief)
 
-        updated = init_or_update_brief(brief_path, target_version="27")
+        updated = init_or_update_brief(brief_path, destination_version="27")
         self.assertEqual(updated["guidelines"], [])
         self.assertEqual(read_json(brief_path)["guidelines"], [])
 

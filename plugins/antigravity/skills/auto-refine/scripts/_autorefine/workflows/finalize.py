@@ -1,4 +1,4 @@
-"""Finalize a session: evaluate completion, build the report, and optionally start the report hub."""
+"""Finalize a session: evaluate completion, build report, bank committed baseline, refresh manifest, and optionally serve."""
 
 from __future__ import annotations
 
@@ -6,10 +6,15 @@ import os
 from typing import Any
 
 from _autorefine.common import load_json, locked_file, save_json
-from _autorefine.ledger import summarize_behaviors
+from _autorefine.ledger import summarize_behaviors, summarize_defects
 from _autorefine.map import summarize_map, validate_map
 from _autorefine.report import build_report, ensure_server
-from _autorefine.session import evaluate_state, write_active_session_pointer
+from _autorefine.session import (
+    bank_baseline,
+    evaluate_state,
+    write_active_session_pointer,
+    write_session_manifest,
+)
 
 
 class InvalidMapError(ValueError):
@@ -28,10 +33,7 @@ def finalize_session(
     host: str,
     port: int,
 ) -> dict[str, Any]:
-    """Return the finalize summary for the session that owns `state_path`.
-
-    Raises `InvalidMapError` when the session's exploration map is invalid.
-    """
+    """Return the finalize summary for the session that owns `state_path`."""
     state = load_json(state_path)
     session_dir = os.path.dirname(os.path.abspath(state_path))
     session_id = os.path.basename(session_dir)
@@ -55,6 +57,9 @@ def finalize_session(
     )
     behaviors_path = os.path.join(session_dir, "behaviors.json")
     behavior_summary = summarize_behaviors(behaviors_path) if os.path.isfile(behaviors_path) else None
+    defects_path = os.path.join(session_dir, "defects.json")
+    defect_summary = summarize_defects(defects_path) if os.path.isfile(defects_path) else None
+
     completion_status = evaluation.get("completion_status") or (
         "complete" if evaluation["action"] == "wrap_up" else "in_progress"
     )
@@ -65,6 +70,26 @@ def finalize_session(
         latest_state["final_completion_status"] = completion_status
         save_json(state_path, latest_state)
         state = latest_state
+
+    baseline_payload: dict[str, Any] | None = None
+    brief_path = os.path.join(session_dir, "brief.json")
+    if os.path.isfile(brief_path):
+        brief = load_json(brief_path)
+        dest = brief.get("destination") or {}
+        if dest.get("project_path") and (dest.get("target") or dest.get("name")) and dest.get("platform"):
+            baseline_payload = bank_baseline(
+                session_dir,
+                brief,
+                completed=(completion_status == "complete"),
+            )
+            proj = str(dest["project_path"])
+            b_path = baseline_payload["baseline_path"]
+            b_ref = os.path.relpath(b_path, proj).replace(os.sep, "/") if os.path.isdir(proj) else b_path
+            write_session_manifest(session_dir, baseline_ref=b_ref)
+        else:
+            write_session_manifest(session_dir)
+    else:
+        write_session_manifest(session_dir)
 
     auto_refine_dir = os.path.dirname(runs_root)
     ptr_path = os.path.join(auto_refine_dir, "active_session.json")
@@ -95,4 +120,8 @@ def finalize_session(
     }
     if behavior_summary is not None:
         summary["behavior_summary"] = behavior_summary
+    if defect_summary is not None:
+        summary["defect_summary"] = defect_summary
+    if baseline_payload is not None:
+        summary["baseline"] = {"baseline_path": baseline_payload["baseline_path"], "completed": baseline_payload["completed"]}
     return summary

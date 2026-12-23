@@ -5,9 +5,9 @@ from __future__ import annotations
 import tempfile
 import unittest
 
-from _autorefine.map import upsert_path
+from _autorefine.map import upsert_edge, upsert_node
 from _autorefine.report import build_report
-from tests.support.builders import HOME_STEP, SessionBuilder
+from tests.support.builders import SessionBuilder
 from tests.support.files import read_text, write_text
 
 
@@ -21,15 +21,15 @@ class ReportPrivacyTests(unittest.TestCase):
         boot = sb.bootstrap(
             cfg,
             "--mode", "rounds", "--rounds", "1",
-            "--root-screen", "home",
-            "--source-path", proto, "--source-kind", "html_wireframe",
+            "--source-path", proto, "--source-kind", "prototype",
             "--instruction", private_quote,
         )
         sdir = boot["session_dir"]
         mpath = boot["exploration_map_path"]
-        upsert_path(mpath, path_id="p1", title="Home", steps=[dict(HOME_STEP)])
+        upsert_node(mpath, node_id="s0", screen="home")
+        upsert_edge(mpath, edge_id="e0", kind="launch", from_node="entry", to_node="s0")
         fpng = sb.png("f.png")
-        sb.behavior(sdir, "b1", frames=[fpng], scenario_id="sc1", title="Title", given="Ready.", when="Open.", then_source="Shown.")
+        sb.behavior(sdir, "b1", frames=[fpng], edge_id="e0", title="Title", given="Ready.", when="Open.", then_source="Shown.")
 
         rep = build_report(session_dir=sdir)
         html_out = read_text(rep["index_html"])

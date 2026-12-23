@@ -44,7 +44,7 @@ class SessionPacingTests(unittest.TestCase):
         boot = self.builder.bootstrap(
             config_path,
             "--mode", "rounds", "--rounds", "1",
-            "--source-path", proto_html, "--source-kind", "html_wireframe",
+            "--source-path", proto_html, "--source-kind", "prototype",
             "--instruction", "Build.",
         )
         session_dir = boot["session_dir"]
@@ -89,7 +89,7 @@ class SessionPacingTests(unittest.TestCase):
                 "--tz", "UTC",
                 "--buffer-minutes", "10",
                 "--source-path", proto_html,
-                "--source-kind", "html_wireframe",
+                "--source-kind", "prototype",
                 "--instruction", "Build a macOS app.",
                 "--now", "2026-12-21T06:30:00Z",
             )
@@ -226,7 +226,7 @@ class SessionPacingTests(unittest.TestCase):
                 "--mode", "rounds",
                 "--rounds", "2",
                 "--source-path", proto_html,
-                "--source-kind", "html_wireframe",
+                "--source-kind", "prototype",
                 "--instruction", "Build a macOS app.",
             )
         )
@@ -279,13 +279,12 @@ class SessionPacingTests(unittest.TestCase):
         )
         self.assertEqual(rc, 0)
 
-    def test_record_round_rejects_unregistered_exploration_path_and_audits_mode_change(self) -> None:
+    def test_record_round_rejects_unregistered_exploration_edge_and_audits_mode_change(self) -> None:
         cfg_path = self.builder.project("map_sync_repo")
         boot = self.builder.bootstrap(
             cfg_path,
             "--mode", "rounds",
             "--rounds", "2",
-            "--root-screen", "home",
             "--now", "2026-12-21T12:00:00Z",
         )
         with self.assertRaisesRegex(SessionIntegrityError, "not registered"):
@@ -296,7 +295,7 @@ class SessionPacingTests(unittest.TestCase):
                     "--session-dir", boot["session_dir"],
                     "--wave", "1",
                     "--round-id", "r1",
-                    "--path-id", "missing_path",
+                    "--edge-id", "missing_edge",
                     "--status", "pass",
                     "--duration-sec", "30",
                 ),

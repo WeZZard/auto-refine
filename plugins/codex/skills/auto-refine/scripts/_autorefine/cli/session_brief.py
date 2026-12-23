@@ -1,4 +1,4 @@
-"""Command-line interface for internal session brief, source locking, guidelines, and capability gates."""
+"""Command-line interface for `brief.json`, source locking, guidelines, capabilities, `manifest.json`, and committed baselines."""
 
 from __future__ import annotations
 
@@ -6,94 +6,100 @@ import argparse
 import json
 import os
 import sys
+from typing import Any
 
-from _autorefine.common import load_json, nearest_existing_dir, save_json, utc_now_iso
+from _autorefine.common import load_json, save_json, utc_now_iso
 from _autorefine.session import (
     VALID_SOURCE_KINDS,
+    bank_baseline,
     check_session_capabilities,
-    guideline_matches_target,
+    compute_incremental_scope,
     init_or_update_brief,
     lock_source_artifact,
+    record_baseline_divergence,
+    resolve_baseline_path,
     save_guideline_page,
+    write_session_manifest,
 )
 
 
+def _resolve_brief_path(args: argparse.Namespace) -> str:
+    if getattr(args, "brief", None):
+        return os.path.abspath(args.brief)
+    return os.path.abspath(os.path.join(args.session_dir, "brief.json"))
+
+
 def cmd_init(args: argparse.Namespace) -> int:
-    brief_path = args.brief or os.path.join(args.session_dir, "brief.json")
-    refs = json.loads(args.named_references_json) if args.named_references_json else None
-    all_instructions: list[str] = list(args.instruction or [])
-    for fpath in args.instruction_file or []:
-        with open(fpath, "r", encoding="utf-8") as fh:
-            all_instructions.append(fh.read().strip())
+    brief_path = _resolve_brief_path(args)
+    instructions = list(args.instruction or [])
+    for inst_file in args.instruction_file or []:
+        with open(inst_file, "r", encoding="utf-8") as fh:
+            instructions.append(fh.read())
+    named_refs: list[dict[str, Any]] | None = None
+    if args.named_references_json:
+        raw = args.named_references_json.strip()
+        named_refs = json.load(open(raw, "r", encoding="utf-8")) if os.path.isfile(raw) else json.loads(raw)
+
     brief = init_or_update_brief(
         brief_path,
         source_kind=args.source_kind,
-        source_platform=args.source_platform,
-        source_label=args.source_label,
-        source_path=args.source_path,
-        self_reference=args.self_reference if args.self_reference else (False if args.source_path else None),
-        scenarios_path=args.scenarios_path,
-        instructions=all_instructions,
-        target_platform=args.target_platform,
-        target_version=args.target_version,
-        ui_technology=args.ui_technology,
-        target_label=args.target_label,
+        source_paths=args.source_path if args.source_path else None,
+        self_reference=args.self_reference,
+        instructions=instructions,
+        destination_name=args.destination_name,
         project_path=args.project_path,
-        created_from_scratch=True if args.created_from_scratch else None,
-        scenario_launch_template=args.scenario_launch_template,
-        named_references=refs,
-        previous_session_dir=args.previous_session_dir,
+        destination_target=args.destination_target,
+        destination_platform=args.destination_platform,
+        destination_version=args.destination_version,
+        named_references=named_refs,
     )
-    print(json.dumps({"brief_path": os.path.abspath(brief_path), "brief": brief}, indent=2))
+    write_session_manifest(os.path.dirname(brief_path))
+    print(json.dumps({"brief_path": brief_path, **brief}, indent=2))
     return 0
 
 
 def cmd_lock_source(args: argparse.Namespace) -> int:
     session_dir = os.path.abspath(args.session_dir)
     brief_path = os.path.join(session_dir, "brief.json")
-    brief = load_json(brief_path) if os.path.isfile(brief_path) else {}
-    prod_a = dict(brief.get("product_a") or {})
-    source_path = args.source_path or prod_a.get("source_path")
-    if not source_path:
-        raise SystemExit("--source-path is required (or initialize brief.json with --source-path first)")
-    kind = args.kind or prod_a.get("kind") or "html_wireframe"
-    label = args.label or prod_a.get("label") or ""
-    self_ref = bool(args.self_reference or prod_a.get("self_reference", False))
+    brief = load_json(brief_path) if os.path.isfile(brief_path) else None
 
-    lock_meta = lock_source_artifact(
+    src_paths = list(args.source_path or [])
+    if not src_paths and brief:
+        src_paths = list((brief.get("source") or {}).get("paths") or [])
+    self_ref = bool(args.self_reference)
+    if brief and not args.self_reference and not src_paths:
+        self_ref = bool((brief.get("source") or {}).get("self_reference", False))
+    if self_ref and not src_paths:
+        proj = ((brief or {}).get("destination") or {}).get("project_path") or os.getcwd()
+        src_paths = [str(proj)]
+    if not src_paths:
+        raise ValueError("--source-path is required (or pass --self-reference for product refinement).")
+
+    kind = args.kind or ((brief or {}).get("source") or {}).get("kind") or ("product" if self_ref else "prototype")
+    meta = lock_source_artifact(
         session_dir=session_dir,
-        source_path=source_path,
-        kind=kind,
-        label=label,
+        source_path=src_paths,
+        kind=str(kind),
         self_reference=self_ref,
         git_commit=args.git_commit,
         force=args.force,
     )
-    prod_a.update(
-        {
-            "kind": lock_meta["kind"],
-            "label": lock_meta["label"],
-            "self_reference": lock_meta["self_reference"],
-            "source_path": lock_meta["source_path"],
-            "locked_path": lock_meta["locked_path"],
-            "entry_path": lock_meta["entry_path"],
-            "sha256": lock_meta["sha256"],
-            "git_commit": lock_meta.get("git_commit"),
-            "locked_at": lock_meta["locked_at"],
-        }
-    )
-    brief["product_a"] = prod_a
-    brief["updated_at"] = utc_now_iso()
-    if os.path.isfile(brief_path) or args.update_brief:
-        brief.setdefault("schema_version", 1)
-        brief.setdefault("created_at", brief["updated_at"])
-        brief.setdefault("instructions", [])
-        brief.setdefault("named_references", [])
-        brief.setdefault("product_b_target", {})
-        brief.setdefault("product_b_project", {})
-        brief.setdefault("guidelines", [])
+    if brief is not None:
+        brief["source"].update(
+            {
+                "kind": meta["kind"],
+                "locked_path": meta["locked_path"],
+                "entry_path": meta["entry_path"],
+                "sha256": meta["sha256"],
+                "locked_at": meta["locked_at"],
+            }
+        )
+        if not self_ref:
+            brief["source"]["paths"] = meta["paths"]
+        brief["updated_at"] = utc_now_iso()
         save_json(brief_path, brief)
-    print(json.dumps(lock_meta, indent=2))
+    write_session_manifest(session_dir)
+    print(json.dumps(meta, indent=2))
     return 0
 
 
@@ -104,8 +110,7 @@ def cmd_save_guideline(args: argparse.Namespace) -> int:
     elif args.content is not None:
         content = args.content
     else:
-        content = sys.stdin.read()
-
+        raise ValueError("Provide --content or --content-file.")
     entry = save_guideline_page(
         guidelines_root=args.guidelines_root,
         platform=args.platform,
@@ -113,18 +118,19 @@ def cmd_save_guideline(args: argparse.Namespace) -> int:
         title=args.title,
         url=args.url,
         content=content,
-        ui_technology=args.ui_technology,
         slug=args.slug,
     )
     if args.session_dir:
         brief_path = os.path.join(os.path.abspath(args.session_dir), "brief.json")
         if os.path.isfile(brief_path):
             brief = load_json(brief_path)
-            target_b = brief.get("product_b_target") or {}
-            if not guideline_matches_target(entry, target_b):
+            from _autorefine.session import guideline_matches_target
+
+            dest = brief.get("destination") or {}
+            if not guideline_matches_target(entry, dest):
                 raise ValueError(
-                    f"Guideline ({entry['platform']} {entry['version']} {entry['ui_technology']}) "
-                    f"does not match active brief target ({target_b.get('platform')} {target_b.get('version')} {target_b.get('ui_technology')})."
+                    f"Guideline ({entry['platform']} {entry['version']}) does not match brief destination "
+                    f"({dest.get('platform')} {dest.get('version', '')})."
                 )
             guidelines = [g for g in (brief.get("guidelines") or []) if isinstance(g, dict) and g.get("slug") != entry["slug"]]
             guidelines.append(entry)
@@ -136,26 +142,99 @@ def cmd_save_guideline(args: argparse.Namespace) -> int:
 
 
 def cmd_check_capabilities(args: argparse.Namespace) -> int:
-    brief_path = args.brief or os.path.join(args.session_dir, "brief.json")
+    brief_path = _resolve_brief_path(args)
+    if not os.path.isfile(brief_path):
+        raise FileNotFoundError(f"brief.json not found at {brief_path}")
     brief = load_json(brief_path)
-    raw_ws = args.workspace_dir or (brief.get("product_b_project") or {}).get("path") or os.getcwd()
-    res = check_session_capabilities(brief, workspace_dir=nearest_existing_dir(raw_ws), skip_live_doctor=args.skip_live_doctor)
+    ws = args.workspace_dir or (brief.get("destination") or {}).get("project_path") or os.getcwd()
+    res = check_session_capabilities(
+        brief,
+        workspace_dir=str(ws),
+        skip_live_doctor=args.skip_live_doctor,
+        source_driver=args.source_driver,
+        destination_driver=args.destination_driver,
+    )
     brief["capabilities"] = res
     brief["updated_at"] = utc_now_iso()
     save_json(brief_path, brief)
     print(json.dumps(res, indent=2))
-    return 0 if res["ready"] else 12
+    return 0 if res["ready"] else 2
 
 
 def cmd_show(args: argparse.Namespace) -> int:
-    brief_path = args.brief or os.path.join(args.session_dir, "brief.json")
+    brief_path = _resolve_brief_path(args)
+    if not os.path.isfile(brief_path):
+        raise FileNotFoundError(f"brief.json not found at {brief_path}")
     print(json.dumps(load_json(brief_path), indent=2))
+    return 0
+
+
+def cmd_refresh_manifest(args: argparse.Namespace) -> int:
+    payload = write_session_manifest(args.session_dir, baseline_ref=args.baseline_ref)
+    print(json.dumps(payload, indent=2))
+    return 0
+
+
+def cmd_diff_baseline(args: argparse.Namespace) -> int:
+    brief_path = _resolve_brief_path(args)
+    brief = load_json(brief_path) if os.path.isfile(brief_path) else {}
+    dest = brief.get("destination") or {}
+    b_path = args.baseline or resolve_baseline_path(
+        str(dest.get("project_path") or os.getcwd()),
+        str(dest.get("target") or dest.get("name") or "app"),
+        str(dest.get("platform") or "default"),
+    )
+    scope = compute_incremental_scope(b_path, brief)
+    print(json.dumps(scope, indent=2))
+    return 0
+
+
+def cmd_bank_baseline(args: argparse.Namespace) -> int:
+    brief_path = _resolve_brief_path(args)
+    if not os.path.isfile(brief_path):
+        raise FileNotFoundError(f"brief.json not found at {brief_path}")
+    brief = load_json(brief_path)
+    watch = [w.strip() for w in args.watch_paths.split(",") if w.strip()] if args.watch_paths else None
+    res = bank_baseline(
+        os.path.dirname(brief_path),
+        brief,
+        completed=not args.incomplete,
+        watch_paths=watch,
+        baseline_path=args.baseline,
+    )
+    proj = str((brief.get("destination") or {}).get("project_path") or "")
+    b_ref = os.path.relpath(res["baseline_path"], proj).replace(os.sep, "/") if (proj and os.path.isdir(proj)) else res["baseline_path"]
+    write_session_manifest(os.path.dirname(brief_path), baseline_ref=b_ref)
+    print(json.dumps(res, indent=2))
+    return 0
+
+
+def cmd_record_divergence(args: argparse.Namespace) -> int:
+    files = [f.strip() for f in (args.changed_files or "").split(",") if f.strip()]
+    entry = record_baseline_divergence(
+        args.baseline,
+        divergence_id=args.divergence_id,
+        summary=args.summary,
+        rationale=args.rationale,
+        backport_suggestion=args.backport_suggestion,
+        edge_id=args.edge_id,
+        defect_id=args.defect_id,
+        changed_files=files,
+    )
+    print(json.dumps(entry, indent=2))
+    return 0
+
+
+def cmd_list_divergences(args: argparse.Namespace) -> int:
+    data = load_json(args.baseline) if os.path.isfile(args.baseline) else {}
+    divs = [d for d in (data.get("divergences") or []) if isinstance(d, dict)]
+    print(json.dumps({"baseline_path": os.path.abspath(args.baseline), "count": len(divs), "divergences": divs}, indent=2))
     return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Manage internal session brief.json, locked source snapshots, versioned guidelines, and capability gates."
+        description="Manage brief.json, locked source snapshots, guidelines, capabilities, manifest.json, and committed baselines."
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -163,41 +242,32 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--session-dir", default=".")
     p_init.add_argument("--brief", default=None)
     p_init.add_argument("--source-kind", choices=list(VALID_SOURCE_KINDS), default=None)
-    p_init.add_argument("--source-platform", default=None)
-    p_init.add_argument("--source-label", default=None)
-    p_init.add_argument("--source-path", default=None)
-    p_init.add_argument("--self-reference", action="store_true")
-    p_init.add_argument("--scenarios-path", default=None)
+    p_init.add_argument("--source-path", action="append", default=[])
+    p_init.add_argument("--self-reference", action="store_true", default=None)
     p_init.add_argument("--instruction", action="append", default=[])
     p_init.add_argument("--instruction-file", action="append", default=[])
-    p_init.add_argument("--target-platform", default=None)
-    p_init.add_argument("--target-version", default=None)
-    p_init.add_argument("--ui-technology", default=None)
-    p_init.add_argument("--target-label", default=None)
+    p_init.add_argument("--destination-name", default=None)
     p_init.add_argument("--project-path", default=None)
-    p_init.add_argument("--created-from-scratch", action="store_true")
-    p_init.add_argument("--scenario-launch-template", default=None)
+    p_init.add_argument("--destination-target", default=None)
+    p_init.add_argument("--destination-platform", default=None)
+    p_init.add_argument("--destination-version", default=None)
     p_init.add_argument("--named-references-json", default=None)
-    p_init.add_argument("--previous-session-dir", default=None)
     p_init.set_defaults(func=cmd_init)
 
-    p_lock = sub.add_parser("lock-source", help="Copy and lock source artifact into <session_dir>/product-a/snapshot.")
+    p_lock = sub.add_parser("lock-source", help="Copy and hash source paths into <session_dir>/source/snapshot.")
     p_lock.add_argument("--session-dir", required=True)
-    p_lock.add_argument("--source-path", default=None)
+    p_lock.add_argument("--source-path", action="append", default=[])
     p_lock.add_argument("--kind", choices=list(VALID_SOURCE_KINDS), default=None)
-    p_lock.add_argument("--label", default="")
     p_lock.add_argument("--self-reference", action="store_true")
     p_lock.add_argument("--git-commit", default=None)
     p_lock.add_argument("--force", action="store_true")
-    p_lock.add_argument("--update-brief", action="store_true")
     p_lock.set_defaults(func=cmd_lock_source)
 
-    p_guide = sub.add_parser("save-guideline", help="Save retrieved vendor design guideline page with metadata and hash.")
+    p_guide = sub.add_parser("save-guideline", help="Save an official vendor design guideline page.")
     p_guide.add_argument("--guidelines-root", default=".auto-refine/guidelines")
     p_guide.add_argument("--session-dir", default=None)
     p_guide.add_argument("--platform", required=True)
     p_guide.add_argument("--version", default="current")
-    p_guide.add_argument("--ui-technology", default="")
     p_guide.add_argument("--title", required=True)
     p_guide.add_argument("--url", required=True)
     p_guide.add_argument("--slug", default="")
@@ -205,17 +275,54 @@ def build_parser() -> argparse.ArgumentParser:
     p_guide.add_argument("--content-file", default=None)
     p_guide.set_defaults(func=cmd_save_guideline)
 
-    p_cap = sub.add_parser("check-capabilities", help="Fail-closed driver and recorder check for source and target.")
+    p_cap = sub.add_parser("check-capabilities", help="Verify hardware-input driver and screen recorder readiness.")
     p_cap.add_argument("--session-dir", default=".")
     p_cap.add_argument("--brief", default=None)
     p_cap.add_argument("--workspace-dir", default=None)
+    p_cap.add_argument("--source-driver", default=None, help="Optional NLU-selected source driver (web, macos, ios, ipados).")
+    p_cap.add_argument("--destination-driver", default=None, help="Optional NLU-selected destination driver.")
     p_cap.add_argument("--skip-live-doctor", action="store_true")
     p_cap.set_defaults(func=cmd_check_capabilities)
 
-    p_show = sub.add_parser("show", help="Print brief.json.")
+    p_show = sub.add_parser("show", help="Print <session_dir>/brief.json.")
     p_show.add_argument("--session-dir", default=".")
     p_show.add_argument("--brief", default=None)
     p_show.set_defaults(func=cmd_show)
+
+    p_man = sub.add_parser("refresh-manifest", help="Refresh <session_dir>/manifest.json from directory artifacts.")
+    p_man.add_argument("--session-dir", required=True)
+    p_man.add_argument("--baseline-ref", default=None)
+    p_man.set_defaults(func=cmd_refresh_manifest)
+
+    p_diff = sub.add_parser("diff-baseline", help="Compute path-scoped git diff incremental scope against committed baseline.")
+    p_diff.add_argument("--session-dir", default=".")
+    p_diff.add_argument("--brief", default=None)
+    p_diff.add_argument("--baseline", default=None)
+    p_diff.set_defaults(func=cmd_diff_baseline)
+
+    p_bank = sub.add_parser("bank-baseline", help="Write or update committed per-target baseline JSON.")
+    p_bank.add_argument("--session-dir", default=".")
+    p_bank.add_argument("--brief", default=None)
+    p_bank.add_argument("--baseline", default=None)
+    p_bank.add_argument("--watch-paths", default=None, help="Comma-separated repo-relative watch paths.")
+    p_bank.add_argument("--incomplete", action="store_true", help="Mark baseline incomplete and serialize pending_items.")
+    p_bank.set_defaults(func=cmd_bank_baseline)
+
+    p_div = sub.add_parser("record-divergence", help="Record a product-only divergence in a committed baseline.")
+    p_div.add_argument("--baseline", required=True)
+    p_div.add_argument("--divergence-id", required=True)
+    p_div.add_argument("--summary", required=True)
+    p_div.add_argument("--rationale", default="")
+    p_div.add_argument("--backport-suggestion", default="")
+    p_div.add_argument("--edge-id", default="")
+    p_div.add_argument("--defect-id", default="")
+    p_div.add_argument("--changed-files", default="")
+    p_div.set_defaults(func=cmd_record_divergence)
+
+    p_ldiv = sub.add_parser("list-divergences", help="List divergences recorded in a committed baseline.")
+    p_ldiv.add_argument("--baseline", required=True)
+    p_ldiv.set_defaults(func=cmd_list_divergences)
+
     return parser
 
 

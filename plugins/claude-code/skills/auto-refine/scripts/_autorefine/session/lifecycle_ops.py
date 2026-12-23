@@ -4,30 +4,31 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
-import json
 import os
 import shutil
-import sys
 from typing import Any
 from zoneinfo import ZoneInfo
 
 from _autorefine.common import (
     allocate_session_and_run,
+    ensure_auto_refine_gitignore,
     load_json,
     locked_file,
     parse_clock_or_iso,
     resolve_now,
     save_json,
 )
-from _autorefine.map import init_exploration_map, load_map, upsert_round
+from _autorefine.ledger import init_defects_file
+from _autorefine.map import init_exploration_map, load_map
+from _autorefine.session.baselines import compute_incremental_scope, resolve_baseline_path
 from _autorefine.session.brief_store import init_or_update_brief
 from _autorefine.session.config_schema import (
     SessionIntegrityError,
-    ensure_auto_refine_gitignore,
     resolve_config_path_for_status,
     validate_config_dict,
     write_active_session_pointer,
 )
+from _autorefine.session.manifest_store import write_session_manifest
 from _autorefine.session.pacing import evaluate_state
 from _autorefine.session.source_lock import lock_source_artifact
 
@@ -98,9 +99,11 @@ def build_initial_state(
 
 def bootstrap_session_state(args: argparse.Namespace) -> dict[str, Any]:
     validate_policy_args(args)
-    src_path = getattr(args, "source_path", None)
-    if src_path and not os.path.exists(src_path):
-        raise SystemExit(f"Source artifact not found at {src_path}")
+    raw_src_paths = getattr(args, "source_path", None) or []
+    src_paths = [raw_src_paths] if isinstance(raw_src_paths, str) else [str(p) for p in raw_src_paths if str(p).strip()]
+    for sp in src_paths:
+        if not sp.startswith(("http://", "https://")) and not os.path.exists(sp):
+            raise SystemExit(f"Source artifact not found at {sp}")
 
     cfg: dict[str, Any] = {}
     allow_pending = bool(getattr(args, "allow_pending_config", False))
@@ -116,8 +119,10 @@ def bootstrap_session_state(args: argparse.Namespace) -> dict[str, Any]:
         if errors:
             raise SystemExit(f"Invalid config at {args.config}: {'; '.join(errors)}")
 
-    product = args.product.strip() or str(cfg["app_name"])
-    platform = args.platform.strip() or str(cfg["platform"])
+    product = args.product.strip() or str(cfg.get("app_name") or "")
+    platform = args.platform.strip() or str(cfg.get("platform") or "")
+    target_name = str(getattr(args, "target", None) or "").strip() or product
+    project_path = os.path.abspath(str(getattr(args, "project_path", None) or os.getcwd()))
     target_devices = cfg.get("target_devices") or []
     default_device = str(target_devices[0]) if isinstance(target_devices, list) and target_devices else ""
     device = args.device.strip() or default_device
@@ -137,60 +142,37 @@ def bootstrap_session_state(args: argparse.Namespace) -> dict[str, Any]:
 
     try:
         state, now = build_initial_state(args, state_path, allow_pending_config=allow_pending)
-        save_json(state_path, state)
         ensure_auto_refine_gitignore(state_path)
 
-        exploration_map_path: str | None = None
-        if args.root_screen:
-            exploration_map_path = os.path.join(session_dir, "exploration_map.json")
-            init_exploration_map(
-                map_path=exploration_map_path,
-                session_id=session_id,
-                app_name=product,
-                platform=platform,
-                root_screen=args.root_screen,
-                root_title=args.root_title,
-                discovery_sources=args.discovery_source or None,
-            )
+        exploration_map_path = os.path.join(session_dir, "exploration_map.json")
+        init_exploration_map(exploration_map_path)
+        defects_path = os.path.join(session_dir, "defects.json")
+        init_defects_file(defects_path)
 
-        brief_path: str | None = None
-        if any(
-            [
-                src_path,
-                getattr(args, "source_kind", None),
-                getattr(args, "source_platform", None),
-                getattr(args, "instruction", None),
-                getattr(args, "target_version", None),
-                getattr(args, "ui_technology", None),
-                getattr(args, "previous_session_dir", None),
-                allow_pending,
-            ]
-        ):
-            brief_path = os.path.join(session_dir, "brief.json")
-            init_or_update_brief(
-                brief_path,
-                source_kind=getattr(args, "source_kind", None),
-                source_platform=getattr(args, "source_platform", None),
-                source_label=getattr(args, "source_label", None),
-                source_path=src_path,
-                self_reference=(False if src_path else True),
-                instructions=getattr(args, "instruction", None) or [],
-                target_platform=platform,
-                target_version=getattr(args, "target_version", None),
-                ui_technology=getattr(args, "ui_technology", None),
-                created_from_scratch=True if allow_pending else None,
-                previous_session_dir=getattr(args, "previous_session_dir", None),
-            )
-            if src_path:
+        brief_path = os.path.join(session_dir, "brief.json")
+        src_kind = getattr(args, "source_kind", None) or ("prototype" if src_paths else "product")
+        brief_obj = init_or_update_brief(
+            brief_path,
+            source_kind=src_kind,
+            source_paths=src_paths if src_paths else None,
+            self_reference=(False if src_paths else True),
+            instructions=getattr(args, "instruction", None) or [],
+            destination_name=product,
+            project_path=project_path,
+            destination_target=target_name,
+            destination_platform=platform,
+            destination_version=getattr(args, "target_version", None),
+        )
+        if src_paths:
+            local_paths = [p for p in src_paths if not p.startswith(("http://", "https://"))]
+            if local_paths:
                 lock_meta = lock_source_artifact(
                     session_dir=session_dir,
-                    source_path=src_path,
-                    kind=getattr(args, "source_kind", None) or "html_wireframe",
-                    label=getattr(args, "source_label", None) or "",
+                    source_path=local_paths,
+                    kind=src_kind,
                     self_reference=False,
                 )
-                brief_obj = load_json(brief_path)
-                brief_obj["product_a"].update(
+                brief_obj["source"].update(
                     {
                         "locked_path": lock_meta["locked_path"],
                         "entry_path": lock_meta["entry_path"],
@@ -199,6 +181,21 @@ def bootstrap_session_state(args: argparse.Namespace) -> dict[str, Any]:
                     }
                 )
                 save_json(brief_path, brief_obj)
+
+        baseline_path = resolve_baseline_path(project_path, target_name, platform)
+        inc_scope = compute_incremental_scope(baseline_path, brief_obj)
+        if inc_scope["has_baseline"] and not inc_scope["source_changed"] and not any(
+            item.get("kind") == "behavior" for item in inc_scope["pending_items"]
+        ):
+            state["incremental_zero_behavior_delta"] = True
+        save_json(state_path, state)
+
+        baseline_ref = (
+            os.path.relpath(baseline_path, project_path).replace(os.sep, "/")
+            if os.path.isdir(project_path)
+            else baseline_path
+        )
+        manifest_payload = write_session_manifest(session_dir, baseline_ref=baseline_ref)
     except Exception:
         shutil.rmtree(session_dir, ignore_errors=True)
         raise
@@ -209,11 +206,15 @@ def bootstrap_session_state(args: argparse.Namespace) -> dict[str, Any]:
         "session_dir": session_dir,
         "run_dir": run_dir,
         "state_path": state_path,
+        "manifest_path": os.path.join(session_dir, "manifest.json"),
+        "manifest": manifest_payload,
         "config_path": os.path.abspath(args.config),
         "config_pending": allow_pending and not os.path.isfile(args.config),
-        "ledger_path": str(cfg.get("ledger_path") or "playtest-ledger.md"),
         "exploration_map_path": exploration_map_path,
+        "defects_path": defects_path,
         "brief_path": brief_path,
+        "baseline_path": baseline_path,
+        "incremental_scope": inc_scope,
         "evaluation": evaluate_state(state, args.now, for_wave=True, session_dir=session_dir),
     }
 
@@ -246,8 +247,8 @@ def start_round_state(state_path: str, args: argparse.Namespace) -> dict[str, An
         tz = ZoneInfo(state.get("timezone") or "UTC")
         now = resolve_now(args.now, tz)
         round_entry: dict[str, Any] = {"round_id": args.round_id, "wave": args.wave, "started_at": now.isoformat()}
-        if getattr(args, "path_id", None):
-            round_entry["path_id"] = str(args.path_id).strip()
+        if getattr(args, "edge_id", None):
+            round_entry["edge_id"] = str(args.edge_id).strip()
         if getattr(args, "run_dir", None):
             round_entry["run_dir"] = str(args.run_dir).strip()
         state.setdefault("active_rounds", {})[args.round_id] = round_entry
@@ -282,26 +283,25 @@ def record_round_state(state_path: str, args: argparse.Namespace) -> tuple[int, 
         existing_idx = next((idx for idx, r in enumerate(rounds) if r.get("round_id") == args.round_id), None)
         prev = rounds[existing_idx] if existing_idx is not None else {}
 
-        resolved_pid = (
-            str(args.path_id).strip()
-            if getattr(args, "path_id", None) and str(args.path_id).strip()
-            else str((active_entry_peek or {}).get("path_id") or prev.get("path_id") or "").strip()
+        resolved_eid = (
+            str(args.edge_id).strip()
+            if getattr(args, "edge_id", None) and str(args.edge_id).strip()
+            else str((active_entry_peek or {}).get("edge_id") or prev.get("edge_id") or "").strip()
         )
 
-        has_map = os.path.isfile(map_path)
-        if has_map:
+        if resolved_eid and os.path.isfile(map_path):
             try:
                 map_data = load_map(map_path)
             except (OSError, ValueError) as exc:
                 raise SessionIntegrityError(f"Corrupted exploration_map.json at {map_path}: {exc}") from exc
-            known_pids = {
-                str(p.get("path_id") or "")
-                for p in (map_data.get("paths") or [])
-                if isinstance(p, dict) and p.get("path_id")
+            known_eids = {
+                str(e.get("id") or "")
+                for e in (map_data.get("edges") or [])
+                if isinstance(e, dict) and e.get("id")
             }
-            if resolved_pid and resolved_pid not in known_pids:
+            if resolved_eid not in known_eids:
                 raise SessionIntegrityError(
-                    f"Cannot record round '{args.round_id}': path_id '{resolved_pid}' is not registered in {map_path}."
+                    f"Cannot record round '{args.round_id}': edge_id '{resolved_eid}' is not registered in {map_path}."
                 )
 
         active_entry = active_rounds.pop(args.round_id, None) if isinstance(active_rounds, dict) else None
@@ -331,23 +331,6 @@ def record_round_state(state_path: str, args: argparse.Namespace) -> tuple[int, 
         if not defect_ids and isinstance(prev.get("defect_ids"), list):
             defect_ids = [str(d).strip() for d in prev["defect_ids"] if str(d).strip()]
 
-        if has_map:
-            try:
-                upsert_round(
-                    map_path=map_path,
-                    round_id=args.round_id,
-                    wave=args.wave,
-                    path_id=resolved_pid or None,
-                    status=args.status,
-                    duration_sec=total_dur if total_dur is not None else resolved_dur,
-                    run_dir=resolved_rdir or None,
-                    defect_ids=defect_ids or None,
-                    notes=args.notes or None,
-                    recorded_at=now.isoformat(),
-                )
-            except (OSError, ValueError, KeyError) as exc:
-                raise SessionIntegrityError(f"Failed to sync round '{args.round_id}' onto {map_path}: {exc}") from exc
-
         entry: dict[str, Any] = {
             "round_id": args.round_id,
             "wave": args.wave,
@@ -359,8 +342,8 @@ def record_round_state(state_path: str, args: argparse.Namespace) -> tuple[int, 
             "notes": args.notes,
             "recorded_at": now.isoformat(),
         }
-        if resolved_pid:
-            entry["path_id"] = resolved_pid
+        if resolved_eid:
+            entry["edge_id"] = resolved_eid
         if resolved_rdir:
             entry["run_dir"] = resolved_rdir
         if defect_ids:
@@ -371,11 +354,13 @@ def record_round_state(state_path: str, args: argparse.Namespace) -> tuple[int, 
         else:
             rounds.append(entry)
         save_json(state_path, state)
+        write_session_manifest(sdir)
 
     return (0, evaluate_state(state, args.now, for_wave=True, session_dir=sdir))
 
 
 def record_wave_state(state_path: str, args: argparse.Namespace) -> dict[str, Any]:
+    sdir = os.path.dirname(os.path.abspath(state_path))
     with locked_file(state_path):
         state = load_json(state_path)
         _ensure_config_ready_for_mutation(state_path, state)
@@ -396,7 +381,8 @@ def record_wave_state(state_path: str, args: argparse.Namespace) -> dict[str, An
         else:
             waves.append(entry)
         save_json(state_path, state)
-    return evaluate_state(state, args.now, for_wave=True, session_dir=os.path.dirname(os.path.abspath(state_path)))
+        write_session_manifest(sdir)
+    return evaluate_state(state, args.now, for_wave=True, session_dir=sdir)
 
 
 def extend_session_state(state_path: str, args: argparse.Namespace) -> dict[str, Any]:

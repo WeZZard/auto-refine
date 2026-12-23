@@ -1,8 +1,7 @@
-"""End-to-end prototype conversion, two-judge reconciliation, reporting, and re-sync workflow."""
+"""End-to-end Job 1 prototype sync, two-judge reconciliation, standalone defects, reporting, and VCS-first incremental baseline workflow."""
 
 from __future__ import annotations
 
-import json
 import os
 import shutil
 import tempfile
@@ -15,16 +14,16 @@ from tests.support.processes import run_cli_json
 
 
 class PrototypeConversionWorkflowTests(unittest.TestCase):
-    def test_wireframe_to_app_session_completes_and_resyncs(self) -> None:
+    def test_prototype_to_product_session_completes_banks_baseline_and_diffs_incrementally(self) -> None:
         tmp = self.enterContext(tempfile.TemporaryDirectory())
         conv_repo = os.path.join(tmp, "convert_app")
         proto_dir = os.path.join(conv_repo, "design")
-        proto_html = os.path.join(proto_dir, "wireframe.html")
+        proto_html = os.path.join(proto_dir, "prototype.html")
         write_text(os.path.join(proto_dir, "tokens.css"), "body { margin: 0; }\n")
         write_text(proto_html, '<!doctype html><link rel="stylesheet" href="tokens.css"><body><h1>Devices</h1></body>\n')
 
         cfg_conv = os.path.join(conv_repo, ".auto-refine", "config.json")
-        verbatim_quote = "I have an HTML wireframe. I want to build a macOS app based on this."
+        verbatim_quote = "I have a prototype. Build a macOS 27 AppKit app from this."
         first_boot, initial_locked_hash = self._bootstrap_and_verify_source_lock(
             conv_repo, cfg_conv, proto_html, verbatim_quote
         )
@@ -35,19 +34,21 @@ class PrototypeConversionWorkflowTests(unittest.TestCase):
 
         green_png = make_png(os.path.join(tmp, "green.png"), color="green")
         red_png = make_png(os.path.join(tmp, "red.png"), color="red")
-        first_src_caps, first_app_caps = self._seed_captures_and_behaviors(first_session_dir, green_png, red_png)
+        first_src_caps, first_app_caps = self._seed_graph_captures_and_behaviors(
+            first_session_dir, first_map_path, green_png, red_png
+        )
 
-        self._audit_and_reconcile_behaviors(first_session_dir, first_src_caps, first_app_caps, green_png, verbatim_quote)
-        self._build_and_verify_conversion_report(first_session_dir, first_map_path, green_png, red_png)
-        self._resync_after_wireframe_edit(
+        self._audit_and_reconcile_behaviors(first_session_dir, first_map_path, first_src_caps, first_app_caps, green_png, verbatim_quote)
+        baseline_path = self._record_defect_divergence_build_report_and_bank_baseline(
+            conv_repo, first_session_dir, first_map_path, green_png, red_png
+        )
+        self._resync_after_prototype_edit(
             conv_repo,
             cfg_conv,
             proto_html,
-            first_session_dir,
-            first_map_path,
-            first_src_caps,
+            baseline_path,
             initial_locked_hash,
-            red_png,
+            green_png,
         )
 
     def _bootstrap_and_verify_source_lock(
@@ -57,7 +58,7 @@ class PrototypeConversionWorkflowTests(unittest.TestCase):
             "refine_controller.py", "init-config",
             "--config", cfg_conv,
             "--app-name", "Computer",
-            "--platform", "macOS 27 (AppKit)",
+            "--platform", "macOS 27",
             "--principle", "Follow macOS 27 Liquid Glass.",
             "--ui-test-command", "true",
             "--full-test-command", "true",
@@ -66,23 +67,36 @@ class PrototypeConversionWorkflowTests(unittest.TestCase):
             "refine_controller.py", "bootstrap-session",
             "--config", cfg_conv,
             "--runs-root", os.path.join(conv_repo, ".auto-refine", "runs"),
-            "--task", "wireframe-build",
+            "--project-path", conv_repo,
+            "--product", "Computer",
+            "--target", "ComputerMac",
+            "--platform", "macOS",
+            "--task", "prototype-build",
             "--mode", "rounds", "--rounds", "1",
-            "--root-screen", "devices_canvas",
             "--source-path", proto_html,
-            "--source-kind", "html_wireframe",
-            "--source-label", "your wireframe",
+            "--source-kind", "prototype",
             "--instruction", verbatim_quote,
             "--target-version", "27",
-            "--ui-technology", "AppKit",
             "--now", "2026-12-21T10:00:00Z",
         )
         brief = read_json(boot["brief_path"])
-        locked_hash = brief["product_a"]["sha256"]
-        locked_entry = brief["product_a"]["entry_path"]
+        locked_hash = brief["source"]["sha256"]
+        locked_entry = brief["source"]["entry_path"]
+        self.assertEqual(brief["source"]["kind"], "prototype")
+        self.assertNotIn("name", brief["source"])
+        self.assertNotIn("ui_technology", brief["destination"])
         self.assertTrue(os.path.isfile(locked_entry))
         self.assertTrue(os.path.isfile(os.path.join(os.path.dirname(locked_entry), "tokens.css")))
         self.assertEqual(brief["instructions"][0]["quote"], verbatim_quote)
+
+        # Prototype study files wired into manifest.json
+        write_text(os.path.join(boot["session_dir"], "source", "environment.json"), '{"schema_version": 1, "controls": []}')
+        write_text(os.path.join(boot["session_dir"], "source", "data_schema.json"), '{"type": "object"}')
+        write_text(os.path.join(boot["session_dir"], "source", "datasets", "standard_devices.json"), '{"devices": []}')
+        write_text(os.path.join(boot["session_dir"], "source", "data_flow.json"), '{"schema_version": 1, "flows": []}')
+        refreshed = run_cli_json("session_brief.py", "refresh-manifest", "--session-dir", boot["session_dir"])
+        self.assertEqual(refreshed["artifacts"]["environment"], "source/environment.json")
+        self.assertEqual(refreshed["artifacts"]["datasets"], ["source/datasets/standard_devices.json"])
 
         write_text(
             proto_html,
@@ -96,7 +110,7 @@ class PrototypeConversionWorkflowTests(unittest.TestCase):
             "session_brief.py", "save-guideline",
             "--guidelines-root", os.path.join(conv_repo, ".auto-refine", "guidelines"),
             "--session-dir", session_dir,
-            "--platform", "macOS", "--version", "27", "--ui-technology", "AppKit",
+            "--platform", "macOS", "--version", "27",
             "--title", "Apple HIG — Liquid Glass Materials",
             "--url", "https://developer.apple.com/design/human-interface-guidelines/materials",
             "--content", "Use translucent glass only on the floating control layer.",
@@ -108,43 +122,77 @@ class PrototypeConversionWorkflowTests(unittest.TestCase):
             "session_brief.py", "init",
             "--session-dir", unsup_dir,
             "--self-reference",
-            "--target-platform", "Android", "--target-version", "16", "--ui-technology", "Jetpack Compose",
+            "--destination-platform", "Android", "--destination-version", "16",
         )
         cap_out = run_cli_json(
             "session_brief.py", "check-capabilities",
             "--session-dir", unsup_dir, "--skip-live-doctor",
-            expect_rc=12,
+            expect_rc=2,
         )
         self.assertFalse(cap_out["ready"])
 
-    def _seed_captures_and_behaviors(self, session_dir: str, green_png: str, red_png: str) -> tuple[str, str]:
-        src_caps = os.path.join(session_dir, "product-a", "captures")
-        app_caps = os.path.join(session_dir, "app_captures")
-        os.makedirs(os.path.join(src_caps, "panel_open", "pair_panel_open"), exist_ok=True)
-        os.makedirs(os.path.join(app_caps, "panel_open", "pair_panel_open"), exist_ok=True)
-        for fn in ("before.png", "t_0133ms.png", "t_0280ms.png", "settled.png"):
-            shutil.copy2(green_png, os.path.join(src_caps, "panel_open", "pair_panel_open", fn))
-        shutil.copy2(green_png, os.path.join(src_caps, "sheet_close.png"))
-        shutil.copy2(red_png, os.path.join(app_caps, "panel_open", "pair_panel_open", "before.png"))
-        shutil.copy2(green_png, os.path.join(app_caps, "panel_open", "pair_panel_open", "settled.png"))
-        shutil.copy2(green_png, os.path.join(app_caps, "sheet_close.png"))
-
+    def _seed_graph_captures_and_behaviors(
+        self, session_dir: str, map_path: str, green_png: str, red_png: str
+    ) -> tuple[str, str]:
         run_cli_json(
-            "interaction_pairs.py", "init-behaviors",
-            "--session-dir", session_dir, "--source-label", "wireframe", "--app-label", "Computer",
+            "exploration_map.py", "upsert-node",
+            "--map", map_path, "--node-id", "s0", "--screen", "devices_canvas", "--title", "Devices",
+            "--environment-json", '{"appearance":"light","window_size":"1280x800","network":"online"}',
+            "--dataset-id", "standard_devices",
         )
         run_cli_json(
-            "interaction_pairs.py", "upsert-behavior",
-            "--session-dir", session_dir, "--behavior-id", "bad_selector", "--scenario-id", "panel_open",
+            "exploration_map.py", "upsert-node",
+            "--map", map_path, "--node-id", "s1", "--screen", "device_inspector", "--title", "Inspector",
+            "--environment-json", '{"appearance":"light","window_size":"1280x800","network":"online"}',
+            "--dataset-id", "standard_devices",
+        )
+        run_cli_json(
+            "exploration_map.py", "upsert-edge",
+            "--map", map_path, "--edge-id", "e0", "--kind", "launch", "--from-node", "entry", "--to-node", "s0",
+            "--status", "passed",
+        )
+        run_cli_json(
+            "exploration_map.py", "upsert-edge",
+            "--map", map_path, "--edge-id", "e1", "--kind", "ui_action", "--from-node", "s0", "--to-node", "s1",
+            "--action", "Click MacBook-Air",
+            "--surface-json", '{"kind":"responder_chain","target":"selectDevice:"}',
+            "--behavior-ids", "panel_slides_in",
+            "--status", "pending",
+        )
+        run_cli_json(
+            "exploration_map.py", "upsert-edge",
+            "--map", map_path, "--edge-id", "e2", "--kind", "ui_action", "--from-node", "s1", "--to-node", "s0",
+            "--action", "Press Escape",
+            "--surface-json", '{"kind":"keyboard","target":"Escape"}',
+            "--behavior-ids", "sheet_closes_esc",
+            "--status", "pending",
+        )
+
+        src_caps = os.path.join(session_dir, "source", "captures")
+        app_caps = os.path.join(session_dir, "app_captures")
+        os.makedirs(os.path.join(src_caps, "e1"), exist_ok=True)
+        os.makedirs(os.path.join(app_caps, "e1"), exist_ok=True)
+        for fn in ("before.png", "t_0133ms.png", "t_0280ms.png", "settled.png"):
+            shutil.copy2(green_png, os.path.join(src_caps, "e1", fn))
+        shutil.copy2(green_png, os.path.join(src_caps, "e2.png"))
+        shutil.copy2(red_png, os.path.join(app_caps, "e1", "before.png"))
+        shutil.copy2(green_png, os.path.join(app_caps, "e1", "settled.png"))
+        shutil.copy2(green_png, os.path.join(app_caps, "e2.png"))
+
+        run_cli_json("behaviors.py", "init", "--session-dir", session_dir)
+        run_cli_json(
+            "behaviors.py", "upsert",
+            "--session-dir", session_dir, "--behavior-id", "bad_selector", "--edge-id", "e1",
             "--title", "Open panel", "--given", "Canvas is visible.", "--when", "Click device.",
             "--then-source", "Element .floating-inspector slides in.",
             "--source-frames", green_png,
             expect_rc=2,
         )
         run_cli_json(
-            "interaction_pairs.py", "upsert-behavior",
-            "--session-dir", session_dir, "--behavior-id", "panel_slides_in", "--scenario-id", "panel_open",
-            "--pair-id", "pair_panel_open", "--aspect", "motion",
+            "behaviors.py", "upsert",
+            "--session-dir", session_dir, "--behavior-id", "panel_slides_in", "--edge-id", "e1",
+            "--environment-json", '{"appearance":"light","window_size":"1280x800","network":"online"}',
+            "--dataset-id", "standard_devices",
             "--title", "Details panel slides in smoothly",
             "--given", "The Devices canvas is visible.",
             "--when", "You click the MacBook-Air device.",
@@ -153,9 +201,10 @@ class PrototypeConversionWorkflowTests(unittest.TestCase):
             "--source-frames", green_png,
         )
         run_cli_json(
-            "interaction_pairs.py", "upsert-behavior",
-            "--session-dir", session_dir, "--behavior-id", "sheet_closes_esc", "--scenario-id", "sheet_close",
-            "--pair-id", "pair_sheet_close", "--aspect", "motion",
+            "behaviors.py", "upsert",
+            "--session-dir", session_dir, "--behavior-id", "sheet_closes_esc", "--edge-id", "e2",
+            "--environment-json", '{"appearance":"light","window_size":"1280x800","network":"online"}',
+            "--dataset-id", "standard_devices",
             "--title", "Add Device sheet dismisses on Escape",
             "--given", "The Add Device sheet is open.",
             "--when", "You press Escape.",
@@ -165,11 +214,11 @@ class PrototypeConversionWorkflowTests(unittest.TestCase):
         return src_caps, app_caps
 
     def _audit_and_reconcile_behaviors(
-        self, session_dir: str, src_caps: str, app_caps: str, green_png: str, verbatim_quote: str
+        self, session_dir: str, map_path: str, src_caps: str, app_caps: str, green_png: str, verbatim_quote: str
     ) -> None:
         run_cli_json(
             "refine_controller.py", "record-round",
-            "--session-dir", session_dir, "--wave", "1", "--round-id", "round_01",
+            "--session-dir", session_dir, "--wave", "1", "--round-id", "round_01", "--edge-id", "e1",
             "--status", "pass", "--duration-sec", "90", "--now", "2026-12-21T10:02:00Z",
         )
         chk_inc = run_cli_json("refine_controller.py", "check", "--session-dir", session_dir, "--for-wave", expect_rc=0)
@@ -182,12 +231,12 @@ class PrototypeConversionWorkflowTests(unittest.TestCase):
         self.assertIsNone(prep_obs["jobs"][0]["judge_1_prompt"])
 
         run_cli_json(
-            "interaction_pairs.py", "record-app-observation",
+            "behaviors.py", "record-app-observation",
             "--session-dir", session_dir, "--behavior-id", "panel_slides_in",
             "--then-app", "The details panel slides in from the right edge over 280 ms.", "--app-frames", green_png,
         )
         run_cli_json(
-            "interaction_pairs.py", "record-app-observation",
+            "behaviors.py", "record-app-observation",
             "--session-dir", session_dir, "--behavior-id", "sheet_closes_esc",
             "--then-app", "The Add Device sheet slides and fades out smoothly on Escape.", "--app-frames", green_png,
         )
@@ -222,29 +271,15 @@ class PrototypeConversionWorkflowTests(unittest.TestCase):
         chk_done = run_cli_json("refine_controller.py", "check", "--session-dir", session_dir, "--for-wave", expect_rc=10)
         self.assertEqual(chk_done["completion_status"], "complete")
 
-    def _build_and_verify_conversion_report(
-        self, session_dir: str, map_path: str, green_png: str, red_png: str
-    ) -> None:
+    def _record_defect_divergence_build_report_and_bank_baseline(
+        self, conv_repo: str, session_dir: str, map_path: str, green_png: str, red_png: str
+    ) -> str:
         run_cli_json(
-            "exploration_map.py", "upsert-path",
-            "--map", map_path, "--path-id", "open_inspector", "--title", "Open Device Inspector", "--priority", "P0",
-            "--steps-json", json.dumps([{
-                "from_screen": "devices_canvas", "to_screen": "device_inspector",
-                "action": "Click MacBook-Air", "accessibility_target": "button: MacBook-Air", "expected_outcome": "Inspector slides in",
-                "interaction_pair": {
-                    "pair_id": "pair_panel_open", "scenario_id": "panel_open", "mode": "interaction",
-                    "source_input": {"kind": "click", "target": "#macAirBtn", "description": "Click device"},
-                    "app_input": {"kind": "click", "target": "MacBook-Air", "path": "hardware", "description": "Pixel click"},
-                    "state": "judged", "verdict": "implemented",
-                },
-            }]),
-        )
-        run_cli_json(
-            "exploration_map.py", "record-defect",
-            "--map", map_path, "--path-id", "open_inspector", "--defect-id", "panel_slide",
+            "defects.py", "record",
+            "--session-dir", session_dir, "--defect-id", "panel_slide",
             "--title", "Inspector panel appears without entrance slide transition",
             "--category", "motion", "--severity", "high", "--status", "fixed",
-            "--scene-screen", "device_inspector", "--step-index", "1",
+            "--node-ids", "s1", "--edge-ids", "e1", "--behavior-ids", "panel_slides_in",
             "--source-frame", green_png, "--source-note", "280 ms slide-in",
             "--before-frame", red_png, "--after-frame", green_png,
             "--what-changed", "The device inspector panel now slides and fades in smoothly over 280 ms when selecting a device.",
@@ -252,66 +287,68 @@ class PrototypeConversionWorkflowTests(unittest.TestCase):
             "--changed-files", "Sources/DevicesViewController.swift",
             "--round-id", "round_01", "--wave", "1",
         )
+        banked = run_cli_json("session_brief.py", "bank-baseline", "--session-dir", session_dir)
+        baseline_path = banked["baseline_path"]
+        self.assertTrue(os.path.isfile(baseline_path))
+
         run_cli_json(
-            "interaction_pairs.py", "record-divergence",
-            "--map", map_path, "--divergence-id", "narrow_toolbar_spacing", "--scenario-id", "panel_open",
-            "--path-id", "open_inspector", "--defect-id", "panel_slide",
+            "session_brief.py", "record-divergence",
+            "--baseline", baseline_path, "--divergence-id", "narrow_toolbar_spacing",
+            "--edge-id", "e1", "--defect-id", "panel_slide",
             "--summary", "Toolbar buttons compact spacing at narrow window widths.",
-            "--backport-suggestion", "Reduce toolbar gap below 1100 px in the wireframe.",
+            "--backport-suggestion", "Reduce toolbar gap below 1100 px in the prototype.",
         )
 
         report_out = run_cli_json("build_report.py", "--session-dir", session_dir)
         summary_md = read_text(report_out["summary_md"])
         index_html = read_text(report_out["index_html"])
-        self.assertNotIn("Product A", summary_md)
-        self.assertNotIn("Product B", summary_md)
-        self.assertIn("| Wireframe | App Before | App After |", summary_md)
+        self.assertNotIn("source_artifact", summary_md)
+        self.assertNotIn("destination_app", summary_md)
+        self.assertIn("| Prototype | App Before | App After |", summary_md)
         self.assertIn("Back-Port List", summary_md)
         self.assertIn("ar-source-context-script", index_html)
+        return baseline_path
 
-    def _resync_after_wireframe_edit(
+    def _resync_after_prototype_edit(
         self,
         conv_repo: str,
         cfg_conv: str,
         proto_html: str,
-        first_session_dir: str,
-        first_map_path: str,
-        first_src_caps: str,
+        baseline_path: str,
         initial_locked_hash: str,
-        red_png: str,
+        green_png: str,
     ) -> None:
+        write_text(
+            proto_html,
+            '<!doctype html><link rel="stylesheet" href="tokens.css"><body><h1>Devices v3 Changed</h1></body>\n',
+        )
         second_boot = run_cli_json(
             "refine_controller.py", "bootstrap-session",
             "--config", cfg_conv,
             "--runs-root", os.path.join(conv_repo, ".auto-refine", "runs"),
-            "--task", "wireframe-sync",
+            "--project-path", conv_repo,
+            "--product", "Computer",
+            "--target", "ComputerMac",
+            "--platform", "macOS",
+            "--task", "prototype-sync",
             "--mode", "until", "--until", "2026-12-21T11:00:00Z", "--buffer-minutes", "20",
-            "--root-screen", "devices_canvas",
-            "--source-path", proto_html, "--source-kind", "html_wireframe",
-            "--source-label", "your wireframe", "--instruction", "Bring the app up to date.",
-            "--previous-session-dir", first_session_dir, "--now", "2026-12-21T10:00:00Z",
+            "--source-path", proto_html, "--source-kind", "prototype",
+            "--instruction", "Bring the app up to date.",
+            "--now", "2026-12-21T10:00:00Z",
         )
         second_session_dir = second_boot["session_dir"]
-        second_map_path = second_boot["exploration_map_path"]
-        self.assertNotEqual(read_json(second_boot["brief_path"])["product_a"]["sha256"], initial_locked_hash)
+        self.assertNotEqual(read_json(second_boot["brief_path"])["source"]["sha256"], initial_locked_hash)
+        self.assertTrue(second_boot["incremental_scope"]["has_baseline"])
+        self.assertTrue(second_boot["incremental_scope"]["source_changed"])
+        self.assertEqual(len(second_boot["incremental_scope"]["divergences"]), 1)
 
-        second_src_caps = os.path.join(second_session_dir, "product-a", "captures")
-        shutil.copytree(first_src_caps, second_src_caps)
-        shutil.copy2(red_png, os.path.join(second_src_caps, "panel_open", "pair_panel_open", "settled.png"))
-        shutil.copy2(os.path.join(first_session_dir, "behaviors.json"), os.path.join(second_session_dir, "behaviors.json"))
-
-        sync_obj = run_cli_json(
-            "interaction_pairs.py", "sync-diff",
-            "--prev-behaviors", os.path.join(first_session_dir, "behaviors.json"),
-            "--curr-behaviors", os.path.join(second_session_dir, "behaviors.json"),
-            "--prev-captures", first_src_caps, "--curr-captures", second_src_caps,
-            "--prev-map", first_map_path, "--curr-map", second_map_path,
+        run_cli_json("behaviors.py", "init", "--session-dir", second_session_dir)
+        run_cli_json(
+            "behaviors.py", "upsert",
+            "--session-dir", second_session_dir, "--behavior-id", "panel_v3_delta", "--edge-id", "e1",
+            "--title", "Updated v3 header", "--given", "Devices canvas open.", "--when", "App opens.",
+            "--then-source", "Displays Devices v3 header.", "--source-frames", green_png,
         )
-        self.assertEqual(sync_obj["unchanged_scenarios"], ["sheet_close"])
-        self.assertEqual(sync_obj["changed_scenarios"], ["panel_open"])
-        self.assertEqual(sync_obj["carried_implemented_behaviors"], ["sheet_closes_esc"])
-        self.assertEqual(sync_obj["reopened_behaviors"], ["panel_slides_in"])
-        self.assertEqual(len(sync_obj["divergences_on_changed_scenarios"]), 1)
 
         chk_cut = run_cli_json(
             "refine_controller.py", "check",
@@ -319,4 +356,12 @@ class PrototypeConversionWorkflowTests(unittest.TestCase):
             expect_rc=10,
         )
         self.assertEqual(chk_cut["completion_status"], "incomplete")
-        self.assertEqual([beh["behavior_id"] for beh in chk_cut["missing_behaviors"]], ["panel_slides_in"])
+        self.assertEqual([beh["behavior_id"] for beh in chk_cut["missing_behaviors"]], ["panel_v3_delta"])
+
+        incomplete_bank = run_cli_json(
+            "session_brief.py", "bank-baseline",
+            "--session-dir", second_session_dir, "--baseline", baseline_path, "--incomplete",
+        )
+        self.assertFalse(incomplete_bank["completed"])
+        self.assertEqual(len(incomplete_bank["pending_items"]), 1)
+        self.assertEqual(incomplete_bank["pending_items"][0]["behavior_id"], "panel_v3_delta")

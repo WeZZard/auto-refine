@@ -1,4 +1,4 @@
-"""Source-artifact (prototype / wireframe) packaging, label sanitization, and report rendering."""
+"""Source-artifact (prototype) packaging, label sanitization, and report rendering."""
 
 from __future__ import annotations
 
@@ -8,23 +8,22 @@ import re
 import shutil
 from typing import Any
 
-from _autorefine.common import is_real_image_file
+from _autorefine.common import is_real_image_file, load_json
 from _autorefine.ledger import summarize_behaviors
-from _autorefine.map import summarize_pairs_in_map
-from _autorefine.session.pacing import evaluate_session_completion
+from _autorefine.session import evaluate_session_completion, resolve_baseline_path
 
 TEMPLATES_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "templates"))
-_PRODUCT_A_RE = re.compile(r"\bproduct[\s_-]*a\b", re.IGNORECASE)
-_PRODUCT_B_RE = re.compile(r"\bproduct[\s_-]*b\b", re.IGNORECASE)
+_INTERNAL_SOURCE_RE = re.compile(r"\bsource[\s_-]*(?:artifact|entry)\b|^source$", re.IGNORECASE)
+_INTERNAL_DEST_RE = re.compile(r"\bdestination[\s_-]*(?:app|project)\b|^destination$", re.IGNORECASE)
 
 
 def sanitize_display_label(raw: Any, fallback: str) -> str:
-    """Strip prohibited internal 'Product A' / 'Product B' terms from user-facing labels."""
+    """Strip raw internal source/destination schema identifiers from user-facing labels."""
     text = str(raw or "").strip()
     if text.lower().startswith("your "):
         text = text[5:].strip()
-    text = _PRODUCT_A_RE.sub("Wireframe", text)
-    text = _PRODUCT_B_RE.sub("App", text)
+    text = _INTERNAL_SOURCE_RE.sub("Prototype", text)
+    text = _INTERNAL_DEST_RE.sub("App", text)
     text = re.sub(r"\s+", " ", text).strip()
     if not text:
         return fallback
@@ -58,6 +57,33 @@ def _copy_frame(src_path: str | None, dst_dir: str, stem: str, out_dir: str) -> 
     return os.path.relpath(dst, out_dir).replace(os.sep, "/")
 
 
+def _load_baseline_divergences(session_dir: str, brief: dict[str, Any] | None, repo_root: str) -> list[dict[str, Any]]:
+    candidates: list[str] = []
+    manifest_path = os.path.join(session_dir, "manifest.json")
+    if os.path.isfile(manifest_path):
+        try:
+            ref = str((load_json(manifest_path) or {}).get("baseline_ref") or "").strip()
+            if ref:
+                candidates.append(ref if os.path.isabs(ref) else os.path.join(repo_root, ref))
+        except (OSError, ValueError):
+            pass
+    if isinstance(brief, dict):
+        dest = brief.get("destination") or {}
+        proj = str(dest.get("project_path") or "")
+        tgt = str(dest.get("target") or dest.get("name") or "")
+        plat = str(dest.get("platform") or "")
+        if proj and tgt and plat:
+            candidates.append(resolve_baseline_path(proj, tgt, plat))
+    for cand in candidates:
+        if os.path.isfile(cand):
+            try:
+                data = load_json(cand)
+                return [d for d in (data.get("divergences") or []) if isinstance(d, dict)]
+            except (OSError, ValueError):
+                continue
+    return []
+
+
 def package_source_context(
     *,
     session_dir: str,
@@ -67,22 +93,17 @@ def package_source_context(
     out_dir: str,
     include_raw_instructions: bool = False,
 ) -> dict[str, Any] | None:
-    """Package source reference frames, observed behaviors, pair coverage, and divergences."""
+    """Package source reference frames, observed behaviors, and committed baseline divergences."""
     brief_path = os.path.join(session_dir, "brief.json")
     behaviors_path = os.path.join(session_dir, "behaviors.json")
-    brief: dict[str, Any] | None = None
-    if os.path.isfile(brief_path):
-        with open(brief_path, "r", encoding="utf-8") as fh:
-            brief = json.load(fh)
+    brief: dict[str, Any] | None = load_json(brief_path) if os.path.isfile(brief_path) else None
 
     beh_summary = summarize_behaviors(behaviors_path)
     beh_items: list[dict[str, Any]] = []
     if os.path.isfile(behaviors_path):
-        with open(behaviors_path, "r", encoding="utf-8") as fh:
-            beh_items = list((json.load(fh).get("behaviors") or []))
+        beh_items = list((load_json(behaviors_path).get("behaviors") or []))
 
-    pair_coverage = summarize_pairs_in_map(raw_map)
-    divergences = [d for d in (raw_map.get("divergences") or []) if isinstance(d, dict)]
+    divergences = _load_baseline_divergences(session_dir, brief, repo_root)
 
     raw_paths_by_id = {
         str(p.get("path_id")): p for p in (raw_map.get("paths") or []) if isinstance(p, dict) and p.get("path_id")
@@ -113,22 +134,20 @@ def package_source_context(
                     pkg_d["source_reference"] = {"frame_rel": rel, "note": str(d_src.get("note") or "")}
                     any_source_media = True
 
-    prod_a = (brief or {}).get("product_a") or {}
-    has_distinct_source = bool(brief and not prod_a.get("self_reference", True))
+    source = (brief or {}).get("source") or {}
+    destination = (brief or {}).get("destination") or {}
+    has_distinct_source = bool(brief and not source.get("self_reference", False) and source.get("kind") == "prototype")
     has_behaviors = bool(beh_summary and beh_summary.get("total", 0) > 0)
 
-    if not (has_distinct_source or has_behaviors or pair_coverage or divergences or any_source_media):
+    if not (has_distinct_source or has_behaviors or divergences or any_source_media):
         return None
 
     source_label = sanitize_display_label(
-        (beh_summary or {}).get("source_label") or prod_a.get("label") or "Wireframe",
-        "Wireframe",
+        "Prototype" if source.get("kind") == "prototype" else "Source Product",
+        "Prototype",
     )
     app_label = sanitize_display_label(
-        (beh_summary or {}).get("app_label")
-        or ((brief or {}).get("product_b_target") or {}).get("label")
-        or raw_map.get("app_name")
-        or "App",
+        destination.get("name") or destination.get("target") or raw_map.get("app_name") or "App",
         "App",
     )
     if isinstance(beh_summary, dict):
@@ -158,14 +177,13 @@ def package_source_context(
     return {
         "source_label": source_label,
         "app_label": app_label,
-        "source_sha256": prod_a.get("sha256"),
+        "source_sha256": source.get("sha256"),
         "instruction_count": len(raw_instructions),
         "instructions": raw_instructions if publish_quotes else [],
         "guidelines": guidelines,
         "completion_status": completion_status,
         "behavior_summary": beh_summary,
         "behaviors": beh_items,
-        "pair_coverage": pair_coverage,
         "divergences": divergences,
     }
 
@@ -184,7 +202,7 @@ def render_markdown_sections(model: dict[str, Any]) -> str:
     if not isinstance(ctx, dict):
         return ""
 
-    src_lbl = sanitize_display_label(ctx.get("source_label"), "Wireframe")
+    src_lbl = sanitize_display_label(ctx.get("source_label"), "Prototype")
     app_lbl = sanitize_display_label(ctx.get("app_label"), "App")
     lines: list[str] = ["", f"## {src_lbl} Alignment & Observed Behaviors", ""]
 
@@ -205,14 +223,6 @@ def render_markdown_sections(model: dict[str, Any]) -> str:
             lines.append(
                 f"- **Two-Judge Agreement:** {pct}% ({ja['initial_agreements']}/{ja['judged_with_two_judges']})"
             )
-
-    pc = ctx.get("pair_coverage")
-    if isinstance(pc, dict):
-        bs = pc.get("by_state") or {}
-        lines.append(
-            f"- **Interaction Pair Coverage:** {bs.get('judged', 0)} judged, "
-            f"{bs.get('not_captured', 0)} not captured, {pc.get('unmatched_count', 0)} unmatched"
-        )
 
     if ctx.get("instructions"):
         lines.append("- **Instructions (verbatim):**")
@@ -244,24 +254,15 @@ def render_markdown_sections(model: dict[str, Any]) -> str:
                 f"{escape_markdown_cell(app_obs)} | `{escape_markdown_cell(b.get('status', 'pending'))}` |"
             )
 
-    if isinstance(pc, dict) and pc.get("unmatched_interactions"):
-        lines.append("")
-        lines.append(f"### Unmatched {src_lbl} Interactions")
-        lines.append("")
-        for u in pc["unmatched_interactions"]:
-            lines.append(
-                f"- **`{u.get('pair_id')}`** (`{u.get('scenario_id')}`): "
-                f"{u.get('description')} — _{u.get('reason')}_"
-            )
-
     divs = ctx.get("divergences") or []
     if divs:
         lines.append("")
         lines.append(f"### App-Only Fixes & {src_lbl} Back-Port List")
         lines.append("")
         for d in divs:
+            edge_part = f" (`{d.get('edge_id')}`)" if d.get("edge_id") else ""
             lines.append(
-                f"- **`{d.get('divergence_id')}`** (`{d.get('scenario_id')}`): {d.get('summary')} "
+                f"- **`{d.get('divergence_id')}`**{edge_part}: {d.get('summary')} "
                 f"— **Back-port:** {d.get('backport_suggestion')}"
             )
 
@@ -274,7 +275,7 @@ def render_defect_three_way_table(defect: dict[str, Any], source_label: str) -> 
     src_ref = defect.get("source_reference")
     if not isinstance(src_ref, dict) or not src_ref.get("frame_rel"):
         return None
-    clean_lbl = escape_markdown_cell(sanitize_display_label(source_label, "Wireframe"))
+    clean_lbl = escape_markdown_cell(sanitize_display_label(source_label, "Prototype"))
     s_cell = f"![{clean_lbl}]({src_ref['frame_rel']})"
     b_cell = f"![App Before]({defect['before']['frame_rel']})" if defect["before"]["frame_rel"] else "_No frame_"
     a_cell = f"![App After]({defect['after']['frame_rel']})" if defect["after"]["frame_rel"] else "_No frame_"
@@ -294,7 +295,7 @@ def inject_source_html(html_text: str, model: dict[str, Any]) -> str:
 
     sanitized_ctx = {
         **ctx,
-        "source_label": sanitize_display_label(ctx.get("source_label"), "Wireframe"),
+        "source_label": sanitize_display_label(ctx.get("source_label"), "Prototype"),
         "app_label": sanitize_display_label(ctx.get("app_label"), "App"),
     }
     ctx_json = json.dumps(sanitized_ctx).replace("</", "<\\/")

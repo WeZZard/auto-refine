@@ -9,7 +9,11 @@ import re
 import shutil
 from typing import Any
 
-from _autorefine.audit.frame_staging import collect_capture_dir_frames, collect_native_run_frames
+from _autorefine.audit.frame_staging import (
+    collect_capture_dir_frames,
+    collect_native_run_frames,
+    label_for_interaction_frame,
+)
 from _autorefine.audit.prompts import (
     build_judge_prompt_text,
     build_observer_prompt_text,
@@ -21,6 +25,7 @@ from _autorefine.audit.prompts import (
     resolve_default_read_tool,
 )
 from _autorefine.common import link_or_copy_file, load_json, save_json, sha256_file
+from _autorefine.map import extract_capture_frames, load_map
 from _autorefine.session.pacing import evaluate_state
 
 
@@ -50,9 +55,9 @@ def _sanitize_observer_frame_label(label: str) -> str:
     return "frame"
 
 
-def _stable_observer_job_id(scenario_id: str, pair_id: str, capture_digest: str) -> str:
-    pair_digest = hashlib.sha256(f"{scenario_id}\0{pair_id}".encode("utf-8")).hexdigest()[:12]
-    return f"obs_{pair_digest}_{capture_digest[:8]}"
+def _stable_observer_job_id(edge_id: str, capture_digest: str) -> str:
+    edge_digest = hashlib.sha256(edge_id.encode("utf-8")).hexdigest()[:12]
+    return f"obs_{edge_digest}_{capture_digest[:8]}"
 
 
 def _observation_matches_capture(
@@ -79,6 +84,15 @@ def _observation_matches_capture(
     return True
 
 
+def _resolve_frames_from_edge_capture(capture: Any, session_abs: str) -> list[tuple[str, str]]:
+    out: list[tuple[str, str]] = []
+    for raw in extract_capture_frames(capture):
+        cand = raw if os.path.isabs(raw) else os.path.join(session_abs, raw)
+        if os.path.isfile(cand):
+            out.append((label_for_interaction_frame(cand), cand))
+    return out
+
+
 def prepare_pair_jobs(
     *,
     session_dir: str,
@@ -89,7 +103,7 @@ def prepare_pair_jobs(
     include_implemented: bool = False,
     read_tool_name: str | None = None,
 ) -> dict[str, Any]:
-    """Build isolated blind app-observation jobs and gated two-judge paired comparison jobs."""
+    """Build isolated blind app-observation jobs and gated two-judge paired comparison jobs grouped by `edge_id`."""
     if not app_run_dir and not app_captures_dir:
         raise ValueError("Either --app-run-dir or --app-captures is required.")
 
@@ -97,11 +111,19 @@ def prepare_pair_jobs(
     session_abs = os.path.abspath(session_dir)
     brief_path = os.path.join(session_abs, "brief.json")
     behaviors_path = os.path.join(session_abs, "behaviors.json")
+    map_path = os.path.join(session_abs, "exploration_map.json")
     brief = load_json(brief_path) if os.path.isfile(brief_path) else {}
     b_data = load_json(behaviors_path) if os.path.isfile(behaviors_path) else {"behaviors": []}
+    edges_by_id: dict[str, dict[str, Any]] = {}
+    if os.path.isfile(map_path):
+        raw_map = load_map(map_path)
+        for edge in raw_map.get("edges") or []:
+            if isinstance(edge, dict) and edge.get("id"):
+                edges_by_id[str(edge["id"])] = edge
 
-    prod_a = brief.get("product_a") or {}
-    is_paired = not bool(prod_a.get("self_reference", False))
+    source = brief.get("source") or {}
+    destination = brief.get("destination") or {}
+    is_paired = not bool(source.get("self_reference", False))
     quotes = extract_verbatim_quotes(brief, require_non_empty=is_paired)
     instructions_txt = json.dumps(quotes, indent=2)
 
@@ -123,43 +145,38 @@ def prepare_pair_jobs(
     os.makedirs(observer_root, exist_ok=True)
     os.makedirs(judges_root, exist_ok=True)
 
-    source_label = str(b_data.get("source_label") or prod_a.get("label") or "wireframe")
-    source_kind = str(prod_a.get("kind") or "html_wireframe")
-    app_label = str(b_data.get("app_label") or (brief.get("product_b_target") or {}).get("label") or "app")
+    source_kind = str(source.get("kind") or "prototype")
+    source_label = "prototype" if source_kind == "prototype" else "source product"
+    app_label = str(destination.get("name") or destination.get("target") or "app")
     guidelines_txt = format_guidelines_block(brief)
     named_refs_txt = format_named_refs_block(brief)
 
-    grouped: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    grouped: dict[str, list[dict[str, Any]]] = {}
     for beh in active_behaviors:
-        sid = str(beh.get("scenario_id") or "default")
-        pid = str(beh.get("pair_id") or "")
-        grouped.setdefault((sid, pid), []).append(beh)
+        eid = str(beh.get("edge_id") or "default")
+        grouped.setdefault(eid, []).append(beh)
 
     jobs: list[dict[str, Any]] = []
     internal_jobs: dict[str, dict[str, Any]] = {}
 
-    for idx, ((sid, pid), beh_list) in enumerate(sorted(grouped.items()), start=1):
-        suffix = f"__{pid}" if pid and pid != sid else ""
-        job_id = f"pair_{idx:03d}_{sid}{suffix}"
+    for idx, (eid, beh_list) in enumerate(sorted(grouped.items()), start=1):
+        job_id = f"pair_{idx:03d}_{eid}"
+        edge_obj = edges_by_id.get(eid) or {}
 
-        src_raw = collect_capture_dir_frames(source_captures_dir, sid, input_id=pid or None)
+        src_raw = _resolve_frames_from_edge_capture(edge_obj.get("source_capture"), session_abs)
         if not src_raw:
-            raise ValueError(
-                f"Zero source frames found for scenario '{sid}'"
-                + (f" (pair '{pid}')" if pid else "")
-                + f" under '{source_captures_dir}'."
-            )
+            src_raw = collect_capture_dir_frames(source_captures_dir, eid)
+        if not src_raw:
+            raise ValueError(f"Zero source frames found for edge '{eid}' under '{source_captures_dir}'.")
 
         capture_notes: list[str] = []
         if app_captures_dir:
-            app_raw = collect_capture_dir_frames(app_captures_dir, sid, input_id=pid or None)
+            app_raw = collect_capture_dir_frames(app_captures_dir, eid)
         else:
             assert app_run_dir is not None
-            app_raw, capture_notes = collect_native_run_frames(app_run_dir, sid, pair_id=pid or None)
+            app_raw, capture_notes = collect_native_run_frames(app_run_dir, eid)
         if not app_raw:
-            raise ValueError(
-                f"Zero verified app frames found for scenario '{sid}'" + (f" (pair '{pid}')" if pid else "") + "."
-            )
+            raise ValueError(f"Zero verified app frames found for edge '{eid}'.")
 
         app_frame_hashes: list[str] = []
         capture_hasher = hashlib.sha256()
@@ -174,7 +191,7 @@ def prepare_pair_jobs(
         capture_digest = capture_hasher.hexdigest()
         current_app_hash_set = set(app_frame_hashes)
 
-        obs_job_id = _stable_observer_job_id(sid, pid, capture_digest)
+        obs_job_id = _stable_observer_job_id(eid, capture_digest)
         obs_job_dir = os.path.join(observer_root, obs_job_id)
         obs_frames_dir = os.path.join(obs_job_dir, "frames")
         os.makedirs(obs_frames_dir, exist_ok=True)
@@ -302,8 +319,7 @@ def prepare_pair_jobs(
         jobs.append(
             {
                 "job_id": job_id,
-                "scenario_id": sid,
-                "pair_id": pid or None,
+                "edge_id": eid,
                 "phase": phase,
                 "read_tool": effective_read_tool,
                 "regression_pass": regression_pass,
@@ -322,6 +338,7 @@ def prepare_pair_jobs(
         for b in beh_list:
             internal_jobs[str(b["behavior_id"])] = {
                 "job_id": job_id,
+                "edge_id": eid,
                 "phase": phase,
                 "attempt_token": attempt_token,
                 "judge_job_dir": judge_job_dir,

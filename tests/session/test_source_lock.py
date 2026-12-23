@@ -1,4 +1,4 @@
-"""Unit tests for atomic source locking, HTML asset discovery, and symlink boundaries."""
+"""Unit tests for atomic multi-path source locking, HTML asset discovery, and symlink boundaries."""
 
 from __future__ import annotations
 
@@ -41,11 +41,11 @@ class SourceLockTests(unittest.TestCase):
         boot = self.builder.bootstrap(
             config_path,
             "--mode", "rounds", "--rounds", "2",
-            "--source-path", good_html, "--source-kind", "html_wireframe",
+            "--source-path", good_html, "--source-kind", "prototype",
             "--instruction", "Build.",
         )
         session_dir = boot["session_dir"]
-        scenarios_file = write_text(os.path.join(session_dir, "product-a", "scenarios.json"), "{}")
+        env_file = write_text(os.path.join(session_dir, "source", "environment.json"), "{}")
 
         with self.assertRaises(FileNotFoundError):
             lock_source_artifact(
@@ -53,13 +53,13 @@ class SourceLockTests(unittest.TestCase):
                 source_path=os.path.join(repo_dir, "missing.html"),
             )
 
-        self.assertTrue(os.path.isfile(scenarios_file))
+        self.assertTrue(os.path.isfile(env_file))
         self.assertEqual(
-            read_text(os.path.join(session_dir, "product-a", "snapshot", "good.html")),
+            read_text(os.path.join(session_dir, "source", "snapshot", "good.html")),
             "<p>Good</p>",
         )
 
-    def test_reference_app_is_copied_and_hashed_by_content(self) -> None:
+    def test_reference_product_is_copied_and_hashed_by_content(self) -> None:
         source_app = self.builder.path("RefApp.app")
         plist_path = write_text(os.path.join(source_app, "Info.plist"), "v1")
         fixed_commit = "a" * 40
@@ -67,7 +67,7 @@ class SourceLockTests(unittest.TestCase):
         first_lock = lock_source_artifact(
             session_dir=self.builder.path("session_one"),
             source_path=source_app,
-            kind="app",
+            kind="product",
             git_commit=fixed_commit,
         )
         self.assertNotEqual(first_lock["locked_path"], os.path.abspath(source_app))
@@ -78,20 +78,23 @@ class SourceLockTests(unittest.TestCase):
         second_lock = lock_source_artifact(
             session_dir=self.builder.path("session_two"),
             source_path=source_app,
-            kind="app",
+            kind="product",
             git_commit=fixed_commit,
         )
         self.assertNotEqual(first_lock["sha256"], second_lock["sha256"])
 
-    def test_html_lock_copies_referenced_assets(self) -> None:
-        _, html_file = self._build_html_prototype_with_assets()
+    def test_html_lock_copies_referenced_assets_and_multiple_paths(self) -> None:
+        proto_dir, html_file = self._build_html_prototype_with_assets()
+        mock_file = write_text(os.path.join(proto_dir, "mock.json"), '{"devices":[]}')
         lock_meta = lock_source_artifact(
             session_dir=self.builder.path("session"),
-            source_path=html_file,
-            kind="html_wireframe",
+            source_path=[html_file, mock_file],
+            kind="prototype",
         )
         snapshot_dir = lock_meta["locked_path"]
         for rel_path in (
+            "index.html",
+            "mock.json",
             "bundle.js",
             "icon.svg",
             "hero 2x.png",
@@ -109,13 +112,13 @@ class SourceLockTests(unittest.TestCase):
         first_lock = lock_source_artifact(
             session_dir=self.builder.path("session_one"),
             source_path=html_file,
-            kind="html_wireframe",
+            kind="prototype",
         )
         write_text(os.path.join(proto_dir, ".build", "gen.js"), "2;")
         second_lock = lock_source_artifact(
             session_dir=self.builder.path("session_two"),
             source_path=html_file,
-            kind="html_wireframe",
+            kind="prototype",
         )
         self.assertNotEqual(first_lock["sha256"], second_lock["sha256"])
 

@@ -5,7 +5,8 @@
       "scripts": [
         "refine_controller.py",
         "session_brief.py",
-        "interaction_pairs.py",
+        "behaviors.py",
+        "defects.py",
         "pair_audit_jobs.py",
         "exploration_map.py",
         "prepare_audit_jobs.py",

@@ -19,9 +19,9 @@ class AuditPromptsTests(unittest.TestCase):
         tmp = self.enterContext(tempfile.TemporaryDirectory())
         sb = SessionBuilder(tmp)
         sdir = sb.paired_session("s_empty", instructions=[])
-        src_caps, app_caps = sb.capture_dirs("sc1")
-        sb.behavior(sdir, "b1", scenario_id="sc1", frames=[os.path.join(src_caps, "sc1.png")])
-        sb.observation(sdir, "b1", frames=[os.path.join(app_caps, "sc1.png")])
+        src_caps, app_caps = sb.capture_dirs("e1")
+        sb.behavior(sdir, "b1", edge_id="e1", frames=[os.path.join(src_caps, "e1.png")])
+        sb.observation(sdir, "b1", frames=[os.path.join(app_caps, "e1.png")])
 
         with self.assertRaisesRegex(ValueError, "zero verbatim user instructions"):
             sb.prepare(sdir, src_caps, app_caps)
@@ -30,12 +30,12 @@ class AuditPromptsTests(unittest.TestCase):
         tmp = self.enterContext(tempfile.TemporaryDirectory())
         sb = SessionBuilder(tmp)
         sdir = sb.paired_session("session")
-        src_caps, app_caps = sb.capture_dirs("sc1")
+        src_caps, app_caps = sb.capture_dirs("e1")
         sb.behavior(
             sdir,
             "b1",
-            scenario_id="sc1",
-            frames=[os.path.join(src_caps, "sc1.png")],
+            edge_id="e1",
+            frames=[os.path.join(src_caps, "e1.png")],
             title="Open",
             given="Ready.",
             when="Click.",
@@ -107,7 +107,7 @@ class AuditPromptsTests(unittest.TestCase):
     def test_prepare_fails_closed_when_cached_guideline_is_tampered(self) -> None:
         tmp = self.enterContext(tempfile.TemporaryDirectory())
         sb = SessionBuilder(tmp)
-        sdir = sb.paired_session("sess", target_platform="macOS", target_version="27")
+        sdir = sb.paired_session("sess", destination_platform="macOS", destination_version="27")
         entry = save_guideline_page(
             guidelines_root=os.path.join(tmp, "guidelines"),
             platform="macOS",
@@ -124,7 +124,7 @@ class AuditPromptsTests(unittest.TestCase):
         with open(entry["saved_path"], "w", encoding="utf-8") as fh:
             fh.write("Modified rule.\n")
 
-        src_caps, app_caps = sb.capture_dirs("sc1")
-        sb.behavior(sdir, "b1", scenario_id="sc1", frames=[os.path.join(src_caps, "sc1.png")])
+        src_caps, app_caps = sb.capture_dirs("e1")
+        sb.behavior(sdir, "b1", edge_id="e1", frames=[os.path.join(src_caps, "e1.png")])
         with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
             sb.prepare(sdir, src_caps, app_caps)

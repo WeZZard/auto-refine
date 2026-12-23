@@ -19,9 +19,9 @@ EXPECTED_READ_TOOLS = {
 
 
 def _split_dispatch_sections(skill_md: str) -> tuple[str, str]:
-    paired_marker = "**Paired sessions (`product_a.self_reference == false`):**"
-    single_marker = "**App-only refinement sessions (`self_reference == true`):**"
-    after_marker = "4. **Capture Before Evidence"
+    paired_marker = '**Job 1 (`source.kind == "prototype"`):**'
+    single_marker = "**Job 2 (`self_reference == true`):**"
+    after_marker = "4. **Record Defects"
     p_idx = skill_md.index(paired_marker)
     s_idx = skill_md.index(single_marker, p_idx)
     e_idx = skill_md.index(after_marker, s_idx)

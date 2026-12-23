@@ -18,8 +18,8 @@ class AdapterRuntimeTests(unittest.TestCase):
     def test_generated_observer_and_judge_prompts_use_platform_tool_and_inline_verified_guidelines(self) -> None:
         tmp = self.enterContext(tempfile.TemporaryDirectory())
         builder = SessionBuilder(tmp)
-        src_caps, app_caps = builder.capture_dirs("sc1")
-        source_frame = os.path.join(src_caps, "sc1.png")
+        src_caps, app_caps = builder.capture_dirs("e1")
+        source_frame = os.path.join(src_caps, "e1.png")
         guideline_text = "Official Liquid Glass rule: keep inspector sidebars translucent."
         guideline_entry = save_guideline_page(
             guidelines_root=os.path.join(tmp, "guidelines"),
@@ -39,8 +39,8 @@ class AdapterRuntimeTests(unittest.TestCase):
                 session_dir = builder.paired_session(
                     f"sess_{platform}",
                     instructions=["Build native app."],
-                    target_platform="macOS",
-                    target_version="27",
+                    destination_platform="macOS",
+                    destination_version="27",
                 )
                 brief_path = os.path.join(session_dir, "brief.json")
                 brief = read_json(brief_path)
@@ -52,7 +52,7 @@ class AdapterRuntimeTests(unittest.TestCase):
                     session_dir,
                     "b1",
                     frames=[source_frame],
-                    scenario_id="sc1",
+                    edge_id="e1",
                     title="Open view",
                     given="Home visible.",
                     when="Click item.",
@@ -83,7 +83,7 @@ class AdapterRuntimeTests(unittest.TestCase):
                 builder.observation(
                     session_dir,
                     "b1",
-                    frames=[os.path.join(app_caps, "sc1.png")],
+                    frames=[os.path.join(app_caps, "e1.png")],
                     then_app="Detail view appears cleanly.",
                 )
                 proc_j = run_python(

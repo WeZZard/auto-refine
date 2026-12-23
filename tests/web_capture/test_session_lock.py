@@ -17,7 +17,7 @@ class WebCaptureSessionLockTests(unittest.TestCase):
         tmp = self.enterContext(tempfile.TemporaryDirectory())
         locked_html = write_text(os.path.join(tmp, "proto", "index.html"), "<h1>Locked</h1>\n")
         session_dir = os.path.join(tmp, "session")
-        lock_source_artifact(session_dir, locked_html, kind="html_wireframe")
+        lock_source_artifact(session_dir, locked_html, kind="prototype")
 
         outside_html = write_text(os.path.join(tmp, "outside.html"), "<h1>Unlocked</h1>\n")
         spec_path = write_json(

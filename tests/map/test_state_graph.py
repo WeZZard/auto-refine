@@ -1,0 +1,162 @@
+"""Unit tests for `exploration_map.json` v2 permanent virtual `entry` state graph."""
+
+from __future__ import annotations
+
+import os
+import tempfile
+import unittest
+
+from _autorefine.ledger import record_defect
+from _autorefine.map import (
+    delete_edge,
+    delete_node,
+    init_exploration_map,
+    record_edge_capture,
+    set_edge_status,
+    summarize_map,
+    sync_edge_status_from_behaviors,
+    upsert_edge,
+    upsert_node,
+    validate_map,
+)
+from tests.support.builders import SessionBuilder
+from tests.support.files import read_json
+
+
+class ExplorationStateGraphTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = self.enterContext(tempfile.TemporaryDirectory())
+        self.sb = SessionBuilder(self.tmp)
+        self.sdir = self.sb.paired_session("session")
+        self.map_path = os.path.join(self.sdir, "exploration_map.json")
+
+    def test_virtual_entry_state_nodes_and_four_edge_kinds_validate(self) -> None:
+        init_exploration_map(self.map_path)
+        upsert_node(
+            self.map_path,
+            node_id="s0",
+            screen="devices_canvas",
+            title="Devices",
+            environment={"appearance": "light", "window_size": "1280x800", "network": "online"},
+            dataset_id="standard_devices",
+        )
+        upsert_node(
+            self.map_path,
+            node_id="s1",
+            screen="detail_panel",
+            title="Device Details",
+            environment={"appearance": "light", "window_size": "1280x800", "network": "online"},
+            dataset_id="standard_devices",
+        )
+        upsert_node(
+            self.map_path,
+            node_id="s2",
+            screen="detail_panel",
+            environment={"appearance": "dark", "window_size": "760x800", "network": "online"},
+            dataset_id="standard_devices",
+        )
+        upsert_node(
+            self.map_path,
+            node_id="s3",
+            screen="devices_canvas",
+            environment={"appearance": "light", "window_size": "1280x800", "network": "online"},
+            dataset_id="empty_workspace",
+        )
+
+        upsert_edge(self.map_path, edge_id="e0", kind="launch", from_node="entry", to_node="s0", status="passed")
+        upsert_edge(
+            self.map_path,
+            edge_id="e1",
+            kind="ui_action",
+            from_node="s0",
+            to_node="s1",
+            action="Select MacBook-Air",
+            surface={"kind": "responder_chain", "target": "selectDevice:"},
+            status="passed",
+        )
+        upsert_edge(
+            self.map_path,
+            edge_id="e2",
+            kind="environment_change",
+            from_node="s1",
+            to_node="s2",
+            delta={"appearance": "dark", "window_size": "760x800"},
+            status="passed",
+        )
+        upsert_edge(
+            self.map_path,
+            edge_id="e3",
+            kind="dataset_change",
+            from_node="s0",
+            to_node="s3",
+            dataset_id="empty_workspace",
+            status="passed",
+        )
+
+        record_edge_capture(self.map_path, edge_id="e1", slot="initial_capture", capture="run-1/frame_012.png")
+        with self.assertRaisesRegex(ValueError, "already has initial_capture"):
+            record_edge_capture(self.map_path, edge_id="e1", slot="initial_capture", capture="run-2/frame_001.png")
+        record_edge_capture(self.map_path, edge_id="e1", slot="final_capture", capture="run-3/frame_042.png")
+
+        diag = validate_map(self.map_path)
+        self.assertTrue(diag["valid"], diag)
+        self.assertEqual(diag["node_count"], 4)
+        self.assertEqual(diag["screen_count"], 2)
+        self.assertEqual(diag["edge_count"], 4)
+
+        summary = summarize_map(self.map_path)
+        self.assertEqual(summary["edges_by_kind"]["environment_change"], 1)
+        self.assertEqual(summary["edges_by_kind"]["dataset_change"], 1)
+
+    def test_open_defect_blocks_edge_passed_status(self) -> None:
+        init_exploration_map(self.map_path)
+        upsert_node(self.map_path, node_id="s0", screen="home")
+        upsert_edge(self.map_path, edge_id="e0", kind="launch", from_node="entry", to_node="s0", status="pending")
+        record_defect(
+            os.path.join(self.sdir, "defects.json"),
+            defect_id="d1",
+            title="Overlap on launch",
+            edge_ids=["e0"],
+            status="open",
+        )
+        with self.assertRaisesRegex(ValueError, "open defects reference it"):
+            set_edge_status(self.map_path, "e0", "passed")
+
+    def test_unreachable_node_and_deleting_entry_are_rejected(self) -> None:
+        init_exploration_map(self.map_path)
+        upsert_node(self.map_path, node_id="s0", screen="home")
+        upsert_node(self.map_path, node_id="s_orphan", screen="settings")
+        upsert_edge(self.map_path, edge_id="e0", kind="launch", from_node="entry", to_node="s0")
+
+        diag = validate_map(self.map_path)
+        self.assertFalse(diag["valid"])
+        self.assertEqual(diag["unreachable_nodes"], ["s_orphan"])
+
+        with self.assertRaises(ValueError):
+            delete_node(self.map_path, "entry")
+        delete_node(self.map_path, "s_orphan")
+        self.assertTrue(validate_map(self.map_path)["valid"])
+
+        res = delete_edge(self.map_path, "e0", prune_orphan_nodes=True)
+        self.assertEqual(res["remaining_nodes"], 0)
+
+    def test_sync_edge_status_from_behaviors(self) -> None:
+        init_exploration_map(self.map_path)
+        upsert_node(self.map_path, node_id="s0", screen="home")
+        upsert_edge(self.map_path, edge_id="e1", kind="launch", from_node="entry", to_node="s0")
+        src_caps, app_caps = self.sb.capture_dirs("e1")
+        self.sb.behavior(self.sdir, "b1", edge_id="e1", frames=[os.path.join(src_caps, "e1.png")])
+        self.sb.judged_ready(self.sdir, "b1", src_caps, app_caps)
+        self.sb.reconcile(
+            self.sdir,
+            "b1",
+            judge1_verdict="implemented",
+            judge1_note="Verified in app_00.png.",
+            judge2_verdict="implemented",
+            judge2_note="Verified in app_00.png.",
+            map_path=self.map_path,
+        )
+        sync_edge_status_from_behaviors(self.map_path, self.sb.behaviors_path(self.sdir), "e1")
+        edge = read_json(self.map_path)["edges"][0]
+        self.assertEqual(edge["status"], "passed")
+        self.assertIn("b1", edge["behavior_ids"])

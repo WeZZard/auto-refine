@@ -16,8 +16,8 @@ class PairAuditJobsCliTests(unittest.TestCase):
         tmp = self.enterContext(tempfile.TemporaryDirectory())
         sb = SessionBuilder(tmp)
         sdir = sb.paired_session("session")
-        src_caps, app_caps = sb.capture_dirs("sc1")
-        sb.behavior(sdir, "b1", scenario_id="sc1", frames=[os.path.join(src_caps, "sc1.png")])
+        src_caps, app_caps = sb.capture_dirs("e1")
+        sb.behavior(sdir, "b1", edge_id="e1", frames=[os.path.join(src_caps, "e1.png")])
         sb.judged_ready(sdir, "b1", src_caps, app_caps)
 
         payload = run_cli_json(
@@ -37,8 +37,8 @@ class PairAuditJobsCliTests(unittest.TestCase):
         tmp = self.enterContext(tempfile.TemporaryDirectory())
         sb = SessionBuilder(tmp)
         sdir = sb.paired_session("session")
-        src_caps, app_caps = sb.capture_dirs("sc1")
-        sb.behavior(sdir, "b1", scenario_id="sc1", frames=[os.path.join(src_caps, "sc1.png")])
+        src_caps, app_caps = sb.capture_dirs("e1")
+        sb.behavior(sdir, "b1", edge_id="e1", frames=[os.path.join(src_caps, "e1.png")])
         sb.judged_ready(sdir, "b1", src_caps, app_caps)
 
         mm_payload = json.dumps(
@@ -60,8 +60,8 @@ class PairAuditJobsCliTests(unittest.TestCase):
         sb = SessionBuilder(tmp)
         sdir = sb.paired_session("session")
         src_caps = sb.path("src")
-        src_png = sb.png("src", "sc1.png")
-        sb.behavior(sdir, "b1", scenario_id="sc1", frames=[src_png])
+        src_png = sb.png("src", "e1.png")
+        sb.behavior(sdir, "b1", edge_id="e1", frames=[src_png])
 
         empty_run = sb.path("run-2")
         os.makedirs(os.path.join(empty_run, "cases"), exist_ok=True)

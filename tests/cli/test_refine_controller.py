@@ -70,7 +70,7 @@ class RefineControllerCliTests(unittest.TestCase):
             "--mode", "rounds",
             "--rounds", "1",
             "--source-path", proto_html,
-            "--source-kind", "html_wireframe",
+            "--source-kind", "prototype",
             "--instruction", "Build.",
         )
         session_dir = boot["session_dir"]
@@ -102,7 +102,6 @@ class RefineControllerCliTests(unittest.TestCase):
             "--mode", "rounds",
             "--rounds", "2",
             "--target-version", "27",
-            "--ui-technology", "AppKit",
         )
         session_dir = boot["session_dir"]
 
@@ -110,15 +109,15 @@ class RefineControllerCliTests(unittest.TestCase):
             "session_brief.py",
             "init",
             "--session-dir", session_dir,
-            "--target-platform", "Android",
-            "--target-version", "16",
+            "--destination-platform", "Android",
+            "--destination-version", "16",
         )
         run_cli_json(
             "session_brief.py",
             "check-capabilities",
             "--session-dir", session_dir,
             "--skip-live-doctor",
-            expect_rc=12,
+            expect_rc=2,
         )
 
         proc = run_cli("refine_controller.py", "check", "--session-dir", session_dir, "--for-wave")
@@ -165,7 +164,7 @@ class RefineControllerCliTests(unittest.TestCase):
             "--tz", "UTC",
             "--buffer-minutes", "10",
             "--source-path", proto_html,
-            "--source-kind", "html_wireframe",
+            "--source-kind", "prototype",
             "--instruction", "Build a macOS app.",
             "--now", "2026-12-21T06:30:00Z",
         )

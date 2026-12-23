@@ -20,7 +20,7 @@ from _autorefine.common import (
     utc_now_iso,
 )
 
-VALID_SOURCE_KINDS = ("html_prototype", "html_wireframe", "prototype", "wireframe", "app")
+VALID_SOURCE_KINDS = ("prototype", "product")
 HTML_ATTR_RE = re.compile(
     r"""\b(srcset|src|href|poster)\s*=\s*(?:"([^"]*)"|'([^']*)')""",
     re.IGNORECASE,
@@ -86,10 +86,10 @@ def _extract_refs_from_html(html_text: str) -> list[str]:
     return refs
 
 
-def discover_local_html_assets(html_path: str) -> list[tuple[str, str]]:
+def discover_local_html_assets(html_path: str, *, allowed_root: str | None = None) -> list[tuple[str, str]]:
     """Discover local assets referenced by an HTML file and recursive CSS files, failing closed on symlink escape."""
     abs_html = os.path.abspath(html_path)
-    base_dir = os.path.dirname(abs_html)
+    base_dir = os.path.abspath(allowed_root) if allowed_root else os.path.dirname(abs_html)
     real_root = os.path.realpath(base_dir)
     assert_within_real_root(real_root, abs_html)
 
@@ -100,7 +100,8 @@ def discover_local_html_assets(html_path: str) -> list[tuple[str, str]]:
         return []
 
     found: dict[str, str] = {}
-    queue: list[tuple[str, str]] = [(base_dir, ref) for ref in _extract_refs_from_html(html_text)]
+    html_dir = os.path.dirname(abs_html)
+    queue: list[tuple[str, str]] = [(html_dir, ref) for ref in _extract_refs_from_html(html_text)]
     visited_css: set[str] = set()
 
     while queue:
@@ -148,38 +149,70 @@ def _resolve_git_head_and_dirty(path: str) -> tuple[str | None, str]:
     return (proc.stdout.strip(), st_proc.stdout or "")
 
 
+def _copy_directory_into(src_dir: str, dst_dir: str) -> str | None:
+    real_src_root = os.path.realpath(src_dir)
+    entry_rel: str | None = None
+    for dirpath, dirnames, filenames in os.walk(src_dir, followlinks=False):
+        kept_dirs: list[str] = []
+        for d in sorted(dirnames):
+            if d in (".git", ".auto-refine", "node_modules", "__pycache__"):
+                continue
+            full_d = os.path.join(dirpath, d)
+            assert_within_real_root(real_src_root, full_d)
+            if os.path.islink(full_d):
+                raise ValueError(f"Refusing directory symlink inside source artifact: {full_d}")
+            kept_dirs.append(d)
+        dirnames[:] = kept_dirs
+        for fn in sorted(filenames):
+            if fn == ".DS_Store" or fn.endswith(".pyc"):
+                continue
+            full = os.path.join(dirpath, fn)
+            assert_within_real_root(real_src_root, full)
+            rel = os.path.relpath(full, src_dir)
+            dst = os.path.join(dst_dir, rel)
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            shutil.copy2(full, dst)
+            if entry_rel is None and fn.lower() in ("index.html", "prototype.html", "wireframe.html"):
+                entry_rel = rel.replace(os.sep, "/")
+    return entry_rel
+
+
 def lock_source_artifact(
     session_dir: str,
-    source_path: str,
-    kind: str = "html_wireframe",
-    label: str = "",
+    source_path: str | list[str],
+    kind: str = "prototype",
     self_reference: bool = False,
     git_commit: str | None = None,
     force: bool = False,
 ) -> dict[str, Any]:
-    """Copy and lock source artifact into `<session_dir>/product-a/snapshot` without wiping sibling files."""
+    """Copy and lock one or more source paths into `<session_dir>/source/snapshot` without wiping sibling files."""
     if kind not in VALID_SOURCE_KINDS:
         raise ValueError(f"Unsupported source kind '{kind}'; expected one of {VALID_SOURCE_KINDS}")
 
-    src_abs = os.path.abspath(source_path)
-    if not os.path.exists(src_abs):
-        raise FileNotFoundError(f"Source artifact not found: {src_abs}")
+    raw_paths = [source_path] if isinstance(source_path, str) else list(source_path)
+    abs_paths = [os.path.abspath(p) for p in raw_paths if str(p or "").strip()]
+    if not abs_paths:
+        raise ValueError("lock_source_artifact requires at least one source path.")
+    for p in abs_paths:
+        if not os.path.exists(p):
+            raise FileNotFoundError(f"Source artifact not found: {p}")
 
-    lock_dir = os.path.join(os.path.abspath(session_dir), "product-a")
+    primary_abs = abs_paths[0]
+    lock_dir = os.path.join(os.path.abspath(session_dir), "source")
     manifest_path = os.path.join(lock_dir, "lock_manifest.json")
     existing_lock = load_json(manifest_path) if os.path.isfile(manifest_path) else None
     now = utc_now_iso()
 
     if self_reference:
-        resolved_commit, dirty_status = (git_commit, "") if git_commit else _resolve_git_head_and_dirty(src_abs)
-        if os.path.isfile(src_abs):
-            digest = sha256_file(src_abs)
+        resolved_commit, dirty_status = (git_commit, "") if git_commit else _resolve_git_head_and_dirty(primary_abs)
+        if os.path.isfile(primary_abs):
+            digest = sha256_file(primary_abs)
         elif resolved_commit and not dirty_status.strip():
             digest = sha256_bytes(resolved_commit.encode("utf-8"))
-        elif os.path.isdir(src_abs):
-            digest = compute_tree_manifest(src_abs, include_build_dirs=False)["sha256"]
+        elif os.path.isdir(primary_abs):
+            digest = compute_tree_manifest(primary_abs, include_build_dirs=False)["sha256"]
         else:
-            raise FileNotFoundError(f"Source app path not found: {src_abs}")
+            raise FileNotFoundError(f"Source product path not found: {primary_abs}")
 
         if existing_lock and existing_lock.get("sha256") == digest and not force:
             return existing_lock
@@ -187,13 +220,12 @@ def lock_source_artifact(
             raise ValueError("Session already has a locked source with a different SHA-256; pass --force.")
 
         os.makedirs(lock_dir, exist_ok=True)
-        lock_meta = {
+        lock_meta: dict[str, Any] = {
             "kind": kind,
-            "label": label or "current app",
             "self_reference": True,
-            "source_path": src_abs,
-            "locked_path": src_abs,
-            "entry_path": src_abs,
+            "paths": abs_paths,
+            "locked_path": primary_abs,
+            "entry_path": primary_abs,
             "git_commit": resolved_commit,
             "sha256": digest,
             "file_count": 0,
@@ -207,39 +239,57 @@ def lock_source_artifact(
     tmp_snap = tempfile.mkdtemp(prefix=".snapshot_stage_", dir=lock_dir)
     entry_rel: str | None = None
     try:
-        if os.path.isfile(src_abs):
-            assert_within_real_root(os.path.realpath(os.path.dirname(src_abs)), src_abs)
-            entry_rel = os.path.basename(src_abs)
-            shutil.copy2(src_abs, os.path.join(tmp_snap, entry_rel))
-            if src_abs.lower().endswith((".html", ".htm")):
-                for rel_asset, abs_asset in discover_local_html_assets(src_abs):
-                    dst_asset = os.path.join(tmp_snap, rel_asset)
-                    os.makedirs(os.path.dirname(dst_asset), exist_ok=True)
-                    shutil.copy2(abs_asset, dst_asset)
+        if len(abs_paths) == 1:
+            src_abs = abs_paths[0]
+            if os.path.isfile(src_abs):
+                assert_within_real_root(os.path.realpath(os.path.dirname(src_abs)), src_abs)
+                entry_rel = os.path.basename(src_abs)
+                shutil.copy2(src_abs, os.path.join(tmp_snap, entry_rel))
+                if src_abs.lower().endswith((".html", ".htm")):
+                    for rel_asset, abs_asset in discover_local_html_assets(src_abs):
+                        dst_asset = os.path.join(tmp_snap, rel_asset)
+                        os.makedirs(os.path.dirname(dst_asset), exist_ok=True)
+                        shutil.copy2(abs_asset, dst_asset)
+            else:
+                entry_rel = _copy_directory_into(src_abs, tmp_snap)
         else:
-            real_src_root = os.path.realpath(src_abs)
-            for dirpath, dirnames, filenames in os.walk(src_abs, followlinks=False):
-                kept_dirs: list[str] = []
-                for d in sorted(dirnames):
-                    if d in (".git", ".auto-refine", "node_modules", "__pycache__"):
-                        continue
-                    full_d = os.path.join(dirpath, d)
-                    assert_within_real_root(real_src_root, full_d)
-                    if os.path.islink(full_d):
-                        raise ValueError(f"Refusing directory symlink inside source artifact: {full_d}")
-                    kept_dirs.append(d)
-                dirnames[:] = kept_dirs
-                for fn in sorted(filenames):
-                    if fn == ".DS_Store" or fn.endswith(".pyc"):
-                        continue
-                    full = os.path.join(dirpath, fn)
-                    assert_within_real_root(real_src_root, full)
-                    rel = os.path.relpath(full, src_abs)
+            try:
+                common_root = os.path.commonpath([os.path.dirname(p) if os.path.isfile(p) else p for p in abs_paths])
+            except ValueError:
+                common_root = ""
+            use_common = bool(common_root and common_root != os.path.sep)
+            for idx, src_abs in enumerate(abs_paths):
+                if os.path.isfile(src_abs):
+                    base_anchor = common_root if use_common else os.path.dirname(src_abs)
+                    assert_within_real_root(os.path.realpath(base_anchor), src_abs)
+                    rel = (
+                        os.path.relpath(src_abs, common_root).replace(os.sep, "/")
+                        if use_common
+                        else os.path.basename(src_abs)
+                    )
                     dst = os.path.join(tmp_snap, rel)
                     os.makedirs(os.path.dirname(dst), exist_ok=True)
-                    shutil.copy2(full, dst)
-                    if entry_rel is None and fn.lower() in ("index.html", "prototype.html", "wireframe.html"):
-                        entry_rel = rel.replace(os.sep, "/")
+                    shutil.copy2(src_abs, dst)
+                    if entry_rel is None and src_abs.lower().endswith((".html", ".htm")):
+                        entry_rel = rel
+                    if src_abs.lower().endswith((".html", ".htm")):
+                        for rel_asset, abs_asset in discover_local_html_assets(
+                            src_abs, allowed_root=base_anchor
+                        ):
+                            dst_asset = os.path.join(tmp_snap, rel_asset)
+                            os.makedirs(os.path.dirname(dst_asset), exist_ok=True)
+                            shutil.copy2(abs_asset, dst_asset)
+                else:
+                    sub_rel = (
+                        os.path.relpath(src_abs, common_root).replace(os.sep, "/")
+                        if use_common and src_abs != common_root
+                        else f"src_{idx}_{os.path.basename(src_abs)}"
+                    )
+                    sub_dst = os.path.join(tmp_snap, sub_rel) if sub_rel != "." else tmp_snap
+                    os.makedirs(sub_dst, exist_ok=True)
+                    sub_entry = _copy_directory_into(src_abs, sub_dst)
+                    if entry_rel is None and sub_entry:
+                        entry_rel = f"{sub_rel}/{sub_entry}" if sub_rel != "." else sub_entry
 
         tree = compute_tree_manifest(tmp_snap, include_build_dirs=True)
         if existing_lock and existing_lock.get("sha256") == tree["sha256"] and not force:
@@ -269,17 +319,11 @@ def lock_source_artifact(
             shutil.rmtree(tmp_snap, ignore_errors=True)
         raise
 
-    resolved_commit = git_commit or _resolve_git_head_and_dirty(src_abs)[0]
-    default_label = (
-        "reference app"
-        if kind == "app"
-        else ("HTML wireframe" if "wireframe" in kind else ("HTML prototype" if "html" in kind else "prototype"))
-    )
+    resolved_commit = git_commit or _resolve_git_head_and_dirty(primary_abs)[0]
     lock_meta = {
         "kind": kind,
-        "label": label or default_label,
         "self_reference": False,
-        "source_path": src_abs,
+        "paths": abs_paths,
         "locked_path": snapshot_root,
         "entry_path": os.path.join(snapshot_root, entry_rel) if entry_rel else snapshot_root,
         "entry_rel": entry_rel,

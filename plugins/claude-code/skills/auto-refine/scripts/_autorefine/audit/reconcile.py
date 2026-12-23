@@ -8,9 +8,8 @@ import re
 from typing import Any
 
 from _autorefine.common import load_json
-from _autorefine.ledger import record_behavior_verdict
-from _autorefine.map import aggregate_pair_verdict_onto_map
-from _autorefine.map import normalize_annotations
+from _autorefine.ledger import normalize_annotations, record_behavior_verdict
+from _autorefine.map import sync_edge_status_from_behaviors
 
 EXIT_REJUDGE_ONCE = 11
 EXIT_RECAPTURE_REQUIRED = 14
@@ -212,8 +211,8 @@ def reconcile_two_judges(
             clear_app_observation=True,
             _internal_verified_reconcile=True,
         )
-        if map_path and os.path.isfile(map_path) and updated_mm.get("pair_id"):
-            aggregate_pair_verdict_onto_map(map_path, behaviors_path, str(updated_mm["pair_id"]))
+        if map_path and os.path.isfile(map_path) and updated_mm.get("edge_id"):
+            sync_edge_status_from_behaviors(map_path, behaviors_path, str(updated_mm["edge_id"]))
         return {
             "behavior_id": behavior_id,
             "agreed": v1 == v2,
@@ -266,8 +265,8 @@ def reconcile_two_judges(
                 review_state=split_review_state,
                 _internal_verified_reconcile=True,
             )
-            if map_path and os.path.isfile(map_path) and updated.get("pair_id"):
-                aggregate_pair_verdict_onto_map(map_path, behaviors_path, str(updated["pair_id"]))
+            if map_path and os.path.isfile(map_path) and updated.get("edge_id"):
+                sync_edge_status_from_behaviors(map_path, behaviors_path, str(updated["edge_id"]))
             return {
                 "behavior_id": behavior_id,
                 "agreed": False,
@@ -322,9 +321,9 @@ def reconcile_two_judges(
         _internal_verified_reconcile=True,
     )
 
-    pair_id = updated.get("pair_id")
-    if map_path and os.path.isfile(map_path) and pair_id:
-        aggregate_pair_verdict_onto_map(map_path, behaviors_path, str(pair_id))
+    edge_id = updated.get("edge_id")
+    if map_path and os.path.isfile(map_path) and edge_id:
+        sync_edge_status_from_behaviors(map_path, behaviors_path, str(edge_id))
 
     return {
         "behavior_id": behavior_id,

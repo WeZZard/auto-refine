@@ -23,7 +23,7 @@ class SessionLifecycleTests(unittest.TestCase):
         good_boot = self.builder.bootstrap(
             config_path,
             "--mode", "rounds", "--rounds", "2",
-            "--source-path", good_html, "--source-kind", "html_wireframe",
+            "--source-path", good_html, "--source-kind", "prototype",
             "--instruction", "Build.",
             task="good",
         )
@@ -33,7 +33,7 @@ class SessionLifecycleTests(unittest.TestCase):
                 config_path,
                 "--mode", "rounds", "--rounds", "2",
                 "--source-path", os.path.join(repo_dir, "missing.html"),
-                "--source-kind", "html_wireframe",
+                "--source-kind", "prototype",
                 task="bad",
             )
 
@@ -47,7 +47,7 @@ class SessionLifecycleTests(unittest.TestCase):
         good_boot = self.builder.bootstrap(
             config_path,
             "--mode", "rounds", "--rounds", "2",
-            "--source-path", good_html, "--source-kind", "html_wireframe",
+            "--source-path", good_html, "--source-kind", "prototype",
             "--instruction", "Build.",
             task="good",
         )
@@ -64,7 +64,7 @@ class SessionLifecycleTests(unittest.TestCase):
             self.builder.bootstrap(
                 config_path,
                 "--mode", "rounds", "--rounds", "2",
-                "--source-path", bad_html, "--source-kind", "html_wireframe",
+                "--source-path", bad_html, "--source-kind", "prototype",
                 "--instruction", "Build.",
                 task="bad-lock",
             )

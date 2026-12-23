@@ -1,47 +1,43 @@
-"""Single-root reachability, connected-component checks, and map schema validation."""
+"""Single-root reachability and schema validation for `exploration_map.json` v2."""
 
 from __future__ import annotations
 
 from collections import deque
+import os
 from typing import Any
 
-from _autorefine.map.pairs import validate_pairs_and_divergences_in_map
+from _autorefine.common import load_json, validate_slug
+from _autorefine.ledger import load_defects
 from _autorefine.map.schema import (
-    check_path_passed_preconditions,
+    ENTRY_NODE_ID,
+    MAP_SCHEMA_VERSION,
+    VALID_EDGE_KINDS,
+    VALID_EDGE_STATUSES,
+    VALID_NODE_KINDS,
     load_map,
-    normalize_and_validate_what_changed,
-    normalize_round_status,
-    validate_human_defect_text,
     validate_screen_id,
 )
 
 
-def reachable_from_root(
+def reachable_from_entry(
     data: dict[str, Any],
-    root_screen: str,
-    exclude_path_id: str | None = None,
-    solid_only: bool = False,
+    *,
+    exclude_edge_id: str | None = None,
 ) -> set[str]:
-    """Compute forward-reachable screen IDs from `root_screen` across paths."""
-    if not root_screen:
-        return set()
+    """Return all node IDs forward-reachable from the permanent virtual `entry` node."""
     adj: dict[str, set[str]] = {}
-    for p in data.get("paths") or []:
-        if not isinstance(p, dict) or (exclude_path_id is not None and p.get("path_id") == exclude_path_id):
+    for edge in data.get("edges") or []:
+        if not isinstance(edge, dict):
             continue
-        entry = str(p.get("entry_screen") or "").strip()
-        if not solid_only and p.get("direct_entry") and entry and entry != root_screen:
-            adj.setdefault(root_screen, set()).add(entry)
-        for st in p.get("steps") or []:
-            if not isinstance(st, dict):
-                continue
-            u = str(st.get("from_screen") or "").strip()
-            v = str(st.get("to_screen") or "").strip()
-            if u and v:
-                adj.setdefault(u, set()).add(v)
+        if exclude_edge_id is not None and edge.get("id") == exclude_edge_id:
+            continue
+        u = str(edge.get("from") or "").strip()
+        v = str(edge.get("to") or "").strip()
+        if u and v:
+            adj.setdefault(u, set()).add(v)
 
-    visited: set[str] = {root_screen}
-    queue: deque[str] = deque([root_screen])
+    visited: set[str] = {ENTRY_NODE_ID}
+    queue: deque[str] = deque([ENTRY_NODE_ID])
     while queue:
         cur = queue.popleft()
         for nxt in adj.get(cur, ()):
@@ -51,297 +47,192 @@ def reachable_from_root(
     return visited
 
 
-def compute_undirected_wcc(screen_ids: list[str], edges: list[tuple[str, str]]) -> int:
-    """Count weakly connected components over `screen_ids` and `edges`."""
-    if not screen_ids:
-        return 0
-    undir: dict[str, set[str]] = {sid: set() for sid in screen_ids}
-    for u, v in edges:
-        if u in undir and v in undir:
-            undir[u].add(v)
-            undir[v].add(u)
-    seen: set[str] = set()
-    count = 0
-    for sid in screen_ids:
-        if sid in seen:
-            continue
-        count += 1
-        queue: deque[str] = deque([sid])
-        seen.add(sid)
-        while queue:
-            cur = queue.popleft()
-            for nxt in undir[cur]:
-                if nxt not in seen:
-                    seen.add(nxt)
-                    queue.append(nxt)
-    return count
+def _load_behaviors_index(behaviors_path: str | None) -> dict[str, dict[str, Any]]:
+    if not behaviors_path or not os.path.isfile(behaviors_path):
+        return {}
+    data = load_json(behaviors_path)
+    out: dict[str, dict[str, Any]] = {}
+    for item in data.get("behaviors") or []:
+        if isinstance(item, dict) and item.get("behavior_id"):
+            out[str(item["behavior_id"])] = item
+    return out
 
 
-def validate_map_data(data: dict[str, Any]) -> dict[str, Any]:
-    """Validate single-root schema, slug hygiene, path step closure, and defect references."""
+def validate_map_data(
+    data: dict[str, Any],
+    *,
+    behaviors_index: dict[str, dict[str, Any]] | None = None,
+    defects_list: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Validate `exploration_map.json` v2 invariants and single-root reachability from `entry`."""
     errors: list[str] = []
-    raw_root = str(data.get("root_screen") or "").strip()
-    root_screen = ""
-    if not raw_root:
-        errors.append("Missing required top-level 'root_screen'.")
-    else:
+    version = data.get("schema_version")
+    if version != MAP_SCHEMA_VERSION:
+        errors.append(f"Expected schema_version={MAP_SCHEMA_VERSION}, got {version!r}.")
+
+    entry_id = str(data.get("entry_node_id") or "").strip()
+    if entry_id != ENTRY_NODE_ID:
+        errors.append(f"Expected entry_node_id={ENTRY_NODE_ID!r}, got {entry_id!r}.")
+
+    nodes_raw = data.get("nodes")
+    if not isinstance(nodes_raw, list):
+        errors.append("'nodes' must be a list.")
+        nodes_raw = []
+
+    node_ids: list[str] = []
+    node_map: dict[str, dict[str, Any]] = {}
+    screens: set[str] = set()
+    has_entry = False
+
+    for idx, node in enumerate(nodes_raw):
+        if not isinstance(node, dict):
+            errors.append(f"nodes[{idx}] must be an object.")
+            continue
+        raw_id = str(node.get("id") or "").strip()
         try:
-            root_screen = validate_screen_id(raw_root, "root_screen")
+            nid = validate_slug(raw_id, f"nodes[{idx}].id")
         except ValueError as exc:
             errors.append(str(exc))
+            continue
+        if nid in node_map:
+            errors.append(f"Duplicate node id '{nid}' in nodes[].")
+            continue
 
-    screens_raw = data.get("screens")
-    if not isinstance(screens_raw, list):
-        errors.append("'screens' must be a list.")
-        screens_raw = []
+        kind = str(node.get("kind") or "").strip()
+        if kind not in VALID_NODE_KINDS:
+            errors.append(f"Node '{nid}' has invalid kind {kind!r}; expected one of {VALID_NODE_KINDS}.")
+            continue
 
-    screen_ids: list[str] = []
-    screen_set: set[str] = set()
-    for idx, scr in enumerate(screens_raw):
-        if not isinstance(scr, dict):
-            errors.append(f"screens[{idx}] must be an object.")
+        if nid == ENTRY_NODE_ID or kind == "entry":
+            if nid != ENTRY_NODE_ID or kind != "entry":
+                errors.append(f"Virtual entry node must have id='{ENTRY_NODE_ID}' and kind='entry'.")
+            for forbidden in ("screen", "environment", "dataset_id"):
+                if node.get(forbidden) is not None:
+                    errors.append(f"Virtual entry node '{ENTRY_NODE_ID}' must not set '{forbidden}'.")
+            has_entry = True
+        else:
+            try:
+                screen = validate_screen_id(node.get("screen"), f"nodes[{nid}].screen")
+                screens.add(screen)
+            except ValueError as exc:
+                errors.append(f"Node '{nid}': {exc}")
+            env = node.get("environment")
+            if env is not None and not isinstance(env, dict):
+                errors.append(f"Node '{nid}': 'environment' must be a JSON object.")
+            ds = node.get("dataset_id")
+            if ds is not None and not isinstance(ds, str):
+                errors.append(f"Node '{nid}': 'dataset_id' must be a string or null.")
+
+        node_ids.append(nid)
+        node_map[nid] = node
+
+    if not has_entry:
+        errors.append(f"Missing permanent virtual entry node {{'id': '{ENTRY_NODE_ID}', 'kind': 'entry'}}.")
+
+    edges_raw = data.get("edges")
+    if not isinstance(edges_raw, list):
+        errors.append("'edges' must be a list.")
+        edges_raw = []
+
+    edge_ids: set[str] = set()
+    open_defects_by_edge: dict[str, list[str]] = {}
+    for d in defects_list or []:
+        if not isinstance(d, dict):
+            continue
+        if str(d.get("status") or "open").lower() != "open":
+            continue
+        did = str(d.get("defect_id") or "<unknown>")
+        for eid in d.get("edge_ids") or []:
+            open_defects_by_edge.setdefault(str(eid), []).append(did)
+
+    beh_idx = behaviors_index or {}
+    for idx, edge in enumerate(edges_raw):
+        if not isinstance(edge, dict):
+            errors.append(f"edges[{idx}] must be an object.")
             continue
         try:
-            sid = validate_screen_id(str(scr.get("screen_id") or ""), f"screens[{idx}].screen_id")
+            eid = validate_slug(str(edge.get("id") or ""), f"edges[{idx}].id")
         except ValueError as exc:
             errors.append(str(exc))
             continue
-        if sid in screen_set:
-            errors.append(f"Duplicate screen_id '{sid}' in screens[].")
+        if eid in edge_ids:
+            errors.append(f"Duplicate edge id '{eid}' in edges[].")
             continue
-        screen_set.add(sid)
-        screen_ids.append(sid)
+        edge_ids.add(eid)
 
-    if root_screen and root_screen not in screen_set:
-        errors.append(f"root_screen '{root_screen}' is not registered in screens[].")
+        kind = str(edge.get("kind") or "").strip()
+        if kind not in VALID_EDGE_KINDS:
+            errors.append(f"Edge '{eid}' has invalid kind {kind!r}; expected one of {VALID_EDGE_KINDS}.")
+        status = str(edge.get("status") or "pending").strip()
+        if status not in VALID_EDGE_STATUSES:
+            errors.append(f"Edge '{eid}' has invalid status {status!r}; expected one of {VALID_EDGE_STATUSES}.")
 
-    paths_raw = data.get("paths")
-    if not isinstance(paths_raw, list):
-        errors.append("'paths' must be a list.")
-        paths_raw = []
+        u = str(edge.get("from") or "").strip()
+        v = str(edge.get("to") or "").strip()
+        if u not in node_map:
+            errors.append(f"Edge '{eid}' references unknown 'from' node '{u}'.")
+        if v not in node_map:
+            errors.append(f"Edge '{eid}' references unknown 'to' node '{v}'.")
 
-    empty_step_paths: list[str] = []
-    direct_entry_paths: list[str] = []
-    referenced_screens: set[str] = set()
-    all_directed_edges: list[tuple[str, str]] = []
-    valid_path_entries: list[tuple[str, str, list[dict[str, Any]], bool, set[str]]] = []
-
-    for p in paths_raw:
-        if not isinstance(p, dict):
-            errors.append("Every entry in paths[] must be an object.")
-            continue
-        pid = str(p.get("path_id") or "<unknown>")
-        raw_entry = str(p.get("entry_screen") or "").strip()
-        entry = ""
-        if not raw_entry:
-            errors.append(f"Path '{pid}' is missing entry_screen.")
+        if kind == "launch":
+            if u != ENTRY_NODE_ID:
+                errors.append(f"Launch edge '{eid}' must start at '{ENTRY_NODE_ID}' (got '{u}').")
+            if v == ENTRY_NODE_ID:
+                errors.append(f"Launch edge '{eid}' cannot target '{ENTRY_NODE_ID}'.")
         else:
-            try:
-                entry = validate_screen_id(raw_entry, f"paths[{pid}].entry_screen")
-                if entry not in screen_set:
-                    errors.append(f"Path '{pid}' entry_screen '{entry}' is not registered in screens[].")
-                referenced_screens.add(entry)
-            except ValueError as exc:
-                errors.append(f"Path '{pid}': {exc}")
+            if u == ENTRY_NODE_ID or v == ENTRY_NODE_ID:
+                errors.append(f"Edge '{eid}' (kind='{kind}') cannot connect directly to virtual '{ENTRY_NODE_ID}'.")
 
-        is_direct = bool(p.get("direct_entry", False))
-        if is_direct:
-            if root_screen and entry == root_screen:
-                errors.append(f"Path '{pid}' sets direct_entry=True while entry_screen equals root_screen '{root_screen}'.")
-            else:
-                direct_entry_paths.append(pid)
-                if root_screen and entry:
-                    all_directed_edges.append((root_screen, entry))
+        if kind == "environment_change":
+            delta = edge.get("delta")
+            if not isinstance(delta, dict) or not delta:
+                errors.append(f"Edge '{eid}' (kind='environment_change') requires a non-empty 'delta' object.")
+        if kind == "dataset_change":
+            if not str(edge.get("dataset_id") or "").strip():
+                errors.append(f"Edge '{eid}' (kind='dataset_change') requires a non-empty 'dataset_id'.")
 
-        steps = p.get("steps")
-        if not isinstance(steps, list) or len(steps) == 0:
-            empty_step_paths.append(pid)
-            errors.append(f"Path '{pid}' must contain at least one step (empty steps are not allowed).")
-            steps = []
-
-        path_screens: set[str] = {entry} if entry else set()
-        step_pairs: list[tuple[str, str]] = []
-        for s_idx, st in enumerate(steps, start=1):
-            if not isinstance(st, dict):
-                errors.append(f"Path '{pid}' step {s_idx} must be an object.")
-                continue
-            try:
-                u = validate_screen_id(str(st.get("from_screen") or ""), f"paths[{pid}].steps[{s_idx}].from_screen")
-            except ValueError as exc:
-                errors.append(f"Path '{pid}': {exc}")
-                u = ""
-            try:
-                v = validate_screen_id(str(st.get("to_screen") or ""), f"paths[{pid}].steps[{s_idx}].to_screen")
-            except ValueError as exc:
-                errors.append(f"Path '{pid}': {exc}")
-                v = ""
-            if u and u not in screen_set:
-                errors.append(f"Path '{pid}' step {s_idx} from_screen '{u}' is not registered in screens[].")
-            if v and v not in screen_set:
-                errors.append(f"Path '{pid}' step {s_idx} to_screen '{v}' is not registered in screens[].")
-            if u and v:
-                step_pairs.append((u, v))
-                path_screens.update({u, v})
-                referenced_screens.update({u, v})
-                all_directed_edges.append((u, v))
-
-        if steps and entry and step_pairs:
-            first_from = str(steps[0].get("from_screen") or "").strip()
-            if first_from and first_from != entry:
-                errors.append(f"Path '{pid}' entry_screen '{entry}' must match steps[0].from_screen '{first_from}'.")
-
-        raw_focus = str(p.get("focus_screen") or "").strip()
-        if raw_focus:
-            try:
-                focus = validate_screen_id(raw_focus, f"paths[{pid}].focus_screen")
-                if focus not in path_screens:
-                    errors.append(
-                        f"Path '{pid}' focus_screen '{focus}' must be one of the path's screens {sorted(path_screens)}."
-                    )
-            except ValueError as exc:
-                errors.append(f"Path '{pid}': {exc}")
-
-        for d in p.get("defects") or []:
-            if not isinstance(d, dict):
-                continue
-            did = str(d.get("defect_id") or "<unknown>")
-            raw_scene = str(d.get("scene_screen") or "").strip()
-            if raw_scene:
-                try:
-                    sc = validate_screen_id(raw_scene, f"defects[{did}].scene_screen")
-                    if sc not in screen_set:
-                        errors.append(f"Defect '{did}' on path '{pid}' references unregistered scene_screen '{sc}'.")
-                    elif sc not in path_screens:
-                        errors.append(f"Defect '{did}' on path '{pid}' scene_screen '{sc}' is not traversed by path '{pid}'.")
-                except ValueError as exc:
-                    errors.append(f"Defect '{did}' on path '{pid}': {exc}")
-            s_num = d.get("step_index")
-            if s_num is not None and (not isinstance(s_num, int) or s_num < 1 or s_num > len(steps)):
+        if status == "passed":
+            if eid in open_defects_by_edge:
                 errors.append(
-                    f"Defect '{did}' on path '{pid}' has out-of-range step_index={s_num!r} (expected 1..{len(steps)})."
+                    f"Edge '{eid}' cannot have status='passed' while open defects reference it: {open_defects_by_edge[eid]}."
                 )
-            for fname, fval in (
-                (f"defects[{did}].title", d.get("title")),
-                (f"defects[{did}].before.note", (d.get("before") or {}).get("note") if isinstance(d.get("before"), dict) else None),
-                (f"defects[{did}].after.note", (d.get("after") or {}).get("note") if isinstance(d.get("after"), dict) else None),
-            ):
-                if isinstance(fval, str) and fval.strip():
-                    try:
-                        validate_human_defect_text(fval, fname)
-                    except ValueError as exc:
-                        errors.append(f"Defect '{did}' on path '{pid}': {exc}")
-            raw_wc = d.get("what_changed")
-            if raw_wc is not None:
-                if not isinstance(raw_wc, list):
-                    errors.append(f"Defect '{did}' on path '{pid}': what_changed must be a list of strings.")
-                elif len(raw_wc) > 0:
-                    try:
-                        normalize_and_validate_what_changed(raw_wc)
-                    except ValueError as exc:
-                        errors.append(f"Defect '{did}' on path '{pid}': {exc}")
-            if d.get("round_id") is not None and not isinstance(d.get("round_id"), str):
-                errors.append(f"Defect '{did}' on path '{pid}': round_id must be a string when provided.")
-
-        errors.extend(check_path_passed_preconditions(p))
-        valid_path_entries.append((pid, entry, steps, is_direct, path_screens))
-
-    known_path_ids = {pid for pid, _, _, _, _ in valid_path_entries if pid and pid != "<unknown>"}
-    rounds_raw = data.get("rounds")
-    if rounds_raw is not None:
-        if not isinstance(rounds_raw, list):
-            errors.append("'rounds' must be a list when provided.")
-        else:
-            seen_round_ids: set[str] = set()
-            for r_idx, r_item in enumerate(rounds_raw):
-                if not isinstance(r_item, dict):
-                    errors.append(f"rounds[{r_idx}] must be an object.")
-                    continue
-                rid = str(r_item.get("round_id") or "").strip()
-                if not rid:
-                    errors.append(f"rounds[{r_idx}] is missing a non-empty 'round_id'.")
-                elif rid in seen_round_ids:
-                    errors.append(f"Duplicate round_id '{rid}' in rounds[].")
-                else:
-                    seen_round_ids.add(rid)
-                raw_rst = r_item.get("status")
-                if raw_rst is not None and str(raw_rst).strip():
-                    try:
-                        normalize_round_status(str(raw_rst))
-                    except ValueError as exc:
-                        errors.append(f"Round '{rid or r_idx}': {exc}")
-                r_pid = str(r_item.get("path_id") or "").strip()
-                if r_pid and r_pid not in known_path_ids:
-                    errors.append(f"Round '{rid or r_idx}' references unknown path_id '{r_pid}'.")
-                r_pids = r_item.get("path_ids")
-                if r_pids is not None:
-                    if not isinstance(r_pids, list):
-                        errors.append(f"Round '{rid or r_idx}': path_ids must be a list of strings.")
-                    else:
-                        for item_pid in r_pids:
-                            cp = str(item_pid or "").strip()
-                            if cp and cp not in known_path_ids:
-                                errors.append(f"Round '{rid or r_idx}' references unknown path_id '{cp}' in path_ids[].")
-
-    reachable: set[str] = set()
-    solid_reachable: set[str] = set()
-    if root_screen and root_screen in screen_set:
-        reachable = reachable_from_root(data, root_screen, solid_only=False)
-        solid_reachable = reachable_from_root(data, root_screen, solid_only=True)
-        for pid, entry, steps, is_direct, _ in valid_path_entries:
-            if not steps or not entry:
-                continue
-            prior_reachable = reachable_from_root(data, root_screen, exclude_path_id=pid, solid_only=False)
-            if entry != root_screen and not is_direct and entry not in prior_reachable:
-                errors.append(
-                    f"Path '{pid}' starts at '{entry}' which is not reachable from root_screen '{root_screen}'; "
-                    "add connecting steps from a reachable screen or pass --direct-entry."
-                )
-            visited = set(prior_reachable) | {entry}
-            for s_idx, st in enumerate(steps, start=1):
-                if not isinstance(st, dict):
-                    continue
-                u = str(st.get("from_screen") or "").strip()
-                v = str(st.get("to_screen") or "").strip()
-                if u and u not in visited:
+            for bid in edge.get("behavior_ids") or []:
+                b_obj = beh_idx.get(str(bid))
+                if b_obj is not None and str(b_obj.get("status") or "pending") != "implemented":
                     errors.append(
-                        f"Path '{pid}' step {s_idx} starts at disconnected screen '{u}' "
-                        "(not reachable from prior steps or root_screen)."
+                        f"Edge '{eid}' cannot have status='passed' while behavior '{bid}' has status='{b_obj.get('status')}'."
                     )
-                if v:
-                    visited.add(v)
 
-    unreachable_screens = [sid for sid in screen_ids if sid not in reachable] if root_screen else list(screen_ids)
-    orphan_screens = [
-        sid for sid in screen_ids if sid not in referenced_screens and not (sid == root_screen and len(paths_raw) == 0)
-    ]
-    wcc = compute_undirected_wcc(screen_ids, all_directed_edges)
-
-    if root_screen and unreachable_screens:
-        errors.append(f"Unreachable screens from root_screen '{root_screen}': {unreachable_screens}.")
-    if orphan_screens:
-        errors.append(f"Orphan screens not traversed by any path: {orphan_screens}.")
-    if screen_ids and wcc != 1:
-        errors.append(f"Expected 1 connected component rooted at '{root_screen}', found {wcc}.")
-
-    errors.extend(validate_pairs_and_divergences_in_map(data))
+    reachable = reachable_from_entry(data) if has_entry else set()
+    state_node_ids = [nid for nid in node_ids if nid != ENTRY_NODE_ID]
+    unreachable_nodes = [nid for nid in state_node_ids if nid not in reachable]
+    if unreachable_nodes:
+        errors.append(f"Unreachable state nodes from '{ENTRY_NODE_ID}': {unreachable_nodes}.")
 
     dedup_errors = list(dict.fromkeys(errors))
     return {
         "valid": len(dedup_errors) == 0,
-        "root_screen": root_screen or None,
-        "screen_count": len(screen_ids),
-        "path_count": len(paths_raw),
-        "connected_components": wcc,
-        "reachable_count": len(reachable),
-        "solid_reachable_count": len(solid_reachable),
-        "unreachable_screens": unreachable_screens,
-        "orphan_screens": orphan_screens,
-        "direct_entry_paths": direct_entry_paths,
-        "empty_step_paths": empty_step_paths,
+        "schema_version": version,
+        "entry_node_id": ENTRY_NODE_ID,
+        "node_count": len(state_node_ids),
+        "screen_count": len(screens),
+        "edge_count": len(edge_ids),
+        "reachable_count": len(reachable - {ENTRY_NODE_ID}),
+        "unreachable_nodes": unreachable_nodes,
         "errors": dedup_errors,
     }
 
 
-def validate_map(map_path: str) -> dict[str, Any]:
-    """Load and validate an exploration_map.json file."""
-    return validate_map_data(load_map(map_path))
+def validate_map(
+    map_path: str,
+    *,
+    behaviors_path: str | None = None,
+    defects_path: str | None = None,
+) -> dict[str, Any]:
+    """Load and validate an `exploration_map.json` v2 file alongside sibling `behaviors.json` / `defects.json`."""
+    session_dir = os.path.dirname(os.path.abspath(map_path))
+    resolved_beh = behaviors_path or os.path.join(session_dir, "behaviors.json")
+    resolved_def = defects_path or os.path.join(session_dir, "defects.json")
+    beh_idx = _load_behaviors_index(resolved_beh)
+    defects = load_defects(resolved_def) if os.path.isfile(resolved_def) else []
+    return validate_map_data(load_map(map_path), behaviors_index=beh_idx, defects_list=defects)

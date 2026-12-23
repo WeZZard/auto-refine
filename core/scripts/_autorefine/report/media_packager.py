@@ -9,7 +9,7 @@ import subprocess
 from typing import Any
 
 from _autorefine.common.images import probe_image_dimensions
-from _autorefine.map import normalize_annotations
+from _autorefine.ledger import normalize_annotations
 
 
 def find_repo_root(session_dir: str) -> str:

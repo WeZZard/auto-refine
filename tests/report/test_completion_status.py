@@ -7,9 +7,9 @@ import tempfile
 import unittest
 
 from _autorefine.ledger import init_behaviors_file
-from _autorefine.map import upsert_path
+from _autorefine.map import upsert_edge, upsert_node
 from _autorefine.report import build_report
-from tests.support.builders import HOME_STEP, SessionBuilder
+from tests.support.builders import SessionBuilder
 from tests.support.files import read_text, write_text
 
 
@@ -22,15 +22,15 @@ class ReportCompletionStatusTests(unittest.TestCase):
         boot = sb.bootstrap(
             cfg,
             "--mode", "rounds", "--rounds", "2",
-            "--root-screen", "home",
-            "--source-path", proto, "--source-kind", "html_wireframe",
+            "--source-path", proto, "--source-kind", "prototype",
             "--instruction", "Build macOS app.",
             "--now", "2026-12-21T10:00:00Z",
             task="conv",
         )
         sdir = boot["session_dir"]
         mpath = boot["exploration_map_path"]
-        upsert_path(mpath, path_id="p1", title="Home", priority="P0", steps=[dict(HOME_STEP)])
+        upsert_node(mpath, node_id="s0", screen="home")
+        upsert_edge(mpath, edge_id="e0", kind="launch", from_node="entry", to_node="s0", status="pending")
         init_behaviors_file(os.path.join(sdir, "behaviors.json"))
 
         rep = build_report(session_dir=sdir)

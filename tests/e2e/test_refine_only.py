@@ -1,18 +1,17 @@
-"""End-to-end refine-only session workflow without a conversion brief."""
+"""End-to-end Job 2 product-refinement session workflow (`self_reference: true`)."""
 
 from __future__ import annotations
 
-import json
 import os
 import tempfile
 import unittest
 
-from tests.support.files import read_text
+from tests.support.files import read_json, read_text
 from tests.support.processes import run_cli_json
 
 
 class RefineOnlyWorkflowTests(unittest.TestCase):
-    def test_refine_only_session_wraps_up_without_brief(self) -> None:
+    def test_refine_only_session_uses_self_reference_and_wraps_up(self) -> None:
         tmp = self.enterContext(tempfile.TemporaryDirectory())
         ref_repo = os.path.join(tmp, "refine_only")
         os.makedirs(ref_repo)
@@ -23,7 +22,7 @@ class RefineOnlyWorkflowTests(unittest.TestCase):
             "init-config",
             "--config", cfg_ref,
             "--app-name", "SoloApp",
-            "--platform", "macOS (AppKit)",
+            "--platform", "macOS",
             "--principle", "Keep toolbars crisp.",
             "--ui-test-command", "true",
             "--full-test-command", "true",
@@ -33,30 +32,22 @@ class RefineOnlyWorkflowTests(unittest.TestCase):
             "bootstrap-session",
             "--config", cfg_ref,
             "--runs-root", os.path.join(ref_repo, ".auto-refine", "runs"),
+            "--project-path", ref_repo,
             "--task", "polish",
             "--mode", "rounds",
             "--rounds", "1",
-            "--root-screen", "home",
             "--now", "2026-12-21T10:00:00Z",
         )
-        self.assertIsNone(boot_ref["brief_path"])
+        brief = read_json(boot_ref["brief_path"])
+        self.assertEqual(brief["source"], {"kind": "product", "self_reference": True})
 
         ref_sdir = boot_ref["session_dir"]
         ref_map = boot_ref["exploration_map_path"]
+        run_cli_json("exploration_map.py", "upsert-node", "--map", ref_map, "--node-id", "s0", "--screen", "home", "--title", "Home")
         run_cli_json(
-            "exploration_map.py",
-            "upsert-path",
-            "--map", ref_map,
-            "--path-id", "home_check",
-            "--title", "Home Check",
-            "--priority", "P0",
-            "--steps-json", json.dumps([{
-                "from_screen": "home",
-                "to_screen": "home",
-                "action": "Open",
-                "accessibility_target": "window",
-                "expected_outcome": "Ready",
-            }]),
+            "exploration_map.py", "upsert-edge",
+            "--map", ref_map, "--edge-id", "e0", "--kind", "launch", "--from-node", "entry", "--to-node", "s0",
+            "--status", "passed",
         )
         run_cli_json(
             "refine_controller.py",
@@ -64,7 +55,7 @@ class RefineOnlyWorkflowTests(unittest.TestCase):
             "--session-dir", ref_sdir,
             "--wave", "1",
             "--round-id", "round_01",
-            "--path-id", "home_check",
+            "--edge-id", "e0",
             "--status", "pass",
             "--duration-sec", "60",
             "--now", "2026-12-21T10:01:00Z",

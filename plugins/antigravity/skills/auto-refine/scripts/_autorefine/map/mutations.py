@@ -1,4 +1,4 @@
-"""Exploration map structural mutations (init, screens, root switching, and path upserts)."""
+"""Exploration state graph (`exploration_map.json` v2) mutations."""
 
 from __future__ import annotations
 
@@ -6,465 +6,338 @@ import json
 import os
 from typing import Any
 
-from _autorefine.common import utc_now_iso
-from _autorefine.map.pairs import normalize_interaction_pair, validate_pairs_and_divergences_in_map
+from _autorefine.common import utc_now_iso, validate_slug
 from _autorefine.map.schema import (
-    MAP_VERSION,
-    VALID_PATH_STATUSES,
-    VALID_PRIORITIES,
-    ensure_screen,
-    find_path,
+    ENTRY_NODE_ID,
+    MAP_SCHEMA_VERSION,
+    VALID_EDGE_KINDS,
+    VALID_EDGE_STATUSES,
+    clean_behavior_id_list,
+    find_edge,
     load_map,
-    path_traversed_screens,
+    normalize_capture_ref,
+    normalize_surface,
     save_map,
-    validate_path_status_transition,
     validate_screen_id,
 )
-from _autorefine.map.validation import reachable_from_root, validate_map_data
+from _autorefine.map.validation import validate_map, validate_map_data
 
 
-def _merge_carried_divergences_into_map(map_path: str, payload: dict[str, Any]) -> str | None:
-    """Import `<map_dir>/carried_divergences.json` produced by `sync-diff` when present."""
-    staged_path = os.path.join(os.path.dirname(os.path.abspath(map_path)), "carried_divergences.json")
-    if not os.path.isfile(staged_path):
-        return None
-    try:
-        with open(staged_path, "r", encoding="utf-8") as fh:
-            staged = json.load(fh)
-    except (OSError, ValueError):
-        return None
-    incoming = [d for d in (staged.get("divergences") or []) if isinstance(d, dict) and d.get("divergence_id")]
-    if incoming:
-        existing = {
-            str(d["divergence_id"]): d
-            for d in (payload.get("divergences") or [])
-            if isinstance(d, dict) and d.get("divergence_id")
-        }
-        for div in incoming:
-            existing.setdefault(str(div["divergence_id"]), div)
-        payload["divergences"] = list(existing.values())
-    return staged_path
-
-
-def init_exploration_map(
-    map_path: str,
-    session_id: str,
-    app_name: str,
-    platform: str,
-    root_screen: str,
-    root_title: str | None = None,
-    discovery_sources: list[str] | None = None,
-    force: bool = False,
-) -> dict[str, Any]:
-    """Initialize `<session_dir>/exploration_map.json` (idempotent unless `force=True`)."""
-    root_sid = validate_screen_id(root_screen, "root_screen")
+def init_exploration_map(map_path: str, *, force: bool = False) -> dict[str, Any]:
+    """Initialize `<session_dir>/exploration_map.json` v2 with the permanent virtual `entry` node."""
     now = utc_now_iso()
-    sources = [s.strip() for s in (discovery_sources or []) if s.strip()] or [
-        "accessibility_tree",
-        "design_spec",
-        "source_code",
-    ]
-
     if os.path.isfile(map_path) and not force:
         payload = load_map(map_path)
-        payload["session_id"] = session_id or payload.get("session_id") or ""
-        payload["app_name"] = app_name or payload.get("app_name") or ""
-        payload["platform"] = platform or payload.get("platform") or ""
-        if not payload.get("root_screen"):
-            payload["root_screen"] = root_sid
-        ensure_screen(payload, str(payload["root_screen"]), title=root_title)
-        consumed_stage = _merge_carried_divergences_into_map(map_path, payload)
+        payload["schema_version"] = MAP_SCHEMA_VERSION
+        payload["entry_node_id"] = ENTRY_NODE_ID
+        nodes = payload.setdefault("nodes", [])
+        if not any(isinstance(n, dict) and n.get("id") == ENTRY_NODE_ID for n in nodes):
+            nodes.insert(0, {"id": ENTRY_NODE_ID, "kind": "entry"})
+        payload.setdefault("edges", [])
+        payload.setdefault("created_at", now)
         save_map(map_path, payload)
-        if consumed_stage:
-            try:
-                os.unlink(consumed_stage)
-            except OSError:
-                pass
         return payload
 
-    payload = {
-        "version": MAP_VERSION,
-        "session_id": session_id,
-        "app_name": app_name,
-        "platform": platform,
-        "root_screen": root_sid,
+    payload: dict[str, Any] = {
+        "schema_version": MAP_SCHEMA_VERSION,
+        "entry_node_id": ENTRY_NODE_ID,
         "created_at": now,
         "updated_at": now,
-        "discovery_sources": sources,
-        "screens": [],
-        "paths": [],
-        "rounds": [],
+        "nodes": [{"id": ENTRY_NODE_ID, "kind": "entry"}],
+        "edges": [],
     }
-    ensure_screen(payload, root_sid, title=root_title)
-    consumed_stage = _merge_carried_divergences_into_map(map_path, payload)
     save_map(map_path, payload)
-    if consumed_stage:
-        try:
-            os.unlink(consumed_stage)
-        except OSError:
-            pass
     return payload
 
 
-def upsert_screen(
+def upsert_node(
     map_path: str,
-    screen_id: str,
-    title: str,
-    description: str = "",
-    accessibility_summary: str = "",
-    sample_frame: str | None = None,
-) -> dict[str, Any]:
-    """Create or update a canonical screen node in `exploration_map.json`."""
-    data = load_map(map_path)
-    scr = ensure_screen(data, screen_id, title=title)
-    if title.strip():
-        scr["title"] = title.strip()
-    if description:
-        scr["description"] = description
-    if accessibility_summary:
-        scr["accessibility_summary"] = accessibility_summary
-    if sample_frame is not None:
-        scr["sample_frame"] = sample_frame
-    save_map(map_path, data)
-    return scr
-
-
-def set_root_screen(
-    map_path: str,
-    root_screen: str,
+    *,
+    node_id: str,
+    screen: str,
     title: str | None = None,
-    auto_direct_entry_prev_root: bool = False,
+    environment: dict[str, Any] | None = None,
+    dataset_id: str | None = None,
 ) -> dict[str, Any]:
-    """Switch `root_screen` while guaranteeing all existing paths stay connected."""
-    data = load_map(map_path)
-    new_root = validate_screen_id(root_screen, "root_screen")
-    old_root = str(data.get("root_screen") or "").strip()
+    """Create or update a state node `(screen, environment, dataset_id)` in `exploration_map.json`."""
+    nid = validate_slug(node_id, "node_id")
+    if nid == ENTRY_NODE_ID:
+        raise ValueError(f"Node id '{ENTRY_NODE_ID}' is reserved for the permanent virtual entry node.")
+    clean_screen = validate_screen_id(screen, "screen")
+    if environment is not None and not isinstance(environment, dict):
+        raise ValueError("environment must be a JSON object.")
 
-    candidate = json.loads(json.dumps(data))
-    ensure_screen(candidate, new_root, title=title)
-    if title and title.strip():
-        ensure_screen(candidate, new_root)["title"] = title.strip()
-    candidate["root_screen"] = new_root
+    data = load_map(map_path) if os.path.isfile(map_path) else init_exploration_map(map_path)
+    nodes: list[dict[str, Any]] = data.setdefault("nodes", [{"id": ENTRY_NODE_ID, "kind": "entry"}])
+    existing = next((n for n in nodes if isinstance(n, dict) and n.get("id") == nid), None)
 
-    for p in candidate.get("paths") or []:
-        if not isinstance(p, dict):
-            continue
-        entry = str(p.get("entry_screen") or "").strip()
-        if entry == new_root:
-            p["direct_entry"] = False
-        elif auto_direct_entry_prev_root and old_root and entry == old_root:
-            p["direct_entry"] = True
-
-    diag = validate_map_data(candidate)
-    if not diag["valid"]:
-        raise ValueError(
-            f"Cannot switch root_screen to '{new_root}' without breaking connectivity: " + "; ".join(diag["errors"])
-        )
-    save_map(map_path, candidate)
-    return diag
-
-
-def delete_screen(map_path: str, screen_id: str) -> dict[str, Any]:
-    """Remove an unreferenced non-root canonical screen from `exploration_map.json`."""
-    data = load_map(map_path)
-    sid = validate_screen_id(screen_id, "screen_id")
-    if sid == str(data.get("root_screen") or "").strip():
-        raise ValueError(f"Cannot delete root_screen '{sid}'.")
-
-    screens = data.get("screens") or []
-    if not any(isinstance(s, dict) and s.get("screen_id") == sid for s in screens):
-        raise KeyError(f"Screen not found: {sid}")
-
-    for p in data.get("paths") or []:
-        if not isinstance(p, dict):
-            continue
-        pid = str(p.get("path_id") or "")
-        if sid in path_traversed_screens(p) or str(p.get("focus_screen") or "") == sid:
-            raise ValueError(f"Cannot delete screen '{sid}'; still referenced by path '{pid}'.")
-        for d in p.get("defects") or []:
-            if isinstance(d, dict) and str(d.get("scene_screen") or "") == sid:
-                raise ValueError(
-                    f"Cannot delete screen '{sid}'; still referenced by defect '{d.get('defect_id')}' on path '{pid}'."
-                )
-
-    data["screens"] = [s for s in screens if not (isinstance(s, dict) and s.get("screen_id") == sid)]
-    save_map(map_path, data)
-    return {"deleted_screen": sid, "remaining_screens": len(data["screens"])}
-
-
-def delete_path(map_path: str, path_id: str, prune_orphan_screens: bool = False) -> dict[str, Any]:
-    """Delete an exploration path without stranding downstream non-direct-entry paths."""
-    data = load_map(map_path)
-    paths = data.get("paths") or []
-    idx_to_remove = next(
-        (idx for idx, p in enumerate(paths) if isinstance(p, dict) and p.get("path_id") == path_id),
-        None,
-    )
-    if idx_to_remove is None:
-        raise KeyError(f"Exploration path not found: {path_id}")
-
-    candidate = json.loads(json.dumps(data))
-    del candidate["paths"][idx_to_remove]
-    for r_item in candidate.get("rounds") or []:
-        if not isinstance(r_item, dict):
-            continue
-        if r_item.get("path_id") == path_id:
-            r_item["path_id"] = ""
-        if isinstance(r_item.get("path_ids"), list):
-            r_item["path_ids"] = [p for p in r_item["path_ids"] if p != path_id]
-            if not r_item.get("path_id") and r_item["path_ids"]:
-                r_item["path_id"] = r_item["path_ids"][0]
-
-    if prune_orphan_screens:
-        root_screen = str(candidate.get("root_screen") or "").strip()
-        keep_ids: set[str] = {root_screen} if root_screen else set()
-        for p in candidate["paths"]:
-            keep_ids |= path_traversed_screens(p)
-            if str(p.get("focus_screen") or "").strip():
-                keep_ids.add(str(p["focus_screen"]).strip())
-            for d in p.get("defects") or []:
-                if str(d.get("scene_screen") or "").strip():
-                    keep_ids.add(str(d["scene_screen"]).strip())
-        candidate["screens"] = [
-            s for s in (candidate.get("screens") or []) if isinstance(s, dict) and s.get("screen_id") in keep_ids
-        ]
-
-    diag = validate_map_data(candidate)
-    if not diag["valid"]:
-        raise ValueError(f"Cannot delete path '{path_id}': " + "; ".join(diag["errors"]))
-    save_map(map_path, candidate)
-    return {
-        "deleted_path": path_id,
-        "remaining_paths": len(candidate["paths"]),
-        "remaining_screens": len(candidate["screens"]),
-    }
-
-
-def _resolve_default_focus_screen(steps: list[dict[str, Any]], entry_screen: str) -> str:
-    for st in reversed(steps):
-        to_sid = str(st.get("to_screen") or "").strip()
-        if to_sid and to_sid != entry_screen:
-            return to_sid
-    if steps and str(steps[-1].get("to_screen") or "").strip():
-        return str(steps[-1]["to_screen"]).strip()
-    return entry_screen
-
-
-def _normalize_steps(raw_steps: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    normalized: list[dict[str, Any]] = []
-    for idx, raw in enumerate(raw_steps, start=1):
-        if not isinstance(raw, dict):
-            raise ValueError(f"Step {idx} must be a JSON object.")
-        step: dict[str, Any] = {
-            "step_index": idx,
-            "from_screen": validate_screen_id(raw.get("from_screen"), f"steps[{idx}].from_screen"),
-            "to_screen": validate_screen_id(raw.get("to_screen"), f"steps[{idx}].to_screen"),
-            "action": str(raw.get("action") or "").strip(),
-            "accessibility_target": str(raw.get("accessibility_target") or "").strip(),
-            "expected_outcome": str(raw.get("expected_outcome") or "").strip(),
-        }
-        if raw.get("reference_scenario"):
-            step["reference_scenario"] = str(raw["reference_scenario"]).strip()
-        if raw.get("interaction_pair") is not None:
-            step["interaction_pair"] = normalize_interaction_pair(
-                raw["interaction_pair"], f"steps[{idx}].interaction_pair"
-            )
-        normalized.append(step)
-    return normalized
-
-
-def _normalize_tags(raw_tags: list[str] | str | None) -> list[str] | None:
-    if raw_tags is None:
-        return None
-    items = [t.strip() for t in raw_tags.split(",")] if isinstance(raw_tags, str) else [str(t).strip() for t in raw_tags]
-    return list(dict.fromkeys(t for t in items if t))
-
-
-def upsert_path(
-    map_path: str,
-    path_id: str,
-    title: str,
-    priority: str = "P1",
-    status: str = "pending",
-    entry_screen: str = "",
-    discovery_source: str = "accessibility_tree",
-    steps: list[dict[str, Any]] | None = None,
-    direct_entry: bool | None = None,
-    focus_screen: str | None = None,
-    conditions: dict[str, Any] | None = None,
-    tags: list[str] | str | None = None,
-) -> dict[str, Any]:
-    """Create or update an exploration path while enforcing strict single-root connectivity."""
-    if priority not in VALID_PRIORITIES:
-        raise ValueError(f"Invalid priority '{priority}'; expected one of {VALID_PRIORITIES}")
-    if status not in VALID_PATH_STATUSES:
-        raise ValueError(f"Invalid status '{status}'; expected one of {VALID_PATH_STATUSES}")
-
-    data = load_map(map_path)
-    root_screen = validate_screen_id(str(data.get("root_screen") or ""), "root_screen")
-    existing = next((item for item in data.setdefault("paths", []) if item.get("path_id") == path_id), None)
-
-    effective_steps = (
-        _normalize_steps(steps)
-        if steps is not None
-        else (_normalize_steps(list(existing.get("steps") or [])) if existing is not None else [])
-    )
-    if not effective_steps:
-        raise ValueError(
-            f"Path '{path_id}' must include at least one step in `steps` "
-            "(for root-only checks, add a self-step from root_screen to root_screen)."
-        )
-
-    first_from = effective_steps[0]["from_screen"]
-    resolved_entry = validate_screen_id(entry_screen.strip(), "entry_screen") if entry_screen.strip() else first_from
-    if resolved_entry != first_from:
-        raise ValueError(
-            f"Path '{path_id}' entry_screen '{resolved_entry}' must match steps[0].from_screen '{first_from}'."
-        )
-
-    resolved_direct = (
-        bool(direct_entry)
-        if direct_entry is not None
-        else (bool(existing.get("direct_entry", False)) if existing is not None else False)
-    )
-    if resolved_entry == root_screen:
-        resolved_direct = False
-
-    prior_reachable = reachable_from_root(data, root_screen, exclude_path_id=path_id, solid_only=False)
-    if resolved_entry != root_screen and not resolved_direct and resolved_entry not in prior_reachable:
-        raise ValueError(
-            f"Path '{path_id}' entry_screen '{resolved_entry}' is not reachable from root_screen '{root_screen}'. "
-            "Start from a reachable screen, add bridging steps, or pass direct_entry=True (--direct-entry)."
-        )
-
-    visited = set(prior_reachable) | {resolved_entry}
-    path_screens: set[str] = {resolved_entry}
-    for step in effective_steps:
-        if step["from_screen"] not in visited:
-            raise ValueError(
-                f"Path '{path_id}' step {step['step_index']} starts at disconnected screen '{step['from_screen']}'."
-            )
-        visited.add(step["to_screen"])
-        path_screens.update({step["from_screen"], step["to_screen"]})
-
-    if focus_screen is not None:
-        if focus_screen.strip():
-            resolved_focus = validate_screen_id(focus_screen.strip(), "focus_screen")
-            if resolved_focus not in path_screens:
-                raise ValueError(
-                    f"Path '{path_id}' focus_screen '{resolved_focus}' must belong to path screens {sorted(path_screens)}."
-                )
-        else:
-            resolved_focus = _resolve_default_focus_screen(effective_steps, resolved_entry)
-    elif existing is not None and str(existing.get("focus_screen") or "").strip() in path_screens:
-        resolved_focus = str(existing["focus_screen"]).strip()
-    else:
-        resolved_focus = _resolve_default_focus_screen(effective_steps, resolved_entry)
-
-    if existing is not None and steps is not None:
-        for d in existing.get("defects") or []:
-            if not isinstance(d, dict):
-                continue
-            did = str(d.get("defect_id") or "")
-            sc = str(d.get("scene_screen") or "").strip()
-            if sc and sc not in path_screens:
-                raise ValueError(f"Updating steps on path '{path_id}' would orphan defect '{did}' scene_screen '{sc}'.")
-            si = d.get("step_index")
-            if si is not None and (not isinstance(si, int) or si < 1 or si > len(effective_steps)):
-                raise ValueError(f"Updating steps on path '{path_id}' would invalidate defect '{did}' step_index={si}.")
-
-    candidate = json.loads(json.dumps(data))
-    ensure_screen(candidate, resolved_entry)
-    for step in effective_steps:
-        ensure_screen(candidate, step["from_screen"])
-        ensure_screen(candidate, step["to_screen"])
-
-    norm_tags = _normalize_tags(tags)
-    cand_paths: list[dict[str, Any]] = candidate.setdefault("paths", [])
-    cand_existing = next((item for item in cand_paths if item.get("path_id") == path_id), None)
-
-    if cand_existing is None:
+    clean_ds = str(dataset_id).strip() if dataset_id is not None and str(dataset_id).strip() else None
+    if existing is None:
         entry: dict[str, Any] = {
-            "path_id": path_id,
-            "title": title,
-            "priority": priority,
-            "status": status,
-            "entry_screen": resolved_entry,
-            "focus_screen": resolved_focus,
-            "direct_entry": resolved_direct,
-            "discovery_source": discovery_source,
-            "conditions": dict(conditions or {}),
-            "tags": list(norm_tags or []),
-            "steps": effective_steps,
-            "baseline": None,
-            "final": None,
-            "defects": [],
+            "id": nid,
+            "kind": "state",
+            "screen": clean_screen,
+            "environment": dict(environment or {}),
+            "dataset_id": clean_ds,
         }
-        cand_paths.append(entry)
+        if title and title.strip():
+            entry["title"] = title.strip()
+        nodes.append(entry)
     else:
-        if title:
-            cand_existing["title"] = title
-        cand_existing.update(
-            {
-                "priority": priority,
-                "status": status,
-                "entry_screen": resolved_entry,
-                "focus_screen": resolved_focus,
-                "direct_entry": resolved_direct,
-                "steps": effective_steps,
-            }
-        )
-        if discovery_source:
-            cand_existing["discovery_source"] = discovery_source
-        if conditions is not None:
-            cand_existing["conditions"] = dict(conditions)
+        existing["kind"] = "state"
+        existing["screen"] = clean_screen
+        if title is not None and title.strip():
+            existing["title"] = title.strip()
+        if environment is not None:
+            existing["environment"] = dict(environment)
         else:
-            cand_existing.setdefault("conditions", {})
-        if norm_tags is not None:
-            cand_existing["tags"] = norm_tags
-        else:
-            cand_existing.setdefault("tags", [])
-        entry = cand_existing
+            existing.setdefault("environment", {})
+        if dataset_id is not None:
+            existing["dataset_id"] = clean_ds
+        entry = existing
 
-    wired_pair_ids = {
-        str(st["interaction_pair"]["pair_id"])
-        for st in effective_steps
-        if isinstance(st.get("interaction_pair"), dict) and st["interaction_pair"].get("pair_id")
-    }
-    if wired_pair_ids and isinstance(candidate.get("unmatched_interactions"), list):
-        candidate["unmatched_interactions"] = [
-            u
-            for u in candidate["unmatched_interactions"]
-            if not (isinstance(u, dict) and str(u.get("pair_id") or "") in wired_pair_ids)
-        ]
-
-    pair_errors = validate_pairs_and_divergences_in_map(candidate)
-    if pair_errors:
-        raise ValueError("; ".join(pair_errors))
-
-    reachable_after = reachable_from_root(candidate, root_screen, solid_only=False)
-    for other in cand_paths:
-        if other.get("path_id") == path_id:
-            continue
-        other_entry = str(other.get("entry_screen") or "").strip()
-        if other_entry and other_entry != root_screen and not other.get("direct_entry") and other_entry not in reachable_after:
-            raise ValueError(
-                f"Updating path '{path_id}' would strand downstream path '{other.get('path_id')}' "
-                f"(entry_screen '{other_entry}' becomes unreachable from root_screen '{root_screen}')."
-            )
-
-    validate_path_status_transition(entry)
-    save_map(map_path, candidate)
+    save_map(map_path, data)
     return entry
 
 
-def set_path_status(map_path: str, path_id: str, status: str) -> dict[str, Any]:
-    """Update the status of an exploration path after verifying precondition guards."""
-    if status not in VALID_PATH_STATUSES:
-        raise ValueError(f"Invalid status '{status}'; expected one of {VALID_PATH_STATUSES}")
+def delete_node(map_path: str, node_id: str) -> dict[str, Any]:
+    """Delete an unreferenced state node (virtual `entry` cannot be deleted)."""
+    nid = validate_slug(node_id, "node_id")
+    if nid == ENTRY_NODE_ID:
+        raise ValueError(f"Cannot delete permanent virtual entry node '{ENTRY_NODE_ID}'.")
     data = load_map(map_path)
-    path_entry = find_path(data, path_id)
-    path_entry["status"] = status
-    validate_path_status_transition(path_entry)
+    nodes = data.get("nodes") or []
+    if not any(isinstance(n, dict) and n.get("id") == nid for n in nodes):
+        raise KeyError(f"Exploration node not found: {nid}")
+    for edge in data.get("edges") or []:
+        if isinstance(edge, dict) and (edge.get("from") == nid or edge.get("to") == nid):
+            raise ValueError(f"Cannot delete node '{nid}'; still referenced by edge '{edge.get('id')}'.")
+    data["nodes"] = [n for n in nodes if not (isinstance(n, dict) and n.get("id") == nid)]
     save_map(map_path, data)
-    return path_entry
+    return {"deleted_node": nid, "remaining_nodes": len(data["nodes"]) - 1}
+
+
+def upsert_edge(
+    map_path: str,
+    *,
+    edge_id: str,
+    kind: str,
+    from_node: str,
+    to_node: str,
+    action: str | None = None,
+    surface: dict[str, str] | None = None,
+    delta: dict[str, Any] | None = None,
+    dataset_id: str | None = None,
+    behavior_ids: list[str] | None = None,
+    status: str = "pending",
+    source_capture: str | dict[str, Any] | None = None,
+    initial_capture: str | dict[str, Any] | None = None,
+    final_capture: str | dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Create or update a typed edge in `exploration_map.json` v2."""
+    eid = validate_slug(edge_id, "edge_id")
+    if kind not in VALID_EDGE_KINDS:
+        raise ValueError(f"Invalid edge kind '{kind}'; expected one of {VALID_EDGE_KINDS}")
+    if status not in VALID_EDGE_STATUSES:
+        raise ValueError(f"Invalid edge status '{status}'; expected one of {VALID_EDGE_STATUSES}")
+    u = validate_slug(from_node, "from")
+    v = validate_slug(to_node, "to")
+
+    data = load_map(map_path)
+    node_ids = {str(n.get("id")) for n in (data.get("nodes") or []) if isinstance(n, dict)}
+    if u not in node_ids:
+        raise ValueError(f"Edge '{eid}' references unknown from node '{u}'.")
+    if v not in node_ids:
+        raise ValueError(f"Edge '{eid}' references unknown to node '{v}'.")
+
+    if kind == "launch" and u != ENTRY_NODE_ID:
+        raise ValueError(f"Launch edge '{eid}' must start from '{ENTRY_NODE_ID}'.")
+    if kind != "launch" and (u == ENTRY_NODE_ID or v == ENTRY_NODE_ID):
+        raise ValueError(f"Non-launch edge '{eid}' cannot connect directly to '{ENTRY_NODE_ID}'.")
+    if kind == "environment_change" and (not isinstance(delta, dict) or not delta):
+        raise ValueError(f"Edge '{eid}' (environment_change) requires a non-empty delta object.")
+    if kind == "dataset_change" and not (dataset_id and str(dataset_id).strip()):
+        raise ValueError(f"Edge '{eid}' (dataset_change) requires a non-empty dataset_id.")
+
+    edges: list[dict[str, Any]] = data.setdefault("edges", [])
+    existing = next((e for e in edges if isinstance(e, dict) and e.get("id") == eid), None)
+
+    norm_surface = normalize_surface(surface) if surface is not None else None
+    norm_behaviors = clean_behavior_id_list(behavior_ids) if behavior_ids is not None else None
+
+    if existing is None:
+        entry: dict[str, Any] = {
+            "id": eid,
+            "kind": kind,
+            "from": u,
+            "to": v,
+            "behavior_ids": norm_behaviors or [],
+            "status": status,
+        }
+        if action and action.strip():
+            entry["action"] = action.strip()
+        if norm_surface is not None:
+            entry["surface"] = norm_surface
+        if delta is not None:
+            entry["delta"] = dict(delta)
+        if dataset_id and str(dataset_id).strip():
+            entry["dataset_id"] = str(dataset_id).strip()
+        if source_capture is not None:
+            entry["source_capture"] = normalize_capture_ref(source_capture)
+        if initial_capture is not None:
+            entry["initial_capture"] = normalize_capture_ref(initial_capture)
+        if final_capture is not None:
+            entry["final_capture"] = normalize_capture_ref(final_capture)
+        edges.append(entry)
+    else:
+        existing.update({"kind": kind, "from": u, "to": v, "status": status})
+        if action is not None:
+            if action.strip():
+                existing["action"] = action.strip()
+            else:
+                existing.pop("action", None)
+        if norm_surface is not None:
+            existing["surface"] = norm_surface
+        if delta is not None:
+            existing["delta"] = dict(delta)
+        if dataset_id is not None:
+            if str(dataset_id).strip():
+                existing["dataset_id"] = str(dataset_id).strip()
+            else:
+                existing.pop("dataset_id", None)
+        if norm_behaviors is not None:
+            existing["behavior_ids"] = norm_behaviors
+        if source_capture is not None:
+            existing["source_capture"] = normalize_capture_ref(source_capture)
+        if initial_capture is not None:
+            existing["initial_capture"] = normalize_capture_ref(initial_capture)
+        if final_capture is not None:
+            existing["final_capture"] = normalize_capture_ref(final_capture)
+        entry = existing
+
+    save_map(map_path, data)
+    return entry
+
+
+def record_edge_capture(
+    map_path: str,
+    *,
+    edge_id: str,
+    slot: str,
+    capture: str | dict[str, Any],
+    overwrite: bool = False,
+) -> dict[str, Any]:
+    """Attach a capture reference (`source_capture`, `initial_capture`, or `final_capture`) to an edge."""
+    if slot not in ("source_capture", "initial_capture", "final_capture"):
+        raise ValueError(f"Invalid capture slot '{slot}'; expected source_capture, initial_capture, or final_capture.")
+    data = load_map(map_path)
+    edge = find_edge(data, edge_id)
+    norm = normalize_capture_ref(capture)
+    if norm is None:
+        raise ValueError("Capture reference cannot be empty.")
+    if slot == "initial_capture" and edge.get("initial_capture") and not overwrite:
+        raise ValueError(f"Edge '{edge_id}' already has initial_capture; pass --overwrite to replace it.")
+    edge[slot] = norm
+    save_map(map_path, data)
+    return edge
+
+
+def set_edge_status(map_path: str, edge_id: str, status: str) -> dict[str, Any]:
+    """Update an edge's status after verifying preconditions against sibling behaviors and defects."""
+    if status not in VALID_EDGE_STATUSES:
+        raise ValueError(f"Invalid edge status '{status}'; expected one of {VALID_EDGE_STATUSES}")
+    data = load_map(map_path)
+    candidate = json.loads(json.dumps(data))
+    edge = find_edge(candidate, edge_id)
+    edge["status"] = status
+    if status == "passed":
+        session_dir = os.path.dirname(os.path.abspath(map_path))
+        beh_path = os.path.join(session_dir, "behaviors.json")
+        def_path = os.path.join(session_dir, "defects.json")
+        # Save temp validation check using validate_map_data with loaded ledgers
+        from _autorefine.ledger import load_defects
+        from _autorefine.common import load_json
+
+        beh_idx: dict[str, dict[str, Any]] = {}
+        if os.path.isfile(beh_path):
+            for b in load_json(beh_path).get("behaviors") or []:
+                if isinstance(b, dict) and b.get("behavior_id"):
+                    beh_idx[str(b["behavior_id"])] = b
+        defects = load_defects(def_path) if os.path.isfile(def_path) else []
+        diag = validate_map_data(candidate, behaviors_index=beh_idx, defects_list=defects)
+        edge_errs = [e for e in diag["errors"] if f"Edge '{edge_id}'" in e]
+        if edge_errs:
+            raise ValueError("; ".join(edge_errs))
+    save_map(map_path, candidate)
+    return edge
+
+
+def delete_edge(map_path: str, edge_id: str, *, prune_orphan_nodes: bool = False) -> dict[str, Any]:
+    """Delete an edge while verifying remaining state nodes stay reachable from `entry`."""
+    data = load_map(map_path)
+    edges = data.get("edges") or []
+    idx = next((i for i, e in enumerate(edges) if isinstance(e, dict) and e.get("id") == edge_id), None)
+    if idx is None:
+        raise KeyError(f"Exploration edge not found: {edge_id}")
+
+    candidate = json.loads(json.dumps(data))
+    del candidate["edges"][idx]
+    if prune_orphan_nodes:
+        from _autorefine.map.validation import reachable_from_entry
+
+        keep = reachable_from_entry(candidate)
+        candidate["nodes"] = [
+            n for n in (candidate.get("nodes") or []) if isinstance(n, dict) and str(n.get("id")) in keep
+        ]
+    diag = validate_map_data(candidate)
+    if not diag["valid"]:
+        raise ValueError(f"Cannot delete edge '{edge_id}': " + "; ".join(diag["errors"]))
+    save_map(map_path, candidate)
+    return {
+        "deleted_edge": edge_id,
+        "remaining_edges": len(candidate["edges"]),
+        "remaining_nodes": len(candidate["nodes"]) - 1,
+    }
+
+
+def sync_edge_status_from_behaviors(map_path: str, behaviors_path: str, edge_id: str) -> dict[str, Any] | None:
+    """Refresh an edge's status from all behaviors linked to `edge_id` without overriding open defects."""
+    if not os.path.isfile(map_path) or not os.path.isfile(behaviors_path):
+        return None
+    from _autorefine.common import load_json
+    from _autorefine.ledger import load_defects
+
+    data = load_map(map_path)
+    edge = next((e for e in (data.get("edges") or []) if isinstance(e, dict) and e.get("id") == edge_id), None)
+    if edge is None:
+        return None
+    b_list = [
+        b
+        for b in (load_json(behaviors_path).get("behaviors") or [])
+        if isinstance(b, dict) and str(b.get("edge_id") or "") == edge_id
+    ]
+    if not b_list:
+        return edge
+
+    linked_ids = [str(b["behavior_id"]) for b in b_list if b.get("behavior_id")]
+    existing_ids = list(edge.get("behavior_ids") or [])
+    for bid in linked_ids:
+        if bid not in existing_ids:
+            existing_ids.append(bid)
+    edge["behavior_ids"] = existing_ids
+
+    statuses = {str(b.get("status") or "pending").lower() for b in b_list}
+    def_path = os.path.join(os.path.dirname(os.path.abspath(map_path)), "defects.json")
+    has_open_defect = any(
+        str(d.get("status") or "open").lower() == "open" and edge_id in (d.get("edge_ids") or [])
+        for d in (load_defects(def_path) if os.path.isfile(def_path) else [])
+    )
+    if statuses == {"implemented"} and not has_open_defect:
+        edge["status"] = "passed"
+    elif "missing" in statuses or "unresolved" in statuses or "under_review" in statuses:
+        edge["status"] = "in_progress"
+    else:
+        edge["status"] = "pending"
+
+    save_map(map_path, data)
+    return edge

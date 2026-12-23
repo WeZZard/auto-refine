@@ -8,8 +8,8 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from _autorefine.common import load_json, parse_clock_or_iso, resolve_now
-from _autorefine.ledger import summarize_behaviors
-from _autorefine.map import summarize_pairs_in_map
+from _autorefine.ledger import summarize_behaviors, summarize_defects
+from _autorefine.map import load_map
 from _autorefine.session.config_schema import SessionIntegrityError
 
 
@@ -50,10 +50,11 @@ def compute_avg_round_sec(
 
 
 def inspect_session_artifacts(session_dir: str) -> dict[str, Any]:
-    """Inspect `brief.json`, `behaviors.json`, and `exploration_map.json`, failing closed on corruption."""
+    """Inspect `brief.json`, `behaviors.json`, `defects.json`, and `exploration_map.json` v2."""
     s_abs = os.path.abspath(session_dir)
     brief_path = os.path.join(s_abs, "brief.json")
     behaviors_path = os.path.join(s_abs, "behaviors.json")
+    defects_path = os.path.join(s_abs, "defects.json")
     map_path = os.path.join(s_abs, "exploration_map.json")
 
     brief: dict[str, Any] | None = None
@@ -74,38 +75,37 @@ def inspect_session_artifacts(session_dir: str) -> dict[str, Any]:
         except (OSError, ValueError) as exc:
             raise SessionIntegrityError(f"Corrupted behaviors.json at {behaviors_path}: {exc}") from exc
 
-    pair_coverage: dict[str, Any] | None = None
+    def_summary: dict[str, Any] | None = None
+    if os.path.isfile(defects_path):
+        try:
+            def_summary = summarize_defects(defects_path)
+        except (OSError, ValueError) as exc:
+            raise SessionIntegrityError(f"Corrupted defects.json at {defects_path}: {exc}") from exc
+
+    map_edge_summary: dict[str, int] | None = None
     if os.path.isfile(map_path):
         try:
-            map_data = load_json(map_path)
-            pair_coverage = summarize_pairs_in_map(map_data)
+            map_data = load_map(map_path)
+            edges = [e for e in (map_data.get("edges") or []) if isinstance(e, dict)]
+            map_edge_summary = {
+                "total": len(edges),
+                "passed": sum(1 for e in edges if e.get("status") == "passed"),
+                "pending_or_active": sum(1 for e in edges if e.get("status") in ("pending", "in_progress")),
+            }
         except (OSError, ValueError) as exc:
             raise SessionIntegrityError(f"Corrupted exploration_map.json at {map_path}: {exc}") from exc
 
-    prod_a = (brief or {}).get("product_a") or {}
-    is_paired = bool(brief and not prod_a.get("self_reference", True))
-    has_source_tracking = bool(is_paired or (beh_summary and beh_summary.get("total", 0) > 0) or pair_coverage)
+    source = (brief or {}).get("source") or {}
+    is_paired = bool(brief and not source.get("self_reference", False) and source.get("kind") == "prototype")
+    has_source_tracking = bool(is_paired or (beh_summary and beh_summary.get("total", 0) > 0))
     return {
         "brief": brief,
         "is_paired": is_paired,
         "has_source_tracking": has_source_tracking,
         "beh_summary": beh_summary,
-        "pair_coverage": pair_coverage,
+        "def_summary": def_summary,
+        "map_edge_summary": map_edge_summary,
     }
-
-
-def _pair_coverage_is_ready(pair_cov: dict[str, Any] | None) -> bool:
-    if pair_cov is None:
-        return True
-    by_st = pair_cov.get("by_state") or {}
-    by_vd = pair_cov.get("by_verdict") or {}
-    return not (
-        int(pair_cov.get("unmatched_count") or 0) > 0
-        or int(by_st.get("not_captured") or 0) > 0
-        or int(by_vd.get("missing") or 0) > 0
-        or int(by_vd.get("unresolved") or 0) > 0
-        or int(by_vd.get("unjudged") or 0) > 0
-    )
 
 
 def evaluate_state(
@@ -182,29 +182,32 @@ def evaluate_state(
     if session_dir:
         artifacts = inspect_session_artifacts(session_dir)
         beh_summary = artifacts["beh_summary"]
-        pair_cov = artifacts["pair_coverage"]
+        def_summary = artifacts["def_summary"]
         is_paired = artifacts["is_paired"]
+        allow_zero_beh = bool(state.get("incremental_zero_behavior_delta"))
+        open_defects = int((def_summary or {}).get("open_count") or 0)
 
         if artifacts["has_source_tracking"]:
             tot_beh = int(beh_summary["total"]) if beh_summary else 0
             impl_beh = int(beh_summary["implemented_count"]) if beh_summary else 0
             rem_beh = int(beh_summary["remaining_count"]) if beh_summary else 0
             behaviors_ready = (
-                False if (is_paired and tot_beh == 0) else (bool(beh_summary and beh_summary["all_implemented"]) if tot_beh > 0 else True)
+                allow_zero_beh
+                if (is_paired and tot_beh == 0)
+                else (bool(beh_summary and beh_summary["all_implemented"]) if tot_beh > 0 else True)
             )
-            pairs_ready = _pair_coverage_is_ready(pair_cov)
-            unmatched_cnt = int((pair_cov or {}).get("unmatched_count") or 0)
+            defects_ready = open_defects == 0
 
-            if not (behaviors_ready and pairs_ready):
+            if not (behaviors_ready and defects_ready):
                 if action == "wrap_up" and mode == "rounds":
                     action = "continue"
-                    if is_paired and tot_beh == 0:
+                    if is_paired and tot_beh == 0 and not allow_zero_beh:
                         reason = "behaviors_not_recorded_yet"
                     elif not behaviors_ready:
                         reason = f"behaviors_incomplete ({impl_beh}/{tot_beh} implemented)"
                     else:
-                        reason = f"interaction_pairs_incomplete (unmatched={unmatched_cnt})"
-                    recommended_wave_size = min(wave_size, max(1, rem_beh or 1))
+                        reason = f"open_defects_remaining ({open_defects})"
+                    recommended_wave_size = min(wave_size, max(1, rem_beh or open_defects or 1))
                     completion_status = "in_progress"
                 elif action == "wrap_up":
                     completion_status = "incomplete"
@@ -218,9 +221,12 @@ def evaluate_state(
                 "behaviors_implemented": impl_beh,
                 "behaviors_total": tot_beh,
                 "behaviors_remaining": rem_beh,
+                "open_defects": open_defects,
             }
             if beh_summary and not behaviors_ready and completion_status == "incomplete":
                 completion_extra["missing_behaviors"] = beh_summary["missing_behaviors"]
+        elif open_defects > 0:
+            completion_extra["open_defects"] = open_defects
 
     if not for_wave and action == "continue":
         recommended_wave_size = 1
@@ -257,11 +263,11 @@ def evaluate_session_completion(session_dir: str, now_override: str | None = Non
 
     artifacts = inspect_session_artifacts(s_abs)
     beh_summary = artifacts["beh_summary"]
-    pair_cov = artifacts["pair_coverage"]
+    def_summary = artifacts["def_summary"]
     if artifacts["is_paired"] and (not beh_summary or beh_summary.get("total", 0) == 0):
         return {"completion_status": "in_progress", "evaluation": None}
     if beh_summary and not beh_summary["all_implemented"]:
         return {"completion_status": "incomplete", "evaluation": None}
-    if not _pair_coverage_is_ready(pair_cov):
+    if def_summary and int(def_summary.get("open_count") or 0) > 0:
         return {"completion_status": "incomplete", "evaluation": None}
     return {"completion_status": "complete", "evaluation": None}

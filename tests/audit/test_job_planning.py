@@ -1,4 +1,4 @@
-"""Unit tests for paired and single-app audit job planning and frame staging."""
+"""Unit tests for paired and single-app audit job planning and frame staging (v2 edge-keyed)."""
 
 from __future__ import annotations
 
@@ -18,25 +18,25 @@ class JobPlanningTests(unittest.TestCase):
     def test_native_hyphenated_case_ids_resolve_app_frames(self) -> None:
         tmp = self.enterContext(tempfile.TemporaryDirectory())
         sb = SessionBuilder(tmp)
-        sdir = sb.paired_session("session", ui_technology="AppKit")
+        sdir = sb.paired_session("session")
 
-        src_caps = sb.path("session", "product-a", "captures")
-        open_before = sb.png("session", "product-a", "captures", "panel_open", "open_click", "before.png", color="green")
-        open_settled = sb.png("session", "product-a", "captures", "panel_open", "open_click", "settled.png", color="green")
+        src_caps = sb.path("session", "source", "captures")
+        open_before = sb.png("session", "source", "captures", "e_panel_open", "before.png", color="green")
+        open_settled = sb.png("session", "source", "captures", "e_panel_open", "settled.png", color="green")
         write_json(
-            os.path.join(src_caps, "panel_open", "open_click", "motion.json"),
-            {"input_id": "open_click", "frames": ["before.png", "settled.png"], "animations": []},
+            os.path.join(src_caps, "e_panel_open", "motion.json"),
+            {"edge_id": "e_panel_open", "frames": ["before.png", "settled.png"], "animations": []},
         )
 
         run_dir = sb.path("session", "run-1")
-        sb.png("session", "run-1", "slices", "panel-open", "window_1", "frame_00000.png", color="blue")
-        sb.png("session", "run-1", "slices", "panel-open", "window_1", "frame_00010.png", color="blue")
+        sb.png("session", "run-1", "slices", "e-panel-open", "window_1", "frame_00000.png", color="blue")
+        sb.png("session", "run-1", "slices", "e-panel-open", "window_1", "frame_00010.png", color="blue")
         write_json(
-            os.path.join(run_dir, "cases", "panel-open", "recording_meta.json"),
-            {"case_id": "panel-open", "target_fps": 60, "record_start_media_time": 100.0},
+            os.path.join(run_dir, "cases", "e-panel-open", "recording_meta.json"),
+            {"case_id": "e-panel-open", "target_fps": 60, "record_start_media_time": 100.0},
         )
         write_jsonl(
-            os.path.join(run_dir, "cases", "panel-open", "input_events.jsonl"),
+            os.path.join(run_dir, "cases", "e-panel-open", "input_events.jsonl"),
             [{"t": 100.05, "phase": "test", "class": "pointer", "path": "hardware", "target": "open", "result": "ok"}],
         )
         write_json(
@@ -44,50 +44,48 @@ class JobPlanningTests(unittest.TestCase):
             {
                 "session_id": "s1",
                 "run_index": 1,
-                "cases": [{"case_id": "panel-open", "raw_case_id": "panel_open", "exit_code": 0, "integrity_verified": True}],
+                "cases": [{"case_id": "e-panel-open", "raw_case_id": "e_panel_open", "exit_code": 0, "integrity_verified": True}],
             },
         )
 
         sb.behavior(
             sdir,
             "open_beh",
-            scenario_id="panel_open",
-            pair_id="open_click",
+            edge_id="e_panel_open",
             frames=[open_before, open_settled],
             then_source="Panel slides in over 280 ms.",
         )
         plan = prepare_pair_jobs(session_dir=sdir, source_captures_dir=src_caps, app_run_dir=run_dir)
         self.assertEqual(plan["jobs"][0]["app_frame_count"], 2)
 
-    def test_multi_input_scenario_selects_matching_input(self) -> None:
+    def test_multi_edge_capture_selects_matching_edge_folder(self) -> None:
         tmp = self.enterContext(tempfile.TemporaryDirectory())
         sb = SessionBuilder(tmp)
-        sdir = sb.paired_session("session", ui_technology="AppKit")
+        sdir = sb.paired_session("session")
 
         src_caps = sb.path("src")
-        sb.png("src", "panel_open", "close_click", "before.png", color="red")
-        sb.png("src", "panel_open", "close_click", "settled.png", color="red")
+        sb.png("src", "e_close", "before.png", color="red")
+        sb.png("src", "e_close", "settled.png", color="red")
         write_json(
-            os.path.join(src_caps, "panel_open", "close_click", "motion.json"),
-            {"input_id": "close_click", "frames": ["before.png", "settled.png"], "animations": []},
+            os.path.join(src_caps, "e_close", "motion.json"),
+            {"frames": ["before.png", "settled.png"]},
         )
 
-        open_before = sb.png("src", "panel_open", "open_click", "before.png", color="green")
-        open_mid = sb.png("src", "panel_open", "open_click", "t_0100ms.png", color="green")
-        open_settled = sb.png("src", "panel_open", "open_click", "settled.png", color="green")
+        open_before = sb.png("src", "e_open", "before.png", color="green")
+        open_mid = sb.png("src", "e_open", "t_0100ms.png", color="green")
+        open_settled = sb.png("src", "e_open", "settled.png", color="green")
         write_json(
-            os.path.join(src_caps, "panel_open", "open_click", "motion.json"),
-            {"input_id": "open_click", "frames": ["before.png", "t_0100ms.png", "settled.png"], "animations": []},
+            os.path.join(src_caps, "e_open", "motion.json"),
+            {"frames": ["before.png", "t_0100ms.png", "settled.png"]},
         )
 
         app_caps = sb.path("app")
-        sb.png("app", "panel_open", "open_click", "settled.png", color="blue")
+        sb.png("app", "e_open", "settled.png", color="blue")
 
         sb.behavior(
             sdir,
             "open_beh",
-            scenario_id="panel_open",
-            pair_id="open_click",
+            edge_id="e_open",
             frames=[open_before, open_mid, open_settled],
             then_source="Panel slides in over 280 ms.",
         )
@@ -99,8 +97,8 @@ class JobPlanningTests(unittest.TestCase):
         sb = SessionBuilder(tmp)
         sdir = sb.paired_session("session")
         src_caps = sb.path("src")
-        src_frame = sb.png("src", "panel_open.png", color="green")
-        sb.behavior(sdir, "open_beh", scenario_id="panel_open", frames=[src_frame])
+        src_frame = sb.png("src", "e1.png", color="green")
+        sb.behavior(sdir, "open_beh", edge_id="e1", frames=[src_frame])
 
         empty_run = sb.path("run-2")
         os.makedirs(os.path.join(empty_run, "cases"), exist_ok=True)
@@ -112,12 +110,12 @@ class JobPlanningTests(unittest.TestCase):
         sb = SessionBuilder(tmp)
         sdir = sb.paired_session("session")
         run_dir = os.path.join(sdir, "run-1")
-        cdir = os.path.join(run_dir, "cases", "sc1")
+        cdir = os.path.join(run_dir, "cases", "e1")
         make_png(os.path.join(cdir, "settle_check.png"), color="red")
         make_mp4(os.path.join(cdir, "video.mp4"), "color=c=red:s=160x120:r=30:d=0.4")
         write_json(
             os.path.join(cdir, "recording_meta.json"),
-            {"case_id": "sc1", "target_fps": 30, "record_start_media_time": 10.0},
+            {"case_id": "e1", "target_fps": 30, "record_start_media_time": 10.0},
         )
         write_jsonl(os.path.join(cdir, "probe.jsonl"), [{"type": "probe_init", "media_time": 10.0}])
         write_json(
@@ -127,12 +125,12 @@ class JobPlanningTests(unittest.TestCase):
                 "run_index": 1,
                 "cases": [
                     {
-                        "case_id": "sc1",
+                        "case_id": "e1",
                         "status": "failed",
                         "failure_reason": "hardware_input_unavailable",
-                        "video": "cases/sc1/video.mp4",
-                        "recording_meta": "cases/sc1/recording_meta.json",
-                        "probe_log": "cases/sc1/probe.jsonl",
+                        "video": "cases/e1/video.mp4",
+                        "recording_meta": "cases/e1/recording_meta.json",
+                        "probe_log": "cases/e1/probe.jsonl",
                     }
                 ],
             },
@@ -144,8 +142,8 @@ class JobPlanningTests(unittest.TestCase):
         self.assertEqual(len(plan_native["jobs"]), 0)
 
         src_caps = os.path.join(sdir, "src")
-        src_png = make_png(os.path.join(src_caps, "sc1.png"), color="green")
-        sb.behavior(sdir, "b1", scenario_id="sc1", frames=[src_png])
+        src_png = make_png(os.path.join(src_caps, "e1.png"), color="green")
+        sb.behavior(sdir, "b1", edge_id="e1", frames=[src_png])
         with self.assertRaisesRegex(ValueError, "Refusing to audit failed capture case"):
             prepare_pair_jobs(session_dir=sdir, source_captures_dir=src_caps, app_run_dir=run_dir)
 
@@ -154,12 +152,11 @@ class JobPlanningTests(unittest.TestCase):
         sb = SessionBuilder(tmp)
         sdir = sb.paired_session(
             "session",
-            source_kind="app",
-            source_path=tmp,
+            source_kind="product",
+            source_paths=[tmp],
             instructions=["Port Mac app to iPad."],
-            target_platform="iPadOS",
-            target_version="27",
-            ui_technology="UIKit",
+            destination_platform="iPadOS",
+            destination_version="27",
         )
 
         src_run = sb.path("src_run", "run-1")
@@ -182,7 +179,7 @@ class JobPlanningTests(unittest.TestCase):
         sb.behavior(
             sdir,
             "b1",
-            scenario_id="home_open",
+            edge_id="home_open",
             frames=[os.path.join(src_run, "slices", "home-open", "visual", "frame_00000.png")],
             title="Home opens",
             given="Launch.",
@@ -201,12 +198,12 @@ class JobPlanningTests(unittest.TestCase):
         boot = sb.bootstrap(
             cfg,
             "--mode", "rounds", "--rounds", "5",
-            "--source-path", proto, "--source-kind", "html_wireframe",
+            "--source-path", proto, "--source-kind", "prototype",
             "--instruction", "Build macOS app.",
         )
         sdir = boot["session_dir"]
-        src_caps, app_caps = sb.capture_dirs("sc1")
-        sb.behavior(sdir, "b1", scenario_id="sc1", frames=[os.path.join(src_caps, "sc1.png")])
+        src_caps, app_caps = sb.capture_dirs("e1")
+        sb.behavior(sdir, "b1", edge_id="e1", frames=[os.path.join(src_caps, "e1.png")])
         sb.judged_ready(sdir, "b1", src_caps, app_caps)
         sb.reconcile(
             sdir,
@@ -238,29 +235,26 @@ class JobPlanningTests(unittest.TestCase):
         sb = SessionBuilder(tmp)
         sdir = sb.paired_session("session")
         src_caps = sb.path("src")
-        src_frame = sb.png("src", "sc1.png", color="green")
-        sb.behavior(sdir, "b1", scenario_id="sc1", frames=[src_frame])
+        src_frame = sb.png("src", "e1.png", color="green")
+        sb.behavior(sdir, "b1", edge_id="e1", frames=[src_frame])
 
         run_dir = sb.path("session", "run-1")
-        sb.png("session", "run-1", "slices", "sc1", "window_1", "frame_00000.png", color="blue")
+        sb.png("session", "run-1", "slices", "e1", "window_1", "frame_00000.png", color="blue")
         write_json(
-            os.path.join(run_dir, "cases", "sc1", "recording_meta.json"),
-            {"case_id": "sc1", "target_fps": 60, "record_start_media_time": 10.0},
+            os.path.join(run_dir, "cases", "e1", "recording_meta.json"),
+            {"case_id": "e1", "target_fps": 60, "record_start_media_time": 10.0},
         )
 
-        # Without run_manifest.json, bare slices/ and cases/ directories never resolve.
         with self.assertRaisesRegex(ValueError, "Zero verified app frames"):
             prepare_pair_jobs(session_dir=sdir, source_captures_dir=src_caps, app_run_dir=run_dir)
 
-        # Manifest entries lacking integrity_verified=True fail closed.
         write_json(
             os.path.join(run_dir, "run_manifest.json"),
-            {"session_id": "s1", "run_index": 1, "cases": [{"case_id": "sc1", "exit_code": 0}]},
+            {"session_id": "s1", "run_index": 1, "cases": [{"case_id": "e1", "exit_code": 0}]},
         )
         with self.assertRaisesRegex(ValueError, "Refusing to audit unverified capture case"):
             prepare_pair_jobs(session_dir=sdir, source_captures_dir=src_caps, app_run_dir=run_dir)
 
-        # Slicing ignores unmanifested sibling case folders when run_manifest.json exists.
         orphan_dir = os.path.join(run_dir, "cases", "orphan_case")
         make_mp4(os.path.join(orphan_dir, "video.mp4"), "color=c=blue:s=160x120:r=30:d=0.3")
         write_json(os.path.join(orphan_dir, "recording_meta.json"), {"case_id": "orphan_case", "target_fps": 30})
