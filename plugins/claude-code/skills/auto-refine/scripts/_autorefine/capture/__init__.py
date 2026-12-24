@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from _autorefine.capture.archive import archive_and_prune
 from _autorefine.capture.frame_table import read_decoded_frame_table
 from _autorefine.capture.integrity import check_input_events, check_stale_frame
 from _autorefine.capture.ios_doctor import run_ios_doctor
@@ -17,18 +16,14 @@ from _autorefine.capture.run_layout import init_session_and_run, load_project_co
 from _autorefine.capture.single_app_scheduler import rebase_audit_plan
 from _autorefine.capture.single_app_slicer import prepare_audit_jobs
 from _autorefine.capture.staging import pack_workspace, unpack_workspace
-from _autorefine.capture.timeline_analysis import analyze_timeline, extract_and_analyze_video
 
 __all__ = [
-    "analyze_timeline",
-    "archive_and_prune",
     "build_ios_probe",
     "build_macos_probe",
     "build_macos_recorder_app",
     "check_input_events",
     "check_stale_frame",
     "ensure_queued",
-    "extract_and_analyze_video",
     "host_machine_id",
     "init_session_and_run",
     "load_project_config_defaults",

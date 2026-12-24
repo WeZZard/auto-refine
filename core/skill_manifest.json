@@ -11,10 +11,8 @@
         "exploration_map.py",
         "prepare_audit_jobs.py",
         "verify_capture_integrity.py",
-        "extract_frames.py",
         "build_report.py",
         "serve_reports.py",
-        "archive_wave.py",
         "work_queue.py",
         "web_capture/html_capture.mjs"
       ],
@@ -82,7 +80,6 @@
         "record_macos_probe.py",
         "verify_capture_integrity.py",
         "prepare_audit_jobs.py",
-        "extract_frames.py",
         "stage_workspace.py",
         "work_queue.py",
         "web_capture/html_capture.mjs"

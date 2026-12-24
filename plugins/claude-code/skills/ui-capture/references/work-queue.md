@@ -12,7 +12,7 @@ Several `auto-refine` sessions, in any agent runtime, may run on one machine at 
 
 ## 2. What Goes Through the Local Test-Time Queue
 
-- `record_ios_probe.py record-case`, `record_macos_probe.py record-case`, `extract_frames.py`, and `prepare_audit_jobs.py` (when decoding frames, not under `--rebase-only`) queue themselves on the machine where they run. Call them as usual; they wait for their turn and return their own output and exit code.
+- `record_ios_probe.py record-case`, `record_macos_probe.py record-case`, and `prepare_audit_jobs.py` (when decoding frames, not under `--rebase-only`) queue themselves on the machine where they run. Call them as usual; they wait for their turn and return their own output and exit code.
 - `full_test_command` and any other full local build or test run: submit it to the `test` queue yourself (Section 3).
 - Lightweight read-only inspection and host metadata commands (`work_queue.py host-id`, `record_ios_probe.py doctor`, `record_macos_probe.py doctor`, and `prepare_audit_jobs.py --rebase-only`) never enter the `test` queue.
 - Never wrap these commands in your own lock, and never hold anything open across commands.

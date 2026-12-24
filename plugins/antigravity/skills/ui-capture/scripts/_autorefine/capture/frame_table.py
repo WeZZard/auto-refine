@@ -1,40 +1,15 @@
-"""Decoded video frame tables, fixed-FPS grid mapping, coded-frame pools, and pixel-diff streams."""
+"""Decoded video frame tables, fixed-FPS grid mapping, and coded-frame pools."""
 
 from __future__ import annotations
 
 import bisect
-import json
 import math
 import os
 import shutil
 import subprocess
-import sys
 from typing import Any
 
 from _autorefine.common import link_or_copy_file
-
-
-def probe_video_dimensions(video_path: str) -> tuple[int, int]:
-    """Read primary video stream width and height via ffprobe."""
-    out = subprocess.check_output(
-        [
-            "ffprobe",
-            "-v",
-            "error",
-            "-select_streams",
-            "v:0",
-            "-show_entries",
-            "stream=width,height",
-            "-of",
-            "json",
-            video_path,
-        ],
-        text=True,
-    )
-    streams = json.loads(out).get("streams") or []
-    if not streams:
-        return (1080, 1920)
-    return (int(streams[0].get("width") or 1080), int(streams[0].get("height") or 1920))
 
 
 def read_decoded_frame_table(video_path: str) -> list[dict[str, Any]]:
@@ -261,92 +236,3 @@ def extract_coded_frame_set(
             f"Coded frame pool count mismatch for {video_path}: expected {len(sorted_idx)}, got {len(extracted)}"
         )
     return {coded_idx: os.path.join(out_dir, extracted[pos]) for pos, coded_idx in enumerate(sorted_idx)}
-
-
-def extract_raw_frames(video_path: str, raw_dir: str) -> int:
-    """Decode all video frames with passthrough timestamps into `raw_dir`."""
-    if os.path.exists(raw_dir):
-        shutil.rmtree(raw_dir)
-    os.makedirs(raw_dir, exist_ok=True)
-    pattern = os.path.join(raw_dir, "frame_%05d.png")
-    subprocess.check_call(["ffmpeg", "-y", "-v", "error", "-i", video_path, "-fps_mode", "passthrough", pattern])
-    return len([f for f in os.listdir(raw_dir) if f.startswith("frame_") and f.endswith(".png")])
-
-
-def read_packet_pts(video_path: str) -> list[float]:
-    """Read packet presentation timestamps (`pts_time`) from video stream."""
-    out = subprocess.check_output(
-        [
-            "ffprobe",
-            "-v",
-            "error",
-            "-select_streams",
-            "v:0",
-            "-show_entries",
-            "packet=pts_time",
-            "-of",
-            "csv=p=0",
-            video_path,
-        ],
-        text=True,
-    )
-    pts: list[float] = []
-    skipped_na = 0
-    for line in out.splitlines():
-        token = line.strip()
-        if not token:
-            continue
-        if token.upper() == "N/A":
-            skipped_na += 1
-            continue
-        try:
-            pts.append(float(token))
-        except ValueError:
-            skipped_na += 1
-    if skipped_na:
-        print(f"warning: skipped {skipped_na} non-numeric/N/A packet pts_time entries in {video_path}", file=sys.stderr)
-    return pts
-
-
-def compute_frame_diffs(raw_dir: str, num_frames: int, probe_w: int, probe_h: int) -> list[float]:
-    """Compute per-frame sampled L1 RGB differences using downscaled raw frames."""
-    if num_frames <= 1:
-        return [0.0] * num_frames
-    scale_w = 160
-    scale_h = max(90, int(round(probe_h * (scale_w / max(1, probe_w)))) & ~1)
-    frame_bytes = scale_w * scale_h * 3
-    cmd = [
-        "ffmpeg",
-        "-v",
-        "error",
-        "-f",
-        "image2",
-        "-i",
-        os.path.join(raw_dir, "frame_%05d.png"),
-        "-vf",
-        f"scale={scale_w}:{scale_h}",
-        "-f",
-        "rawvideo",
-        "-pix_fmt",
-        "rgb24",
-        "pipe:1",
-    ]
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    assert proc.stdout is not None and proc.stderr is not None
-    diffs: list[float] = [0.0]
-    prev = proc.stdout.read(frame_bytes)
-    while len(prev) == frame_bytes:
-        curr = proc.stdout.read(frame_bytes)
-        if len(curr) != frame_bytes:
-            break
-        sample_count = frame_bytes // 4
-        total = sum(abs(a - b) for a, b in zip(prev[::4], curr[::4]))
-        diffs.append(total / max(1, sample_count))
-        prev = curr
-    stderr_text = proc.stderr.read().decode("utf-8", errors="replace").strip()
-    ret = proc.wait()
-    if ret != 0:
-        raise RuntimeError(f"ffmpeg pixel-diff pass failed (exit {ret}): {stderr_text}")
-    while len(diffs) < num_frames:
-        diffs.append(0.0)
-    return diffs[:num_frames]

@@ -66,7 +66,7 @@ python3 $SKILL_SCRIPTS/refine_controller.py check --session-dir "$session_dir" -
    - **Closed Resource Lifecycle Rule:** Keep VM, Simulator, and device execution inside one ephemeral lifecycle-owning host subagent per capture run executing `ui-capture`. Acquire any VM lease, desktop session, or `work_queue.py` slot at start, release unconditionally (`try / finally`), confirm `run_manifest.json` and `cases/<case_id>/{video.mp4,recording_meta.json,test.log,probe.jsonl,input_events.jsonl}`, and pass `verify_capture_integrity.py` (`check-inputs` and `check-stale`). Never bypass `ui-capture` or use non-text `accessibility` clicks (`AXPress`).
 2. **Deterministically Slice Native Frames & Record Initial Edge Captures.**
    - **MUST NOT** resample by wall-clock intervals (`-r fps`) or apply hardcoded pixel-diff anomaly thresholds.
-   - Run `prepare_audit_jobs.py --rebase-only --run-dir "$run_dir"` (or `--run-dir "$run_dir"` locally, or `extract_frames.py <video.mp4> <out_dir>` for standalone single-video analysis). On the first verified capture of an edge, attach `initial_capture` (and `source_capture` in Job 1) via `exploration_map.py record-capture`.
+   - Run `prepare_audit_jobs.py --rebase-only --run-dir "$run_dir"` (or `--run-dir "$run_dir"` locally). On the first verified capture of an edge, attach `initial_capture` (and `source_capture` in Job 1) via `exploration_map.py record-capture`.
 3. **Run Blind Evaluator Subagents (`behavior-observer`, `behavior-judge`, `visual-auditor` — 1 PNG Per Turn).**
    - **Job 1 (`source.kind == "prototype"`):** Do **not** infer expected motion from destination source code before judging. Run `pair_audit_jobs.py prepare --session-dir "$session_dir" --source-captures "$session_dir/source/captures" --app-run-dir "$run_dir"`, dispatch blind `behavior-observer` on `observe_app_prompt`, record via `behaviors.py record-app-observation`, re-run `pair_audit_jobs.py prepare`, dispatch **two independent** blind `behavior-judge` subagents, and reconcile via `pair_audit_jobs.py reconcile --judge1-json ... --judge2-json ...` (`exit 14` recaptures on `capture_mismatch`; `exit 11` runs at most one blind tiebreaker):
 - Resolve `model` once from `auditor_model` in `.auto-refine/config.json` when non-null and valid for Codex (ignoring Antigravity tier names like `pro`; default: inherit session model) and reasoning effort from `auditor_reasoning_effort` when non-null and supported by the active Codex model (default `high`), and apply both to **every** spawned `explorer` thread (observer, Judge 1, Judge 2, and tiebreaker).
@@ -88,7 +88,7 @@ python3 $SKILL_SCRIPTS/refine_controller.py check --session-dir "$session_dir" -
      python3 $SKILL_SCRIPTS/build_report.py --session-dir "$session_dir"
      ```
 
-   - Archive verified frames via `archive_wave.py`, update `playtest-ledger.md`, run `static_check_command` and `full_test_command` (in the isolated external worker or via `work_queue.py` `test` queue), commit, land through `work_queue.py run --merge-target`, record the wave via `refine_controller.py record-wave`, and refresh the committed baseline via `session_brief.py bank-baseline`.
+   - Update `playtest-ledger.md`, run `static_check_command` and `full_test_command` (in the isolated external worker or via `work_queue.py` `test` queue), commit, land through `work_queue.py run --merge-target`, record the wave via `refine_controller.py record-wave`, and refresh the committed baseline via `session_brief.py bank-baseline`.
 
 ## Step 4: Wrap-Up
 
