@@ -21,6 +21,7 @@ from _autorefine.map import (
     upsert_node,
     validate_map,
 )
+from _autorefine.map.state_graph import _UNSET
 
 
 def _parse_json_object(raw: str | None, flag_name: str) -> dict[str, Any] | None:
@@ -35,12 +36,12 @@ def _parse_json_object(raw: str | None, flag_name: str) -> dict[str, Any] | None
     return parsed
 
 
-def _parse_capture_arg(raw_path: str | None, raw_json: str | None) -> str | dict[str, Any] | None:
-    if raw_json is not None and raw_json.strip():
+def _parse_capture_arg(raw_path: str | None, raw_json: str | None, *, default: Any = None) -> Any:
+    if raw_json is not None:
         return _parse_json_object(raw_json, "--capture-json")
-    if raw_path is not None and raw_path.strip():
-        return raw_path.strip()
-    return None
+    if raw_path is not None:
+        return raw_path.strip() or None
+    return default
 
 
 def _split_csv(raw: str | None) -> list[str] | None:
@@ -145,9 +146,9 @@ def main() -> int:
                 dataset_id=args.dataset_id,
                 behavior_ids=_split_csv(args.behavior_ids),
                 status=args.status,
-                source_capture=_parse_capture_arg(args.source_capture, args.source_capture_json),
-                initial_capture=_parse_capture_arg(args.initial_capture, args.initial_capture_json),
-                final_capture=_parse_capture_arg(args.final_capture, args.final_capture_json),
+                source_capture=_parse_capture_arg(args.source_capture, args.source_capture_json, default=_UNSET),
+                initial_capture=_parse_capture_arg(args.initial_capture, args.initial_capture_json, default=_UNSET),
+                final_capture=_parse_capture_arg(args.final_capture, args.final_capture_json, default=_UNSET),
             )
         elif args.command == "delete-edge":
             out = delete_edge(args.map, args.edge_id, prune_orphan_nodes=args.prune_orphan_nodes)

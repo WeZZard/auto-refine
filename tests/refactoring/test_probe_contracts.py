@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import json
 import os
+import stat
 import tempfile
 import unittest
+from unittest import mock
 
-from tests.support.files import read_json, write_json, write_text
+from _autorefine.capture import probe as capture_probe
+from tests.support.files import read_text, write_text
 from tests.support.processes import run_cli, run_cli_json
 
 
@@ -128,10 +132,19 @@ class ProbeSubsystemContractTests(unittest.TestCase):
 
         missing_app = os.path.join(tmp, "DoesNotExist.app")
         doc_proc = run_cli("record_macos_probe.py", "doctor", "--recorder-app", missing_app)
-        self.assertNotEqual(doc_proc.returncode, 0)
-        payload = read_json(write_json(os.path.join(tmp, "doc.json"), {}))
-        self.assertIsInstance(payload, dict)
-        self.assertIn('"status"', doc_proc.stdout)
+        payload = json.loads(doc_proc.stdout)
+        if os.path.exists(capture_probe.LEGACY_APPLICATIONS_APP_PATH):
+            self.assertEqual(doc_proc.returncode, capture_probe.EXIT_DUPLICATE_LEGACY_APP)
+            self.assertEqual(payload["status"], "duplicate_legacy_app")
+            self.assertEqual(payload["exit_code"], capture_probe.EXIT_DUPLICATE_LEGACY_APP)
+            with mock.patch.object(capture_probe, "LEGACY_APPLICATIONS_APP_PATH", os.path.join(tmp, "NoLegacy.app")):
+                report = capture_probe.run_doctor(recorder_app=missing_app)
+            self.assertEqual(report["status"], "recorder_missing")
+            self.assertEqual(report["exit_code"], capture_probe.EXIT_RECORDER_MISSING)
+        else:
+            self.assertEqual(doc_proc.returncode, capture_probe.EXIT_RECORDER_MISSING)
+            self.assertEqual(payload["status"], "recorder_missing")
+            self.assertEqual(payload["exit_code"], capture_probe.EXIT_RECORDER_MISSING)
 
     def test_macos_install_recorder_rejects_mismatched_sha256(self) -> None:
         tmp = self.enterContext(tempfile.TemporaryDirectory())
@@ -149,6 +162,76 @@ class ProbeSubsystemContractTests(unittest.TestCase):
         )
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("SHA-256", proc.stderr + proc.stdout)
+
+    def test_failing_auto_build_probe_preserves_existing_case_artifacts(self) -> None:
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        run_dir = os.path.join(tmp, "run-1")
+        case_dir = os.path.join(run_dir, "cases", "c1")
+        os.makedirs(case_dir, exist_ok=True)
+        video_path = write_text(os.path.join(case_dir, "video.mp4"), "existing-video")
+        meta_path = write_text(os.path.join(case_dir, "recording_meta.json"), '{"keep": true}\n')
+        probe_path = write_text(os.path.join(case_dir, "probe.jsonl"), '{"type": "probe_init"}\n')
+
+        bin_dir = os.path.join(tmp, "bin")
+        os.makedirs(bin_dir, exist_ok=True)
+        xcrun_stub = write_text(os.path.join(bin_dir, "xcrun"), "#!/bin/sh\nexit 1\n")
+        os.chmod(xcrun_stub, os.stat(xcrun_stub).st_mode | stat.S_IXUSR)
+
+        with mock.patch.dict(
+            os.environ,
+            {"PATH": bin_dir, "AUTO_REFINE_QUEUE_ROOT": os.path.join(tmp, "queues")},
+        ):
+            ios_proc = run_cli(
+                "record_ios_probe.py",
+                "record-case",
+                "--run-dir",
+                run_dir,
+                "--case-id",
+                "c1",
+                "--auto-build-probe",
+                "--",
+                "true",
+            )
+        self.assertNotEqual(ios_proc.returncode, 0)
+        self.assertEqual(read_text(video_path), "existing-video")
+        self.assertEqual(read_text(meta_path), '{"keep": true}\n')
+        self.assertEqual(read_text(probe_path), '{"type": "probe_init"}\n')
+
+        fake_rec = os.path.join(tmp, "Recorder.app")
+        os.makedirs(os.path.join(fake_rec, "Contents", "MacOS"), exist_ok=True)
+        write_text(os.path.join(fake_rec, "Contents", "MacOS", "AutoRefineMacRecorder"), "")
+        with mock.patch.object(capture_probe, "has_screen_capture_permission", return_value=True), mock.patch.object(
+            capture_probe, "build_macos_probe", side_effect=RuntimeError("probe compile failed")
+        ):
+            with self.assertRaisesRegex(RuntimeError, "probe compile failed"):
+                capture_probe.record_macos_case(
+                    run_dir=run_dir,
+                    case_id="c1",
+                    command=["true"],
+                    auto_build_probe=True,
+                    recorder_app=fake_rec,
+                )
+        self.assertEqual(read_text(video_path), "existing-video")
+        self.assertEqual(read_text(meta_path), '{"keep": true}\n')
+        self.assertEqual(read_text(probe_path), '{"type": "probe_init"}\n')
+
+    def test_check_probe_compat_fails_closed_when_codesign_missing(self) -> None:
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        target_app = os.path.join(tmp, "Target.app")
+        os.makedirs(target_app, exist_ok=True)
+        bin_dir = os.path.join(tmp, "bin")
+        os.makedirs(bin_dir, exist_ok=True)
+        xcrun_stub = write_text(os.path.join(bin_dir, "xcrun"), "#!/bin/sh\necho /usr/bin/clang\n")
+        os.chmod(xcrun_stub, os.stat(xcrun_stub).st_mode | stat.S_IXUSR)
+
+        with mock.patch.dict(os.environ, {"PATH": bin_dir}):
+            proc = run_cli("record_macos_probe.py", "check-probe-compat", "--target-app", target_app)
+        self.assertEqual(proc.returncode, capture_probe.EXIT_PROBE_COMPAT)
+        payload = json.loads(proc.stdout)
+        self.assertFalse(payload["compatible"])
+        self.assertEqual(payload["recommended_fallback"], "--probe-mode off")
+        self.assertTrue(payload["codesign_issues"])
+        self.assertIn("codesign", payload["guidance"])
 
 
 if __name__ == "__main__":

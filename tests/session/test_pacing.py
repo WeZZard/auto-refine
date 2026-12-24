@@ -16,6 +16,7 @@ from _autorefine.session import (
     extend_session_state,
     init_config_payload,
     record_round_state,
+    start_round_state,
 )
 
 from tests.support.builders import SessionBuilder, controller_args
@@ -328,6 +329,101 @@ class SessionPacingTests(unittest.TestCase):
         self.assertEqual(explicit_until["previous_mode"], "hybrid")
         self.assertEqual(explicit_until["mode"], "until")
         self.assertIsNone(explicit_until["target_rounds"])
+
+    def test_spring_forward_dst_deadline_and_cutoff_use_real_utc_seconds(self) -> None:
+        session_dir = self.builder.path("dst_spring_zero_buf")
+        state_path = _init_state_file(
+            session_dir,
+            "--mode", "until",
+            "--until", "2026-03-08T03:01:00-07:00",
+            "--tz", "America/Los_Angeles",
+            "--buffer-minutes", "0",
+            "--default-round-sec", "180",
+            "--now", "2026-03-08T01:59:00-08:00",
+        )
+        ev = evaluate_state(
+            read_json(state_path),
+            "2026-03-08T01:59:00-08:00",
+            for_wave=True,
+            session_dir=session_dir,
+        )
+        self.assertEqual(ev["seconds_to_cutoff"], 120.0)
+        self.assertEqual(ev["action"], "wrap_up")
+        self.assertEqual(ev["reason"], "insufficient_time_for_one_round")
+
+        buf_dir = self.builder.path("dst_spring_buffered")
+        buf_state_path = _init_state_file(
+            buf_dir,
+            "--mode", "until",
+            "--until", "2026-03-08T03:01:00-07:00",
+            "--tz", "America/Los_Angeles",
+            "--buffer-minutes", "20",
+            "--default-round-sec", "180",
+            "--now", "2026-03-08T01:30:00-08:00",
+        )
+        buf_state = read_json(buf_state_path)
+        self.assertEqual(buf_state["cutoff"], "2026-03-08T01:41:00-08:00")
+        buf_ev = evaluate_state(
+            buf_state,
+            "2026-03-08T01:40:00-08:00",
+            for_wave=True,
+            session_dir=buf_dir,
+        )
+        self.assertEqual(buf_ev["seconds_to_cutoff"], 60.0)
+        self.assertEqual(buf_ev["action"], "wrap_up")
+
+    def test_fall_back_dst_cutoff_and_elapsed_round_duration_use_real_utc_seconds(self) -> None:
+        session_dir = self.builder.path("dst_fall_back")
+        state_path = _init_state_file(
+            session_dir,
+            "--mode", "until",
+            "--until", "2026-11-01T01:10:00-08:00",
+            "--tz", "America/Los_Angeles",
+            "--buffer-minutes", "20",
+            "--default-round-sec", "180",
+            "--now", "2026-11-01T01:30:00-07:00",
+        )
+        state = read_json(state_path)
+        self.assertEqual(state["cutoff"], "2026-11-01T01:50:00-07:00")
+        ev = evaluate_state(
+            state,
+            "2026-11-01T01:48:00-07:00",
+            for_wave=True,
+            session_dir=session_dir,
+        )
+        self.assertEqual(ev["seconds_to_cutoff"], 120.0)
+        self.assertEqual(ev["action"], "wrap_up")
+
+        spring_dir = self.builder.path("dst_spring_elapsed")
+        spring_state_path = _init_state_file(
+            spring_dir,
+            "--mode", "rounds",
+            "--rounds", "2",
+            "--tz", "America/Los_Angeles",
+            "--now", "2026-03-08T01:58:00-08:00",
+        )
+        start_round_state(
+            spring_state_path,
+            controller_args(
+                "start-round",
+                "--session-dir", spring_dir,
+                "--round-id", "dst_round",
+                "--now", "2026-03-08T01:59:00-08:00",
+            ),
+        )
+        record_round_state(
+            spring_state_path,
+            controller_args(
+                "record-round",
+                "--session-dir", spring_dir,
+                "--wave", "1",
+                "--round-id", "dst_round",
+                "--status", "pass",
+                "--now", "2026-03-08T03:01:00-07:00",
+            ),
+        )
+        recorded = read_json(spring_state_path)["rounds"][0]
+        self.assertEqual(recorded["duration_sec"], 120.0)
 
 
 if __name__ == "__main__":

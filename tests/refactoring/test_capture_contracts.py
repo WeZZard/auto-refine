@@ -7,7 +7,9 @@ import tarfile
 import tempfile
 import unittest
 
+from _autorefine.capture.slicer import prepare_audit_jobs
 from tests.support.files import read_json, read_text, write_json, write_text
+from tests.support.media import make_mp4
 from tests.support.processes import run_cli, run_cli_json
 
 
@@ -73,41 +75,123 @@ class CaptureSubsystemContractTests(unittest.TestCase):
     def test_prepare_audit_jobs_rebase_only_rewrites_frame_paths(self) -> None:
         tmp = self.enterContext(tempfile.TemporaryDirectory())
         run_dir = os.path.join(tmp, "run-1")
-        frame_rel = os.path.join("cases", "open_sheet", "slices", "win_01", "frame_00000.png")
-        frame_abs = os.path.join(run_dir, frame_rel)
-        os.makedirs(os.path.dirname(frame_abs), exist_ok=True)
-        write_text(frame_abs, "stub")
+        cont_rel = os.path.join("slices", "open_sheet", "window_1", "frame_00000.png")
+        vis_rel = os.path.join("slices", "open_sheet", "visual", "frame_00010.png")
+        cont_abs = os.path.join(run_dir, cont_rel)
+        vis_abs = os.path.join(run_dir, vis_rel)
+        for p in (cont_abs, vis_abs):
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            write_text(p, "stub")
 
         plan_path = os.path.join(run_dir, "audit_plan.json")
         write_json(
             plan_path,
             {
-                "schema_version": 2,
+                "session_id": "s1",
+                "run_index": 1,
                 "run_dir": "/remote/vm/run-1",
                 "jobs": [
                     {
-                        "job_id": "job_01",
-                        "case_id": "open_sheet",
-                        "window_id": "win_01",
-                        "frames": [
+                        "job_index": 1,
+                        "job_id": "job_001_continuity_check",
+                        "check_type": "continuity_check",
+                        "dedicated_heavy_window": False,
+                        "total_frames": 1,
+                        "case_ids": ["open_sheet"],
+                        "items": [
                             {
-                                "frame_index": 0,
-                                "path": "/remote/vm/run-1/" + frame_rel,
-                                "rel_path": frame_rel,
+                                "item_id": "open_sheet:window_1",
+                                "case_id": "open_sheet",
+                                "check_type": "continuity_check",
+                                "window_id": 1,
+                                "frame_count": 1,
+                                "frames": [
+                                    {
+                                        "frame_index": 0,
+                                        "filename": "frame_00000.png",
+                                        "path": "/remote/vm/run-1/" + cont_rel.replace(os.sep, "/"),
+                                        "rel_path": cont_rel.replace(os.sep, "/"),
+                                    }
+                                ],
                             }
                         ],
-                    }
+                    },
+                    {
+                        "job_index": 2,
+                        "job_id": "job_002_visual_check",
+                        "check_type": "visual_check",
+                        "dedicated_heavy_window": False,
+                        "total_frames": 1,
+                        "case_ids": ["open_sheet"],
+                        "items": [
+                            {
+                                "item_id": "open_sheet:visual_settled",
+                                "case_id": "open_sheet",
+                                "check_type": "visual_check",
+                                "frame_count": 1,
+                                "frames": [
+                                    {
+                                        "frame_index": 10,
+                                        "filename": "frame_00010.png",
+                                        "path": "/remote/vm/run-1/" + vis_rel.replace(os.sep, "/"),
+                                    }
+                                ],
+                            }
+                        ],
+                    },
                 ],
             },
         )
 
         rebased = run_cli_json("prepare_audit_jobs.py", "--rebase-only", "--run-dir", run_dir)
         self.assertEqual(os.path.realpath(rebased["run_dir"]), os.path.realpath(run_dir))
+        self.assertEqual(rebased["rebased_frames"], 2)
+        self.assertEqual(rebased["job_count"], 2)
         saved = read_json(plan_path)
         self.assertEqual(
-            os.path.realpath(saved["jobs"][0]["frames"][0]["path"]),
-            os.path.realpath(frame_abs),
+            os.path.realpath(saved["jobs"][0]["items"][0]["frames"][0]["path"]),
+            os.path.realpath(cont_abs),
         )
+        self.assertEqual(
+            os.path.realpath(saved["jobs"][1]["items"][0]["frames"][0]["path"]),
+            os.path.realpath(vis_abs),
+        )
+        self.assertEqual(
+            saved["jobs"][1]["items"][0]["frames"][0]["rel_path"],
+            vis_rel.replace(os.sep, "/"),
+        )
+
+    def test_prepare_audit_jobs_preserves_numeric_zero_case_id(self) -> None:
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        run_dir = os.path.join(tmp, "s1", "run-1")
+        cdir = os.path.join(run_dir, "cases", "0")
+        make_mp4(os.path.join(cdir, "video.mp4"), "color=c=blue:s=160x120:r=30:d=0.3")
+        write_json(
+            os.path.join(cdir, "recording_meta.json"),
+            {"case_id": 0, "target_fps": 30, "record_start_media_time": 10.0},
+        )
+        write_json(
+            os.path.join(run_dir, "run_manifest.json"),
+            {
+                "session_id": "s1",
+                "run_index": 1,
+                "cases": [
+                    {
+                        "case_id": 0,
+                        "video": "cases/0/video.mp4",
+                        "recording_meta": "cases/0/recording_meta.json",
+                        "exit_code": 0,
+                    }
+                ],
+            },
+        )
+
+        summary = prepare_audit_jobs(run_dir=run_dir, skip_extract=True)
+        self.assertEqual(summary["case_count"], 1)
+        self.assertGreaterEqual(summary["job_count"], 1)
+        plan = read_json(os.path.join(run_dir, "audit_plan.json"))
+        self.assertEqual(plan["jobs"][0]["case_ids"], ["0"])
+        self.assertEqual(plan["jobs"][0]["items"][0]["case_id"], "0")
 
 
 if __name__ == "__main__":

@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import os
+import subprocess
 import tempfile
 import unittest
 import urllib.error
 import urllib.request
 
+from _autorefine.report.builder import trim_or_transcode_clip
+from _autorefine.session import record_baseline_divergence, resolve_baseline_path
 from tests.support.builders import SessionBuilder
-from tests.support.files import read_json, read_text, write_text
-from tests.support.processes import run_cli_json
+from tests.support.files import read_json, read_text, write_json, write_text
+from tests.support.media import make_solid_mp4
+from tests.support.processes import run_cli, run_cli_json
 
 
 class ReportAndHubContractTests(unittest.TestCase):
@@ -156,11 +160,16 @@ class ReportAndHubContractTests(unittest.TestCase):
                 self.assertEqual(resp.read(), b"456789abcd")
                 self.assertEqual(resp.headers.get("Content-Range"), "bytes 4-13/36")
 
-            # 5. Path traversal outside runs_root is rejected
-            with self.assertRaises(urllib.error.HTTPError) as ctx:
-                urllib.request.urlopen(f"{base}/runs/{session_id}/../../server.json", timeout=5)
-            ctx.exception.close()
-            self.assertIn(ctx.exception.code, (400, 403, 404))
+            # 5. Path traversal outside served report directory is rejected with 403 even when target exists on disk
+            runs_canary = write_text(os.path.join(runs_root, "secret_canary.txt"), "top-secret-runs-canary\n")
+            session_canary = write_text(os.path.join(session_dir, "secret_canary.txt"), "top-secret-session-canary\n")
+            self.assertTrue(os.path.isfile(runs_canary))
+            self.assertTrue(os.path.isfile(session_canary))
+            for rel_escape in ("../secret_canary.txt", "../../secret_canary.txt"):
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(f"{base}/runs/{session_id}/{rel_escape}", timeout=5)
+                ctx.exception.close()
+                self.assertEqual(ctx.exception.code, 403)
         finally:
             stopped = run_cli_json(
                 "serve_reports.py",
@@ -183,6 +192,134 @@ class ReportAndHubContractTests(unittest.TestCase):
             "--json",
         )
         self.assertFalse(after["running"])
+
+    def test_rebuild_report_isolates_media_with_independent_inodes(self) -> None:
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        sb = SessionBuilder(tmp)
+        session_dir = sb.paired_session("session", destination_name="MediaDemo", destination_platform="macOS")
+        sb.exploration_map(os.path.join(session_dir, "exploration_map.json"))
+        before_png = sb.png("recordings/before.png", color="red")
+        after_png = sb.png("recordings/after.png", color="green")
+        before_mp4 = make_solid_mp4(sb.path("recordings/before.mp4"), "red", seconds=0.2)
+        after_mp4 = make_solid_mp4(sb.path("recordings/after.mp4"), "green", seconds=0.2)
+        with open(before_png, "rb") as fh:
+            orig_png_bytes = fh.read()
+        with open(before_mp4, "rb") as fh:
+            orig_mp4_bytes = fh.read()
+
+        run_cli_json(
+            "defects.py",
+            "record",
+            "--session-dir",
+            session_dir,
+            "--defect-id",
+            "d1",
+            "--title",
+            "Transition stutters",
+            "--category",
+            "motion",
+            "--severity",
+            "high",
+            "--status",
+            "fixed",
+            "--round-id",
+            "r1",
+            "--node-ids",
+            "s0",
+            "--edge-ids",
+            "e0",
+            "--before-frame",
+            before_png,
+            "--after-frame",
+            after_png,
+            "--before-video",
+            before_mp4,
+            "--after-video",
+            after_mp4,
+        )
+
+        run_cli_json("build_report.py", "--session-dir", session_dir, "--no-video-stitch")
+        dst_png = os.path.join(session_dir, "report", "media", "e0", "d1", "before.png")
+        dst_mp4 = os.path.join(session_dir, "report", "media", "e0", "d1", "before.mp4")
+        self.assertTrue(os.path.isfile(dst_png))
+        self.assertTrue(os.path.isfile(dst_mp4))
+        self.assertNotEqual(os.stat(before_png).st_ino, os.stat(dst_png).st_ino)
+        self.assertNotEqual(os.stat(before_mp4).st_ino, os.stat(dst_mp4).st_ino)
+
+        # Mutate packaged report media and rebuild with video stitching; source recordings must stay untouched.
+        with open(dst_png, "ab") as fh:
+            fh.write(b"mutated-report-copy")
+        with open(dst_mp4, "ab") as fh:
+            fh.write(b"mutated-report-video")
+
+        run_cli_json("build_report.py", "--session-dir", session_dir)
+        self.assertNotEqual(os.stat(before_png).st_ino, os.stat(dst_png).st_ino)
+        self.assertNotEqual(os.stat(before_mp4).st_ino, os.stat(dst_mp4).st_ino)
+        self.assertTrue(os.path.isfile(os.path.join(session_dir, "report", "media", "e0", "d1", "compare.mp4")))
+        with open(before_png, "rb") as fh:
+            self.assertEqual(fh.read(), orig_png_bytes)
+        with open(before_mp4, "rb") as fh:
+            self.assertEqual(fh.read(), orig_mp4_bytes)
+
+    def test_transcode_failure_preserves_existing_media_without_temp_files(self) -> None:
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        dst_dir = os.path.join(tmp, "report", "media")
+        os.makedirs(dst_dir, exist_ok=True)
+        dst_mp4 = os.path.join(dst_dir, "before.mp4")
+        with open(dst_mp4, "wb") as fh:
+            fh.write(b"existing-valid-payload")
+        bad_src = write_text(os.path.join(tmp, "corrupt.mp4"), "not-a-video")
+
+        with self.assertRaises(subprocess.CalledProcessError):
+            trim_or_transcode_clip(bad_src, dst_mp4)
+
+        with open(dst_mp4, "rb") as fh:
+            self.assertEqual(fh.read(), b"existing-valid-payload")
+        self.assertEqual(os.listdir(dst_dir), ["before.mp4"])
+
+    def test_build_report_fails_on_corrupt_state_json(self) -> None:
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        sb = SessionBuilder(tmp)
+        session_dir = sb.paired_session("session")
+        sb.exploration_map(os.path.join(session_dir, "exploration_map.json"))
+        write_text(os.path.join(session_dir, "state.json"), "{corrupt json")
+
+        proc = run_cli("build_report.py", "--session-dir", session_dir)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("JSONDecodeError", proc.stderr)
+        self.assertFalse(os.path.isfile(os.path.join(session_dir, "report", "index.html")))
+        self.assertFalse(os.path.isfile(os.path.join(session_dir, "report", "summary.md")))
+
+    def test_build_report_respects_explicit_empty_baseline_without_default_fallthrough(self) -> None:
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        sb = SessionBuilder(tmp)
+        session_dir = sb.paired_session(
+            os.path.join(".auto-refine", "runs", "20261224T000000-emptybase-macos"),
+            destination_name="EmptyBaseApp",
+            destination_target="TestAppMac",
+            destination_platform="macOS",
+        )
+        sb.exploration_map(os.path.join(session_dir, "exploration_map.json"))
+
+        default_baseline = resolve_baseline_path(tmp, "TestAppMac", "macOS")
+        record_baseline_divergence(
+            default_baseline,
+            divergence_id="unrelated_default_divergence",
+            summary="Should not bleed from default baseline.",
+            backport_suggestion="Do not apply.",
+            edge_id="e0",
+        )
+
+        explicit_rel = os.path.join(".auto-refine", "baselines", "explicit-empty.json")
+        write_json(os.path.join(tmp, explicit_rel), {"schema_version": 1, "divergences": []})
+        write_json(os.path.join(session_dir, "manifest.json"), {"baseline_ref": explicit_rel})
+
+        report_out = run_cli_json("build_report.py", "--session-dir", session_dir)
+        summary_txt = read_text(report_out["summary_md"])
+        html_txt = read_text(report_out["index_html"])
+        self.assertNotIn("unrelated_default_divergence", summary_txt)
+        self.assertNotIn("unrelated_default_divergence", html_txt)
+        self.assertNotIn("App-Only Fixes", summary_txt)
 
 
 if __name__ == "__main__":

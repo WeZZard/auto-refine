@@ -91,3 +91,24 @@ class BaselinesAndManifestTests(unittest.TestCase):
         self.assertEqual(arts["data_schema"], "source/data_schema.json")
         self.assertEqual(arts["datasets"], ["source/datasets/standard.json"])
         self.assertEqual(arts["data_flow"], "source/data_flow.json")
+
+    def test_legacy_readonly_gitignore_upgrade_raises_permission_error(self) -> None:
+        auto_dir = self.sb.path("readonly_repo", ".auto-refine")
+        gi_path = write_text(os.path.join(auto_dir, ".gitignore"), "*\n")
+        os.chmod(gi_path, 0o444)
+        self.addCleanup(lambda: os.path.exists(gi_path) and os.chmod(gi_path, 0o644))
+
+        with self.assertRaises(PermissionError):
+            ensure_auto_refine_gitignore(os.path.join(auto_dir, "baselines", "app.json"))
+
+    def test_upgraded_readonly_gitignore_does_not_require_write_access(self) -> None:
+        auto_dir = self.sb.path("upgraded_readonly_repo", ".auto-refine")
+        gi_path = write_text(
+            os.path.join(auto_dir, ".gitignore"),
+            "*\n!.gitignore\n!baselines/\n!baselines/*.json\n",
+        )
+        os.chmod(gi_path, 0o444)
+        self.addCleanup(lambda: os.path.exists(gi_path) and os.chmod(gi_path, 0o644))
+
+        result = ensure_auto_refine_gitignore(os.path.join(auto_dir, "baselines", "app.json"))
+        self.assertEqual(result, os.path.abspath(gi_path))

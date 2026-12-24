@@ -2,14 +2,25 @@
 
 from __future__ import annotations
 
+import errno
 import os
+import signal
 import tempfile
 import time
 import unittest
 from unittest import mock
 
-from _autorefine.capture.work_queue import prune_queues, status
-from _autorefine.capture.work_queue import ENV_ROOT, TEST_QUEUE, item_paths, save_item
+from _autorefine.capture import work_queue
+from _autorefine.capture.work_queue import (
+    ENV_ROOT,
+    TERMINAL_STATES,
+    TEST_QUEUE,
+    item_paths,
+    prune_queues,
+    run_item,
+    save_item,
+    status,
+)
 
 
 class WorkQueueStatusIsolationTests(unittest.TestCase):
@@ -79,6 +90,65 @@ class WorkQueueStatusIsolationTests(unittest.TestCase):
             after_by_id = {it["id"]: it for it in pruned["queues"][0]["items"]}
             self.assertEqual(after_by_id["test.1"]["state"], "running")
             self.assertEqual(after_by_id["test.2"]["state"], "abandoned")
+
+    def test_run_item_flushes_log_before_publishing_terminal_state_on_popen_oserror(self) -> None:
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        qroot = os.path.join(tmp, "queues")
+        self.addCleanup(signal.signal, signal.SIGTERM, signal.getsignal(signal.SIGTERM))
+        self.addCleanup(signal.signal, signal.SIGINT, signal.getsignal(signal.SIGINT))
+
+        with mock.patch.dict(os.environ, {ENV_ROOT: qroot}):
+            paths = item_paths(TEST_QUEUE, 1)
+            paths["json"].parent.mkdir(parents=True, exist_ok=True)
+            save_item(
+                {
+                    "id": "test.1",
+                    "seq": 1,
+                    "queue": TEST_QUEUE,
+                    "label": "missing_binary",
+                    "command": ["/nonexistent/auto-refine-missing-binary"],
+                    "cwd": tmp,
+                    "timeout_sec": 60.0,
+                    "state": "queued",
+                    "exit_code": None,
+                    "submitted_at": time.time(),
+                    "started_at": None,
+                    "finished_at": None,
+                    "submitter_pid": os.getpid(),
+                    "runner_pid": None,
+                    "log": str(paths["log"]),
+                }
+            )
+
+            terminal_observations: list[tuple[str | None, int | None, bytes]] = []
+            real_save_item = work_queue.save_item
+
+            def _observe_save_item(item: dict[str, object]) -> None:
+                if item.get("state") in TERMINAL_STATES:
+                    log_bytes = paths["log"].read_bytes() if paths["log"].exists() else b""
+                    terminal_observations.append((item.get("state"), item.get("exit_code"), log_bytes))
+                real_save_item(item)
+
+            with (
+                mock.patch(
+                    "_autorefine.capture.work_queue.subprocess.Popen",
+                    side_effect=OSError(errno.ENOENT, "No such file or directory"),
+                ),
+                mock.patch("_autorefine.capture.work_queue.save_item", side_effect=_observe_save_item),
+            ):
+                rc = run_item(TEST_QUEUE, 1)
+
+            self.assertEqual(rc, 0)
+            self.assertEqual(len(terminal_observations), 1)
+            obs_state, obs_exit_code, obs_log_bytes = terminal_observations[0]
+            self.assertEqual(obs_state, "done")
+            self.assertEqual(obs_exit_code, 127)
+            self.assertIn(b"[work-queue] failed to start command:", obs_log_bytes)
+            self.assertIn(b"No such file or directory", obs_log_bytes)
+
+            snap = status(TEST_QUEUE, "test.1", False)
+            self.assertEqual(snap["state"], "done")
+            self.assertEqual(snap["exit_code"], 127)
 
 
 if __name__ == "__main__":

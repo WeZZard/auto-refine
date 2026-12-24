@@ -239,6 +239,55 @@ class RefineControllerCliTests(unittest.TestCase):
         self.assertEqual(closed.returncode, 2, closed.stderr)
         self.assertIn("already finalized", closed.stderr)
 
+    def test_start_round_persists_active_rounds_minimally_and_with_edge_metadata(self) -> None:
+        config_path = self.builder.project("start_round_repo")
+        repo_dir = os.path.dirname(os.path.dirname(config_path))
+        boot = run_cli_json(
+            "refine_controller.py",
+            "bootstrap-session",
+            "--config", config_path,
+            "--runs-root", os.path.join(repo_dir, ".auto-refine", "runs"),
+            "--task", "polish",
+            "--mode", "rounds",
+            "--rounds", "2",
+            "--now", "2026-12-21T12:00:00Z",
+        )
+        session_dir = boot["session_dir"]
+        state_path = boot["state_path"]
+
+        minimal = run_cli_json(
+            "refine_controller.py",
+            "start-round",
+            "--session-dir", session_dir,
+            "--round-id", "round_minimal",
+            "--now", "2026-12-21T12:01:00Z",
+        )
+        self.assertEqual(minimal["round_id"], "round_minimal")
+        self.assertIsNone(minimal["wave"])
+        self.assertNotIn("edge_id", minimal)
+        self.assertNotIn("run_dir", minimal)
+
+        with_meta = run_cli_json(
+            "refine_controller.py",
+            "start-round",
+            "--session-dir", session_dir,
+            "--round-id", "round_with_edge",
+            "--wave", "2",
+            "--edge-id", "e_launch",
+            "--run-dir", "run-1",
+            "--now", "2026-12-21T12:02:00Z",
+        )
+        self.assertEqual(with_meta["round_id"], "round_with_edge")
+        self.assertEqual(with_meta["wave"], 2)
+        self.assertEqual(with_meta["edge_id"], "e_launch")
+        self.assertEqual(with_meta["run_dir"], "run-1")
+
+        persisted = read_json(state_path)["active_rounds"]
+        self.assertEqual(set(persisted.keys()), {"round_minimal", "round_with_edge"})
+        self.assertEqual(persisted["round_minimal"]["started_at"], "2026-12-21T12:01:00+00:00")
+        self.assertEqual(persisted["round_with_edge"]["edge_id"], "e_launch")
+        self.assertEqual(persisted["round_with_edge"]["run_dir"], "run-1")
+
 
 if __name__ == "__main__":
     unittest.main()

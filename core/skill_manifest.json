@@ -50,7 +50,8 @@
       "scripts": [
         "session_brief.py",
         "record_ios_probe.py",
-        "record_macos_probe.py"
+        "record_macos_probe.py",
+        "work_queue.py"
       ],
       "packages": [
         "common",

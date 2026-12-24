@@ -146,3 +146,39 @@ class InputIntegrityTests(unittest.TestCase):
         self.assertTrue(res["ok"], res["violations"])
         self.assertIsNone(res["failure_reason"])
         self.assertEqual(res["test_events"], 1)
+
+    def test_typed_driver_results_accept_ok_dicts_and_reject_explicit_failures(self) -> None:
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        ok_events = write_jsonl(
+            os.path.join(tmp, "ok_dict_results.jsonl"),
+            [
+                {"t": 1.0, "phase": "test", "class": "pointer", "path": "browser", "target": "a", "result": {"ok": True}},
+                {"t": 2.0, "phase": "test", "class": "pointer", "path": "browser", "target": "b", "result": {"success": True}},
+                {"t": 3.0, "phase": "test", "class": "pointer", "path": "browser", "target": "c", "result": True},
+            ],
+        )
+        res_ok = check_input_events(ok_events)
+        self.assertTrue(res_ok["ok"], res_ok["violations"])
+        self.assertIsNone(res_ok["failure_reason"])
+        self.assertEqual(res_ok["test_events"], 3)
+
+        bad_results = [
+            {"status": "failed"},
+            {"status": "error"},
+            {"ok": False},
+            {"success": False},
+            "",
+            "   ",
+            "error: timed out",
+            False,
+            None,
+        ]
+        for idx, bad_res in enumerate(bad_results):
+            with self.subTest(bad_result=bad_res):
+                bad_file = write_jsonl(
+                    os.path.join(tmp, f"bad_{idx}.jsonl"),
+                    [{"t": 1.0, "phase": "test", "class": "pointer", "path": "browser", "target": "btn", "result": bad_res}],
+                )
+                res_bad = check_input_events(bad_file)
+                self.assertFalse(res_bad["ok"])
+                self.assertEqual(res_bad["failure_reason"], "hardware_input_unavailable")

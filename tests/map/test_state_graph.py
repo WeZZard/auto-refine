@@ -160,3 +160,48 @@ class ExplorationStateGraphTests(unittest.TestCase):
         edge = read_json(self.map_path)["edges"][0]
         self.assertEqual(edge["status"], "passed")
         self.assertIn("b1", edge["behavior_ids"])
+
+    def test_upsert_edge_preserves_omitted_captures_and_clears_explicit_empty_captures(self) -> None:
+        init_exploration_map(self.map_path)
+        upsert_node(self.map_path, node_id="s0", screen="home")
+        upsert_edge(
+            self.map_path,
+            edge_id="e0",
+            kind="launch",
+            from_node="entry",
+            to_node="s0",
+            source_capture="run-1/source.png",
+            initial_capture="run-1/initial.png",
+            final_capture="run-1/final.png",
+        )
+
+        # Omitting capture parameters keeps existing capture values intact.
+        upsert_edge(
+            self.map_path,
+            edge_id="e0",
+            kind="launch",
+            from_node="entry",
+            to_node="s0",
+            action="Launch app",
+        )
+        preserved = read_json(self.map_path)["edges"][0]
+        self.assertEqual(preserved["source_capture"], "run-1/source.png")
+        self.assertEqual(preserved["initial_capture"], "run-1/initial.png")
+        self.assertEqual(preserved["final_capture"], "run-1/final.png")
+
+        # Explicitly supplying None or {} clears the corresponding capture slot to null.
+        upsert_edge(
+            self.map_path,
+            edge_id="e0",
+            kind="launch",
+            from_node="entry",
+            to_node="s0",
+            source_capture=None,
+            initial_capture={},
+        )
+        cleared = read_json(self.map_path)["edges"][0]
+        self.assertIn("source_capture", cleared)
+        self.assertIsNone(cleared["source_capture"])
+        self.assertIn("initial_capture", cleared)
+        self.assertIsNone(cleared["initial_capture"])
+        self.assertEqual(cleared["final_capture"], "run-1/final.png")
