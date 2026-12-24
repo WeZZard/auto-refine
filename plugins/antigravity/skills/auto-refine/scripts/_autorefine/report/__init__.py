@@ -8,9 +8,9 @@ from _autorefine.report.builder import (
     render_summary_markdown,
     write_latest_pointer,
 )
-from _autorefine.report.graph_layout import compute_layered_graph_layout
-from _autorefine.report.hub_daemon import ensure_server, run_server, server_status, stop_server
-from _autorefine.report.hub_discovery import (
+from _autorefine.report.builder import compute_layered_graph_layout
+from _autorefine.report.hub import ensure_server, run_server, server_status, stop_server
+from _autorefine.report.hub import (
     DEFAULT_HOST,
     default_log_path,
     default_port_for,
@@ -18,8 +18,8 @@ from _autorefine.report.hub_discovery import (
     detect_lan_urls,
     discover_runs,
 )
-from _autorefine.report.hub_handler import ReportHubHandler, ReusableThreadingHTTPServer, render_hub_html
-from _autorefine.report.source_alignment import (
+from _autorefine.report.hub import ReportHubHandler, ReusableThreadingHTTPServer, render_hub_html
+from _autorefine.report.builder import (
     escape_markdown_cell,
     inject_source_html,
     package_source_context,

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from _autorefine.map.mutations import (
+from _autorefine.map.state_graph import (
     delete_edge,
     delete_node,
     init_exploration_map,
@@ -12,7 +12,7 @@ from _autorefine.map.mutations import (
     upsert_edge,
     upsert_node,
 )
-from _autorefine.map.schema import (
+from _autorefine.map.state_graph import (
     ENTRY_NODE_ID,
     MAP_SCHEMA_VERSION,
     VALID_EDGE_KINDS,
@@ -30,8 +30,8 @@ from _autorefine.map.schema import (
     save_map,
     validate_screen_id,
 )
-from _autorefine.map.summary import summarize_map
-from _autorefine.map.validation import reachable_from_entry, validate_map, validate_map_data
+from _autorefine.map.state_graph import summarize_map
+from _autorefine.map.state_graph import reachable_from_entry, validate_map, validate_map_data
 
 __all__ = [
     "ENTRY_NODE_ID",

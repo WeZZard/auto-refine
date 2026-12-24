@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 
-from _autorefine.capture.macos_probe_build import (
+from _autorefine.capture.probe import (
     NOTARY_KEYCHAIN_ENV,
     NOTARY_PROFILE_ENV,
     RECORDER_APP_ENV,

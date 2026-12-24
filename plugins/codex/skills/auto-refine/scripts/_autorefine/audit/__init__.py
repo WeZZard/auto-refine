@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from _autorefine.audit.frame_staging import collect_capture_dir_frames, collect_native_run_frames
-from _autorefine.audit.paired_jobs import prepare_pair_jobs
-from _autorefine.audit.prompts import fence_untrusted_evidence, resolve_default_read_tool
-from _autorefine.audit.reconcile import (
+from _autorefine.audit.paired_audit import collect_capture_dir_frames, collect_native_run_frames
+from _autorefine.audit.paired_audit import prepare_pair_jobs
+from _autorefine.audit.paired_audit import fence_untrusted_evidence, resolve_default_read_tool
+from _autorefine.audit.paired_audit import (
     EXIT_RECAPTURE_REQUIRED,
     EXIT_REJUDGE_ONCE,
     parse_structured_judge_input,

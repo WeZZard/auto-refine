@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 
-from _autorefine.capture.ios_probe_build import build_ios_probe
+from _autorefine.capture.probe import build_ios_probe
 
 
 def main() -> int:

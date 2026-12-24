@@ -8,8 +8,8 @@ import time
 import unittest
 from unittest import mock
 
-from _autorefine.capture.queue_runner import prune_queues, status
-from _autorefine.capture.queue_store import ENV_ROOT, TEST_QUEUE, item_paths, save_item
+from _autorefine.capture.work_queue import prune_queues, status
+from _autorefine.capture.work_queue import ENV_ROOT, TEST_QUEUE, item_paths, save_item
 
 
 class WorkQueueStatusIsolationTests(unittest.TestCase):

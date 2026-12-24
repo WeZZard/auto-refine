@@ -2,19 +2,19 @@
 
 from __future__ import annotations
 
-from _autorefine.capture.frame_table import read_decoded_frame_table
+from _autorefine.capture.slicer import read_decoded_frame_table
 from _autorefine.capture.integrity import check_input_events, check_stale_frame
-from _autorefine.capture.ios_doctor import run_ios_doctor
-from _autorefine.capture.ios_probe_build import build_ios_probe
-from _autorefine.capture.ios_recorder import record_ios_case
-from _autorefine.capture.macos_doctor import run_doctor as run_macos_doctor
-from _autorefine.capture.macos_probe_build import build_macos_probe, build_macos_recorder_app
-from _autorefine.capture.macos_recorder import record_macos_case
-from _autorefine.capture.queue_runner import ensure_queued
-from _autorefine.capture.queue_store import host_machine_id
-from _autorefine.capture.run_layout import init_session_and_run, load_project_config_defaults
-from _autorefine.capture.single_app_scheduler import rebase_audit_plan
-from _autorefine.capture.single_app_slicer import prepare_audit_jobs
+from _autorefine.capture.probe import run_ios_doctor
+from _autorefine.capture.probe import build_ios_probe
+from _autorefine.capture.probe import record_ios_case
+from _autorefine.capture.probe import run_doctor as run_macos_doctor
+from _autorefine.capture.probe import build_macos_probe, build_macos_recorder_app
+from _autorefine.capture.probe import record_macos_case
+from _autorefine.capture.work_queue import ensure_queued
+from _autorefine.capture.work_queue import host_machine_id
+from _autorefine.capture.probe import init_session_and_run, load_project_config_defaults
+from _autorefine.capture.slicer import rebase_audit_plan
+from _autorefine.capture.slicer import prepare_audit_jobs
 from _autorefine.capture.staging import pack_workspace, unpack_workspace
 
 __all__ = [

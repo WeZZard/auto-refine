@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from _autorefine.session.baselines import (
+from _autorefine.session.intake import (
     BASELINE_SCHEMA_VERSION,
     bank_baseline,
     collect_source_vcs_snapshot,
@@ -10,13 +10,13 @@ from _autorefine.session.baselines import (
     record_baseline_divergence,
     resolve_baseline_path,
 )
-from _autorefine.session.brief_store import BRIEF_SCHEMA_VERSION, VALID_SOURCE_KINDS, init_or_update_brief
-from _autorefine.session.capabilities import (
+from _autorefine.session.intake import BRIEF_SCHEMA_VERSION, VALID_SOURCE_KINDS, init_or_update_brief
+from _autorefine.session.intake import (
     canonical_platform_token,
     check_session_capabilities,
     classify_runtime_family,
 )
-from _autorefine.session.config_schema import (
+from _autorefine.session.controller import (
     OPTIONAL_STRING_KEYS,
     REQUIRED_CONFIG_KEYS,
     SessionIntegrityError,
@@ -28,8 +28,8 @@ from _autorefine.session.config_schema import (
     validate_config_dict,
     write_active_session_pointer,
 )
-from _autorefine.session.guidelines import guideline_matches_target, save_guideline_page
-from _autorefine.session.lifecycle_ops import (
+from _autorefine.session.intake import guideline_matches_target, save_guideline_page
+from _autorefine.session.controller import (
     WRAP_UP_EXIT_CODE,
     bootstrap_session_state,
     build_initial_state,
@@ -39,14 +39,14 @@ from _autorefine.session.lifecycle_ops import (
     start_round_state,
     validate_policy_args,
 )
-from _autorefine.session.manifest_store import MANIFEST_SCHEMA_VERSION, write_session_manifest
-from _autorefine.session.pacing import (
+from _autorefine.session.intake import MANIFEST_SCHEMA_VERSION, write_session_manifest
+from _autorefine.session.controller import (
     compute_avg_round_sec,
     evaluate_session_completion,
     evaluate_state,
     inspect_session_artifacts,
 )
-from _autorefine.session.source_lock import lock_source_artifact
+from _autorefine.session.intake import lock_source_artifact
 
 __all__ = [
     "BASELINE_SCHEMA_VERSION",

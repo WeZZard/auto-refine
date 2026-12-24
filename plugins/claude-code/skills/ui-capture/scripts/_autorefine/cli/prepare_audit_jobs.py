@@ -7,9 +7,9 @@ import json
 import os
 import sys
 
-from _autorefine.capture.queue_runner import ensure_queued
-from _autorefine.capture.single_app_scheduler import rebase_audit_plan
-from _autorefine.capture.single_app_slicer import prepare_audit_jobs
+from _autorefine.capture.work_queue import ensure_queued
+from _autorefine.capture.slicer import rebase_audit_plan
+from _autorefine.capture.slicer import prepare_audit_jobs
 
 
 def main() -> int:

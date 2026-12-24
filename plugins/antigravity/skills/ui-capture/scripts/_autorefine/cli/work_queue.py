@@ -7,7 +7,7 @@ import json
 import os
 import sys
 
-from _autorefine.capture.queue_runner import (
+from _autorefine.capture.work_queue import (
     cancel,
     note_stderr,
     prune_queues,
@@ -17,7 +17,7 @@ from _autorefine.capture.queue_runner import (
     submit,
     wait,
 )
-from _autorefine.capture.queue_store import (
+from _autorefine.capture.work_queue import (
     EXIT_USAGE,
     QueueError,
     TEST_QUEUE,

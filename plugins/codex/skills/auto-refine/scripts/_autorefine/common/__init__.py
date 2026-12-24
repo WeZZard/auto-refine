@@ -2,25 +2,25 @@
 
 from __future__ import annotations
 
-from _autorefine.common.fs_bounds import (
+from _autorefine.common.primitives import (
     assert_within_real_root,
     link_or_copy_file,
     nearest_existing_dir,
 )
-from _autorefine.common.hashing import (
+from _autorefine.common.primitives import (
     compute_tree_manifest,
     sha256_bytes,
     sha256_file,
     sha256_text,
 )
-from _autorefine.common.images import (
+from _autorefine.common.primitives import (
     IMAGE_EXTENSIONS,
     is_real_image_file,
     probe_image_dimensions,
     validate_image_reference,
 )
-from _autorefine.common.io import load_json, locked_file, save_json
-from _autorefine.common.slugs import (
+from _autorefine.common.primitives import load_json, locked_file, save_json
+from _autorefine.common.primitives import (
     SLUG_RE,
     allocate_session_and_run,
     ensure_auto_refine_gitignore,
@@ -28,7 +28,7 @@ from _autorefine.common.slugs import (
     slugify,
     validate_slug,
 )
-from _autorefine.common.time_utils import parse_clock_or_iso, resolve_now, utc_now_iso
+from _autorefine.common.primitives import parse_clock_or_iso, resolve_now, utc_now_iso
 
 __all__ = [
     "IMAGE_EXTENSIONS",

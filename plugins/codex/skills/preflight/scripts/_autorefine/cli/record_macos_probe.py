@@ -6,29 +6,29 @@ import argparse
 import json
 import os
 
-from _autorefine.capture.macos_doctor import (
+from _autorefine.capture.probe import (
     check_probe_compatibility,
     request_screen_capture_permission,
     run_doctor,
 )
-from _autorefine.capture.macos_env import (
+from _autorefine.capture.probe import (
     load_local_env_config,
     resolve_local_env_config_path,
     save_local_env_config,
 )
-from _autorefine.capture.macos_installer import (
+from _autorefine.capture.probe import (
     install_recorder_app,
     uninstall_recorder_app,
 )
-from _autorefine.capture.macos_recorder import record_macos_case
-from _autorefine.capture.macos_signature import (
+from _autorefine.capture.probe import record_macos_case
+from _autorefine.capture.probe import (
     EXIT_PERMISSION_OR_CONSENT,
     EXIT_PROBE_COMPAT,
     RECORDER_APP_ENV,
     check_recorder_update,
 )
-from _autorefine.capture.queue_runner import ensure_queued
-from _autorefine.capture.run_layout import init_session_and_run, load_project_config_defaults
+from _autorefine.capture.work_queue import ensure_queued
+from _autorefine.capture.probe import init_session_and_run, load_project_config_defaults
 
 
 def build_parser() -> argparse.ArgumentParser:

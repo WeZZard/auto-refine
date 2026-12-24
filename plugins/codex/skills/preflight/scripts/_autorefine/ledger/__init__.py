@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from _autorefine.ledger.behaviors import (
+from _autorefine.ledger.ledgers import (
     BEHAVIORS_SCHEMA_VERSION,
     CLI_MUTABLE_BEHAVIOR_STATUSES,
     VALID_BEHAVIOR_STATUSES,
@@ -12,7 +12,7 @@ from _autorefine.ledger.behaviors import (
     summarize_behaviors,
     upsert_behavior,
 )
-from _autorefine.ledger.defects import (
+from _autorefine.ledger.ledgers import (
     DEFECTS_SCHEMA_VERSION,
     VALID_ANNOTATION_SIDES,
     VALID_ANNOTATION_SOURCES,
@@ -26,7 +26,7 @@ from _autorefine.ledger.defects import (
     summarize_defects,
     validate_defect_status_transition,
 )
-from _autorefine.ledger.plain_language import validate_plain_behavior_text
+from _autorefine.ledger.ledgers import validate_plain_behavior_text
 
 __all__ = [
     "BEHAVIORS_SCHEMA_VERSION",

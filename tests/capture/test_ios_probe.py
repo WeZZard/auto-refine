@@ -7,7 +7,7 @@ import shutil
 import tempfile
 import unittest
 
-from _autorefine.capture.ios_probe_build import build_ios_probe
+from _autorefine.capture.probe import build_ios_probe
 from tests.support.files import read_text
 from tests.support.paths import PROBES_DIR
 
