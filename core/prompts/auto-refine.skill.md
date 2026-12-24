@@ -97,4 +97,4 @@ python3 {{SCRIPT_PREFIX}}/autorefine.py session check --session-dir "$session_di
    python3 {{SCRIPT_PREFIX}}/autorefine.py session finalize --session-dir "$session_dir"
    ```
 
-   Deliver a concise final report in the user's own terms with completion status, behavior coverage and judge agreement rate, state-graph coverage, fixed issues summary, back-port divergences (if any), test results, commits, deploy status, the direct session URL (`/runs/<session_id>/`), Hub URL (`/`), and clickable links to `"$session_dir/report/index.html"`, `"$session_dir/report/summary.md"`, and `playtest-ledger.md`.
+   Deliver a concise final report in the user's own terms with completion status, behavior coverage and judge agreement rate, state-graph coverage, fixed issues summary, back-port divergences (if any), test results, commits, deploy status, the direct session URL (`/runs/<session_id>/`), Hub URL (`/`), and clickable links to `"$session_dir/report/index.html"`, the generation `report.summary_md` path returned by `session finalize`, and `playtest-ledger.md`.

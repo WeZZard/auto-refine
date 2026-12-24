@@ -6,14 +6,14 @@ description: >-
 
 # Preflight
 
-Resolve `SKILL_SCRIPTS` via Claude Code's plugin root (`SKILL_SCRIPTS="${CLAUDE_PLUGIN_ROOT}/skills/auto-refine/scripts"`), while keeping `.auto-refine/...` paths relative to the target repository root.
+Resolve `SKILL_SCRIPTS` via Claude Code's plugin root (`SKILL_SCRIPTS="${CLAUDE_PLUGIN_ROOT}/skills/preflight/scripts"`), while keeping `.auto-refine/...` paths relative to the target repository root.
 
 ## 1. Source & Target Capture Capability Gate (Fail Closed)
 
 When `<session_dir>/brief.json` exists, verify that both source (when distinct from destination, using the driver chosen by NLU from Web / Playwright, macOS / cua-driver, or iOS/iPadOS / Simulator) and destination have a working real-input driver and synchronized screen recorder before building or starting waves (passing `--workspace-dir "$PWD"` when the target project has not been scaffolded yet, and optional `--source-driver` / `--destination-driver` overrides):
 
 ```bash
-python3 ${CLAUDE_PLUGIN_ROOT}/skills/auto-refine/scripts/autorefine.py session check-capabilities --session-dir "$session_dir" --workspace-dir "$PWD" --skip-live-doctor
+python3 ${CLAUDE_PLUGIN_ROOT}/skills/preflight/scripts/autorefine.py session check-capabilities --session-dir "$session_dir" --workspace-dir "$PWD" --skip-live-doctor
 ```
 
 - **Exit `2` (unsupported platform or missing driver/recorder, e.g., Android/Windows or missing Playwright):** Tell the user plainly which capability is missing and **stop the process immediately** (never improvise screenshot-only or accessibility-action fallbacks). Note that `--skip-live-doctor` records `verified: false` (preliminary check only); after resolving any isolated external execution target and completing the platform setup checks below, re-run `check-capabilities` without `--skip-live-doctor` inside the execution target to persist `verified: true` in `brief.json`, then return control to the caller.
@@ -32,7 +32,7 @@ Full procedures and exit-code details live in [./references/macos-vm-setup.md](.
 - **Stage B (`CK-2` — Read-Only Doctor & Probe Compatibility):** Run inside the resolved target:
 
   ```bash
-  python3 ${CLAUDE_PLUGIN_ROOT}/skills/auto-refine/scripts/autorefine.py capture macos doctor [--check-update] [--check-probe-compat --target-app <path>]
+  python3 ${CLAUDE_PLUGIN_ROOT}/skills/preflight/scripts/autorefine.py capture macos doctor [--check-update] [--check-probe-compat --target-app <path>]
   ```
 
   `--check-update` / `check-update` is strictly non-blocking. **Exit `0`**: skip Setup with zero writes and return control to the caller. **Exit `17`** (`check-probe-compat`): rebuild with `relaxed_debug_signing`, run in `isolated-vm`, or pass `--probe-mode off`. **Local exit `11`/`12`/`13`/`15`**: run targeted Setup (`install-recorder --remove-legacy-applications` on `13`; `request-permission` on `15` unless `system_consent_modal_present`, where the user clicks **Allow**), then re-run `doctor` until exit `0`. **Non-zero in `isolated-vm` / `physical-mac`**: stop before waves and follow `./references/macos-vm-setup.md` (on `isolated-vm` exit `15`, use whatever interactive VM display or console the user's VM provider supports so the user can click **Allow** themselves; otherwise give offline VM or physical-Mac instructions).

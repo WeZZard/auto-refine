@@ -8,7 +8,7 @@ description: >-
 
 Execute UI test suites or scripted playtest commands in an isolated execution context, attach platform animation and gesture instrumentation when available, and write standardized capture artifacts to disk without returning bulky build logs or raw frame dumps to the orchestrator.
 
-Resolve `SKILL_SCRIPTS` to the `scripts/` directory adjacent to this `SKILL.md` file (for example, `SKILL_SCRIPTS="/path/to/auto-refine/skills/auto-refine/scripts"`), while keeping `.auto-refine/...` paths relative to the target repository root.
+Resolve `SKILL_SCRIPTS` to the `scripts/` directory adjacent to this `SKILL.md` file (for example, `SKILL_SCRIPTS="/path/to/auto-refine/skills/ui-capture/scripts"`), while keeping `.auto-refine/...` paths relative to the target repository root.
 
 ## Closed Resource Lifecycle Contract
 
@@ -59,7 +59,7 @@ Drive the target only through its real event path, as a person or the device wou
    - Otherwise allocate the next `run-<N>` directory using `autorefine.py capture ios init-session` (`ios`/`ipados`) or `autorefine.py capture macos init-session` (`macos`):
 
      ```bash
-     python3 $SKILL_SCRIPTS/record_<ios|macos>_probe.py init-session \
+     python3 $SKILL_SCRIPTS/autorefine.py capture <ios|macos> init-session \
        --runs-root .auto-refine/runs \
        --task "<task-name>" \
        --product "<product-name>" \

@@ -27,6 +27,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Set up pinned Python runtime
+        uses: actions/setup-python@v5
+        with:
+          python-version-file: ".python-version"
+
       - name: Verify arm64 runner and release credential secrets
         shell: bash
         env:
@@ -115,7 +120,7 @@ jobs:
           AUTO_REFINE_MAC_RECORDER_APP: ${{ runner.temp }}/stage/AutoRefineMacRecorder.app
         run: |
           set -euo pipefail
-          python3 core/scripts/build_macos_probe.py \
+          python3 core/scripts/autorefine.py capture build-macos-probe \
             --target recorder \
             --package-dir dist \
             --bundle-version "${GITHUB_RUN_NUMBER:-1}" \
@@ -174,7 +179,7 @@ jobs:
           import json
           import sys
           sys.path.insert(0, "core/scripts")
-          from _autorefine.capture.macos_signature import verify_recorder_app_signature
+          from _autorefine.capture import verify_recorder_app_signature
 
           info = verify_recorder_app_signature(
               sys.argv[1],

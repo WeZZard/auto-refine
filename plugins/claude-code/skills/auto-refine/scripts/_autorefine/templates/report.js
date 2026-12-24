@@ -1,4 +1,133 @@
 
+  function computeDagreLayout(topology) {
+    const empty = { nodes: [], edges: [], width: 560, height: 240 };
+    if (!topology || !Array.isArray(topology.nodes) || topology.nodes.length === 0) {
+      return empty;
+    }
+    const defaultW = Number(topology.node_w) || 196;
+    const defaultH = Number(topology.node_h) || 58;
+    const pad = 48;
+
+    if (typeof dagre === 'undefined' || !dagre || !dagre.graphlib || typeof dagre.layout !== 'function') {
+      const nodesFallback = topology.nodes.map((n, idx) => ({
+        ...n,
+        w: Number(n.w) || defaultW,
+        h: Number(n.h) || defaultH,
+        x: pad + idx * ((Number(n.w) || defaultW) + 84),
+        y: pad,
+      }));
+      return {
+        nodes: nodesFallback,
+        edges: [],
+        width: Math.max(560, pad * 2 + nodesFallback.length * (defaultW + 84)),
+        height: 240,
+      };
+    }
+
+    const g = new dagre.graphlib.Graph({ multigraph: false, compound: false });
+    g.setGraph({ rankdir: 'LR', nodesep: 26, ranksep: 84, marginx: pad, marginy: pad });
+    g.setDefaultEdgeLabel(() => ({}));
+
+    const nodeMeta = new Map();
+    topology.nodes.forEach(n => {
+      const sid = String(n.screen_id || '');
+      if (!sid) return;
+      const w = Number(n.w) || defaultW;
+      const h = Number(n.h) || defaultH;
+      nodeMeta.set(sid, { ...n, screen_id: sid, w, h });
+      g.setNode(sid, { width: w, height: h });
+    });
+
+    const rawEdges = Array.isArray(topology.edges) ? topology.edges : [];
+    const regularEdges = [];
+    const selfLoopEdges = [];
+    rawEdges.forEach(e => {
+      const u = String(e.from || '');
+      const v = String(e.to || '');
+      if (!u || !v || !nodeMeta.has(u) || !nodeMeta.has(v)) return;
+      if (u === v || e.edge_kind === 'self_loop') {
+        selfLoopEdges.push(e);
+      } else {
+        regularEdges.push(e);
+        g.setEdge(u, v, {});
+      }
+    });
+
+    dagre.layout(g);
+
+    const positioned = new Map();
+    let maxRight = 0;
+    let maxBottom = 0;
+    const nodesOut = [];
+    topology.nodes.forEach(n => {
+      const sid = String(n.screen_id || '');
+      const meta = nodeMeta.get(sid);
+      const pos = g.node(sid);
+      if (!meta || !pos) return;
+      const x = Math.round((pos.x - meta.w / 2) * 10) / 10;
+      const y = Math.round((pos.y - meta.h / 2) * 10) / 10;
+      const placed = { ...meta, x, y };
+      positioned.set(sid, placed);
+      nodesOut.push(placed);
+      maxRight = Math.max(maxRight, x + meta.w);
+      maxBottom = Math.max(maxBottom, y + meta.h);
+    });
+
+    const edgesOut = [];
+    regularEdges.forEach(e => {
+      const u = String(e.from || '');
+      const v = String(e.to || '');
+      const uNode = positioned.get(u);
+      const vNode = positioned.get(v);
+      const edgeLayout = g.edge(u, v);
+      if (!uNode || !vNode || !edgeLayout || !Array.isArray(edgeLayout.points)) return;
+      const points = edgeLayout.points.map(pt => [
+        Math.round(pt.x * 10) / 10,
+        Math.round(pt.y * 10) / 10,
+      ]);
+      const reversed = (vNode.x + vNode.w / 2) <= (uNode.x + uNode.w / 2);
+      edgesOut.push({
+        from: u,
+        to: v,
+        edge_kind: String(e.edge_kind || 'transition'),
+        path_ids: Array.isArray(e.path_ids) ? e.path_ids : [],
+        action: String(e.action || 'navigate'),
+        reversed,
+        points,
+      });
+    });
+
+    selfLoopEdges.forEach(e => {
+      const u = String(e.from || '');
+      const uNode = positioned.get(u);
+      if (!uNode) return;
+      const yTop = Math.round(Math.max(12, uNode.y - 26) * 10) / 10;
+      edgesOut.push({
+        from: u,
+        to: u,
+        edge_kind: 'self_loop',
+        path_ids: Array.isArray(e.path_ids) ? e.path_ids : [],
+        action: String(e.action || 'inspect'),
+        reversed: true,
+        points: [
+          [Math.round((uNode.x + uNode.w * 0.72) * 10) / 10, Math.round(uNode.y * 10) / 10],
+          [Math.round((uNode.x + uNode.w * 0.85) * 10) / 10, yTop],
+          [Math.round((uNode.x + uNode.w * 0.28) * 10) / 10, yTop],
+          [Math.round((uNode.x + uNode.w * 0.28) * 10) / 10, Math.round(uNode.y * 10) / 10],
+        ],
+      });
+    });
+
+    const graphMeta = g.graph() || {};
+    const width = Math.max(560, Math.ceil(Math.max(Number(graphMeta.width) || 0, maxRight + pad)));
+    const height = Math.max(240, Math.ceil(Math.max(Number(graphMeta.height) || 0, maxBottom + pad)));
+    return { nodes: nodesOut, edges: edgesOut, width, height };
+  }
+
+  if (!MODEL.graph_layout && MODEL.graph_topology) {
+    MODEL.graph_layout = computeDagreLayout(MODEL.graph_topology);
+  }
+
   function esc(str) {
     return String(str == null ? '' : str)
       .replace(/&/g, '&amp;')
@@ -1144,19 +1273,25 @@
     });
   }
 
-  function buildEdgeSvgPath(points, reversed) {
+  function buildEdgeSvgPath(points, reversed, edgeKind) {
     if (!points || points.length < 2) return '';
-    if (reversed && points.length === 4) {
+    if (edgeKind === 'self_loop' && points.length === 4) {
       const [p0, c1, c2, p3] = points;
       return `M ${p0[0]} ${p0[1]} C ${c1[0]} ${c1[1]}, ${c2[0]} ${c2[1]}, ${p3[0]} ${p3[1]}`;
     }
-    let d = `M ${points[0][0]} ${points[0][1]}`;
-    for (let i = 0; i < points.length - 1; i++) {
-      const p0 = points[i];
-      const p1 = points[i + 1];
-      const dx = (p1[0] - p0[0]) * 0.48;
-      d += ` C ${p0[0] + dx} ${p0[1]}, ${p1[0] - dx} ${p1[1]}, ${p1[0]} ${p1[1]}`;
+    if (points.length === 2) {
+      return `M ${points[0][0]} ${points[0][1]} L ${points[1][0]} ${points[1][1]}`;
     }
+    let d = `M ${points[0][0]} ${points[0][1]}`;
+    for (let i = 1; i < points.length - 1; i++) {
+      const curr = points[i];
+      const next = points[i + 1];
+      const midX = Math.round(((curr[0] + next[0]) / 2) * 10) / 10;
+      const midY = Math.round(((curr[1] + next[1]) / 2) * 10) / 10;
+      d += ` Q ${curr[0]} ${curr[1]}, ${midX} ${midY}`;
+    }
+    const last = points[points.length - 1];
+    d += ` L ${last[0]} ${last[1]}`;
     return d;
   }
 
@@ -1493,9 +1628,9 @@
     });
 
     const drawEdge = (e, isAct) => {
-      const d = buildEdgeSvgPath(e.points, e.reversed);
-      if (!d) return '';
       const kind = e.edge_kind || (e.reversed ? 'return' : 'transition');
+      const d = buildEdgeSvgPath(e.points, e.reversed, kind);
+      if (!d) return '';
       let stroke = isAct ? 'var(--route)' : 'var(--hairline-strong)';
       let dash = '';
       let marker = isAct ? 'url(#map-arrow-active)' : 'url(#map-arrow)';

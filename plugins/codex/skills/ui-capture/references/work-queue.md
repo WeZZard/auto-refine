@@ -20,13 +20,13 @@ Several `auto-refine` sessions, in any agent runtime, may run on one machine at 
 ## 3. Submitting, Waiting, and Host Identity
 
 ```bash
-Q="python3 <SCRIPT_PREFIX>/autorefine.py work-queue"
-$Q host-id                                                      # prints {"host_id", "platform"} without touching queues
-$Q submit --label "full tests" -- sh -c '<full_test_command>'   # prints JSON with "id"
-$Q wait <id>            # streams output; exits with the command's exit code
-$Q status               # the test queue: every item, its state and position
-$Q status --all         # every queue on this machine
-$Q cancel <id>
+q() { python3 "<SCRIPT_PREFIX>/autorefine.py" work-queue "$@"; }
+q host-id                                                      # prints {"host_id", "platform"} without touching queues
+q submit --label "full tests" -- sh -c '<full_test_command>'   # prints JSON with "id"
+q wait <id>            # streams output; exits with the command's exit code
+q status               # the test queue: every item, its state and position
+q status --all         # every queue on this machine
+q cancel <id>
 ```
 
 - `submit` returns at once. `wait` is safe to repeat: if your runtime limits how long one tool call may run, use `wait <id> --timeout <sec>` (exit `75` means "still queued or running; wait again") or your runtime's waiting tool (for example, Monitor in Claude Code) on `wait <id>`.

@@ -8,7 +8,7 @@ description: >-
 
 Execute UI test suites or scripted playtest commands in an isolated execution context, attach platform animation and gesture instrumentation when available, and write standardized capture artifacts to disk without returning bulky build logs or raw frame dumps to the orchestrator.
 
-Resolve `SKILL_SCRIPTS` via Claude Code's plugin root (`SKILL_SCRIPTS="${CLAUDE_PLUGIN_ROOT}/skills/auto-refine/scripts"`), while keeping `.auto-refine/...` paths relative to the target repository root.
+Resolve `SKILL_SCRIPTS` via Claude Code's plugin root (`SKILL_SCRIPTS="${CLAUDE_PLUGIN_ROOT}/skills/ui-capture/scripts"`), while keeping `.auto-refine/...` paths relative to the target repository root.
 
 ## Closed Resource Lifecycle Contract
 
@@ -48,7 +48,7 @@ Drive the target only through its real event path, as a person or the device wou
 - **Never** use accessibility actions on the app under test (`AXPress`, `AXShowMenu`, `AXPick`, `AXConfirm`, `AXCancel`, `AXOpen`) or direct state entry in place of an interaction. A launch scenario (such as DEBUG fixture arguments like `-AutoRefineScenario <id>`) may set the starting state; the interaction under test must use an allowed path.
 - **Pass a consistent `cua-driver` `session` (`macos`).** When driving macOS via `cua-driver`, pass the same `session` identifier on every call—including disabling the visual agent cursor upfront (`set_agent_cursor_enabled` with `enabled: false` and `session`)—so the red agent cursor never appears in recorded frames and input latency stays minimal.
 - **Record every input** in `cases/<case_id>/input_events.jsonl`, one line per input: `t` (`CLOCK_UPTIME_RAW` seconds), `phase` (`"setup"` for pre-test window activation such as `bring_to_front`, or `"test"` for the interaction under test; defaults to `"test"`), `class` (from the table), `path` (`hardware`, `xcuitest`, `simulator_control`, `browser`, or `accessibility`), the target description, and the driver's raw result.
-- **Verify delivery & frame freshness.** Run interaction cases with the probe attached and validate `input_events.jsonl` via `python3 ${CLAUDE_PLUGIN_ROOT}/skills/auto-refine/scripts/autorefine.py capture check-inputs --input-events "$case_dir/input_events.jsonl" --probe-jsonl "$case_dir/probe.jsonl" --run-dir "$run_dir" --case-id "<case_id>"` (`phase: "setup"` inputs are ignored; every `phase: "test"` input must match a probe interval across `mouse`, `keyboard`, `touch`, `gesture`, `scroll`; motion/shake events are verified on video and noted in `test.log`). At each final settle point where an independent window/display screenshot is captured (`settle_check.png`), run `python3 ${CLAUDE_PLUGIN_ROOT}/skills/auto-refine/scripts/autorefine.py capture check-stale --video "$case_dir/video.mp4" --reference-image "$case_dir/settle_check.png" --run-dir "$run_dir" --case-id "<case_id>"` so stale or window-lost recordings fail closed as `capture_stale` (`exit 19`).
+- **Verify delivery & frame freshness.** Run interaction cases with the probe attached and validate `input_events.jsonl` via `python3 ${CLAUDE_PLUGIN_ROOT}/skills/ui-capture/scripts/autorefine.py capture check-inputs --input-events "$case_dir/input_events.jsonl" --probe-jsonl "$case_dir/probe.jsonl" --run-dir "$run_dir" --case-id "<case_id>"` (`phase: "setup"` inputs are ignored; every `phase: "test"` input must match a probe interval across `mouse`, `keyboard`, `touch`, `gesture`, `scroll`; motion/shake events are verified on video and noted in `test.log`). At each final settle point where an independent window/display screenshot is captured (`settle_check.png`), run `python3 ${CLAUDE_PLUGIN_ROOT}/skills/ui-capture/scripts/autorefine.py capture check-stale --video "$case_dir/video.mp4" --reference-image "$case_dir/settle_check.png" --run-dir "$run_dir" --case-id "<case_id>"` so stale or window-lost recordings fail closed as `capture_stale` (`exit 19`).
 - **Fail closed.** When an input class cannot reach the target on the current host, mark the case `failed` with reason `hardware_input_unavailable` (`exit 18`) in `test.log` and `run_manifest.json` (or `capture_stale` on stale video frames). Do not fall back to accessibility actions; report the gap to the caller.
 
 ## Workflow
@@ -59,7 +59,7 @@ Drive the target only through its real event path, as a person or the device wou
    - Otherwise allocate the next `run-<N>` directory using `autorefine.py capture ios init-session` (`ios`/`ipados`) or `autorefine.py capture macos init-session` (`macos`):
 
      ```bash
-     python3 ${CLAUDE_PLUGIN_ROOT}/skills/auto-refine/scripts/record_<ios|macos>_probe.py init-session \
+     python3 ${CLAUDE_PLUGIN_ROOT}/skills/ui-capture/scripts/autorefine.py capture <ios|macos> init-session \
        --runs-root .auto-refine/runs \
        --task "<task-name>" \
        --product "<product-name>" \
@@ -71,13 +71,13 @@ Drive the target only through its real event path, as a person or the device wou
    - For iOS/iPadOS Simulator or device targets:
 
      ```bash
-     python3 ${CLAUDE_PLUGIN_ROOT}/skills/auto-refine/scripts/autorefine.py capture build-ios-probe --sdk iphonesimulator --arch arm64
+     python3 ${CLAUDE_PLUGIN_ROOT}/skills/ui-capture/scripts/autorefine.py capture build-ios-probe --sdk iphonesimulator --arch arm64
      ```
 
    - For macOS AppKit targets (`mouse`, `keyboard`, `gesture`, `scroll`, `appkit_anim`, `ca_anim`, `window`, `metal_draw`):
 
      ```bash
-     python3 ${CLAUDE_PLUGIN_ROOT}/skills/auto-refine/scripts/autorefine.py capture build-macos-probe --sdk macosx --arch arm64
+     python3 ${CLAUDE_PLUGIN_ROOT}/skills/ui-capture/scripts/autorefine.py capture build-macos-probe --sdk macosx --arch arm64
      ```
 
      Never download, compile, install, or request permissions for `~/Library/Application Support/AutoRefine/AutoRefineMacRecorder.app` during capture. When `autorefine.py capture macos doctor` or `autorefine.py capture macos record-case` exits non-zero, stop and report its exit code and output to the parent agent.
@@ -86,7 +86,7 @@ Drive the target only through its real event path, as a person or the device wou
    - **iOS / iPadOS Simulator runs**: invoke `autorefine.py capture ios record-case`:
 
      ```bash
-     python3 ${CLAUDE_PLUGIN_ROOT}/skills/auto-refine/scripts/autorefine.py capture ios record-case \
+     python3 ${CLAUDE_PLUGIN_ROOT}/skills/ui-capture/scripts/autorefine.py capture ios record-case \
        --run-dir "$run_dir" \
        --case-id "<case_id>" \
        --udid "<udid>" \
@@ -112,7 +112,7 @@ Drive the target only through its real event path, as a person or the device wou
    - **macOS AppKit runs**: invoke `autorefine.py capture macos record-case`:
 
      ```bash
-     python3 ${CLAUDE_PLUGIN_ROOT}/skills/auto-refine/scripts/autorefine.py capture macos record-case \
+     python3 ${CLAUDE_PLUGIN_ROOT}/skills/ui-capture/scripts/autorefine.py capture macos record-case \
        --run-dir "$run_dir" \
        --case-id "<case_id>" \
        --probe-mode direct \
@@ -122,7 +122,7 @@ Drive the target only through its real event path, as a person or the device wou
 
      Pass `--probe-mode harness` when `<test_command...>` is a Python/UI driver script that spawns the `.app` with `DYLD_INSERT_LIBRARIES=$AUTO_REFINE_PROBE_DYLIB` and `AUTO_REFINE_PROBE_LOG`.
      - **Keyboard ergonomics (`macos`):** When the bound exploration path tests macOS keyboard ergonomics or focus traversal, drive the app with `cua-driver` `hotkey` / `press_key` actions—exercising `Cmd+W`, `Cmd+,`, `Esc`, `Tab` / `Shift+Tab`, `Return`, `Space`, and arrow keys (`Up`/`Down`/`Left`/`Right`)—so `AutoRefineMacContinuityProbe` records `key` events in `probe.jsonl` alongside the synchronized frames.
-   - **HTML prototypes / wireframes & Web targets**: capture locked HTML prototypes via `node ${CLAUDE_PLUGIN_ROOT}/skills/auto-refine/scripts/web_capture/html_capture.mjs --session-dir "$session_dir" --spec <spec.json> --out <out_dir> --mode <inventory|static|interaction>` (which enforces locked snapshot containment, delivers real Playwright clicks/keys, steps finite animations from `document.getAnimations()` across their full `endTime` without artificial duration caps, purges stale capture files, and writes `motion.json` + `input_events.jsonl`). For standalone Web app targets, write the standard `cases/<case_id>/` files (`video.mp4`, `recording_meta.json` with positive `target_fps`, `test.log`, `input_events.jsonl`, and optional `probe.jsonl`) and register them in `run_manifest.json`.
+   - **HTML prototypes / wireframes & Web targets**: capture locked HTML prototypes via `node ${CLAUDE_PLUGIN_ROOT}/skills/ui-capture/scripts/web_capture/html_capture.mjs --session-dir "$session_dir" --spec <spec.json> --out <out_dir> --mode <inventory|static|interaction>` (which enforces locked snapshot containment, delivers real Playwright clicks/keys, steps finite animations from `document.getAnimations()` across their full `endTime` without artificial duration caps, purges stale capture files, and writes `motion.json` + `input_events.jsonl`). For standalone Web app targets, write the standard `cases/<case_id>/` files (`video.mp4`, `recording_meta.json` with positive `target_fps`, `test.log`, `input_events.jsonl`, and optional `probe.jsonl`) and register them in `run_manifest.json`.
 
 4. **Slice Remotely (When Offloaded) & Return Compact Handoff**
    - When running inside an isolated external worker or VM, run `autorefine.py capture slice --run-dir "$run_dir"` inside the guest so the host only runs `autorefine.py capture slice --rebase-only --run-dir "$host_run_dir"` after retrieving the artifacts.

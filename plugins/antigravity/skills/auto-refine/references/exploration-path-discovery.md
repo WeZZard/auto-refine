@@ -19,7 +19,7 @@
 Initialize the map once per session (automatically seeded with the permanent virtual `{"id": "entry", "kind": "entry"}` node, which has no screen, no environment, and no dataset):
 
 ```bash
-python3 "$SKILL_SCRIPTS/autorefine.py exploration-map" init --map "$session_dir/exploration_map.json"
+python3 "$SKILL_SCRIPTS/autorefine.py" exploration-map init --map "$session_dir/exploration_map.json"
 ```
 
 ### Graph Ontology (`nodes[]` + `edges[]`)
@@ -34,25 +34,25 @@ python3 "$SKILL_SCRIPTS/autorefine.py exploration-map" init --map "$session_dir/
 - **Captures & linkage:** Attach `source_capture`, `initial_capture`, and `final_capture` directly on each edge (`record-capture`), link `behavior_ids[]` to `behaviors.json`, and store defects separately in `<session_dir>/defects.json` referencing `node_ids[]`, `edge_ids[]`, and `behavior_ids[]`.
 
 ```bash
-python3 "$SKILL_SCRIPTS/autorefine.py exploration-map" upsert-node \
+python3 "$SKILL_SCRIPTS/autorefine.py" exploration-map upsert-node \
   --map "$session_dir/exploration_map.json" \
   --node-id "s0" --screen "devices_canvas" --title "Devices" \
   --environment-json '{"appearance":"light","window_size":"1280x800","network":"online"}' \
   --dataset-id "standard_devices"
 
-python3 "$SKILL_SCRIPTS/autorefine.py exploration-map" upsert-edge \
+python3 "$SKILL_SCRIPTS/autorefine.py" exploration-map upsert-edge \
   --map "$session_dir/exploration_map.json" \
   --edge-id "e0" --kind launch --from-node "entry" --to-node "s0" \
   --behavior-ids "devices_list_loads" --status pending
 
-python3 "$SKILL_SCRIPTS/autorefine.py exploration-map" upsert-edge \
+python3 "$SKILL_SCRIPTS/autorefine.py" exploration-map upsert-edge \
   --map "$session_dir/exploration_map.json" \
   --edge-id "e1" --kind ui_action --from-node "s0" --to-node "s1" \
   --action "Select MacBook-Air" \
   --surface-json '{"kind":"responder_chain","target":"selectDevice:"}' \
   --behavior-ids "device_panel_open" --status pending
 
-python3 "$SKILL_SCRIPTS/autorefine.py exploration-map" upsert-edge \
+python3 "$SKILL_SCRIPTS/autorefine.py" exploration-map upsert-edge \
   --map "$session_dir/exploration_map.json" \
   --edge-id "e2" --kind environment_change --from-node "s1" --to-node "s2" \
   --delta-json '{"appearance":"dark","window_size":"760x800"}' \
@@ -62,6 +62,6 @@ python3 "$SKILL_SCRIPTS/autorefine.py exploration-map" upsert-edge \
 Validate single-root reachability from `entry` and inspect summary coverage at any time:
 
 ```bash
-python3 "$SKILL_SCRIPTS/autorefine.py exploration-map" validate --map "$session_dir/exploration_map.json"
-python3 "$SKILL_SCRIPTS/autorefine.py exploration-map" summary --map "$session_dir/exploration_map.json"
+python3 "$SKILL_SCRIPTS/autorefine.py" exploration-map validate --map "$session_dir/exploration_map.json"
+python3 "$SKILL_SCRIPTS/autorefine.py" exploration-map summary --map "$session_dir/exploration_map.json"
 ```

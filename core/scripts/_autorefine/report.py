@@ -670,15 +670,11 @@ class MediaPackager:
         }
 
 
-class GraphLayoutEngine:
-    """Projects exploration map v2 artifacts and computes 4-stage Sugiyama layered layouts."""
+class GraphTopologyBuilder:
+    """Projects exploration map v2 artifacts and builds screen-level graph topology for client-side Dagre layout."""
 
     NODE_W = 196
     NODE_H = 58
-    COL_GAP = 84
-    ROW_GAP = 26
-    PAD_X = 48
-    PAD_Y = 48
 
     @classmethod
     def _capture_to_snapshot(cls, capture: Any) -> dict[str, Any] | None:
@@ -837,45 +833,6 @@ class GraphLayoutEngine:
         }
 
     @classmethod
-    def tarjan_sccs(cls, nodes: list[str], adj: dict[str, list[str]]) -> list[list[str]]:
-        """Compute strongly connected components deterministically in Tarjan order."""
-        node_set, idx_counter = set(nodes), 0
-        indices: dict[str, int] = {}
-        lowlink: dict[str, int] = {}
-        stack: list[str] = []
-        on_stack: set[str] = set()
-        sccs: list[list[str]] = []
-
-        def strongconnect(v: str) -> None:
-            nonlocal idx_counter
-            indices[v] = lowlink[v] = idx_counter
-            idx_counter += 1
-            stack.append(v)
-            on_stack.add(v)
-            for w in adj.get(v, ()):
-                if w not in node_set:
-                    continue
-                if w not in indices:
-                    strongconnect(w)
-                    lowlink[v] = min(lowlink[v], lowlink[w])
-                elif w in on_stack:
-                    lowlink[v] = min(lowlink[v], indices[w])
-            if lowlink[v] == indices[v]:
-                comp: list[str] = []
-                while True:
-                    w = stack.pop()
-                    on_stack.remove(w)
-                    comp.append(w)
-                    if w == v:
-                        break
-                sccs.append(comp)
-
-        for sid in nodes:
-            if sid not in indices:
-                strongconnect(sid)
-        return sccs
-
-    @classmethod
     def _collect_topology(cls, screens: list[dict[str, Any]], paths: list[dict[str, Any]]) -> dict[str, Any]:
         screen_meta: dict[str, dict[str, Any]] = {}
         appearance_order: list[str] = []
@@ -958,36 +915,23 @@ class GraphLayoutEngine:
         for u, v in topo_order:
             solid_adj[u].append(v)
 
-        solid_reachable, queue = {effective_root}, [effective_root]
-        while queue:
-            for nxt in solid_adj[queue.pop(0)]:
-                if nxt not in solid_reachable:
-                    solid_reachable.add(nxt)
-                    queue.append(nxt)
+        def _mark_reachable(start: str, visited: set[str]) -> None:
+            queue = [start]
+            visited.add(start)
+            while queue:
+                cur = queue.pop(0)
+                for nxt in solid_adj.get(cur, ()):
+                    if nxt not in visited:
+                        visited.add(nxt)
+                        queue.append(nxt)
 
+        reachable: set[str] = set()
+        _mark_reachable(effective_root, reachable)
         direct_order: list[tuple[str, str]] = []
-        non_solid = [sid for sid in appearance_order if sid not in solid_reachable]
-        if not non_solid:
-            return direct_order
-
-        sccs = cls.tarjan_sccs(non_solid, solid_adj)
-        comp_of = {sid: cid for cid, comp in enumerate(sccs) for sid in comp}
-        comp_indeg = {cid: 0 for cid in range(len(sccs))}
-        non_solid_set = set(non_solid)
-        for u, v in topo_order:
-            if u in non_solid_set and v in non_solid_set and comp_of[u] != comp_of[v]:
-                comp_indeg[comp_of[v]] += 1
-
-        app_rank_map = {sid: i for i, sid in enumerate(appearance_order)}
-        direct_rank_map = {sid: i for i, sid in enumerate(direct_entry_order)}
-        for cid, comp in enumerate(sccs):
-            if comp_indeg[cid] != 0:
+        candidates = [*direct_entry_order, *appearance_order]
+        for target_sid in candidates:
+            if target_sid in reachable:
                 continue
-            direct_candidates = [sid for sid in comp if sid in direct_entry_paths]
-            if direct_candidates:
-                target_sid = min(direct_candidates, key=lambda sid: direct_rank_map[sid])
-            else:
-                target_sid = min(comp, key=lambda sid: app_rank_map[sid])
             pair = (effective_root, target_sid)
             if pair not in topo_map:
                 topo_map[pair] = {
@@ -996,175 +940,8 @@ class GraphLayoutEngine:
                     "actions": ["Direct entry (skipped launch flow)"],
                 }
                 direct_order.append(pair)
+            _mark_reachable(target_sid, reachable)
         return direct_order
-
-    @classmethod
-    def _break_cycles_and_assign_layers(
-        cls, *, effective_root: str, appearance_order: list[str],
-        screen_meta: dict[str, dict[str, Any]], paths: list[dict[str, Any]],
-        all_edge_pairs: list[tuple[str, str]],
-    ) -> tuple[list[tuple[str, str, tuple[str, str], bool]], dict[str, int]]:
-        raw_adj: dict[str, list[str]] = {sid: [] for sid in appearance_order}
-        raw_indeg: dict[str, int] = {sid: 0 for sid in appearance_order}
-        for u, v in all_edge_pairs:
-            raw_adj[u].append(v)
-            raw_indeg[v] += 1
-
-        dfs_seeds = [effective_root]
-        for cand in (
-            *[sid for sid in appearance_order if raw_indeg[sid] == 0],
-            *[str(p.get("entry_screen") or "") for p in paths],
-            *appearance_order,
-        ):
-            if cand and cand in screen_meta and cand not in dfs_seeds:
-                dfs_seeds.append(cand)
-
-        color = {sid: 0 for sid in appearance_order}
-        reversed_pairs: set[tuple[str, str]] = set()
-
-        def dfs(u: str) -> None:
-            color[u] = 1
-            for v in raw_adj[u]:
-                if color[v] == 1:
-                    reversed_pairs.add((u, v))
-                elif color[v] == 0:
-                    dfs(v)
-            color[u] = 2
-
-        for seed in dfs_seeds:
-            if color[seed] == 0:
-                dfs(seed)
-
-        dag_edges: list[tuple[str, str, tuple[str, str], bool]] = []
-        dag_succs: dict[str, list[str]] = {sid: [] for sid in appearance_order}
-        dag_preds: dict[str, list[str]] = {sid: [] for sid in appearance_order}
-        for pair in all_edge_pairs:
-            is_rev = pair in reversed_pairs
-            du, dv = (pair[1], pair[0]) if is_rev else pair
-            if du != dv:
-                dag_edges.append((du, dv, pair, is_rev))
-                if dv not in dag_succs[du]:
-                    dag_succs[du].append(dv)
-                    dag_preds[dv].append(du)
-
-        indeg = {sid: len(dag_preds[sid]) for sid in appearance_order}
-        topo_seq: list[str] = []
-        zero_q = [sid for sid in dfs_seeds if indeg[sid] == 0]
-        while zero_q:
-            u = zero_q.pop(0)
-            topo_seq.append(u)
-            for v in dag_succs[u]:
-                indeg[v] -= 1
-                if indeg[v] == 0:
-                    zero_q.append(v)
-
-        layer_of = {sid: 0 for sid in appearance_order}
-        for u in topo_seq:
-            for v in dag_succs[u]:
-                layer_of[v] = max(layer_of[v], layer_of[u] + 1)
-        for u in reversed(topo_seq):
-            if u != effective_root and not dag_preds[u] and dag_succs[u]:
-                layer_of[u] = max(layer_of[u], min(layer_of[c] for c in dag_succs[u]) - 1)
-
-        min_layer = min(layer_of.values())
-        if min_layer != 0:
-            for sid in layer_of:
-                layer_of[sid] -= min_layer
-        return (dag_edges, layer_of)
-
-    @classmethod
-    def _order_layers_and_place_nodes(
-        cls, *, appearance_order: list[str],
-        dag_edges: list[tuple[str, str, tuple[str, str], bool]], layer_of: dict[str, int],
-    ) -> tuple[dict[int, list[str]], set[str], list[dict[str, Any]], dict[str, tuple[float, float]], int, int]:
-        max_layer = max(layer_of.values())
-        layer_items: dict[int, list[str]] = {layer: [] for layer in range(max_layer + 1)}
-        for sid in appearance_order:
-            layer_items[layer_of[sid]].append(sid)
-
-        is_virtual: set[str] = set()
-        edge_chains: list[dict[str, Any]] = []
-        seg_next: dict[str, list[str]] = {sid: [] for sid in appearance_order}
-        seg_prev: dict[str, list[str]] = {sid: [] for sid in appearance_order}
-
-        for edge_idx, (du, dv, orig_pair, is_rev) in enumerate(dag_edges):
-            lu, lv = layer_of[du], layer_of[dv]
-            if lv <= lu:
-                raise AssertionError(f"DAG edge {du} -> {dv} violated topological layer order ({lu} -> {lv})")
-            chain = [du]
-            for layer in range(lu + 1, lv):
-                vid = f"__v_{edge_idx}_{layer}"
-                is_virtual.add(vid)
-                layer_of[vid] = layer
-                layer_items[layer].append(vid)
-                seg_next[vid], seg_prev[vid] = [], []
-                chain.append(vid)
-            chain.append(dv)
-            for a, b in zip(chain, chain[1:]):
-                seg_next[a].append(b)
-                seg_prev[b].append(a)
-            edge_chains.append({"orig": orig_pair, "reversed": is_rev, "chain": chain})
-
-        for _ in range(6):
-            for layer_range, neighbor_offset, adj_map in (
-                (range(1, max_layer + 1), -1, seg_prev),
-                (range(max_layer - 1, -1, -1), 1, seg_next),
-            ):
-                for layer in layer_range:
-                    nbr_pos = {nid: idx for idx, nid in enumerate(layer_items[layer + neighbor_offset])}
-                    cur_pos = {nid: idx for idx, nid in enumerate(layer_items[layer])}
-
-                    def _barycenter_key(nid: str) -> tuple[float, int, int]:
-                        nbrs = [nbr_pos[n] for n in adj_map.get(nid, []) if n in nbr_pos]
-                        bary = (sum(nbrs) / len(nbrs)) if nbrs else float(cur_pos[nid])
-                        return (bary, 1 if nid in is_virtual else 0, cur_pos[nid])
-
-                    layer_items[layer].sort(key=_barycenter_key)
-
-        col_step, row_step = cls.NODE_W + cls.COL_GAP, cls.NODE_H + cls.ROW_GAP
-        canvas_w = max(560, (max_layer + 1) * cls.NODE_W + max(0, max_layer) * cls.COL_GAP + 2 * cls.PAD_X)
-        canvas_h = max(240, max(len(items) for items in layer_items.values()) * row_step - cls.ROW_GAP + 2 * cls.PAD_Y)
-
-        coords: dict[str, tuple[float, float]] = {}
-        for layer in range(max_layer + 1):
-            items = layer_items[layer]
-            col_height = len(items) * row_step - (cls.ROW_GAP if items else 0)
-            start_y = max(float(cls.PAD_Y), (canvas_h - col_height) / 2.0)
-            x = float(cls.PAD_X + layer * col_step)
-            for idx, nid in enumerate(items):
-                coords[nid] = (x, start_y + idx * row_step)
-
-        for layer in range(1, max_layer + 1):
-            items = layer_items[layer]
-            if not items:
-                continue
-            x = coords[items[0]][0]
-            desired: list[float] = []
-            for nid in items:
-                preds = seg_prev.get(nid, [])
-                if len(preds) == 1 and len(seg_next.get(preds[0], [])) == 1:
-                    desired.append(coords[preds[0]][1])
-                else:
-                    desired.append(coords[nid][1])
-
-            for idx in range(1, len(desired)):
-                desired[idx] = max(desired[idx], desired[idx - 1] + row_step)
-
-            max_allowed = canvas_h - cls.PAD_Y - cls.NODE_H
-            if desired[-1] > max_allowed:
-                shift = desired[-1] - max_allowed
-                desired = [y - shift for y in desired]
-                for idx in range(len(desired) - 2, -1, -1):
-                    desired[idx] = min(desired[idx], desired[idx + 1] - row_step)
-
-            for idx, nid in enumerate(items):
-                y_val = max(float(cls.PAD_Y), desired[idx])
-                if idx > 0:
-                    y_val = max(y_val, coords[items[idx - 1]][1] + row_step)
-                coords[nid] = (x, y_val)
-
-        canvas_h = max(canvas_h, int(round(max(coords[nid][1] + cls.NODE_H for nid in coords) + cls.PAD_Y)))
-        return (layer_items, is_virtual, edge_chains, coords, int(round(canvas_w)), int(round(canvas_h)))
 
     @classmethod
     def _ranked_path_ids(cls, screen_id: str, paths: list[dict[str, Any]]) -> list[str]:
@@ -1193,14 +970,14 @@ class GraphLayoutEngine:
         return [pid for _, pid in sorted(candidates, key=lambda item: item[0])]
 
     @classmethod
-    def compute_layout(
+    def build_topology(
         cls, screens: list[dict[str, Any]], paths: list[dict[str, Any]], root_screen: str | None = None
     ) -> dict[str, Any]:
-        """Compute a 4-stage Sugiyama layered directed graph layout anchored at `root_screen`."""
+        """Build screen-level graph topology consumed by vendored `@dagrejs/dagre` in `report.js`."""
         topo = cls._collect_topology(screens, paths)
         screen_meta, appearance_order = topo["screen_meta"], topo["appearance_order"]
         if not appearance_order:
-            return {"nodes": [], "edges": [], "width": 560, "height": 240}
+            return {"root_screen": "", "node_w": cls.NODE_W, "node_h": cls.NODE_H, "nodes": [], "edges": []}
 
         resolved_root = str(root_screen or "").strip()
         if resolved_root in screen_meta:
@@ -1216,77 +993,51 @@ class GraphLayoutEngine:
             topo_order=topo_order, direct_entry_paths=topo["direct_entry_paths"],
             direct_entry_order=topo["direct_entry_order"],
         )
-        dag_edges, layer_of = cls._break_cycles_and_assign_layers(
-            effective_root=effective_root, appearance_order=appearance_order, screen_meta=screen_meta,
-            paths=paths, all_edge_pairs=topo_order + direct_order,
-        )
-        layer_items, is_virtual, edge_chains, coords, canvas_w, canvas_h = cls._order_layers_and_place_nodes(
-            appearance_order=appearance_order, dag_edges=dag_edges, layer_of=layer_of
-        )
 
         defect_counts = topo["defect_counts"]
         nodes_out = [
             {
-                "screen_id": nid, "title": str(screen_meta[nid]["title"] or nid), "layer": layer,
-                "x": round(coords[nid][0], 1), "y": round(coords[nid][1], 1), "w": cls.NODE_W, "h": cls.NODE_H,
-                "is_root": nid == effective_root, "defect_count": defect_counts.get(nid, 0),
-                "path_ids": cls._ranked_path_ids(nid, paths),
+                "screen_id": sid,
+                "title": str(screen_meta[sid]["title"] or sid),
+                "w": cls.NODE_W,
+                "h": cls.NODE_H,
+                "is_root": sid == effective_root,
+                "defect_count": defect_counts.get(sid, 0),
+                "path_ids": cls._ranked_path_ids(sid, paths),
             }
-            for layer in range(max(layer_items) + 1)
-            for nid in layer_items[layer]
-            if nid not in is_virtual
+            for sid in appearance_order
         ]
 
         edges_out: list[dict[str, Any]] = []
-        for item in edge_chains:
-            orig_u, orig_v = item["orig"]
-            info, is_rev = topo_map[(orig_u, orig_v)], bool(item["reversed"])
-            chain = list(reversed(item["chain"])) if is_rev else item["chain"]
-            if is_rev:
-                ux, uy = coords[orig_u]
-                vx, vy = coords[orig_v]
-                y_arch = max(18.0, min(uy, vy) - 34.0)
-                points = [
-                    [round(ux + cls.NODE_W * 0.5, 1), round(uy, 1)],
-                    [round(ux + cls.NODE_W * 0.5, 1), round(y_arch, 1)],
-                    [round(vx + cls.NODE_W * 0.5, 1), round(y_arch, 1)],
-                    [round(vx + cls.NODE_W * 0.5, 1), round(vy, 1)],
-                ]
-            else:
-                points = []
-                last_idx = len(chain) - 1
-                for idx, nid in enumerate(chain):
-                    if idx == 0:
-                        x_offset = float(cls.NODE_W)
-                    elif idx == last_idx:
-                        x_offset = 0.0
-                    else:
-                        x_offset = cls.NODE_W * 0.5
-                    points.append([round(coords[nid][0] + x_offset, 1), round(coords[nid][1] + cls.NODE_H * 0.5, 1)])
+        for pair in topo_order + direct_order:
+            info = topo_map[pair]
             edges_out.append({
-                "from": orig_u, "to": orig_v, "edge_kind": str(info.get("edge_kind") or "transition"),
-                "path_ids": list(info["path_ids"]), "action": info["actions"][0] if info["actions"] else "navigate",
-                "reversed": is_rev, "points": points,
+                "from": str(info["from"]),
+                "to": str(info["to"]),
+                "edge_kind": str(info.get("edge_kind") or "transition"),
+                "path_ids": list(info["path_ids"]),
+                "action": info["actions"][0] if info["actions"] else "navigate",
             })
 
         for u in appearance_order:
             loop = topo["self_loop_map"].get(u)
             if not loop:
                 continue
-            ux, uy = coords[u]
-            y_top = round(max(12.0, uy - 26.0), 1)
             edges_out.append({
-                "from": u, "to": u, "edge_kind": "self_loop", "path_ids": list(loop["path_ids"]),
-                "action": loop["actions"][0] if loop["actions"] else "inspect", "reversed": True,
-                "points": [
-                    [round(ux + cls.NODE_W * 0.72, 1), round(uy, 1)],
-                    [round(ux + cls.NODE_W * 0.85, 1), y_top],
-                    [round(ux + cls.NODE_W * 0.28, 1), y_top],
-                    [round(ux + cls.NODE_W * 0.28, 1), round(uy, 1)],
-                ],
+                "from": u,
+                "to": u,
+                "edge_kind": "self_loop",
+                "path_ids": list(loop["path_ids"]),
+                "action": loop["actions"][0] if loop["actions"] else "inspect",
             })
 
-        return {"nodes": nodes_out, "edges": edges_out, "width": canvas_w, "height": canvas_h}
+        return {
+            "root_screen": effective_root,
+            "node_w": cls.NODE_W,
+            "node_h": cls.NODE_H,
+            "nodes": nodes_out,
+            "edges": edges_out,
+        }
 
 
 class ReportBuilder:
@@ -1929,18 +1680,20 @@ class ReportBuilder:
     @classmethod
     def render_offline_html(cls, model: dict[str, Any]) -> str:
         """Render 100% offline self-contained interactive HTML comparison report from static templates."""
-        if "graph_layout" not in model:
-            layout = GraphLayoutEngine.compute_layout(
+        if "graph_topology" not in model and "graph_layout" not in model:
+            topology = GraphTopologyBuilder.build_topology(
                 list(model.get("screens") or []), list(model.get("paths") or []),
                 root_screen=str(model.get("root_screen") or "") or None,
             )
-            model = {**model, "graph_layout": layout}
+            model = {**model, "graph_topology": topology}
         app_title = sanitize_display_label(model.get("app_name") or "Auto Refine", "Auto Refine")
         payload_json = json.dumps(model, ensure_ascii=False).replace("</", "<\\/")
+        dagre_js = _read_template("dagre.min.js").replace("</", "<\\/")
         return (
             _read_template("report.html")
             .replace("{{TITLE_ESCAPED}}", html.escape(f"{app_title} — Before / After Comparison Report"), 1)
             .replace("/*__REPORT_CSS__*/", _read_template("report.css"), 1)
+            .replace("/*__DAGRE_JS__*/", dagre_js, 1)
             .replace("/*__REPORT_JS__*/", _read_template("report.js"), 1)
             .replace("{{PAYLOAD_JSON}}", payload_json, 1)
         )
@@ -2003,7 +1756,7 @@ class ReportBuilder:
             if not diag["valid"]:
                 raise ValueError("Invalid exploration_map.json (single-root validation failed): " + "; ".join(diag["errors"]))
 
-            projected = GraphLayoutEngine.project_v2_session(self.session_dir, raw_map)
+            projected = GraphTopologyBuilder.project_v2_session(self.session_dir, raw_map)
             root_screen = str(projected["root_screen"] or "")
 
             gen_id = f"gen-{dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:8]}"
@@ -2027,9 +1780,13 @@ class ReportBuilder:
                 )
                 display_profile = DisplaySpecResolver.resolve_for_session(self.session_dir, projected, packaged_paths)
                 screens = list(projected.get("screens") or [])
-                graph_layout = GraphLayoutEngine.compute_layout(screens, packaged_paths, root_screen=root_screen or None)
-                if len(graph_layout["nodes"]) != len(screens):
-                    raise AssertionError(f"Graph layout node count ({len(graph_layout['nodes'])}) != screens_total ({len(screens)}).")
+                graph_topology = GraphTopologyBuilder.build_topology(
+                    screens, packaged_paths, root_screen=root_screen or None
+                )
+                if len(graph_topology["nodes"]) != len(screens):
+                    raise AssertionError(
+                        f"Graph topology node count ({len(graph_topology['nodes'])}) != screens_total ({len(screens)})."
+                    )
 
                 published_at = utc_now_iso()
                 model: dict[str, Any] = {
@@ -2038,7 +1795,7 @@ class ReportBuilder:
                     "platform": projected.get("platform") or "", "root_screen": root_screen,
                     "discovery_sources": list(projected.get("discovery_sources") or []), "generated_at": published_at,
                     "device_display": display_profile, "screens": screens, "paths": packaged_paths, "rounds": packaged_rounds,
-                    "rounds_explicit": rounds_explicit, "graph_layout": graph_layout,
+                    "rounds_explicit": rounds_explicit, "graph_topology": graph_topology,
                     "stats": {
                         "screens_total": len(screens), "paths_total": len(packaged_paths),
                         "paths_passed": sum(1 for p in packaged_paths if p["status"] == "passed"),
@@ -2136,9 +1893,8 @@ safe_video_dimensions = MediaPackager.safe_video_dimensions
 frames_visually_differ = MediaPackager.frames_visually_differ
 detect_diff_annotations = MediaPackager.detect_diff_annotations
 
-project_v2_session_for_report = GraphLayoutEngine.project_v2_session
-tarjan_sccs = GraphLayoutEngine.tarjan_sccs
-compute_layered_graph_layout = GraphLayoutEngine.compute_layout
+project_v2_session_for_report = GraphTopologyBuilder.project_v2_session
+build_report_graph_topology = GraphTopologyBuilder.build_topology
 
 _load_baseline_divergences = ReportBuilder._load_baseline_divergences
 reconstruct_session_rounds = ReportBuilder.reconstruct_rounds

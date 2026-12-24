@@ -406,15 +406,14 @@ class ReportAndHubContractTests(unittest.TestCase):
         target = write_text(os.path.join(tmp, "payload.bin"), "123456789")
         replacement = write_text(os.path.join(tmp, "payload_short.bin"), "abc")
 
-        real_stat = os.stat
+        real_fstat = os.fstat
         swapped = {"done": False}
 
-        def _swap_after_stat(path: object, *args: object, **kwargs: object) -> os.stat_result:
-            res = real_stat(path, *args, **kwargs)
-            if not swapped["done"] and os.path.abspath(str(path)) == os.path.abspath(target):
+        def _swap_during_fstat(fd: int) -> os.stat_result:
+            if not swapped["done"]:
                 swapped["done"] = True
                 os.replace(replacement, target)
-            return res
+            return real_fstat(fd)
 
         # Build a minimal in-memory handler instance to test _serve_file_with_ranges directly.
         handler = ReportHubHandler.__new__(ReportHubHandler)
@@ -428,14 +427,113 @@ class ReportAndHubContractTests(unittest.TestCase):
 
         handler._write_head = _capture_head  # type: ignore[method-assign]
 
-        with mock.patch("os.stat", side_effect=_swap_after_stat):
+        with mock.patch("os.fstat", side_effect=_swap_during_fstat):
             handler._serve_file_with_ranges(target, head_only=False)
 
+        self.assertTrue(swapped["done"], "Fault injection must actually replace target after open() and before fstat()")
         self.assertEqual(len(recorded_head), 1)
         status, advertised_len = recorded_head[0]
         body = handler.wfile.getvalue()
         self.assertEqual(status, 200)
-        self.assertEqual(advertised_len, len(body))
+        self.assertEqual(advertised_len, 9)
+        self.assertEqual(body, b"123456789")
+
+    def test_offline_html_inlines_dagre_and_computes_non_overlapping_graph_layout(self) -> None:
+        import json
+        import re
+        import subprocess
+        from _autorefine.report import GraphTopologyBuilder, render_offline_html
+
+        screens = [
+            {"screen_id": "__entry__", "title": "Entry"},
+            {"screen_id": "home", "title": "Home"},
+            {"screen_id": "detail", "title": "Detail"},
+            {"screen_id": "orphan", "title": "Orphan"},
+        ]
+        paths = [
+            {
+                "path_id": "e1", "title": "Launch", "entry_screen": "__entry__", "focus_screen": "home",
+                "steps": [{"from_screen": "__entry__", "to_screen": "home", "action": "Launch"}],
+                "defects": [{"scene_screen": "home"}],
+            },
+            {
+                "path_id": "e2", "title": "Open Detail", "entry_screen": "home", "focus_screen": "detail",
+                "steps": [
+                    {"from_screen": "home", "to_screen": "detail", "action": "Open"},
+                    {"from_screen": "detail", "to_screen": "detail", "action": "Refresh"},
+                ],
+                "defects": [],
+            },
+            {
+                "path_id": "e3", "title": "Back Home", "entry_screen": "detail", "focus_screen": "home",
+                "steps": [{"from_screen": "detail", "to_screen": "home", "action": "Back"}],
+                "defects": [],
+            },
+            {
+                "path_id": "e4", "title": "Direct Orphan", "entry_screen": "orphan", "focus_screen": "orphan",
+                "direct_entry": True, "steps": [], "defects": [],
+            },
+        ]
+        topology = GraphTopologyBuilder.build_topology(screens, paths, root_screen="__entry__")
+        html_doc = render_offline_html(
+            {
+                "session_id": "dagre-test",
+                "app_name": "DagreDemo",
+                "platform": "macOS",
+                "root_screen": "__entry__",
+                "screens": screens,
+                "paths": paths,
+                "rounds": [],
+                "graph_topology": topology,
+                "stats": {"screens_total": 4, "paths_total": 4, "paths_passed": 4, "defects_total": 0, "defects_fixed": 0},
+            }
+        )
+        self.assertIn("computeDagreLayout", html_doc)
+        self.assertIn("graphlib", html_doc)
+
+        script_blocks = re.findall(r"<script>\s*([\s\S]*?)\s*</script>", html_doc)
+        self.assertGreaterEqual(len(script_blocks), 2)
+        dagre_block = script_blocks[-2]
+        report_block = script_blocks[-1]
+        fn_match = re.search(r"function computeDagreLayout[\s\S]*?\n  \}\n", report_block)
+        path_match = re.search(r"function buildEdgeSvgPath[\s\S]*?\n  \}\n", report_block)
+        self.assertIsNotNone(fn_match)
+        self.assertIsNotNone(path_match)
+
+        node_script = (
+            "const vm = require('vm');\n"
+            "const payload = JSON.parse(process.argv[1]);\n"
+            "const ctx = { structuredClone: globalThis.structuredClone, Math, Number, String, Array, Map, Object };\n"
+            "vm.runInNewContext(payload.dagre + '\\n' + payload.fn + '\\n' + payload.pathFn + "
+            "'\\nglobalThis.__res = { computeDagreLayout, buildEdgeSvgPath };', ctx);\n"
+            "const layout = ctx.__res.computeDagreLayout(payload.topology);\n"
+            "const svgPaths = layout.edges.map(e => ctx.__res.buildEdgeSvgPath(e.points, e.reversed, e.edge_kind));\n"
+            "process.stdout.write(JSON.stringify({ layout, svgPaths }));\n"
+        )
+        proc = subprocess.run(
+            ["node", "-e", node_script, json.dumps({"dagre": dagre_block, "fn": fn_match.group(0), "pathFn": path_match.group(0), "topology": topology})],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        result = json.loads(proc.stdout)
+        layout = result["layout"]
+        self.assertEqual(len(layout["nodes"]), 4)
+        self.assertEqual(len(layout["edges"]), 5)
+        self.assertTrue(all(bool(d) for d in result["svgPaths"]))
+
+        # Verify no two placed node boxes overlap.
+        nodes = layout["nodes"]
+        for i, a in enumerate(nodes):
+            for b in nodes[i + 1 :]:
+                separated = (
+                    a["x"] + a["w"] <= b["x"]
+                    or b["x"] + b["w"] <= a["x"]
+                    or a["y"] + a["h"] <= b["y"]
+                    or b["y"] + b["h"] <= a["y"]
+                )
+                self.assertTrue(separated, f"Nodes overlap: {a} vs {b}")
 
 
 if __name__ == "__main__":

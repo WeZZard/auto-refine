@@ -1,4 +1,15 @@
 {
   "platform": "claude-code",
-  "read_image_tool": "Read"
+  "read_image_tool": "Read",
+  "modules": [
+    "primitives",
+    "ledgers",
+    "work_queue",
+    "exploration_map",
+    "slicer",
+    "capture",
+    "session",
+    "audit",
+    "report"
+  ]
 }

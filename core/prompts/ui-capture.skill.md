@@ -59,7 +59,7 @@ Drive the target only through its real event path, as a person or the device wou
    - Otherwise allocate the next `run-<N>` directory using `autorefine.py capture ios init-session` (`ios`/`ipados`) or `autorefine.py capture macos init-session` (`macos`):
 
      ```bash
-     python3 {{SCRIPT_PREFIX}}/record_<ios|macos>_probe.py init-session \
+     python3 {{SCRIPT_PREFIX}}/autorefine.py capture <ios|macos> init-session \
        --runs-root .auto-refine/runs \
        --task "<task-name>" \
        --product "<product-name>" \

@@ -8,6 +8,7 @@ import errno
 import hashlib
 import os
 import platform
+import re
 import signal
 import subprocess
 import sys
@@ -92,6 +93,9 @@ def _terminate_group(proc: subprocess.Popen[Any]) -> None:
 # ---------------------------------------------------------------------------
 
 
+_CANONICAL_ITEM_FILE_RE = re.compile(r"^([0-9]{8})\.json$")
+
+
 class QueueStore:
     """Persistent file-backed store, locking, retention pruning, and heartbeat checks for one queue."""
 
@@ -103,7 +107,6 @@ class QueueStore:
             raise QueueError("queue_name must be a non-empty string")
         self.queue_name = clean_name
         self._writer = writer or self.write_json_atomic
-        self._lock_depth = 0
 
     @classmethod
     def host_machine_id(cls) -> str:
@@ -221,26 +224,32 @@ class QueueStore:
             "hb": base.with_suffix(".hb"), "runner_log": base.with_suffix(".runner.log"),
         }
 
+    @staticmethod
+    def _canonical_seq_from_path(path: Path) -> int | None:
+        match = _CANONICAL_ITEM_FILE_RE.match(path.name)
+        if not match:
+            return None
+        seq = int(match.group(1))
+        return seq if seq >= 1 else None
+
     @contextlib.contextmanager
     def lock(self) -> Iterator[None]:
-        """Re-entrant critical section for reading and changing this queue's items."""
-        if self._lock_depth > 0:
-            self._lock_depth += 1
-            try:
-                yield
-            finally:
-                self._lock_depth -= 1
-            return
+        """Thread-safe, per-thread re-entrant critical section for reading and changing this queue's items."""
         self.items_dir.mkdir(parents=True, exist_ok=True)
         with locked_file(str(self.queue_dir / "queue")):
-            self._lock_depth += 1
-            try:
-                yield
-            finally:
-                self._lock_depth -= 1
+            yield
 
     def read_item(self, seq: int) -> dict[str, Any] | None:
-        return _read_json_safe(self.item_paths(seq)["json"])
+        if isinstance(seq, bool) or not isinstance(seq, int) or seq < 1:
+            return None
+        data = _read_json_safe(self.item_paths(seq)["json"])
+        if data is None:
+            return None
+        try:
+            self._validate_item_ownership(data, expected_seq=seq)
+        except QueueError:
+            return None
+        return data
 
     def _validate_item_ownership(self, item: dict[str, Any], *, expected_seq: int | None = None) -> int:
         item_queue = str(item.get("queue") or "").strip()
@@ -275,16 +284,12 @@ class QueueStore:
     def _highest_existing_seq(self) -> int:
         highest = 0
         if self.items_dir.is_dir():
-            for path in self.items_dir.glob("*.json"):
-                if path.name.startswith("."):
+            for path in self.items_dir.iterdir():
+                if not path.is_file():
                     continue
-                if path.stem.isdigit():
-                    highest = max(highest, int(path.stem))
-                data = _read_json_safe(path)
-                if isinstance(data, dict):
-                    raw_seq = data.get("seq")
-                    if isinstance(raw_seq, int) and not isinstance(raw_seq, bool):
-                        highest = max(highest, raw_seq)
+                canonical_seq = self._canonical_seq_from_path(path)
+                if canonical_seq is not None:
+                    highest = max(highest, canonical_seq)
         return highest
 
     def allocate_seq(self) -> int:
@@ -305,15 +310,17 @@ class QueueStore:
         if not self.items_dir.is_dir():
             return []
         loaded: list[dict[str, Any]] = []
-        for path in self.items_dir.glob("*.json"):
-            if path.name.startswith("."):
+        for path in sorted(self.items_dir.iterdir()):
+            if not path.is_file():
+                continue
+            canonical_seq = self._canonical_seq_from_path(path)
+            if canonical_seq is None:
                 continue
             data = _read_json_safe(path)
             if data is None:
                 continue
-            expected_seq = int(path.stem) if path.stem.isdigit() else None
             try:
-                self._validate_item_ownership(data, expected_seq=expected_seq)
+                self._validate_item_ownership(data, expected_seq=canonical_seq)
             except QueueError:
                 continue
             loaded.append(data)
@@ -326,19 +333,22 @@ class QueueStore:
             kept: list[dict[str, Any]] = []
             for item in items:
                 seq = self._validate_item_ownership(item)
-                if item.get("state") in ("queued", "running") and not self.runner_alive(item, now):
-                    if item.get("pgid"):
+                canonical = self.read_item(seq)
+                if canonical is None:
+                    continue
+                if canonical.get("state") in ("queued", "running") and not self.runner_alive(canonical, now):
+                    if canonical.get("pgid"):
                         with contextlib.suppress(ProcessLookupError, PermissionError):
-                            os.killpg(int(item["pgid"]), signal.SIGKILL)
-                    item.update(state="abandoned", finished_at=now)
-                    self.write_item(item)
+                            os.killpg(int(canonical["pgid"]), signal.SIGKILL)
+                    canonical.update(state="abandoned", finished_at=now)
+                    self.write_item(canonical)
 
-                if item.get("state") in TERMINAL_STATES and now - float(item.get("finished_at") or now) > RETENTION_SEC:
+                if canonical.get("state") in TERMINAL_STATES and now - float(canonical.get("finished_at") or now) > RETENTION_SEC:
                     for path in self.item_paths(seq).values():
                         with contextlib.suppress(OSError):
                             path.unlink()
                     continue
-                kept.append(item)
+                kept.append(canonical)
             return kept
 
     def pruned_items(self) -> list[dict[str, Any]]:

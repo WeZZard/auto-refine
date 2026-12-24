@@ -72,6 +72,60 @@ class SessionLifecycleTests(unittest.TestCase):
         pointer = read_json(os.path.join(repo_dir, ".auto-refine", "active_session.json"))
         self.assertEqual(pointer["state_path"], good_boot["state_path"])
 
+    def test_same_second_bootstrap_allocates_distinct_session_and_failed_second_preserves_first(self) -> None:
+        config_path = self.builder.project()
+        repo_dir = os.path.dirname(os.path.dirname(config_path))
+        source_a = write_text(os.path.join(repo_dir, "source_a.html"), "<p>Source A</p>")
+        source_b = write_text(os.path.join(repo_dir, "source_b.html"), "<p>Source B</p>")
+        frozen_now = "2026-12-24T12:00:00Z"
+
+        first = self.builder.bootstrap(
+            config_path,
+            "--mode", "rounds", "--rounds", "2",
+            "--source-path", source_a, "--source-kind", "prototype",
+            "--instruction", "First session.",
+            "--now", frozen_now,
+            task="same-second",
+        )
+        first_dir = first["session_dir"]
+        self.assertTrue(os.path.isdir(first_dir))
+
+        # A second successful bootstrap in the same second must allocate its own distinct session directory.
+        second = self.builder.bootstrap(
+            config_path,
+            "--mode", "rounds", "--rounds", "2",
+            "--source-path", source_b, "--source-kind", "prototype",
+            "--instruction", "Second session.",
+            "--now", frozen_now,
+            task="same-second",
+        )
+        self.assertNotEqual(first_dir, second["session_dir"])
+        self.assertTrue(os.path.isfile(os.path.join(first_dir, "brief.json")))
+        self.assertTrue(os.path.isfile(os.path.join(second["session_dir"], "brief.json")))
+
+        # A failing bootstrap in the same second must never delete either previously created session directory.
+        bad_proto_dir = self.builder.path("same_sec_bad_proto")
+        os.makedirs(bad_proto_dir)
+        outside = write_text(self.builder.path("same_sec_outside.js"), "SECRET")
+        os.symlink(outside, os.path.join(bad_proto_dir, "leak.js"))
+        bad_html = write_text(os.path.join(bad_proto_dir, "index.html"), '<script src="leak.js"></script>')
+
+        with self.assertRaises(ValueError):
+            self.builder.bootstrap(
+                config_path,
+                "--mode", "rounds", "--rounds", "2",
+                "--source-path", bad_html, "--source-kind", "prototype",
+                "--instruction", "Failing third session.",
+                "--now", frozen_now,
+                task="same-second",
+            )
+
+        self.assertTrue(os.path.isdir(first_dir))
+        self.assertTrue(os.path.isfile(os.path.join(first_dir, "brief.json")))
+        self.assertTrue(os.path.isfile(os.path.join(first_dir, "source", "lock_manifest.json")))
+        self.assertTrue(os.path.isdir(second["session_dir"]))
+        self.assertTrue(os.path.isfile(os.path.join(second["session_dir"], "brief.json")))
+
 
 if __name__ == "__main__":
     unittest.main()

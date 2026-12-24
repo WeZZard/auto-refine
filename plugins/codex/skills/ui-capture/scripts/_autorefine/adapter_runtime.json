@@ -1,4 +1,10 @@
 {
   "platform": "codex",
-  "read_image_tool": "view_image"
+  "read_image_tool": "view_image",
+  "modules": [
+    "primitives",
+    "work_queue",
+    "slicer",
+    "capture"
+  ]
 }

@@ -86,19 +86,21 @@ class ReportAtomicPublicationTests(unittest.TestCase):
             self.assertEqual(fh.read(), orig_media)
         self.assertFalse([f for f in os.listdir(report_dir) if f.endswith(".tmp")])
 
-        # Case 3: os.replace fails mid-publication (must never leave mixed new HTML + old Markdown or leaked .tmp).
+        # Case 3: os.replace fails on current.json commit (must preserve previous generation and clean up new dir).
         real_replace = os.replace
-        replace_calls = {"count": 0}
+        failed = {"done": False}
 
-        def _fail_second_replace(src: str, dst: str) -> None:
-            replace_calls["count"] += 1
-            if replace_calls["count"] == 2:
-                raise OSError("simulated replace failure")
+        def _fail_current_pointer_replace(src: str, dst: str) -> None:
+            if not failed["done"] and os.path.basename(dst) == "current.json":
+                failed["done"] = True
+                raise OSError("simulated current.json replace failure")
             real_replace(src, dst)
 
-        with mock.patch("os.replace", side_effect=_fail_second_replace):
+        with mock.patch("os.replace", side_effect=_fail_current_pointer_replace):
             with self.assertRaises(OSError):
                 build_report(session_dir=sdir)
+
+        self.assertTrue(failed["done"], "Fault injection must trigger on current.json os.replace commit")
 
         current_ptr = os.path.join(report_dir, "current.json")
         self.assertTrue(os.path.isfile(current_ptr))

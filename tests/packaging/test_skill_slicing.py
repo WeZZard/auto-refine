@@ -138,6 +138,86 @@ class SkillSlicingTests(unittest.TestCase):
         self.assertEqual(run_proc.returncode, 0, run_proc.stderr)
         self.assertIn("PACKAGED_OK", run_proc.stdout)
 
+    def test_sliced_cli_advertises_and_dispatches_only_installed_module_commands(self) -> None:
+        clean_env = {"PATH": os.environ["PATH"]}
+        group_to_module = {
+            "session": "session",
+            "behaviors": "ledgers",
+            "defects": "ledgers",
+            "exploration-map": "exploration_map",
+            "capture": "capture",
+            "audit": "audit",
+            "report": "report",
+            "work-queue": "work_queue",
+        }
+
+        for platform in PLATFORMS:
+            for skill_name, spec in _load_skills_manifest().items():
+                cli_path = os.path.join(PLUGINS_DIR, platform, "skills", skill_name, "scripts", "autorefine.py")
+                installed = set(spec["modules"])
+                expected_groups = [grp for grp, mod in group_to_module.items() if mod in installed]
+                omitted_groups = [grp for grp, mod in group_to_module.items() if mod not in installed]
+
+                help_proc = subprocess.run(
+                    [sys.executable, cli_path, "--help"],
+                    env=clean_env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(help_proc.returncode, 0, help_proc.stderr)
+                for grp in expected_groups:
+                    with self.subTest(platform=platform, skill=skill_name, advertised=grp):
+                        self.assertIn(grp, help_proc.stdout)
+                        sub_help = subprocess.run(
+                            [sys.executable, cli_path, grp, "--help"],
+                            env=clean_env,
+                            capture_output=True,
+                            text=True,
+                            check=False,
+                        )
+                        self.assertEqual(sub_help.returncode, 0, sub_help.stderr)
+
+                for grp in omitted_groups:
+                    with self.subTest(platform=platform, skill=skill_name, omitted=grp):
+                        self.assertNotIn(f"  {grp}", help_proc.stdout)
+                        omitted_proc = subprocess.run(
+                            [sys.executable, cli_path, grp, "--help"],
+                            env=clean_env,
+                            capture_output=True,
+                            text=True,
+                            check=False,
+                        )
+                        self.assertEqual(
+                            omitted_proc.returncode,
+                            2,
+                            f"Expected exit 2 for omitted group '{grp}' in {platform}/{skill_name}; "
+                            f"got {omitted_proc.returncode}: {omitted_proc.stderr}",
+                        )
+                        self.assertNotIn("ModuleNotFoundError", omitted_proc.stderr)
+                        self.assertNotIn("Traceback", omitted_proc.stderr)
+
+                if "session" in installed and "report" not in installed:
+                    with self.subTest(platform=platform, skill=skill_name, omitted="session finalize"):
+                        sess_help = subprocess.run(
+                            [sys.executable, cli_path, "session", "--help"],
+                            env=clean_env,
+                            capture_output=True,
+                            text=True,
+                            check=False,
+                        )
+                        self.assertEqual(sess_help.returncode, 0, sess_help.stderr)
+                        self.assertNotIn("finalize", sess_help.stdout)
+                        fin_proc = subprocess.run(
+                            [sys.executable, cli_path, "session", "finalize", "--help"],
+                            env=clean_env,
+                            capture_output=True,
+                            text=True,
+                            check=False,
+                        )
+                        self.assertEqual(fin_proc.returncode, 2, fin_proc.stderr)
+                        self.assertNotIn("ModuleNotFoundError", fin_proc.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

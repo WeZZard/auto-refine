@@ -1,4 +1,10 @@
 {
   "platform": "claude-code",
-  "read_image_tool": "Read"
+  "read_image_tool": "Read",
+  "modules": [
+    "primitives",
+    "work_queue",
+    "slicer",
+    "capture"
+  ]
 }

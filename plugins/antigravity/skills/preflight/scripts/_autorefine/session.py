@@ -1148,8 +1148,8 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from _autorefine.primitives import (
-    allocate_session_and_run, ensure_auto_refine_gitignore, load_json, locked_file,
-    parse_clock_or_iso, resolve_now, save_json, slugify,
+    allocate_session_and_run, ensure_auto_refine_gitignore, format_session_id, load_json, locked_file,
+    parse_clock_or_iso, reserve_new_session_dir, resolve_now, save_json, slugify,
 )
 from _autorefine.ledgers import init_defects_file, summarize_behaviors, summarize_defects
 from _autorefine.exploration_map import init_exploration_map, load_map
@@ -1729,14 +1729,17 @@ class SessionController:
         devices = cfg.get("target_devices") or []
         device = args.device.strip() or (str(devices[0]) if isinstance(devices, list) and devices else "")
 
-        manifest = allocate_session_and_run(
-            runs_root=args.runs_root, task=args.task, product=product,
-            platform=platform, tz_name=args.tz, device=device,
-        )
-        session_dir = os.path.abspath(manifest["session_dir"])
+        base_session_id = format_session_id(args.task, product, platform, args.tz)
+        session_id, session_dir = reserve_new_session_dir(args.runs_root, base_session_id)
+        created_session_dir = session_dir
         state_path = os.path.join(session_dir, "state.json")
 
         try:
+            manifest = allocate_session_and_run(
+                runs_root=args.runs_root, task=args.task, product=product,
+                platform=platform, tz_name=args.tz, session_id=session_id,
+                session_dir=session_dir, device=device,
+            )
             state, now = cls.build_initial_state(args, state_path, allow_pending_config=allow_pending)
             ensure_auto_refine_gitignore(state_path)
 
@@ -1773,8 +1776,9 @@ class SessionController:
                 if os.path.isdir(project_path) else baseline_path
             )
             manifest_payload = write_session_manifest(session_dir, baseline_ref=baseline_ref)
-        except Exception:
-            shutil.rmtree(session_dir, ignore_errors=True)
+        except BaseException:
+            if created_session_dir and os.path.exists(created_session_dir):
+                shutil.rmtree(created_session_dir, ignore_errors=True)
             raise
 
         ActiveSessionPointer.write(state_path, now.isoformat())
@@ -2523,7 +2527,10 @@ def _add_brief_subcommands(sub: argparse._SubParsersAction) -> None:
     p_init.add_argument("--named-references-json", default=None)
     p_init.set_defaults(func=_brief_cmd_init)
 
-    p_lock = sub.add_parser("lock-source", help="Copy and hash source paths into <session_dir>/source/snapshot.")
+    p_lock = sub.add_parser(
+        "lock-source",
+        help="Copy and hash source paths into <session_dir>/source/snapshots/<sha256[:16]>/.",
+    )
     p_lock.add_argument("--session-dir", required=True)
     p_lock.add_argument("--source-path", action="append", default=[])
     p_lock.add_argument("--kind", choices=list(VALID_SOURCE_KINDS), default=None)

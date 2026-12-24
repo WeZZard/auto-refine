@@ -18,7 +18,7 @@ Internally, every `auto-refine` session follows one general model with two input
 - **Verbatim instructions & named references:** Store every user quote word for word in `instructions[]` (`--instruction "<exact quote>"`), never paraphrased. Record third-party visual references mentioned by name in `named_references[]` (never as `source`).
 
 ```bash
-python3 "$SKILL_SCRIPTS/autorefine.py session" init \
+python3 "$SKILL_SCRIPTS/autorefine.py" session init-brief \
   --session-dir "$session_dir" \
   --source-kind prototype \
   --source-path "artifacts/design/studio.html" \
@@ -90,8 +90,8 @@ Operate the locked prototype directly and write four focused JSON files under `<
 - On incremental sync runs, record only the behaviors inside this run's incremental scope (plus carried `pending_items`); `behaviors.json` stays ephemeral and is never committed to Git.
 
 ```bash
-python3 "$SKILL_SCRIPTS/autorefine.py behaviors" init --session-dir "$session_dir"
-python3 "$SKILL_SCRIPTS/autorefine.py behaviors" upsert \
+python3 "$SKILL_SCRIPTS/autorefine.py" behaviors init --session-dir "$session_dir"
+python3 "$SKILL_SCRIPTS/autorefine.py" behaviors upsert \
   --session-dir "$session_dir" \
   --behavior-id "device_panel_open" \
   --edge-id "e1" \
@@ -123,7 +123,7 @@ In Job 1 sessions (`source.kind == "prototype"`):
 2. Prepare blind observer and gated two-judge jobs grouped by `edge_id`:
 
    ```bash
-   python3 "$SKILL_SCRIPTS/autorefine.py audit" prepare \
+   python3 "$SKILL_SCRIPTS/autorefine.py" audit prepare \
      --session-dir "$session_dir" \
      --source-captures "$session_dir/source/captures" \
      --app-run-dir "$run_dir"

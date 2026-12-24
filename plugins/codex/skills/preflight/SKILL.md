@@ -6,7 +6,7 @@ description: >-
 
 # Preflight
 
-Resolve `SKILL_SCRIPTS` to the `scripts/` directory adjacent to this `SKILL.md` file (for example, `SKILL_SCRIPTS="/path/to/auto-refine/skills/auto-refine/scripts"`), while keeping `.auto-refine/...` paths relative to the target repository root.
+Resolve `SKILL_SCRIPTS` to the `scripts/` directory adjacent to this `SKILL.md` file (for example, `SKILL_SCRIPTS="/path/to/auto-refine/skills/preflight/scripts"`), while keeping `.auto-refine/...` paths relative to the target repository root.
 
 ## 1. Source & Target Capture Capability Gate (Fail Closed)
 

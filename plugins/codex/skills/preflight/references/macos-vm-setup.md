@@ -17,7 +17,7 @@ Run this mandatory two-stage gate before Step 3 whenever `platform == "macos"` s
 - Read the user's current instructions and machine-local preferences at `~/.config/auto-refine/macos-env.json` via `python3 <SCRIPT_PREFIX>/autorefine.py capture macos env-config --show`. NEVER store personal VM paths or host-local topology inside shared `.auto-refine/config.json`.
 - Check `declined_vm_recommendation`: when `true`, do NOT re-prompt or recommend switching to an isolated VM unless the user explicitly asks to revisit VM setup (clearing the preference with `env-config --clear-vm-decline`). If the user declines a VM recommendation during `CK-1`, persist `python3 <SCRIPT_PREFIX>/autorefine.py capture macos env-config --decline-vm`.
 - Proactively detect available macOS virtualization (local hypervisors such as Tart, UTM, Parallels, VMware, VirtualBuddy, or Lume, as well as `mcp-relay` via read-only `relay_probe(scope="host")` and `relay_acquisition_capabilities`). Do NOT use `relay_search` to assume `~/Library/Application Support/AutoRefine/AutoRefineMacRecorder.app` is missing because image scanners only catalog `/Applications`.
-- When selecting among `mcp-relay` cluster images, pipe candidates through `python3 <SCRIPT_PREFIX>/autorefine.py capture macos rank-images --input - [--required-os <ver>]` (preferring `required_os` match, full node sync `synced_nodes == total_nodes` and `synced_ratio`, newest OS version, and highest `acquirable` capacity) and audit replication parity via `python3 <SCRIPT_PREFIX>/autorefine.py capture macos audit-cluster-sync --input - [--image <line>] [--format table]`, completing image sync on lagging nodes before opening general scheduling and restricting leases to synced nodes only.
+- When selecting among `mcp-relay` cluster images, inspect `relay_probe` output directly—preferring images that match the required macOS version, have full node replication sync (`synced_nodes == total_nodes`), are on the newest OS release, and offer the highest acquirable capacity—and restrict leases to synced nodes only.
 - Persist any confirmed mode (`local`, `isolated-vm`, `physical-mac`), `--provider`, `--target`, and `--os-version` (for example `macos26` or `macos27`) via `env-config --mode ... [--os-version ...]`. `macos-env.json` isolates per-target verification records under `<mode>:<provider_scope>:<provider>:<target>:<os_version>` so migrating from a single-host VM to a cluster (`migration_recheck_required`), switching OS versions, or falling back to `local` preserves independent verification state.
 
 ### Stage B (`CK-2` — Target-Scoped Read-Only Doctor & Probe Compatibility)
@@ -115,7 +115,9 @@ A daily `doctor` run launches a separate recorder instance through LaunchService
      <key>ProgramArguments</key>
      <array>
        <string><PYTHON3></string>
-       <string><SCRIPT_PREFIX>/autorefine.py capture macos</string>
+       <string><SCRIPT_PREFIX>/autorefine.py</string>
+       <string>capture</string>
+       <string>macos</string>
        <string>doctor</string>
      </array>
      <key>EnvironmentVariables</key>
@@ -237,12 +239,7 @@ defaults delete "$plist" "<RECORDER_KEY>"
 - `auto-refine` scripts and skills **MUST NOT** modify `TCC.db` or `replayd` approval stores, and **MUST NOT** run the `RO` options themselves; every target image or host is verified strictly through `autorefine.py capture macos doctor` in an unlocked GUI session with zero-credential hygiene checks passing before promotion.
 - On MDM-managed macOS 15.1+ fleets, suggest `RO-3` (an MDM Restrictions profile with `forceBypassScreenCaptureAlert = true`) to suppress recurring system capture confirmation dialogs across clones.
 - In orchestrated VM fleets (`mcp-relay`), `cua-driver` (accessibility/GUI input and optional screenshot gate) and `AutoRefineMacRecorder.app` (60 fps `CLOCK_UPTIME_RAW` recording in `~/Library/Application Support/AutoRefine/`) serve complementary roles and coexist in the same image.
-- **Cluster Image Ranking (`rank-images`) & Multi-Node Sync Audit (`audit-cluster-sync`):** When selecting among `mcp-relay` cluster images, pipe `relay_probe` output into:
-  ```bash
-  python3 <SCRIPT_PREFIX>/autorefine.py capture macos rank-images --input - [--required-os <ver>]
-  python3 <SCRIPT_PREFIX>/autorefine.py capture macos audit-cluster-sync --input - [--image <line>] [--stale-hours 24] [--format table]
-  ```
-  Candidates are ordered by `required_os` match first, then full node sync (`synced_nodes == total_nodes` and `synced_ratio`), then newest OS version, and finally highest `acquirable` capacity. `audit-cluster-sync` identifies `lagging`, `missing`, and `unreachable` nodes, flags stale lag exceeding `--stale-hours`, and lists `eligible_lease_instances` containing synced hosts only so lagging nodes are warmed up or synced before general scheduling.
+- **Cluster Image Selection & Node Sync Hygiene:** When selecting among `mcp-relay` cluster images, inspect `relay_probe` output to prefer images matching the required macOS version with full node sync (`synced_nodes == total_nodes`), newest OS version, and highest acquirable capacity. Verify lagging, missing, or unreachable nodes are synced before opening general scheduling, and restrict leases to synced hosts only.
 - **Interactive VNC Console Assistance (`isolated-vm` only):** When `doctor` exits `15` (`system_consent_modal_present`) on a VM guest, offer interactive VNC console assistance (`relay_console_open` / `relay_console_resolve` / `relay_console_cancel`) **ONLY** when `relay_acquisition_capabilities` confirms interactive VNC console support for that VM (so the user clicks **Allow** themselves; agents **MUST NOT** click **Allow** on the user's behalf). Otherwise—such as local hypervisors without relay VNC console, offline/air-gapped VMs, or `physical-mac` hosts—fall back to standard offline VM GUI or local-display instructions.
 
 ## 3. Standalone Remote Physical Test Macs (`physical-mac`)

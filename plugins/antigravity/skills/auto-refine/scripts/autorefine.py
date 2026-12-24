@@ -4,21 +4,58 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 from typing import Any
 
-_USAGE = """usage: autorefine.py <group> <subcommand> [options]
+_GROUP_SPECS: tuple[tuple[str, str, str], ...] = (
+    ("session", "session", "Manage config, brief, source lock, guidelines, baselines, pacing, and finalization"),
+    ("behaviors", "ledgers", "Manage observed BDD behaviors in <session_dir>/behaviors.json"),
+    ("defects", "ledgers", "Manage standalone tracked defects in <session_dir>/defects.json"),
+    ("exploration-map", "exploration_map", "Manage single-root exploration state graphs in exploration_map.json"),
+    ("capture", "capture", "Build probes, run iOS/macOS capture, pack/unpack workspace, slice frames, verify integrity"),
+    ("audit", "audit", "Prepare blind observer/judge jobs and reconcile paired verdicts"),
+    ("report", "report", "Build versioned offline comparison reports and manage the HTTP Range report hub"),
+    ("work-queue", "work_queue", "Manage machine-local FIFO test and per-target merge queues"),
+)
+_GROUP_TO_MODULE: dict[str, str] = {group: module for group, module, _ in _GROUP_SPECS}
 
-Command groups:
-  session          Manage config, brief, source lock, guidelines, baselines, pacing, and finalization
-  behaviors        Manage observed BDD behaviors in <session_dir>/behaviors.json
-  defects          Manage standalone tracked defects in <session_dir>/defects.json
-  exploration-map  Manage single-root exploration state graphs in exploration_map.json
-  capture          Build probes, run iOS/macOS capture, pack/unpack workspace, slice frames, verify integrity
-  audit            Prepare blind observer/judge jobs and reconcile paired verdicts
-  report           Build versioned offline comparison reports and manage the HTTP Range report hub
-  work-queue       Manage machine-local FIFO test and per-target merge queues
-"""
+
+def _installed_modules() -> set[str]:
+    pkg_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_autorefine")
+    if not os.path.isdir(pkg_dir):
+        return set()
+    on_disk = {
+        os.path.splitext(fn)[0]
+        for fn in os.listdir(pkg_dir)
+        if fn.endswith(".py") and fn != "__init__.py" and os.path.isfile(os.path.join(pkg_dir, fn))
+    }
+    runtime_path = os.path.join(pkg_dir, "adapter_runtime.json")
+    if os.path.isfile(runtime_path):
+        try:
+            with open(runtime_path, "r", encoding="utf-8") as fh:
+                payload = json.load(fh)
+            declared = payload.get("modules")
+            if isinstance(declared, list) and all(isinstance(m, str) for m in declared):
+                return on_disk & set(declared)
+        except (OSError, ValueError):
+            pass
+    return on_disk
+
+
+def _format_usage(installed: set[str]) -> str:
+    lines = ["usage: autorefine.py <group> <subcommand> [options]", "", "Command groups:"]
+    has_report = "report" in installed
+    for group, module, desc in _GROUP_SPECS:
+        if module not in installed:
+            continue
+        effective_desc = (
+            "Manage config, brief, source lock, guidelines, baselines, and pacing"
+            if group == "session" and not has_report
+            else desc
+        )
+        lines.append(f"  {group:<16} {effective_desc}")
+    return "\n".join(lines)
 
 
 def _cmd_session_finalize(args: Any) -> int:
@@ -41,15 +78,25 @@ def _cmd_session_finalize(args: Any) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    installed = _installed_modules()
+    usage = _format_usage(installed)
     raw = list(sys.argv[1:] if argv is None else argv)
     if not raw or raw[0] in ("-h", "--help"):
-        print(_USAGE.rstrip())
+        print(usage)
         return 0
 
     group, rest = raw[0], raw[1:]
+    required_module = _GROUP_TO_MODULE.get(group)
+    if required_module is None:
+        print(f"Error: unknown command group '{group}'.\n\n{usage}", file=sys.stderr)
+        return 2
+    if required_module not in installed:
+        print(f"Error: command group '{group}' is not available in this skill slice.\n\n{usage}", file=sys.stderr)
+        return 2
+
     if group == "session":
         from _autorefine.session import cli_main
-        return cli_main(rest, finalize_handler=_cmd_session_finalize)
+        return cli_main(rest, finalize_handler=_cmd_session_finalize if "report" in installed else None)
     if group == "behaviors":
         from _autorefine.ledgers import behaviors_cli_main
         return behaviors_cli_main(rest)
@@ -72,7 +119,7 @@ def main(argv: list[str] | None = None) -> int:
         from _autorefine.work_queue import cli_main
         return cli_main(rest)
 
-    print(f"Error: unknown command group '{group}'.\n\n{_USAGE.rstrip()}", file=sys.stderr)
+    print(f"Error: unknown command group '{group}'.\n\n{usage}", file=sys.stderr)
     return 2
 
 

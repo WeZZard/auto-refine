@@ -297,7 +297,7 @@ def slug_variants(raw: Any) -> list[str]:
     return list(dict.fromkeys(x for x in (val, hyph, hyph.replace("-", "_")) if x))
 
 
-def _format_session_id(task: str, product: str, platform: str, tz_name: str = "UTC") -> str:
+def format_session_id(task: str, product: str, platform: str, tz_name: str = "UTC") -> str:
     base_dt, tz_clean = dt.datetime.now(dt.timezone.utc), tz_name.strip()
     stamp = (
         base_dt.strftime("%Y%m%dT%H%M%SZ")
@@ -305,6 +305,24 @@ def _format_session_id(task: str, product: str, platform: str, tz_name: str = "U
         else base_dt.astimezone(ZoneInfo(tz_clean)).strftime("%Y%m%dT%H%M%S%z")
     )
     return f"{slugify(task, 'task')}-{slugify(product, 'product')}-{slugify(platform, 'platform')}-{stamp}"
+
+
+_format_session_id = format_session_id
+
+
+def reserve_new_session_dir(runs_root: str, base_session_id: str) -> tuple[str, str]:
+    """Atomically reserve a brand-new exclusive session directory under `runs_root`."""
+    root_abs = os.path.abspath(runs_root)
+    os.makedirs(root_abs, exist_ok=True)
+    suffix = 0
+    while True:
+        cand_id = base_session_id if suffix == 0 else f"{base_session_id}-{suffix + 1}"
+        cand_dir = os.path.abspath(os.path.join(root_abs, cand_id))
+        try:
+            os.makedirs(cand_dir, exist_ok=False)
+            return (cand_id, cand_dir)
+        except FileExistsError:
+            suffix += 1
 
 
 def _allocate_next_run_dir(session_dir: str) -> tuple[int, str]:

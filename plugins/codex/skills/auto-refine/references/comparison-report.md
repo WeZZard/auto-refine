@@ -10,7 +10,7 @@ To ensure clean Before/After comparisons survive intermediate retries and raw-fr
    - Immediately after the first verified capture of an edge, attach `initial_capture` (and `source_capture` when comparing against a prototype) via `autorefine.py exploration-map record-capture`. `initial_capture` is preserved across retries unless `--overwrite` is passed.
 
    ```bash
-   python3 "$SKILL_SCRIPTS/autorefine.py exploration-map" record-capture \
+   python3 "$SKILL_SCRIPTS/autorefine.py" exploration-map record-capture \
      --map "$session_dir/exploration_map.json" \
      --edge-id "e1" --slot initial_capture \
      --capture-json '{"run_dir":"run-1","case_id":"e1","frames":["run-1/slices/e1/window_1/frame_00010.png"],"settled_frame":"run-1/slices/e1/window_1/frame_00010.png"}'
@@ -23,7 +23,7 @@ To ensure clean Before/After comparisons survive intermediate retries and raw-fr
    - Attach `--source-frame` when comparing against a prototype so the offline report renders a 3-up `Prototype | Before | After` view.
 
    ```bash
-   python3 "$SKILL_SCRIPTS/autorefine.py defects" record \
+   python3 "$SKILL_SCRIPTS/autorefine.py" defects record \
      --session-dir "$session_dir" \
      --defect-id "toolbar_clip" \
      --round-id "round_01" --wave 1 \
@@ -41,7 +41,7 @@ To ensure clean Before/After comparisons survive intermediate retries and raw-fr
    - Then attach `final_capture` and set the edge `passed` on `exploration_map.json`:
 
    ```bash
-   python3 "$SKILL_SCRIPTS/autorefine.py defects" record \
+   python3 "$SKILL_SCRIPTS/autorefine.py" defects record \
      --session-dir "$session_dir" \
      --defect-id "toolbar_clip" \
      --status fixed \
@@ -50,12 +50,12 @@ To ensure clean Before/After comparisons survive intermediate retries and raw-fr
      --fix-summary "Switch toolbar stack spacing to compact breakpoint below 820pt." \
      --changed-files "Sources/DetailToolbarView.swift"
 
-   python3 "$SKILL_SCRIPTS/autorefine.py exploration-map" record-capture \
+   python3 "$SKILL_SCRIPTS/autorefine.py" exploration-map record-capture \
      --map "$session_dir/exploration_map.json" \
      --edge-id "e2" --slot final_capture \
      --capture "run-3/slices/e2/visual/frame_00070.png"
 
-   python3 "$SKILL_SCRIPTS/autorefine.py exploration-map" set-edge-status \
+   python3 "$SKILL_SCRIPTS/autorefine.py" exploration-map set-edge-status \
      --map "$session_dir/exploration_map.json" \
      --edge-id "e2" --status passed
    ```
@@ -65,7 +65,7 @@ To ensure clean Before/After comparisons survive intermediate retries and raw-fr
 Run `autorefine.py report build` at every wave checkpoint and during final wrap-up:
 
 ```bash
-python3 "$SKILL_SCRIPTS/autorefine.py report build" --session-dir "$session_dir"
+python3 "$SKILL_SCRIPTS/autorefine.py" report build --session-dir "$session_dir"
 ```
 
 Outputs under `<session_dir>/report/` (staged into an immutable generation directory `report/generations/<gen_id>/` and committed atomically via a pure JSON pointer `report/current.json` with zero symlinks, so any mid-build failure leaves the previously published report and its media completely intact):

@@ -135,11 +135,13 @@ def _populate_sliced_skill(
 
     tmpl_text = read_text(os.path.join(prompts_dir, str(spec["prompt"])))
     label = f"plugins/{adapter['platform']}/skills/{skill_name}/SKILL.md"
+    script_root_note = str(adapter["script_root_note"]).replace("{{SKILL_NAME}}", skill_name)
+    script_prefix = str(adapter["script_prefix"]).replace("{{SKILL_NAME}}", skill_name)
     skill_md = render_template(
         tmpl_text,
         {
-            "SCRIPT_ROOT_NOTE": adapter["script_root_note"],
-            "SCRIPT_PREFIX": adapter["script_prefix"],
+            "SCRIPT_ROOT_NOTE": script_root_note,
+            "SCRIPT_PREFIX": script_prefix,
             "ASK_USER_NOTE": adapter["ask_user_note"],
             "ASK_PICKER_NOTE": adapter["ask_picker_note"],
             "PAIRED_DISPATCH_BLOCK": adapter["paired_dispatch_block"],
@@ -177,6 +179,7 @@ def _populate_sliced_skill(
             {
                 "platform": adapter["platform"],
                 "read_image_tool": adapter["raw_read_image_tool"],
+                "modules": modules,
             },
         )
         for mod_name in modules:

@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import errno
+import json
 import os
 import signal
+import threading
 import time
 import unittest
 
@@ -223,6 +225,108 @@ class WorkQueueStatusIsolationTests(unittest.TestCase):
             seq_file.write_text("corrupted\n", encoding="utf-8")
             allocated = store.allocate_seq()
             self.assertEqual(allocated, 2)
+
+    def test_shared_queue_store_instance_serializes_concurrent_threads(self) -> None:
+        tmp = make_temp_dir(self)
+        qroot = os.path.join(tmp, "queues")
+        with mock.patch.dict(os.environ, {ENV_ROOT: qroot}):
+            store = work_queue.QueueStore(TEST_QUEUE)
+            first_inside = threading.Event()
+            state_guard = threading.Lock()
+            active_count = 0
+            max_active = 0
+            errors: list[BaseException] = []
+
+            def _first_holder() -> None:
+                nonlocal active_count, max_active
+                try:
+                    with store.lock():
+                        with state_guard:
+                            active_count += 1
+                            max_active = max(max_active, active_count)
+                        first_inside.set()
+                        time.sleep(0.15)
+                        with state_guard:
+                            active_count -= 1
+                except BaseException as exc:  # pragma: no cover - surfaced below
+                    errors.append(exc)
+
+            def _second_contender() -> None:
+                nonlocal active_count, max_active
+                try:
+                    self.assertTrue(first_inside.wait(timeout=5.0))
+                    with store.lock():
+                        with state_guard:
+                            active_count += 1
+                            max_active = max(max_active, active_count)
+                        time.sleep(0.05)
+                        with state_guard:
+                            active_count -= 1
+                except BaseException as exc:  # pragma: no cover - surfaced below
+                    errors.append(exc)
+
+            t1 = threading.Thread(target=_first_holder)
+            t2 = threading.Thread(target=_second_contender)
+            t1.start()
+            t2.start()
+            t1.join(timeout=10.0)
+            t2.join(timeout=10.0)
+
+            self.assertEqual(errors, [])
+            self.assertEqual(max_active, 1, "Two threads sharing one QueueStore instance entered lock() concurrently")
+
+    def test_queue_store_ignores_noncanonical_files_and_recovers_seq_above_corrupt_canonical_file(self) -> None:
+        tmp = make_temp_dir(self)
+        qroot = os.path.join(tmp, "queues")
+        with mock.patch.dict(os.environ, {ENV_ROOT: qroot}):
+            store = work_queue.QueueStore(TEST_QUEUE)
+            paths_live = store.item_paths(1)
+            paths_live["log"].parent.mkdir(parents=True, exist_ok=True)
+            paths_live["log"].write_text("live log\n", encoding="utf-8")
+            live_item = {
+                "id": "test.1",
+                "seq": 1,
+                "queue": TEST_QUEUE,
+                "label": "live_item",
+                "command": ["true"],
+                "cwd": tmp,
+                "timeout_sec": 60.0,
+                "state": "running",
+                "exit_code": None,
+                "submitted_at": time.time(),
+                "started_at": time.time(),
+                "finished_at": None,
+                "submitter_pid": os.getpid(),
+                "runner_pid": os.getpid(),
+                "log": str(paths_live["log"]),
+            }
+            store.write_item(live_item)
+
+            # Place an expired non-canonical backup JSON claiming seq=1 inside items/ alongside live 00000001.json.
+            backup_path = store.items_dir / "backup.json"
+            backup_item = dict(live_item, state="done", exit_code=0, finished_at=0.0)
+            backup_path.write_text(json.dumps(backup_item), encoding="utf-8")
+
+            # Place an unrelated non-canonical numeric JSON claiming seq=99 (must NOT poison counter recovery).
+            noncanonical_num = store.items_dir / "99.json"
+            noncanonical_num.write_text(json.dumps(dict(live_item, id="test.99", seq=99)), encoding="utf-8")
+
+            # Place a corrupt canonical item file at seq=5.
+            corrupt_canonical = store.items_dir / "00000005.json"
+            corrupt_canonical.write_text("{corrupt json", encoding="utf-8")
+
+            loaded = store.load_items()
+            self.assertEqual([it["seq"] for it in loaded], [1])
+            self.assertEqual(loaded[0]["state"], "running")
+
+            # Pruning must never unlink live seq=1 or its log because of expired backup.json.
+            store.prune(loaded)
+            self.assertTrue(paths_live["json"].exists())
+            self.assertTrue(paths_live["log"].exists())
+
+            # Counter recovery must respect canonical filename 00000005.json (6), ignoring noncanonical 99.json.
+            (store.queue_dir / "next_seq").write_text("corrupt\n", encoding="utf-8")
+            self.assertEqual(store.allocate_seq(), 6)
 
 
 if __name__ == "__main__":

@@ -1,4 +1,15 @@
 {
   "platform": "antigravity",
-  "read_image_tool": "read_file"
+  "read_image_tool": "read_file",
+  "modules": [
+    "primitives",
+    "ledgers",
+    "work_queue",
+    "exploration_map",
+    "slicer",
+    "capture",
+    "session",
+    "audit",
+    "report"
+  ]
 }
