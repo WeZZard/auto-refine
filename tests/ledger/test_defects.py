@@ -2,17 +2,17 @@
 
 from __future__ import annotations
 
-import tempfile
 import unittest
 
 from _autorefine.ledger import init_defects_file, load_defects, record_defect, summarize_defects
 
+from tests.support.files import make_temp_dir
 from tests.support.builders import SessionBuilder
 
 
 class DefectsLedgerTests(unittest.TestCase):
     def setUp(self) -> None:
-        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        tmp = make_temp_dir(self)
         self.builder = SessionBuilder(tmp)
         self.defects_path = self.builder.path("session", "defects.json")
 

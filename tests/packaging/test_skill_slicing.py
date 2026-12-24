@@ -130,6 +130,43 @@ class SkillSlicingTests(unittest.TestCase):
                             f"{platform}/{skill_name}/scripts/{script_name} --help failed:\n{proc.stderr}",
                         )
 
+    def test_packaged_internal_work_queue_bootstraps_without_pythonpath(self) -> None:
+        clean_env = {"PATH": os.environ["PATH"]}
+        interpreters = [sys.executable]
+        if os.path.isfile("/usr/bin/python3") and os.path.realpath("/usr/bin/python3") != os.path.realpath(sys.executable):
+            interpreters.append("/usr/bin/python3")
+
+        for platform in PLATFORMS:
+            for skill_name, spec in _load_skills_manifest().items():
+                if "capture" not in spec["packages"]:
+                    continue
+                internal_wq = os.path.join(
+                    PLUGINS_DIR,
+                    platform,
+                    "skills",
+                    skill_name,
+                    "scripts",
+                    "_autorefine",
+                    "capture",
+                    "work_queue.py",
+                )
+                self.assertTrue(os.path.isfile(internal_wq), f"Missing internal work_queue.py at {internal_wq}")
+                for interp in interpreters:
+                    with self.subTest(platform=platform, skill=skill_name, interpreter=interp):
+                        proc = subprocess.run(
+                            [interp, internal_wq],
+                            env=clean_env,
+                            capture_output=True,
+                            text=True,
+                            check=False,
+                        )
+                        self.assertEqual(
+                            proc.returncode,
+                            2,
+                            f"{platform}/{skill_name} work_queue.py failed bootstrap:\n{proc.stderr}",
+                        )
+                        self.assertNotIn("ModuleNotFoundError", proc.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

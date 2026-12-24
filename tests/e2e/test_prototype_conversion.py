@@ -4,18 +4,17 @@ from __future__ import annotations
 
 import os
 import shutil
-import tempfile
 import unittest
 from typing import Any
 
-from tests.support.files import read_json, read_text, write_text
+from tests.support.files import make_temp_dir, read_json, read_text, write_text
 from tests.support.media import make_png
 from tests.support.processes import run_cli_json
 
 
 class PrototypeConversionWorkflowTests(unittest.TestCase):
     def test_prototype_to_product_session_completes_banks_baseline_and_diffs_incrementally(self) -> None:
-        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        tmp = make_temp_dir(self)
         conv_repo = os.path.join(tmp, "convert_app")
         proto_dir = os.path.join(conv_repo, "design")
         proto_html = os.path.join(proto_dir, "prototype.html")

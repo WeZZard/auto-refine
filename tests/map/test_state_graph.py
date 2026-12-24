@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import tempfile
 import unittest
 
 from _autorefine.ledger import record_defect
@@ -19,13 +18,14 @@ from _autorefine.map import (
     upsert_node,
     validate_map,
 )
+from _autorefine.map.state_graph import ExplorationMap
 from tests.support.builders import SessionBuilder
-from tests.support.files import read_json
+from tests.support.files import make_temp_dir, read_json
 
 
 class ExplorationStateGraphTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.tmp = self.enterContext(tempfile.TemporaryDirectory())
+        self.tmp = make_temp_dir(self)
         self.sb = SessionBuilder(self.tmp)
         self.sdir = self.sb.paired_session("session")
         self.map_path = os.path.join(self.sdir, "exploration_map.json")
@@ -205,3 +205,34 @@ class ExplorationStateGraphTests(unittest.TestCase):
         self.assertIn("initial_capture", cleared)
         self.assertIsNone(cleared["initial_capture"])
         self.assertEqual(cleared["final_capture"], "run-1/final.png")
+
+    def test_exploration_map_instance_stays_bound_to_initial_directory_after_chdir(self) -> None:
+        dir_a = self.sb.path("map_a")
+        dir_b = self.sb.path("map_b")
+        os.makedirs(dir_a, exist_ok=True)
+        os.makedirs(dir_b, exist_ok=True)
+        record_defect(
+            os.path.join(dir_a, "defects.json"),
+            defect_id="d_open",
+            title="Open defect on e0",
+            edge_ids=["e0"],
+            status="open",
+        )
+
+        orig_cwd = os.getcwd()
+        self.addCleanup(os.chdir, orig_cwd)
+        os.chdir(dir_a)
+
+        emap = ExplorationMap("exploration_map.json")
+        emap.init()
+
+        os.chdir(dir_b)
+        emap.upsert_node(node_id="s0", screen="home")
+        emap.upsert_edge(edge_id="e0", kind="launch", from_node="entry", to_node="s0")
+        with self.assertRaises(ValueError):
+            emap.set_edge_status("e0", "passed")
+
+        summary = emap.summarize()
+        self.assertEqual(summary["defect_count"], 1)
+        self.assertEqual(os.listdir(dir_b), [])
+        self.assertEqual(len(read_json(os.path.join(dir_a, "exploration_map.json"))["edges"]), 1)

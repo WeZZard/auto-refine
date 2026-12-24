@@ -3,18 +3,17 @@
 from __future__ import annotations
 
 import os
-import tempfile
 import unittest
 from unittest import mock
 
-from tests.support.files import read_json, write_json, write_jsonl
+from tests.support.files import make_temp_dir, read_json, write_json, write_jsonl
 from tests.support.media import make_mp4, make_png
 from tests.support.processes import run_cli
 
 
 class PrepareAuditJobsCliTests(unittest.TestCase):
     def test_failed_only_run_schedules_zero_jobs(self) -> None:
-        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        tmp = make_temp_dir(self)
         run_dir = os.path.join(tmp, "s", "run-1")
         cdir = os.path.join(run_dir, "cases", "sc1")
         make_png(os.path.join(cdir, "settle_check.png"), color="red")
@@ -50,3 +49,36 @@ class PrepareAuditJobsCliTests(unittest.TestCase):
             self.assertEqual(len(plan_native["jobs"]), 0)
         else:
             self.assertNotEqual(proc.returncode, 0)
+
+    def test_mixed_manifest_with_non_numeric_failed_exit_code_schedules_valid_case(self) -> None:
+        tmp = make_temp_dir(self)
+        run_dir = os.path.join(tmp, "s", "run-1")
+        good_dir = os.path.join(run_dir, "cases", "good_case")
+        make_mp4(os.path.join(good_dir, "video.mp4"), "color=c=green:s=160x120:r=30:d=0.3")
+        write_json(
+            os.path.join(good_dir, "recording_meta.json"),
+            {"case_id": "good_case", "target_fps": 30, "record_start_media_time": 10.0},
+        )
+        write_json(
+            os.path.join(run_dir, "run_manifest.json"),
+            {
+                "session_id": "s",
+                "run_index": 1,
+                "cases": [
+                    {"case_id": "bad_case", "status": "failed", "exit_code": "N/A"},
+                    {
+                        "case_id": "good_case",
+                        "exit_code": 0,
+                        "video": "cases/good_case/video.mp4",
+                        "recording_meta": "cases/good_case/recording_meta.json",
+                    },
+                ],
+            },
+        )
+
+        with mock.patch.dict(os.environ, {"AUTO_REFINE_QUEUE_ROOT": os.path.join(tmp, "queues")}):
+            proc = run_cli("prepare_audit_jobs.py", "--run-dir", run_dir)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        plan = read_json(os.path.join(run_dir, "audit_plan.json"))
+        self.assertEqual(plan["case_count"], 1)
+        self.assertEqual(plan["jobs"][0]["case_ids"], ["good_case"])

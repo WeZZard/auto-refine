@@ -4,16 +4,15 @@ from __future__ import annotations
 
 import os
 import subprocess
-import tempfile
 import unittest
 
-from tests.support.files import read_json, read_text, write_text
+from tests.support.files import make_temp_dir, read_json, read_text, write_text
 from tests.support.processes import run_cli, run_cli_json
 
 
 class SessionBriefCliTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.tmp = self.enterContext(tempfile.TemporaryDirectory())
+        self.tmp = make_temp_dir(self)
 
     def _path(self, *parts: str) -> str:
         return os.path.join(self.tmp, *parts)

@@ -3,16 +3,15 @@
 from __future__ import annotations
 
 import os
-import tempfile
 import unittest
 
-from tests.support.files import read_json, write_json, write_text
+from tests.support.files import make_temp_dir, read_json, write_json, write_text
 from tests.support.processes import run_web_capture
 
 
 class WebCaptureInventoryTests(unittest.TestCase):
     def test_missing_window_selector_fails(self) -> None:
-        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        tmp = make_temp_dir(self)
         html_path = write_text(
             os.path.join(tmp, "page.html"),
             "<!doctype html><title>INIT</title><div class='win'><button>Go</button></div>",
@@ -26,7 +25,7 @@ class WebCaptureInventoryTests(unittest.TestCase):
         self.assertNotEqual(proc.returncode, 0)
 
     def test_default_scenario_runs_setup(self) -> None:
-        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        tmp = make_temp_dir(self)
         html_path = write_text(
             os.path.join(tmp, "page.html"),
             "<!doctype html><title>INIT</title><div class='win'><button>Go</button></div>",
@@ -47,7 +46,7 @@ class WebCaptureInventoryTests(unittest.TestCase):
         self.assertEqual(inventory["title"], "DEFAULT_SETUP_EXECUTED")
 
     def test_truncated_controls_are_reported(self) -> None:
-        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        tmp = make_temp_dir(self)
         many_buttons = "".join(f"<button>Btn{idx}</button>" for idx in range(210))
         html_path = write_text(
             os.path.join(tmp, "page.html"),

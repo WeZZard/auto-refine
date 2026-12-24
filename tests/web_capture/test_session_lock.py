@@ -3,18 +3,17 @@
 from __future__ import annotations
 
 import os
-import tempfile
 import unittest
 
 from _autorefine.session import lock_source_artifact
 
-from tests.support.files import write_json, write_text
+from tests.support.files import make_temp_dir, write_json, write_text
 from tests.support.processes import run_web_capture
 
 
 class WebCaptureSessionLockTests(unittest.TestCase):
     def test_capture_rejects_unlocked_html(self) -> None:
-        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        tmp = make_temp_dir(self)
         locked_html = write_text(os.path.join(tmp, "proto", "index.html"), "<h1>Locked</h1>\n")
         session_dir = os.path.join(tmp, "session")
         lock_source_artifact(session_dir, locked_html, kind="prototype")

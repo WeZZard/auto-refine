@@ -5,9 +5,9 @@ from __future__ import annotations
 import os
 import stat
 import sys
-import tempfile
 import unittest
 
+from tests.support.files import make_temp_dir
 from tests.support.paths import PLUGINS_DIR, REPO_ROOT, TOOLS_DIR
 
 if TOOLS_DIR not in sys.path:
@@ -61,7 +61,7 @@ class PluginFileModeTests(unittest.TestCase):
         self.assertEqual(non_executable_scripts, [], f"Entrypoint scripts missing executable bit: {non_executable_scripts}")
 
     def test_drift_check_detects_mode_changes(self) -> None:
-        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        tmp = make_temp_dir(self)
         build_plugins.build_into(tmp)
         self.assertEqual(build_plugins.check_drift(tmp), [])
 

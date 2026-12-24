@@ -42,6 +42,13 @@ def _split_csv(raw: Any) -> list[str]:
     return [part.strip() for part in str(raw or "").split(",") if part.strip()]
 
 
+def _clean_optional_id(raw: Any) -> str:
+    """Normalize an optional string identifier, treating falsy non-strings (e.g., 0, False) as omitted."""
+    if not raw or isinstance(raw, bool):
+        return ""
+    return str(raw).strip()
+
+
 def _parse_iso_utc(raw: str, tz: ZoneInfo) -> dt.datetime:
     """Parse an ISO-8601 timestamp (including trailing 'Z' or naive strings) into UTC."""
     parsed = dt.datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
@@ -674,9 +681,9 @@ class SessionController:
 
             round_entry: dict[str, Any] = {"round_id": args.round_id, "wave": args.wave, "started_at": now.isoformat()}
             for field in ("edge_id", "run_dir"):
-                raw_val = getattr(args, field, None)
-                if raw_val is not None and str(raw_val).strip():
-                    round_entry[field] = str(raw_val).strip()
+                cleaned = _clean_optional_id(getattr(args, field, None))
+                if cleaned:
+                    round_entry[field] = cleaned
 
             state.setdefault("active_rounds", {})[args.round_id] = round_entry
             save_json(self.state_path, state)
@@ -718,10 +725,10 @@ class SessionController:
             prev = next((r for r in rounds if r.get("round_id") == args.round_id), None) or {}
 
             def pick_field(field: str) -> str:
-                arg_val = getattr(args, field, None)
-                if arg_val is not None and str(arg_val).strip():
-                    return str(arg_val).strip()
-                return str((active_peek or {}).get(field) or prev.get(field) or "").strip()
+                cleaned = _clean_optional_id(getattr(args, field, None))
+                if cleaned:
+                    return cleaned
+                return _clean_optional_id((active_peek or {}).get(field)) or _clean_optional_id(prev.get(field))
 
             resolved_edge_id = pick_field("edge_id")
             if resolved_edge_id and os.path.isfile(map_path):

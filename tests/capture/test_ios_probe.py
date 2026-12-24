@@ -4,11 +4,10 @@ from __future__ import annotations
 
 import os
 import shutil
-import tempfile
 import unittest
 
 from _autorefine.capture.probe import build_ios_probe
-from tests.support.files import read_text
+from tests.support.files import make_temp_dir, read_text
 from tests.support.paths import PROBES_DIR
 
 
@@ -19,7 +18,7 @@ class IosProbeTests(unittest.TestCase):
         self.assertIn('@"keyboard"', probe_src)
 
         if shutil.which("xcrun"):
-            tmp = self.enterContext(tempfile.TemporaryDirectory())
+            tmp = make_temp_dir(self)
             out_dylib = os.path.join(tmp, "AutoRefineContinuityProbe.dylib")
             res = build_ios_probe(out_path=out_dylib, sdk="iphonesimulator", arch="arm64")
             self.assertTrue(os.path.isfile(res["dylib_path"]))

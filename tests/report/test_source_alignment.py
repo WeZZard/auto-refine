@@ -3,19 +3,18 @@
 from __future__ import annotations
 
 import os
-import tempfile
 import unittest
 
 from _autorefine.map import record_edge_capture
 from _autorefine.report import build_report
 from _autorefine.session import record_baseline_divergence, resolve_baseline_path
 from tests.support.builders import SessionBuilder
-from tests.support.files import read_text
+from tests.support.files import make_temp_dir, read_text
 
 
 class ReportSourceAlignmentTests(unittest.TestCase):
     def test_report_shows_source_capture_defect_and_baseline_divergences(self) -> None:
-        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        tmp = make_temp_dir(self)
         sb = SessionBuilder(tmp)
         sdir = sb.paired_session("session")
         mpath = sb.exploration_map(os.path.join(sdir, "exploration_map.json"))

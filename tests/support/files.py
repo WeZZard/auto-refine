@@ -5,7 +5,16 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import tempfile
+import unittest
 from typing import Any
+
+
+def make_temp_dir(case: unittest.TestCase) -> str:
+    """Allocate a temporary directory cleaned up automatically when `case` finishes (Python 3.9+)."""
+    temp_dir = tempfile.TemporaryDirectory()
+    case.addCleanup(temp_dir.cleanup)
+    return temp_dir.name
 
 
 def _ensure_parent(path: str) -> None:

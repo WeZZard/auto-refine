@@ -3,17 +3,16 @@
 from __future__ import annotations
 
 import os
-import tempfile
 import unittest
 
 from tests.support.builders import SessionBuilder
-from tests.support.files import read_json, write_text
+from tests.support.files import make_temp_dir, read_json, write_text
 from tests.support.processes import run_cli, run_cli_json
 
 
 class RefineControllerCliTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.tmp = self.enterContext(tempfile.TemporaryDirectory())
+        self.tmp = make_temp_dir(self)
         self.builder = SessionBuilder(self.tmp)
 
     def test_check_exits_zero_on_continue_and_ten_on_wrap_up(self) -> None:

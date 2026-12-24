@@ -3,19 +3,19 @@
 from __future__ import annotations
 
 import os
+import shutil
 import tarfile
-import tempfile
 import unittest
 
 from _autorefine.capture.slicer import prepare_audit_jobs
-from tests.support.files import read_json, read_text, write_json, write_text
+from tests.support.files import make_temp_dir, read_json, read_text, write_json, write_jsonl, write_text
 from tests.support.media import make_mp4
 from tests.support.processes import run_cli, run_cli_json
 
 
 class CaptureSubsystemContractTests(unittest.TestCase):
     def test_stage_workspace_pack_unpack_roundtrip_and_traversal_guard(self) -> None:
-        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        tmp = make_temp_dir(self)
         src = os.path.join(tmp, "repo")
         os.makedirs(os.path.join(src, "Sources"), exist_ok=True)
         write_text(os.path.join(src, "Sources", "App.swift"), "struct App {}\n")
@@ -46,7 +46,7 @@ class CaptureSubsystemContractTests(unittest.TestCase):
         self.assertNotEqual(proc.returncode, 0)
 
     def test_work_queue_host_id_run_and_status(self) -> None:
-        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        tmp = make_temp_dir(self)
         qroot = os.path.join(tmp, "queues")
         old_root = os.environ.get("AUTO_REFINE_QUEUE_ROOT")
         os.environ["AUTO_REFINE_QUEUE_ROOT"] = qroot
@@ -73,7 +73,7 @@ class CaptureSubsystemContractTests(unittest.TestCase):
                 os.environ["AUTO_REFINE_QUEUE_ROOT"] = old_root
 
     def test_prepare_audit_jobs_rebase_only_rewrites_frame_paths(self) -> None:
-        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        tmp = make_temp_dir(self)
         run_dir = os.path.join(tmp, "run-1")
         cont_rel = os.path.join("slices", "open_sheet", "window_1", "frame_00000.png")
         vis_rel = os.path.join("slices", "open_sheet", "visual", "frame_00010.png")
@@ -162,7 +162,7 @@ class CaptureSubsystemContractTests(unittest.TestCase):
         )
 
     def test_prepare_audit_jobs_preserves_numeric_zero_case_id(self) -> None:
-        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        tmp = make_temp_dir(self)
         run_dir = os.path.join(tmp, "s1", "run-1")
         cdir = os.path.join(run_dir, "cases", "0")
         make_mp4(os.path.join(cdir, "video.mp4"), "color=c=blue:s=160x120:r=30:d=0.3")
@@ -192,6 +192,69 @@ class CaptureSubsystemContractTests(unittest.TestCase):
         plan = read_json(os.path.join(run_dir, "audit_plan.json"))
         self.assertEqual(plan["jobs"][0]["case_ids"], ["0"])
         self.assertEqual(plan["jobs"][0]["items"][0]["case_id"], "0")
+
+        ok_events = write_jsonl(
+            os.path.join(cdir, "input_events.jsonl"),
+            [{"t": 10.1, "phase": "test", "class": "pointer", "path": "browser", "target": "btn", "result": {"ok": True}}],
+        )
+        check_res = run_cli_json(
+            "verify_capture_integrity.py",
+            "check-inputs",
+            "--input-events", ok_events,
+            "--run-dir", run_dir,
+            "--case-id", "0",
+            expect_rc=0,
+        )
+        self.assertTrue(check_res["ok"])
+        updated_case = read_json(os.path.join(run_dir, "run_manifest.json"))["cases"][0]
+        self.assertTrue(updated_case["inputs_check_passed"])
+        self.assertTrue(updated_case["integrity_verified"])
+
+    def test_rebase_rewrites_scheduler_emitted_plan_after_directory_move(self) -> None:
+        tmp = make_temp_dir(self)
+        guest_run = os.path.join(tmp, "guest", "s1", "run-1")
+        host_run = os.path.join(tmp, "host", "s1", "run-1")
+        cdir = os.path.join(guest_run, "cases", "open_sheet")
+        make_mp4(os.path.join(cdir, "video.mp4"), "color=c=blue:s=160x120:r=30:d=0.3")
+        write_json(
+            os.path.join(cdir, "recording_meta.json"),
+            {"case_id": "open_sheet", "target_fps": 30, "record_start_media_time": 10.0},
+        )
+        write_json(
+            os.path.join(guest_run, "run_manifest.json"),
+            {
+                "session_id": "s1",
+                "run_index": 1,
+                "cases": [
+                    {
+                        "case_id": "open_sheet",
+                        "video": "cases/open_sheet/video.mp4",
+                        "recording_meta": "cases/open_sheet/recording_meta.json",
+                        "exit_code": 0,
+                    }
+                ],
+            },
+        )
+        summary = prepare_audit_jobs(run_dir=guest_run, skip_extract=False)
+        self.assertGreaterEqual(summary["job_count"], 1)
+
+        os.makedirs(os.path.dirname(host_run), exist_ok=True)
+        shutil.move(guest_run, host_run)
+
+        rebased = run_cli_json("prepare_audit_jobs.py", "--rebase-only", "--run-dir", host_run)
+        self.assertEqual(os.path.realpath(rebased["run_dir"]), os.path.realpath(host_run))
+        self.assertGreaterEqual(rebased["rebased_frames"], 1)
+
+        plan = read_json(os.path.join(host_run, "audit_plan.json"))
+        host_real = os.path.realpath(host_run)
+        for job in plan["jobs"]:
+            for item in job["items"]:
+                for frame in item["frames"]:
+                    self.assertTrue(os.path.isfile(frame["path"]))
+                    self.assertEqual(
+                        os.path.commonpath([host_real, os.path.realpath(frame["path"])]),
+                        host_real,
+                    )
 
 
 if __name__ == "__main__":

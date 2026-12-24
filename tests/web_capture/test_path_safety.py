@@ -3,16 +3,15 @@
 from __future__ import annotations
 
 import os
-import tempfile
 import unittest
 
-from tests.support.files import write_json, write_text
+from tests.support.files import make_temp_dir, write_json, write_text
 from tests.support.processes import run_web_capture
 
 
 class WebCapturePathSafetyTests(unittest.TestCase):
     def test_traversal_scenario_id_is_rejected(self) -> None:
-        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        tmp = make_temp_dir(self)
         clean_html = write_text(os.path.join(tmp, "clean.html"), "<h1>Clean</h1>\n")
         bad_spec = write_json(
             os.path.join(tmp, "bad_spec.json"),

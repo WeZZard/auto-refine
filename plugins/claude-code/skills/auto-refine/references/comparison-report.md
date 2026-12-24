@@ -68,7 +68,7 @@ Run `build_report.py` at every wave checkpoint and during final wrap-up:
 python3 "$SKILL_SCRIPTS/build_report.py" --session-dir "$session_dir"
 ```
 
-Outputs under `<session_dir>/report/`:
+Outputs under `<session_dir>/report/` (rendered and validated in memory, staged to sibling temporary files, and published via atomic `os.replace()` so rendering failures preserve any previously published report untouched):
 
 - `index.html`: 100% offline interactive report projecting `exploration_map.json` v2 state nodes onto screens, packaging all `defects.json` screenshots/clips and annotations, and rendering `behaviors.json` checklists and committed baseline divergences.
 - `summary.md`: concise Markdown summary with relative links into `media/`.

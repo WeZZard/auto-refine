@@ -3,18 +3,19 @@
 from __future__ import annotations
 
 import os
-import tempfile
 import unittest
+from unittest import mock
 
+from _autorefine.session import intake as session_intake
 from _autorefine.session import lock_source_artifact
 
 from tests.support.builders import SessionBuilder
-from tests.support.files import read_text, write_bytes, write_text
+from tests.support.files import make_temp_dir, read_json, read_text, write_bytes, write_text
 
 
 class SourceLockTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.tmp = self.enterContext(tempfile.TemporaryDirectory())
+        self.tmp = make_temp_dir(self)
         self.builder = SessionBuilder(self.tmp)
 
     def _build_html_prototype_with_assets(self, folder_name: str = "proto") -> tuple[str, str]:
@@ -134,6 +135,32 @@ class SourceLockTests(unittest.TestCase):
                 session_dir=self.builder.path("session"),
                 source_path=html_file,
             )
+
+    def test_manifest_save_failure_restores_previous_snapshot_version(self) -> None:
+        proto_file = write_text(self.builder.path("proto", "index.html"), "<p>Version 1</p>")
+        session_dir = self.builder.path("session_tx")
+        first_lock = lock_source_artifact(session_dir=session_dir, source_path=proto_file, kind="prototype")
+        manifest_path = os.path.join(session_dir, "source", "lock_manifest.json")
+
+        write_text(proto_file, "<p>Version 2</p>")
+        real_save_json = session_intake.save_json
+
+        def _fail_on_manifest(path: str, payload: dict[str, object]) -> None:
+            if os.path.abspath(path) == os.path.abspath(manifest_path):
+                raise OSError("simulated disk full on manifest write")
+            real_save_json(path, payload)
+
+        with mock.patch.object(session_intake, "save_json", side_effect=_fail_on_manifest):
+            with self.assertRaises(OSError):
+                lock_source_artifact(session_dir=session_dir, source_path=proto_file, kind="prototype", force=True)
+
+        self.assertEqual(read_text(os.path.join(session_dir, "source", "snapshot", "index.html")), "<p>Version 1</p>")
+        self.assertEqual(read_json(manifest_path)["sha256"], first_lock["sha256"])
+        leftovers = [
+            name for name in os.listdir(os.path.join(session_dir, "source"))
+            if name.startswith((".snapshot_old_", ".snapshot_stage_"))
+        ]
+        self.assertEqual(leftovers, [])
 
 
 if __name__ == "__main__":

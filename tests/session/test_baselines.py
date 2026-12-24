@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import tempfile
 import unittest
 
 from _autorefine.common import ensure_auto_refine_gitignore
@@ -16,12 +15,12 @@ from _autorefine.session import (
     write_session_manifest,
 )
 from tests.support.builders import SessionBuilder
-from tests.support.files import read_json, read_text, write_text
+from tests.support.files import make_temp_dir, read_json, read_text, write_text
 
 
 class BaselinesAndManifestTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.tmp = self.enterContext(tempfile.TemporaryDirectory())
+        self.tmp = make_temp_dir(self)
         self.sb = SessionBuilder(self.tmp)
 
     def test_per_target_baselines_and_gitignore_rules(self) -> None:

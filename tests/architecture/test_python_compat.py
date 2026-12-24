@@ -53,6 +53,30 @@ class PythonCompatibilityTests(unittest.TestCase):
             "Governed Python files incompatible with Python 3.9:\n" + "\n".join(violations),
         )
 
+    def test_governed_tests_avoid_python_3_11_testcase_methods(self) -> None:
+        forbidden = frozenset({"enterContext", "enterClassContext", "assertNoLogs"})
+        violations: list[str] = []
+
+        for dirpath, dirnames, filenames in os.walk(TESTS_DIR):
+            dirnames[:] = [d for d in dirnames if d != "__pycache__"]
+            for fn in sorted(filenames):
+                if not fn.endswith(".py"):
+                    continue
+                py_path = os.path.join(dirpath, fn)
+                rel = os.path.relpath(py_path, REPO_ROOT)
+                tree = ast.parse(read_text(py_path), filename=rel)
+                for node in ast.walk(tree):
+                    if isinstance(node, ast.Attribute) and node.attr in forbidden:
+                        violations.append(
+                            f"{rel}:{node.lineno}: uses unittest.TestCase.{node.attr}() (unavailable in Python 3.9)"
+                        )
+
+        self.assertEqual(
+            violations,
+            [],
+            "Test files using Python 3.10+/3.11+ unittest.TestCase methods:\n" + "\n".join(violations),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

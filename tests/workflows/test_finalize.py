@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import tempfile
 import unittest
 
 from _autorefine.map import upsert_edge, upsert_node
@@ -11,12 +10,12 @@ from _autorefine.session import record_round_state
 from _autorefine.workflows import InvalidMapError, finalize_session
 
 from tests.support.builders import SessionBuilder, controller_args
-from tests.support.files import read_json, write_json
+from tests.support.files import make_temp_dir, read_json, write_json
 
 
 class FinalizeWorkflowTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.tmp = self.enterContext(tempfile.TemporaryDirectory())
+        self.tmp = make_temp_dir(self)
         self.builder = SessionBuilder(self.tmp)
 
     def test_finalize_builds_report_banks_baseline_and_returns_completion_summary(self) -> None:

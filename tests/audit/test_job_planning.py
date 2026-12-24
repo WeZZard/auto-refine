@@ -3,20 +3,20 @@
 from __future__ import annotations
 
 import os
-import tempfile
 import unittest
 
-from _autorefine.audit import prepare_pair_jobs
+from _autorefine.audit import collect_native_run_frames, prepare_pair_jobs
 from _autorefine.capture import prepare_audit_jobs
+from _autorefine.capture.slicer import is_failed_manifest_case
 from _autorefine.session import record_round_state
 from tests.support.builders import SessionBuilder, controller_args
-from tests.support.files import read_json, write_json, write_jsonl, write_text
+from tests.support.files import make_temp_dir, read_json, write_json, write_jsonl, write_text
 from tests.support.media import make_mp4, make_png
 
 
 class JobPlanningTests(unittest.TestCase):
     def test_native_hyphenated_case_ids_resolve_app_frames(self) -> None:
-        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        tmp = make_temp_dir(self)
         sb = SessionBuilder(tmp)
         sdir = sb.paired_session("session")
 
@@ -59,7 +59,7 @@ class JobPlanningTests(unittest.TestCase):
         self.assertEqual(plan["jobs"][0]["app_frame_count"], 2)
 
     def test_multi_edge_capture_selects_matching_edge_folder(self) -> None:
-        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        tmp = make_temp_dir(self)
         sb = SessionBuilder(tmp)
         sdir = sb.paired_session("session")
 
@@ -93,7 +93,7 @@ class JobPlanningTests(unittest.TestCase):
         self.assertEqual(plan["jobs"][0]["source_frame_count"], 3)
 
     def test_zero_app_frames_fail_closed(self) -> None:
-        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        tmp = make_temp_dir(self)
         sb = SessionBuilder(tmp)
         sdir = sb.paired_session("session")
         src_caps = sb.path("src")
@@ -106,7 +106,7 @@ class JobPlanningTests(unittest.TestCase):
             prepare_pair_jobs(session_dir=sdir, source_captures_dir=src_caps, app_run_dir=empty_run)
 
     def test_failed_manifest_cases_are_never_planned(self) -> None:
-        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        tmp = make_temp_dir(self)
         sb = SessionBuilder(tmp)
         sdir = sb.paired_session("session")
         run_dir = os.path.join(sdir, "run-1")
@@ -148,7 +148,7 @@ class JobPlanningTests(unittest.TestCase):
             prepare_pair_jobs(session_dir=sdir, source_captures_dir=src_caps, app_run_dir=run_dir)
 
     def test_native_source_run_frames_are_staged(self) -> None:
-        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        tmp = make_temp_dir(self)
         sb = SessionBuilder(tmp)
         sdir = sb.paired_session(
             "session",
@@ -191,7 +191,7 @@ class JobPlanningTests(unittest.TestCase):
         self.assertEqual(plan["jobs"][0]["app_frame_count"], 1)
 
     def test_regression_jobs_are_planned_before_target_rounds(self) -> None:
-        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        tmp = make_temp_dir(self)
         sb = SessionBuilder(tmp)
         cfg = sb.project()
         proto = write_text(sb.path("repo", "p.html"), "<h1>Hi</h1>")
@@ -231,7 +231,7 @@ class JobPlanningTests(unittest.TestCase):
         self.assertGreater(reg_plan["job_count"], 0)
 
     def test_unmanifested_or_unverified_native_cases_are_rejected(self) -> None:
-        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        tmp = make_temp_dir(self)
         sb = SessionBuilder(tmp)
         sdir = sb.paired_session("session")
         src_caps = sb.path("src")
@@ -261,3 +261,57 @@ class JobPlanningTests(unittest.TestCase):
         write_json(os.path.join(run_dir, "run_manifest.json"), {"session_id": "s1", "run_index": 1, "cases": []})
         sliced = prepare_audit_jobs(run_dir=run_dir)
         self.assertEqual(sliced["case_count"], 0)
+
+    def test_non_numeric_exit_code_on_failed_case_does_not_block_healthy_cases(self) -> None:
+        self.assertTrue(is_failed_manifest_case({"case_id": "bad_status", "status": "failed", "exit_code": "N/A"}))
+        self.assertTrue(
+            is_failed_manifest_case({"case_id": "bad_reason", "failure_reason": "timeout", "exit_code": "sigterm"})
+        )
+        self.assertTrue(
+            is_failed_manifest_case({"case_id": "bad_integrity", "integrity_verified": False, "exit_code": "none"})
+        )
+        self.assertTrue(is_failed_manifest_case({"case_id": "malformed_exit", "exit_code": "N/A"}))
+
+        tmp = make_temp_dir(self)
+        run_dir = os.path.join(tmp, "run-1")
+        write_json(
+            os.path.join(run_dir, "run_manifest.json"),
+            {
+                "session_id": "s1",
+                "run_index": 1,
+                "cases": [{"case_id": "bad_case", "status": "failed", "exit_code": "N/A"}],
+            },
+        )
+        with self.assertRaisesRegex(ValueError, "Refusing to audit failed capture case"):
+            collect_native_run_frames(run_dir, "bad_case")
+
+    def test_native_numeric_zero_case_id_resolves_verified_frames(self) -> None:
+        tmp = make_temp_dir(self)
+        run_dir = os.path.join(tmp, "run-1")
+        make_png(os.path.join(run_dir, "slices", "0", "visual", "frame_00000.png"), color="blue")
+        write_json(
+            os.path.join(run_dir, "cases", "0", "recording_meta.json"),
+            {"case_id": 0, "target_fps": 30, "record_start_media_time": 10.0},
+        )
+        manifest_path = write_json(
+            os.path.join(run_dir, "run_manifest.json"),
+            {
+                "session_id": "s1",
+                "run_index": 1,
+                "cases": [{"case_id": 0, "exit_code": 0, "integrity_verified": True}],
+            },
+        )
+        frames, _ = collect_native_run_frames(run_dir, "0")
+        self.assertEqual(len(frames), 1)
+        self.assertTrue(frames[0][1].endswith("frame_00000.png"))
+
+        write_json(
+            manifest_path,
+            {
+                "session_id": "s1",
+                "run_index": 1,
+                "cases": [{"case_id": 0, "exit_code": 0, "integrity_verified": False}],
+            },
+        )
+        with self.assertRaisesRegex(ValueError, "Refusing to audit failed capture case"):
+            collect_native_run_frames(run_dir, "0")

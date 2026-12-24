@@ -4,17 +4,17 @@ from __future__ import annotations
 
 import json
 import os
-import tempfile
 import unittest
 
+from _autorefine.audit.paired_audit import PairedAuditCoordinator
 from _autorefine.session import evaluate_state, record_round_state
 from tests.support.builders import SessionBuilder, controller_args
-from tests.support.files import read_json, write_text
+from tests.support.files import make_temp_dir, read_json, write_text
 
 
 class ReconcileTests(unittest.TestCase):
     def test_reconcile_requires_job_observation_and_evidence(self) -> None:
-        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        tmp = make_temp_dir(self)
         sb = SessionBuilder(tmp)
         sdir = sb.paired_session("session")
         src_caps, app_caps = sb.capture_dirs("e1")
@@ -51,7 +51,7 @@ class ReconcileTests(unittest.TestCase):
         self.assertEqual(beh["status"], "pending")
 
     def test_split_verdict_reopens_behavior(self) -> None:
-        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        tmp = make_temp_dir(self)
         sb = SessionBuilder(tmp)
         cfg = sb.project()
         proto = write_text(sb.path("repo", "p.html"), "<h1>Hi</h1>")
@@ -105,7 +105,7 @@ class ReconcileTests(unittest.TestCase):
         self.assertEqual(ev["action"], "continue")
 
     def test_inconclusive_tiebreaker_marks_unresolved(self) -> None:
-        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        tmp = make_temp_dir(self)
         sb = SessionBuilder(tmp)
         sdir = sb.paired_session("session")
         src_caps, app_caps = sb.capture_dirs("e1")
@@ -136,7 +136,7 @@ class ReconcileTests(unittest.TestCase):
         self.assertEqual(beh["status"], "unresolved")
 
     def test_second_tiebreaker_is_rejected(self) -> None:
-        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        tmp = make_temp_dir(self)
         sb = SessionBuilder(tmp)
         sdir = sb.paired_session("session")
         src_caps, app_caps = sb.capture_dirs("e1")
@@ -175,7 +175,7 @@ class ReconcileTests(unittest.TestCase):
             )
 
     def test_reconcile_keeps_annotations(self) -> None:
-        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        tmp = make_temp_dir(self)
         sb = SessionBuilder(tmp)
         sdir = sb.paired_session("session")
         src_caps, app_caps = sb.capture_dirs("e1")
@@ -205,7 +205,7 @@ class ReconcileTests(unittest.TestCase):
         self.assertEqual(beh["annotations"][0]["label"], "Missing inspector")
 
     def test_capture_mismatch_requests_recapture(self) -> None:
-        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        tmp = make_temp_dir(self)
         sb = SessionBuilder(tmp)
         sdir = sb.paired_session("session")
         src_caps, app_caps = sb.capture_dirs("e1")
@@ -221,3 +221,55 @@ class ReconcileTests(unittest.TestCase):
         beh = read_json(sb.behaviors_path(sdir))["behaviors"][0]
         self.assertEqual(beh["status"], "pending")
         self.assertIsNone(beh["app_observation"])
+
+    def test_reconcile_rejects_prepared_plan_belonging_to_different_session(self) -> None:
+        tmp = make_temp_dir(self)
+        sb = SessionBuilder(tmp)
+        session_a = sb.paired_session("session_a")
+        session_b = sb.paired_session("session_b")
+        src_a, app_a = sb.capture_dirs("e1")
+        sb.behavior(session_a, "b1", edge_id="e1", frames=[os.path.join(src_a, "e1.png")])
+        sb.judged_ready(session_a, "b1", src_a, app_a)
+
+        src_b = sb.png("src_b", "e2.png", color="red")
+        app_b = sb.png("app_b", "e2.png", color="white")
+        sb.behavior(session_b, "b1", edge_id="e2", frames=[src_b])
+        sb.observation(session_b, "b1", frames=[app_b], then_app="Different session panel.")
+
+        coordinator_a = PairedAuditCoordinator(session_a, jobs_root=os.path.join(session_a, "pair_jobs"))
+        with self.assertRaises(ValueError):
+            coordinator_a.reconcile(
+                behaviors_path=sb.behaviors_path(session_b),
+                behavior_id="b1",
+                judge1_verdict="implemented",
+                judge1_note="Verified in app_00.png.",
+                judge2_verdict="implemented",
+                judge2_note="Verified in app_00.png.",
+            )
+
+        beh_b = read_json(sb.behaviors_path(session_b))["behaviors"][0]
+        self.assertEqual(beh_b["status"], "pending")
+
+    def test_reconcile_rejects_stale_plan_after_app_observation_updates(self) -> None:
+        tmp = make_temp_dir(self)
+        sb = SessionBuilder(tmp)
+        sdir = sb.paired_session("session")
+        src_caps, app_caps = sb.capture_dirs("e1")
+        sb.behavior(sdir, "b1", edge_id="e1", frames=[os.path.join(src_caps, "e1.png")])
+        sb.judged_ready(sdir, "b1", src_caps, app_caps)
+
+        updated_app_frame = sb.png("app_updated", "e1.png", color="red")
+        sb.observation(sdir, "b1", frames=[updated_app_frame], then_app="Updated observation after prepare.")
+
+        with self.assertRaises(ValueError):
+            sb.reconcile(
+                sdir,
+                "b1",
+                judge1_verdict="implemented",
+                judge1_note="Verified in app_00.png.",
+                judge2_verdict="implemented",
+                judge2_note="Verified in app_00.png.",
+            )
+
+        beh = read_json(sb.behaviors_path(sdir))["behaviors"][0]
+        self.assertEqual(beh["status"], "pending")

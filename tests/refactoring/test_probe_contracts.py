@@ -5,18 +5,17 @@ from __future__ import annotations
 import json
 import os
 import stat
-import tempfile
 import unittest
 from unittest import mock
 
 from _autorefine.capture import probe as capture_probe
-from tests.support.files import read_text, write_text
+from tests.support.files import make_temp_dir, read_text, write_text
 from tests.support.processes import run_cli, run_cli_json
 
 
 class ProbeSubsystemContractTests(unittest.TestCase):
     def test_ios_and_macos_init_session_allocate_sequential_runs(self) -> None:
-        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        tmp = make_temp_dir(self)
         runs_root = os.path.join(tmp, "runs")
 
         ios_first = run_cli_json(
@@ -67,7 +66,7 @@ class ProbeSubsystemContractTests(unittest.TestCase):
         self.assertEqual(mac_first["platform"], "macos")
 
     def test_macos_env_config_persists_isolated_targets_and_vm_decline(self) -> None:
-        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        tmp = make_temp_dir(self)
         cfg_path = os.path.join(tmp, "macos-env.json")
 
         saved = run_cli_json(
@@ -113,7 +112,7 @@ class ProbeSubsystemContractTests(unittest.TestCase):
         self.assertFalse(cleared["declined_vm_recommendation"])
 
     def test_macos_uninstall_dry_run_preserves_files_and_missing_recorder_fails_doctor(self) -> None:
-        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        tmp = make_temp_dir(self)
         fake_app = os.path.join(tmp, "AutoRefineMacRecorder.app")
         os.makedirs(fake_app, exist_ok=True)
         write_text(os.path.join(fake_app, "marker"), "keep")
@@ -147,7 +146,7 @@ class ProbeSubsystemContractTests(unittest.TestCase):
             self.assertEqual(payload["exit_code"], capture_probe.EXIT_RECORDER_MISSING)
 
     def test_macos_install_recorder_rejects_mismatched_sha256(self) -> None:
-        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        tmp = make_temp_dir(self)
         archive = os.path.join(tmp, "fake.zip")
         write_text(archive, "not a real archive")
         proc = run_cli(
@@ -164,7 +163,7 @@ class ProbeSubsystemContractTests(unittest.TestCase):
         self.assertIn("SHA-256", proc.stderr + proc.stdout)
 
     def test_failing_auto_build_probe_preserves_existing_case_artifacts(self) -> None:
-        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        tmp = make_temp_dir(self)
         run_dir = os.path.join(tmp, "run-1")
         case_dir = os.path.join(run_dir, "cases", "c1")
         os.makedirs(case_dir, exist_ok=True)
@@ -216,7 +215,7 @@ class ProbeSubsystemContractTests(unittest.TestCase):
         self.assertEqual(read_text(probe_path), '{"type": "probe_init"}\n')
 
     def test_check_probe_compat_fails_closed_when_codesign_missing(self) -> None:
-        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        tmp = make_temp_dir(self)
         target_app = os.path.join(tmp, "Target.app")
         os.makedirs(target_app, exist_ok=True)
         bin_dir = os.path.join(tmp, "bin")
@@ -232,6 +231,46 @@ class ProbeSubsystemContractTests(unittest.TestCase):
         self.assertEqual(payload["recommended_fallback"], "--probe-mode off")
         self.assertTrue(payload["codesign_issues"])
         self.assertIn("codesign", payload["guidance"])
+
+    def test_missing_explicit_probe_dylib_preserves_existing_case_artifacts(self) -> None:
+        tmp = make_temp_dir(self)
+        run_dir = os.path.join(tmp, "run-1")
+        case_dir = os.path.join(run_dir, "cases", "c1")
+        os.makedirs(case_dir, exist_ok=True)
+        video_path = write_text(os.path.join(case_dir, "video.mp4"), "keep-video")
+        meta_path = write_text(os.path.join(case_dir, "recording_meta.json"), '{"keep": true}\n')
+        probe_path = write_text(os.path.join(case_dir, "probe.jsonl"), '{"type": "probe_init"}\n')
+        missing_dylib = os.path.join(tmp, "does_not_exist.dylib")
+
+        with mock.patch.dict(os.environ, {"AUTO_REFINE_QUEUE_ROOT": os.path.join(tmp, "queues")}):
+            ios_proc = run_cli(
+                "record_ios_probe.py",
+                "record-case",
+                "--run-dir", run_dir,
+                "--case-id", "c1",
+                "--probe-dylib", missing_dylib,
+                "--", "true",
+            )
+        self.assertNotEqual(ios_proc.returncode, 0)
+        self.assertEqual(read_text(video_path), "keep-video")
+        self.assertEqual(read_text(meta_path), '{"keep": true}\n')
+        self.assertEqual(read_text(probe_path), '{"type": "probe_init"}\n')
+
+        fake_rec = os.path.join(tmp, "Recorder.app")
+        os.makedirs(os.path.join(fake_rec, "Contents", "MacOS"), exist_ok=True)
+        write_text(os.path.join(fake_rec, "Contents", "MacOS", "AutoRefineMacRecorder"), "")
+        with mock.patch.object(capture_probe, "has_screen_capture_permission", return_value=True):
+            with self.assertRaises(FileNotFoundError):
+                capture_probe.record_macos_case(
+                    run_dir=run_dir,
+                    case_id="c1",
+                    command=["true"],
+                    probe_dylib=missing_dylib,
+                    recorder_app=fake_rec,
+                )
+        self.assertEqual(read_text(video_path), "keep-video")
+        self.assertEqual(read_text(meta_path), '{"keep": true}\n')
+        self.assertEqual(read_text(probe_path), '{"type": "probe_init"}\n')
 
 
 if __name__ == "__main__":

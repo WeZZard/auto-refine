@@ -3,18 +3,17 @@
 from __future__ import annotations
 
 import os
-import tempfile
 import unittest
 
 from _autorefine.capture.integrity import check_input_events, check_stale_frame
-from tests.support.files import read_json, read_text, write_json, write_jsonl
+from tests.support.files import make_temp_dir, read_json, read_text, write_json, write_jsonl
 from tests.support.media import make_mp4, make_png, make_solid_mp4
 from tests.support.paths import AUTOREFINE_DIR, SCRIPTS_DIR
 
 
 class StaleFramesTests(unittest.TestCase):
     def test_localized_missing_region_is_stale(self) -> None:
-        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        tmp = make_temp_dir(self)
         ref_white = make_png(os.path.join(tmp, "white.png"), color="white", size="200x200")
         localized_stale_mp4 = make_mp4(
             os.path.join(tmp, "stale.mp4"),
@@ -33,7 +32,7 @@ class StaleFramesTests(unittest.TestCase):
         self.assertNotIn("eq(n,0)", cli_src)
         self.assertNotIn("eq(n,0)", impl_src)
 
-        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        tmp = make_temp_dir(self)
         green_first = make_png(os.path.join(tmp, "green.png"), color="green", size="160x120")
         red_last = make_png(os.path.join(tmp, "red.png"), color="red", size="160x120")
         green_then_red_mp4 = make_mp4(
@@ -49,7 +48,7 @@ class StaleFramesTests(unittest.TestCase):
         self.assertTrue(vs_last["ok"])
 
     def test_manifest_requires_both_checks_and_honors_read_only_mode(self) -> None:
-        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        tmp = make_temp_dir(self)
         run_dir = os.path.join(tmp, "run-1")
         case_dir = os.path.join(run_dir, "cases", "sc1")
         vid = make_solid_mp4(os.path.join(case_dir, "video.mp4"), color="green")

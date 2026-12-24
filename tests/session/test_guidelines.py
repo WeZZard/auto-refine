@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import tempfile
 import unittest
 
 from _autorefine.session import (
@@ -12,12 +11,12 @@ from _autorefine.session import (
 )
 
 from tests.support.builders import SessionBuilder
-from tests.support.files import read_json, sha256_file, write_json
+from tests.support.files import make_temp_dir, read_json, sha256_file, write_json
 
 
 class GuidelinesTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.tmp = self.enterContext(tempfile.TemporaryDirectory())
+        self.tmp = make_temp_dir(self)
         self.builder = SessionBuilder(self.tmp)
         self.guidelines_root = self.builder.path("guidelines")
 
@@ -91,6 +90,14 @@ class GuidelinesTests(unittest.TestCase):
         updated = init_or_update_brief(brief_path, destination_version="27")
         self.assertEqual(updated["guidelines"], [])
         self.assertEqual(read_json(brief_path)["guidelines"], [])
+
+    def test_guideline_matches_target_accepts_original_keyword_parameter(self) -> None:
+        self.assertTrue(
+            guideline_matches_target(
+                g={"platform": "macOS", "version": "26"},
+                target={"platform": "macOS", "version": "26"},
+            )
+        )
 
 
 if __name__ == "__main__":

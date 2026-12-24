@@ -3,16 +3,15 @@
 from __future__ import annotations
 
 import os
-import tempfile
 import unittest
 
 from tests.support.builders import SessionBuilder
-from tests.support.files import read_json, write_text
+from tests.support.files import make_temp_dir, read_json, write_text
 
 
 class SessionLifecycleTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.tmp = self.enterContext(tempfile.TemporaryDirectory())
+        self.tmp = make_temp_dir(self)
         self.builder = SessionBuilder(self.tmp)
 
     def test_failed_bootstrap_keeps_active_session_pointer(self) -> None:

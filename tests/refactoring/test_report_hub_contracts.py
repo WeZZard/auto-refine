@@ -4,22 +4,24 @@ from __future__ import annotations
 
 import os
 import subprocess
-import tempfile
 import unittest
 import urllib.error
 import urllib.request
+from unittest import mock
 
+from _autorefine.report import build_report
+from _autorefine.report import builder as report_builder_mod
 from _autorefine.report.builder import trim_or_transcode_clip
 from _autorefine.session import record_baseline_divergence, resolve_baseline_path
 from tests.support.builders import SessionBuilder
-from tests.support.files import read_json, read_text, write_json, write_text
+from tests.support.files import make_temp_dir, read_json, read_text, write_json, write_text
 from tests.support.media import make_solid_mp4
 from tests.support.processes import run_cli, run_cli_json
 
 
 class ReportAndHubContractTests(unittest.TestCase):
     def test_build_report_and_serve_reports_http_range_and_lifecycle(self) -> None:
-        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        tmp = make_temp_dir(self)
         sb = SessionBuilder(tmp)
         runs_root = os.path.join(tmp, "runs")
         os.makedirs(runs_root, exist_ok=True)
@@ -150,7 +152,7 @@ class ReportAndHubContractTests(unittest.TestCase):
                 self.assertEqual(resp.status, 200)
                 self.assertIn("HubDemo", resp.read().decode("utf-8", errors="replace"))
 
-            # 4. Byte-Range streaming returns 206 Partial Content
+            # 4. Byte-Range streaming: bounded, suffix, HEAD, unsatisfiable (416), and stale If-Range (200)
             req = urllib.request.Request(
                 f"{base}/runs/{session_id}/media/sample.bin",
                 headers={"Range": "bytes=4-13"},
@@ -159,6 +161,41 @@ class ReportAndHubContractTests(unittest.TestCase):
                 self.assertEqual(resp.status, 206)
                 self.assertEqual(resp.read(), b"456789abcd")
                 self.assertEqual(resp.headers.get("Content-Range"), "bytes 4-13/36")
+
+            suffix_req = urllib.request.Request(
+                f"{base}/runs/{session_id}/media/sample.bin",
+                headers={"Range": "bytes=-6"},
+            )
+            with urllib.request.urlopen(suffix_req, timeout=5) as resp:
+                self.assertEqual(resp.status, 206)
+                self.assertEqual(resp.read(), b"uvwxyz")
+                self.assertEqual(resp.headers.get("Content-Range"), "bytes 30-35/36")
+
+            head_req = urllib.request.Request(
+                f"{base}/runs/{session_id}/media/sample.bin",
+                method="HEAD",
+            )
+            with urllib.request.urlopen(head_req, timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(resp.read(), b"")
+                self.assertEqual(resp.headers.get("Content-Length"), "36")
+
+            unsat_req = urllib.request.Request(
+                f"{base}/runs/{session_id}/media/sample.bin",
+                headers={"Range": "bytes=999-1000"},
+            )
+            with self.assertRaises(urllib.error.HTTPError) as unsat_ctx:
+                urllib.request.urlopen(unsat_req, timeout=5)
+            unsat_ctx.exception.close()
+            self.assertEqual(unsat_ctx.exception.code, 416)
+
+            stale_if_range_req = urllib.request.Request(
+                f"{base}/runs/{session_id}/media/sample.bin",
+                headers={"Range": "bytes=0-3", "If-Range": '"mismatch-etag"'},
+            )
+            with urllib.request.urlopen(stale_if_range_req, timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(resp.read(), b"0123456789abcdefghijklmnopqrstuvwxyz")
 
             # 5. Path traversal outside served report directory is rejected with 403 even when target exists on disk
             runs_canary = write_text(os.path.join(runs_root, "secret_canary.txt"), "top-secret-runs-canary\n")
@@ -194,7 +231,7 @@ class ReportAndHubContractTests(unittest.TestCase):
         self.assertFalse(after["running"])
 
     def test_rebuild_report_isolates_media_with_independent_inodes(self) -> None:
-        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        tmp = make_temp_dir(self)
         sb = SessionBuilder(tmp)
         session_dir = sb.paired_session("session", destination_name="MediaDemo", destination_platform="macOS")
         sb.exploration_map(os.path.join(session_dir, "exploration_map.json"))
@@ -262,7 +299,7 @@ class ReportAndHubContractTests(unittest.TestCase):
             self.assertEqual(fh.read(), orig_mp4_bytes)
 
     def test_transcode_failure_preserves_existing_media_without_temp_files(self) -> None:
-        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        tmp = make_temp_dir(self)
         dst_dir = os.path.join(tmp, "report", "media")
         os.makedirs(dst_dir, exist_ok=True)
         dst_mp4 = os.path.join(dst_dir, "before.mp4")
@@ -278,7 +315,7 @@ class ReportAndHubContractTests(unittest.TestCase):
         self.assertEqual(os.listdir(dst_dir), ["before.mp4"])
 
     def test_build_report_fails_on_corrupt_state_json(self) -> None:
-        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        tmp = make_temp_dir(self)
         sb = SessionBuilder(tmp)
         session_dir = sb.paired_session("session")
         sb.exploration_map(os.path.join(session_dir, "exploration_map.json"))
@@ -291,7 +328,7 @@ class ReportAndHubContractTests(unittest.TestCase):
         self.assertFalse(os.path.isfile(os.path.join(session_dir, "report", "summary.md")))
 
     def test_build_report_respects_explicit_empty_baseline_without_default_fallthrough(self) -> None:
-        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        tmp = make_temp_dir(self)
         sb = SessionBuilder(tmp)
         session_dir = sb.paired_session(
             os.path.join(".auto-refine", "runs", "20261224T000000-emptybase-macos"),
@@ -320,6 +357,25 @@ class ReportAndHubContractTests(unittest.TestCase):
         self.assertNotIn("unrelated_default_divergence", summary_txt)
         self.assertNotIn("unrelated_default_divergence", html_txt)
         self.assertNotIn("App-Only Fixes", summary_txt)
+
+    def test_failed_report_rebuild_keeps_served_report_intact(self) -> None:
+        tmp = make_temp_dir(self)
+        sb = SessionBuilder(tmp)
+        session_dir = sb.paired_session("session", destination_name="RebuildDemo", destination_platform="macOS")
+        sb.exploration_map(os.path.join(session_dir, "exploration_map.json"))
+
+        first = run_cli_json("build_report.py", "--session-dir", session_dir)
+        orig_html = read_text(first["index_html"])
+        orig_md = read_text(first["summary_md"])
+        self.assertIn("RebuildDemo", orig_html)
+        self.assertIn("RebuildDemo", orig_md)
+
+        with mock.patch.object(report_builder_mod, "_read_template", side_effect=OSError("missing template")):
+            with self.assertRaises(OSError):
+                build_report(session_dir=session_dir)
+
+        self.assertEqual(read_text(first["index_html"]), orig_html)
+        self.assertEqual(read_text(first["summary_md"]), orig_md)
 
 
 if __name__ == "__main__":

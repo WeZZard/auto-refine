@@ -5,9 +5,10 @@ from __future__ import annotations
 import errno
 import os
 import signal
-import tempfile
 import time
 import unittest
+
+from tests.support.files import make_temp_dir
 from unittest import mock
 
 from _autorefine.capture import work_queue
@@ -25,7 +26,7 @@ from _autorefine.capture.work_queue import (
 
 class WorkQueueStatusIsolationTests(unittest.TestCase):
     def test_status_is_read_only_and_prune_preserves_live_runner_pids(self) -> None:
-        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        tmp = make_temp_dir(self)
         qroot = os.path.join(tmp, "queues")
         with mock.patch.dict(os.environ, {ENV_ROOT: qroot}):
             paths_live = item_paths(TEST_QUEUE, 1)
@@ -92,7 +93,7 @@ class WorkQueueStatusIsolationTests(unittest.TestCase):
             self.assertEqual(after_by_id["test.2"]["state"], "abandoned")
 
     def test_run_item_flushes_log_before_publishing_terminal_state_on_popen_oserror(self) -> None:
-        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        tmp = make_temp_dir(self)
         qroot = os.path.join(tmp, "queues")
         self.addCleanup(signal.signal, signal.SIGTERM, signal.getsignal(signal.SIGTERM))
         self.addCleanup(signal.signal, signal.SIGINT, signal.getsignal(signal.SIGINT))
@@ -121,20 +122,20 @@ class WorkQueueStatusIsolationTests(unittest.TestCase):
             )
 
             terminal_observations: list[tuple[str | None, int | None, bytes]] = []
-            real_save_item = work_queue.save_item
+            real_write_item = work_queue.QueueStore.write_item
 
-            def _observe_save_item(item: dict[str, object]) -> None:
+            def _observe_write_item(store: work_queue.QueueStore, item: dict[str, object]) -> None:
                 if item.get("state") in TERMINAL_STATES:
                     log_bytes = paths["log"].read_bytes() if paths["log"].exists() else b""
                     terminal_observations.append((item.get("state"), item.get("exit_code"), log_bytes))
-                real_save_item(item)
+                real_write_item(store, item)
 
             with (
                 mock.patch(
                     "_autorefine.capture.work_queue.subprocess.Popen",
                     side_effect=OSError(errno.ENOENT, "No such file or directory"),
                 ),
-                mock.patch("_autorefine.capture.work_queue.save_item", side_effect=_observe_save_item),
+                mock.patch.object(work_queue.QueueStore, "write_item", autospec=True, side_effect=_observe_write_item),
             ):
                 rc = run_item(TEST_QUEUE, 1)
 
@@ -149,6 +150,38 @@ class WorkQueueStatusIsolationTests(unittest.TestCase):
             snap = status(TEST_QUEUE, "test.1", False)
             self.assertEqual(snap["state"], "done")
             self.assertEqual(snap["exit_code"], 127)
+
+    def test_queue_store_rejects_writing_item_for_foreign_queue(self) -> None:
+        tmp = make_temp_dir(self)
+        qroot = os.path.join(tmp, "queues")
+        with mock.patch.dict(os.environ, {ENV_ROOT: qroot}):
+            store = work_queue.QueueStore(TEST_QUEUE)
+            seed = {
+                "id": "test.1",
+                "seq": 1,
+                "queue": TEST_QUEUE,
+                "label": "seed",
+                "command": ["true"],
+                "cwd": tmp,
+                "timeout_sec": 60.0,
+                "state": "queued",
+                "exit_code": None,
+                "submitted_at": time.time(),
+                "started_at": None,
+                "finished_at": None,
+                "submitter_pid": os.getpid(),
+                "runner_pid": None,
+                "log": str(store.item_paths(1)["log"]),
+            }
+            store.write_item(seed)
+
+            foreign_item = dict(seed, queue="merge-deadbeef")
+            with self.assertRaises(work_queue.QueueError):
+                store.write_item(foreign_item)
+            with self.assertRaises(work_queue.QueueError):
+                store.update_item(1, seed, queue="merge-deadbeef")
+
+            self.assertFalse(os.path.exists(os.path.join(qroot, "merge-deadbeef")))
 
 
 if __name__ == "__main__":

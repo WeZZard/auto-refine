@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import ast
+import inspect
 import os
 import unittest
 
+from _autorefine import audit, capture, common, ledger, map as ar_map, report, session, workflows
 from tests.support.files import read_text
 from tests.support.paths import AUTOREFINE_DIR, SCRIPTS_DIR
 
@@ -89,6 +91,25 @@ class EntrypointArchitectureTests(unittest.TestCase):
                 missing_main.append(fn)
 
         self.assertEqual(missing_main, [], f"_autorefine/cli modules missing main(): {missing_main}")
+
+    def test_exported_package_functions_declare_explicit_parameters_without_kwargs_passthrough(self) -> None:
+        violations: list[str] = []
+        packages = (common, ledger, capture, ar_map, session, audit, report, workflows)
+        for pkg in packages:
+            for name in getattr(pkg, "__all__", ()):
+                obj = getattr(pkg, name)
+                if not (inspect.isfunction(obj) or inspect.ismethod(obj)):
+                    continue
+                sig = inspect.signature(obj)
+                if any(param.kind == inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values()):
+                    violations.append(f"{pkg.__name__}.{name}{sig}")
+
+        self.assertEqual(
+            violations,
+            [],
+            "Exported package functions must expose explicit typed signatures instead of **kwargs:\n"
+            + "\n".join(violations),
+        )
 
 
 if __name__ == "__main__":

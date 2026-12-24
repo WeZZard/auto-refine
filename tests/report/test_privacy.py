@@ -2,18 +2,17 @@
 
 from __future__ import annotations
 
-import tempfile
 import unittest
 
 from _autorefine.map import upsert_edge, upsert_node
 from _autorefine.report import build_report
 from tests.support.builders import SessionBuilder
-from tests.support.files import read_text, write_text
+from tests.support.files import make_temp_dir, read_text, write_text
 
 
 class ReportPrivacyTests(unittest.TestCase):
     def test_report_omits_raw_user_quotes(self) -> None:
-        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        tmp = make_temp_dir(self)
         sb = SessionBuilder(tmp)
         cfg = sb.project()
         proto = write_text(sb.path("repo", "p.html"), "<h1>Hi</h1>")

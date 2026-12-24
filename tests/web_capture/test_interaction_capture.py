@@ -3,10 +3,9 @@
 from __future__ import annotations
 
 import os
-import tempfile
 import unittest
 
-from tests.support.files import read_json, read_text, write_json, write_text
+from tests.support.files import make_temp_dir, read_json, read_text, write_json, write_text
 from tests.support.processes import run_web_capture
 
 
@@ -33,7 +32,7 @@ def _write_fade_fixture(root: str) -> tuple[str, str, str]:
 
 class WebCaptureInteractionTests(unittest.TestCase):
     def test_long_transition_is_captured_to_end(self) -> None:
-        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        tmp = make_temp_dir(self)
         spec_path, _, _ = _write_fade_fixture(tmp)
         out_dir = os.path.join(tmp, "out")
 
@@ -43,7 +42,7 @@ class WebCaptureInteractionTests(unittest.TestCase):
         self.assertGreaterEqual(max(long_motion["steps_ms"]), 4200, "4200 ms transition must step all the way to 4200 ms")
 
     def test_recapture_removes_stale_frames(self) -> None:
-        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        tmp = make_temp_dir(self)
         spec_path, _, instant_html = _write_fade_fixture(tmp)
         out_dir = os.path.join(tmp, "out")
 

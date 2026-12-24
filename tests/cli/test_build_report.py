@@ -3,17 +3,16 @@
 from __future__ import annotations
 
 import os
-import tempfile
 import unittest
 
 from tests.support.builders import SessionBuilder
-from tests.support.files import read_text
+from tests.support.files import make_temp_dir, read_text
 from tests.support.processes import run_cli_json
 
 
 class BuildReportCliTests(unittest.TestCase):
     def test_build_report_exits_0_and_writes_summary_and_html(self) -> None:
-        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        tmp = make_temp_dir(self)
         sb = SessionBuilder(tmp)
         sdir = sb.path("session")
         sb.exploration_map(os.path.join(sdir, "exploration_map.json"))

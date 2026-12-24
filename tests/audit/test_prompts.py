@@ -4,19 +4,18 @@ from __future__ import annotations
 
 import json
 import os
-import tempfile
 import unittest
 
 from _autorefine.audit import fence_untrusted_evidence
 from _autorefine.audit.paired_audit import MAX_INLINE_GUIDELINE_CHARS, format_guidelines_block
 from _autorefine.session import save_guideline_page
 from tests.support.builders import SessionBuilder
-from tests.support.files import read_json, read_text
+from tests.support.files import make_temp_dir, read_json, read_text
 
 
 class AuditPromptsTests(unittest.TestCase):
     def test_empty_instructions_block_judge_prompts(self) -> None:
-        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        tmp = make_temp_dir(self)
         sb = SessionBuilder(tmp)
         sdir = sb.paired_session("s_empty", instructions=[])
         src_caps, app_caps = sb.capture_dirs("e1")
@@ -27,7 +26,7 @@ class AuditPromptsTests(unittest.TestCase):
             sb.prepare(sdir, src_caps, app_caps)
 
     def test_artifact_text_is_fenced_as_untrusted(self) -> None:
-        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        tmp = make_temp_dir(self)
         sb = SessionBuilder(tmp)
         sdir = sb.paired_session("session")
         src_caps, app_caps = sb.capture_dirs("e1")
@@ -51,7 +50,7 @@ class AuditPromptsTests(unittest.TestCase):
         self.assertIn("[/untrusted_artifact_evidence]", escaped)
 
     def test_guideline_inlining_verifies_hash_type_and_size(self) -> None:
-        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        tmp = make_temp_dir(self)
         guidelines_root = os.path.join(tmp, "guidelines")
         entry = save_guideline_page(
             guidelines_root=guidelines_root,
@@ -105,7 +104,7 @@ class AuditPromptsTests(unittest.TestCase):
             format_guidelines_block({"guidelines": [oversized]})
 
     def test_prepare_fails_closed_when_cached_guideline_is_tampered(self) -> None:
-        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        tmp = make_temp_dir(self)
         sb = SessionBuilder(tmp)
         sdir = sb.paired_session("sess", destination_platform="macOS", destination_version="27")
         entry = save_guideline_page(

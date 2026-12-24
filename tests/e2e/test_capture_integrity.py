@@ -3,17 +3,16 @@
 from __future__ import annotations
 
 import os
-import tempfile
 import unittest
 
-from tests.support.files import write_jsonl
+from tests.support.files import make_temp_dir, write_jsonl
 from tests.support.media import make_png, make_solid_mp4
 from tests.support.processes import run_cli_json
 
 
 class CaptureIntegrityWorkflowTests(unittest.TestCase):
     def test_setup_inputs_are_separated_and_stale_video_is_detected(self) -> None:
-        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        tmp = make_temp_dir(self)
         green_png = make_png(os.path.join(tmp, "green.png"), color="green")
         green_mp4 = make_solid_mp4(os.path.join(tmp, "green.mp4"), color="green")
         red_png = make_png(os.path.join(tmp, "red.png"), color="red")

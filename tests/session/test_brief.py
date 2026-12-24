@@ -2,18 +2,17 @@
 
 from __future__ import annotations
 
-import tempfile
 import unittest
 
 from _autorefine.session import init_or_update_brief
 
 from tests.support.builders import SessionBuilder
-from tests.support.files import read_json, write_text
+from tests.support.files import make_temp_dir, read_json, write_text
 
 
 class SessionBriefTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.tmp = self.enterContext(tempfile.TemporaryDirectory())
+        self.tmp = make_temp_dir(self)
         self.builder = SessionBuilder(self.tmp)
 
     def test_instruction_order_and_two_schemas_are_preserved(self) -> None:

@@ -27,6 +27,9 @@ Each `(task-name, product-name, platform)` tuple runs in its own isolated `auto-
 
 ## 2. Synchronized Clock & Probe Events
 
+- **Non-destructive preflight and normalized `case_id` identity**:
+  - Both `record_ios_probe.py record-case` and `record_macos_probe.py record-case` complete non-destructive preflight validation—including checking explicit `--probe-dylib` file existence and readability as well as automatic probe compilation—before clearing prior `cases/<case_id>/` artifacts.
+  - All capture tools (`prepare_audit_jobs.py`, `verify_capture_integrity.py`, and `pair_audit_jobs.py`) normalize `case_id` values through one shared helper that preserves numeric `0` as `"0"`.
 - **Single monotonic clock (`CLOCK_UPTIME_RAW` / `CACurrentMediaTime()`)**:
   - **iOS / iPadOS (`record_ios_probe.py`)**: verifies `simctl bootstatus <udid> -b`, performs strict startup handshake waiting for `xcrun simctl io <udid> recordVideo` to print `"Recording started"` (`t_request_media_time <= record_start_media_time` via `time.clock_gettime(time.CLOCK_UPTIME_RAW)`), validates teardown exit status/stderr (`Invalid connection UUID`, etc.) and non-empty video + valid app-scoped `probe_init` (`bundle_id` present; non-app CLI tools skipped), and defers writing `recording_meta.json` until all checks pass. Inside the iOS target, `AutoRefineContinuityProbe.m` logs all events with `media_time = CACurrentMediaTime()`, using the exact same kernel monotonic clock:
     - `probe_init` (`bundle_id`, `process`, `wall_time`, `media_time`, `idle_gap_sec`)

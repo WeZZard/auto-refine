@@ -3,16 +3,15 @@
 from __future__ import annotations
 
 import os
-import tempfile
 import unittest
 
 from _autorefine.capture.integrity import check_input_events
-from tests.support.files import write_jsonl
+from tests.support.files import make_temp_dir, read_json, write_json, write_jsonl
 
 
 class InputIntegrityTests(unittest.TestCase):
     def test_missing_setup_only_or_failed_input_logs_fail_closed(self) -> None:
-        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        tmp = make_temp_dir(self)
 
         with self.subTest("missing_input_events"):
             res_missing = check_input_events(os.path.join(tmp, "nope.jsonl"))
@@ -59,7 +58,7 @@ class InputIntegrityTests(unittest.TestCase):
             self.assertEqual(res_err["failure_reason"], "hardware_input_unavailable")
 
     def test_accessibility_pointer_in_test_phase_fails_closed(self) -> None:
-        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        tmp = make_temp_dir(self)
         probe_file = write_jsonl(
             os.path.join(tmp, "probe.jsonl"),
             [
@@ -124,7 +123,7 @@ class InputIntegrityTests(unittest.TestCase):
         self.assertEqual(res_bad["failure_reason"], "hardware_input_unavailable")
 
     def test_xcuitest_keys_are_accepted(self) -> None:
-        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        tmp = make_temp_dir(self)
         probe_file = write_jsonl(
             os.path.join(tmp, "probe.jsonl"),
             [
@@ -148,7 +147,7 @@ class InputIntegrityTests(unittest.TestCase):
         self.assertEqual(res["test_events"], 1)
 
     def test_typed_driver_results_accept_ok_dicts_and_reject_explicit_failures(self) -> None:
-        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        tmp = make_temp_dir(self)
         ok_events = write_jsonl(
             os.path.join(tmp, "ok_dict_results.jsonl"),
             [
@@ -182,3 +181,34 @@ class InputIntegrityTests(unittest.TestCase):
                 res_bad = check_input_events(bad_file)
                 self.assertFalse(res_bad["ok"])
                 self.assertEqual(res_bad["failure_reason"], "hardware_input_unavailable")
+
+    def test_check_input_events_updates_manifest_with_numeric_zero_case_id(self) -> None:
+        tmp = make_temp_dir(self)
+        run_dir = os.path.join(tmp, "run-1")
+        manifest_path = write_json(
+            os.path.join(run_dir, "run_manifest.json"),
+            {"session_id": "s1", "run_index": 1, "cases": [{"case_id": 0, "exit_code": 0, "integrity_verified": True}]},
+        )
+        bad_events = write_jsonl(
+            os.path.join(run_dir, "cases", "0", "bad.jsonl"),
+            [{"t": 1.0, "phase": "test", "class": "pointer", "path": "browser", "target": "btn", "result": {"ok": False}}],
+        )
+        res_bad = check_input_events(bad_events, run_dir=run_dir, case_id="0")
+        self.assertFalse(res_bad["ok"])
+        after_bad = read_json(manifest_path)["cases"][0]
+        self.assertEqual(after_bad["status"], "failed")
+        self.assertFalse(after_bad["integrity_verified"])
+
+        write_json(
+            manifest_path,
+            {"session_id": "s1", "run_index": 1, "cases": [{"case_id": 0, "exit_code": 0}]},
+        )
+        ok_events = write_jsonl(
+            os.path.join(run_dir, "cases", "0", "ok.jsonl"),
+            [{"t": 1.0, "phase": "test", "class": "pointer", "path": "browser", "target": "btn", "result": {"ok": True}}],
+        )
+        res_ok = check_input_events(ok_events, run_dir=run_dir, case_id="0")
+        self.assertTrue(res_ok["ok"])
+        after_ok = read_json(manifest_path)["cases"][0]
+        self.assertTrue(after_ok["inputs_check_passed"])
+        self.assertTrue(after_ok["integrity_verified"])

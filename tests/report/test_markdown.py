@@ -3,19 +3,18 @@
 from __future__ import annotations
 
 import os
-import tempfile
 import unittest
 
 from _autorefine.ledger import init_behaviors_file
 from _autorefine.report import build_report
 from _autorefine.session import init_or_update_brief
 from tests.support.builders import SessionBuilder
-from tests.support.files import read_text
+from tests.support.files import make_temp_dir, read_text
 
 
 class ReportMarkdownTests(unittest.TestCase):
     def test_internal_labels_are_replaced(self) -> None:
-        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        tmp = make_temp_dir(self)
         sb = SessionBuilder(tmp)
         sdir = sb.path("session")
         sb.exploration_map(os.path.join(sdir, "exploration_map.json"))
@@ -50,7 +49,7 @@ class ReportMarkdownTests(unittest.TestCase):
         self.assertNotIn("destination_app", html_txt)
 
     def test_pipes_and_newlines_stay_in_one_row(self) -> None:
-        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        tmp = make_temp_dir(self)
         sb = SessionBuilder(tmp)
         sdir = sb.path("session")
         sb.exploration_map(os.path.join(sdir, "exploration_map.json"))

@@ -4,18 +4,17 @@ from __future__ import annotations
 
 import json
 import os
-import tempfile
 import unittest
 
 from _autorefine.ledger import record_app_observation
 from tests.support.builders import SessionBuilder
-from tests.support.files import read_json, read_text, write_json
+from tests.support.files import make_temp_dir, read_json, read_text, write_json
 from tests.support.media import make_png
 
 
 class ObserverIsolationTests(unittest.TestCase):
     def test_observer_paths_hide_matching_behavior_and_edge_ids(self) -> None:
-        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        tmp = make_temp_dir(self)
         sb = SessionBuilder(tmp)
         sdir = sb.paired_session("session")
         src_caps = os.path.join(tmp, "src_caps")
@@ -44,7 +43,7 @@ class ObserverIsolationTests(unittest.TestCase):
         self.assertRegex(obs_prompt_path, r"observer/obs_[0-9a-f]{12}_[0-9a-f]{8}/observe_app_prompt\.md$")
 
     def test_observer_staging_preserves_recorded_frames_across_rounds(self) -> None:
-        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        tmp = make_temp_dir(self)
         sb = SessionBuilder(tmp)
         sdir = sb.paired_session("session")
         src_caps = os.path.join(tmp, "src_caps")
@@ -83,7 +82,7 @@ class ObserverIsolationTests(unittest.TestCase):
             self.assertEqual(fh.read(), a_original_bytes)
 
     def test_recapturing_shared_edge_preserves_completed_evidence_and_requires_fresh_observation(self) -> None:
-        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        tmp = make_temp_dir(self)
         sb = SessionBuilder(tmp)
         sdir = sb.paired_session("session")
         src_caps = os.path.join(tmp, "src_caps")
@@ -122,7 +121,7 @@ class ObserverIsolationTests(unittest.TestCase):
             self.assertEqual(fh.read(), red_bytes)
 
     def test_observer_sanitizes_descriptive_frame_basenames_and_matches_judge_filenames(self) -> None:
-        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        tmp = make_temp_dir(self)
         sb = SessionBuilder(tmp)
         sdir = sb.paired_session("session")
         src_caps = os.path.join(tmp, "src_caps")
@@ -157,7 +156,7 @@ class ObserverIsolationTests(unittest.TestCase):
             self.assertIn(expected_name, judge_text)
 
     def test_observer_prompt_hides_behavior_ids_and_source_frames(self) -> None:
-        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        tmp = make_temp_dir(self)
         sb = SessionBuilder(tmp)
         sdir = sb.paired_session("session")
         src_caps, app_caps = sb.capture_dirs("e1")
@@ -187,7 +186,7 @@ class ObserverIsolationTests(unittest.TestCase):
                 self.assertFalse(fn.startswith("judge_"))
 
     def test_judge_prompts_wait_for_observation(self) -> None:
-        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        tmp = make_temp_dir(self)
         sb = SessionBuilder(tmp)
         sdir = sb.paired_session("session")
         src_caps, app_caps = sb.capture_dirs("e1")
@@ -207,7 +206,7 @@ class ObserverIsolationTests(unittest.TestCase):
         self.assertTrue(os.path.isfile(job_after["judge_2_prompt"]))
 
     def test_empty_observation_frames_are_rejected_and_never_unlock_judges(self) -> None:
-        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        tmp = make_temp_dir(self)
         sb = SessionBuilder(tmp)
         sdir = sb.paired_session("session")
         src_caps, app_caps = sb.capture_dirs("e1")

@@ -35,7 +35,7 @@ python3 "$SKILL_SCRIPTS/session_brief.py" init \
 
 ## 2. Locking Source, Per-Target Baselines & Run Index (`manifest.json`)
 
-- **Lock source paths immediately:** `session_brief.py lock-source --session-dir "$session_dir"` copies all `source.paths` (plus local relative HTML/CSS assets) into `<session_dir>/source/snapshot/` and records the aggregate SHA-256 in `brief.json`. All prototype inspection and capture during the session MUST read from the locked snapshot.
+- **Lock source paths immediately:** `session_brief.py lock-source --session-dir "$session_dir"` copies all `source.paths` (plus local relative HTML/CSS assets) into `<session_dir>/source/snapshot/` and records the aggregate SHA-256 in `brief.json`. Snapshot replacement and `source/lock_manifest.json` publication run transactionally under file locking, rolling back `source/snapshot/` to the prior locked version if manifest publication fails. All prototype inspection and capture during the session MUST read from the locked snapshot.
 - **Per-target committed baseline (`<product_root>/.auto-refine/baselines/<target>-<platform>.json`):**
   - Ephemeral per-run files under `.auto-refine/runs/<session_id>/` stay gitignored and are indexed by `<session_dir>/manifest.json` (`brief`, `state`, `source_lock`, `environment`, `data_schema`, `datasets`, `data_flow`, `behaviors`, `exploration_map`, `defects`, `capture_runs`, `report`, plus `baseline_ref`).
   - Committed per-target baselines store clustered Git `source.repos[]` (`remote`, `commit`, `dirty`, `paths`, per-file SHA-256 `files`) + `standalone_files`, destination `commit` + `watch_paths`, `completed`, `pending_items`, and product-only `divergences[]`.
@@ -130,7 +130,7 @@ In Job 1 sessions (`source.kind == "prototype"`):
    ```
 
 3. Dispatch the blind `behavior-observer` subagent using the opaque `observe_app_prompt` path from `pair_audit_plan.json` (seeing ONLY `app_*` frames and opaque `obs_NN` trigger tokens) and record its plain-language observation via `behaviors.py record-app-observation`. Re-run `pair_audit_jobs.py prepare` to emit the gated `judge_1_prompt.md` and `judge_2_prompt.md`.
-4. Dispatch two independent read-only `behavior-judge` subagents (reading 1 PNG per turn) and reconcile via `pair_audit_jobs.py reconcile --judge1-json ... --judge2-json ...`:
+4. Dispatch two independent read-only `behavior-judge` subagents (reading 1 PNG per turn) and reconcile via `pair_audit_jobs.py reconcile --judge1-json ... --judge2-json ...` (validated under file locking against the active session directory, behaviors ledger path, and current blind `app_observation` evidence revision so foreign-session plans or stale observations fail closed):
    - Unanimous `implemented` or `missing` commits the verdict and refreshes the linked edge status in `exploration_map.json`.
    - `capture_mismatch` (`exit 14`) reopens the behavior as `pending` for re-capture instead of recording a false `missing` defect.
    - Disagreement (`exit 11`) transitions the behavior to `under_review` and emits `judge_tiebreaker_prompt.md` for at most one fresh blind tiebreaker judge.

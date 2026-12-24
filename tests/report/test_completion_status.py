@@ -3,19 +3,18 @@
 from __future__ import annotations
 
 import os
-import tempfile
 import unittest
 
 from _autorefine.ledger import init_behaviors_file
 from _autorefine.map import upsert_edge, upsert_node
 from _autorefine.report import build_report
 from tests.support.builders import SessionBuilder
-from tests.support.files import read_text, write_text
+from tests.support.files import make_temp_dir, read_text, write_text
 
 
 class ReportCompletionStatusTests(unittest.TestCase):
     def test_session_without_behaviors_is_not_complete(self) -> None:
-        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        tmp = make_temp_dir(self)
         sb = SessionBuilder(tmp)
         cfg = sb.project()
         proto = write_text(sb.path("repo", "p.html"), "<h1>Hi</h1>")

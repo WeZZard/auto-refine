@@ -30,8 +30,15 @@ def cmd_prepare(args: argparse.Namespace) -> int:
 
 
 def cmd_reconcile(args: argparse.Namespace) -> int:
-    behaviors_path = args.behaviors or os.path.join(args.session_dir, "behaviors.json")
-    map_path = args.map or os.path.join(args.session_dir, "exploration_map.json")
+    if args.session_dir and args.behaviors:
+        beh_dir = os.path.dirname(os.path.abspath(args.behaviors))
+        if os.path.realpath(beh_dir) != os.path.realpath(args.session_dir):
+            raise ValueError(
+                f"--behaviors '{args.behaviors}' does not belong to --session-dir '{args.session_dir}'."
+            )
+    session_dir = args.session_dir or (os.path.dirname(os.path.abspath(args.behaviors)) if args.behaviors else ".")
+    behaviors_path = args.behaviors or os.path.join(session_dir, "behaviors.json")
+    map_path = args.map or os.path.join(session_dir, "exploration_map.json")
     res = reconcile_two_judges(
         behaviors_path=behaviors_path,
         behavior_id=args.behavior_id,
@@ -80,7 +87,7 @@ def build_parser() -> argparse.ArgumentParser:
         "reconcile",
         help="Reconcile Judge 1 and Judge 2 verdicts (exit 11 on split re-judge, exit 14 on capture_mismatch).",
     )
-    p_rec.add_argument("--session-dir", default=".")
+    p_rec.add_argument("--session-dir", default=None)
     p_rec.add_argument("--behaviors", default=None)
     p_rec.add_argument("--map", default=None)
     p_rec.add_argument("--jobs-dir", default=None)

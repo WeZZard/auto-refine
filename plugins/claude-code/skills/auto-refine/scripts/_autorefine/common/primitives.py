@@ -11,6 +11,7 @@ import re
 import shutil
 import struct
 import subprocess
+import tempfile
 from contextlib import contextmanager
 from typing import Any, Iterator
 from zoneinfo import ZoneInfo
@@ -37,14 +38,38 @@ def load_json(path: str) -> dict[str, Any]:
     return data
 
 
-def save_json(path: str, payload: dict[str, Any]) -> None:
-    """Atomically persist a UTF-8 JSON object using a PID-scoped sibling temp file."""
+def atomic_write_bytes(path: str, data: bytes) -> str:
+    """Atomically write raw bytes using a unique sibling temporary file and `os.replace`."""
     abs_path = _ensure_parent_dir(path)
-    tmp_path = f"{abs_path}.{os.getpid()}.tmp"
-    with open(tmp_path, "w", encoding="utf-8") as fh:
-        json.dump(payload, fh, indent=2)
-        fh.write("\n")
-    os.replace(tmp_path, abs_path)
+    parent = os.path.dirname(abs_path)
+    base = os.path.basename(abs_path)
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb", dir=parent, prefix=f".{base}.", suffix=".tmp", delete=False
+        ) as fh:
+            tmp_path = fh.name
+            fh.write(data)
+        os.replace(tmp_path, abs_path)
+        return abs_path
+    except BaseException:
+        if tmp_path and os.path.lexists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
+
+
+def atomic_write_text(path: str, content: str) -> str:
+    """Atomically write UTF-8 text using a unique sibling temporary file and `os.replace`."""
+    return atomic_write_bytes(path, content.encode("utf-8"))
+
+
+def save_json(path: str, payload: dict[str, Any]) -> None:
+    """Atomically persist a UTF-8 JSON object using a unique sibling temp file."""
+    serialized = json.dumps(payload, indent=2) + "\n"
+    atomic_write_text(path, serialized)
 
 
 @contextmanager
@@ -224,11 +249,18 @@ def validate_slug(raw: str | None, field_name: str) -> str:
     return val
 
 
-def slug_variants(raw: str | None) -> list[str]:
+def normalize_case_id(raw: Any) -> str:
+    """Normalize a manifest or CLI case identifier, preserving numeric zero."""
+    if raw is None or isinstance(raw, bool):
+        return ""
+    return str(raw).strip()
+
+
+def slug_variants(raw: Any) -> list[str]:
     """Return ordered `[exact, hyphenated, underscored]` lookup variants for `raw`."""
-    if not raw:
+    val = normalize_case_id(raw)
+    if not val:
         return []
-    val = str(raw).strip()
     hyph = slugify(val, "")
     return list(dict.fromkeys(x for x in (val, hyph, hyph.replace("-", "_")) if x))
 

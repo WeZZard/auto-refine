@@ -4,19 +4,18 @@ from __future__ import annotations
 
 import json
 import os
-import tempfile
 import unittest
 
 from _autorefine.session import save_guideline_page
 from tests.support.builders import SessionBuilder
-from tests.support.files import read_json, read_text
+from tests.support.files import make_temp_dir, read_json, read_text
 from tests.support.paths import PLATFORMS, PLUGINS_DIR
 from tests.support.processes import run_python
 
 
 class AdapterRuntimeTests(unittest.TestCase):
     def test_generated_observer_and_judge_prompts_use_platform_tool_and_inline_verified_guidelines(self) -> None:
-        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        tmp = make_temp_dir(self)
         builder = SessionBuilder(tmp)
         src_caps, app_caps = builder.capture_dirs("e1")
         source_frame = os.path.join(src_caps, "e1.png")
@@ -105,7 +104,7 @@ class AdapterRuntimeTests(unittest.TestCase):
                 )
 
     def test_init_config_defaults_auditor_model_and_effort_to_null_on_every_platform(self) -> None:
-        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        tmp = make_temp_dir(self)
         for platform in PLATFORMS:
             with self.subTest(platform=platform):
                 cfg_path = os.path.join(tmp, f"{platform}.json")

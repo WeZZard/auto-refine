@@ -3,16 +3,15 @@
 from __future__ import annotations
 
 import os
-import tempfile
 import unittest
 
-from tests.support.files import read_json, read_text
+from tests.support.files import make_temp_dir, read_json, read_text
 from tests.support.processes import run_cli_json
 
 
 class RefineOnlyWorkflowTests(unittest.TestCase):
     def test_refine_only_session_uses_self_reference_and_wraps_up(self) -> None:
-        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        tmp = make_temp_dir(self)
         ref_repo = os.path.join(tmp, "refine_only")
         os.makedirs(ref_repo)
         cfg_ref = os.path.join(ref_repo, ".auto-refine", "config.json")

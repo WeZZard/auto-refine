@@ -3,10 +3,9 @@
 from __future__ import annotations
 
 import os
-import tempfile
 import unittest
 
-from tests.support.files import read_json, sha256_file
+from tests.support.files import make_temp_dir, read_json, sha256_file
 from tests.support.paths import FIXTURES_HTML_DIR
 from tests.support.processes import run_web_capture
 
@@ -18,7 +17,7 @@ class WebCaptureFixtureTests(unittest.TestCase):
         self.assertTrue(os.path.isfile(spec_path))
         self.assertTrue(os.path.isfile(slide_path))
 
-        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        tmp = make_temp_dir(self)
         slide_out = os.path.join(tmp, "slide")
         proc = run_web_capture("--spec", spec_path, "--out", slide_out, "--mode", "interaction")
         self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -40,7 +39,7 @@ class WebCaptureFixtureTests(unittest.TestCase):
         self.assertTrue(os.path.isfile(spec_path))
         self.assertTrue(os.path.isfile(instant_path))
 
-        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        tmp = make_temp_dir(self)
         instant_out = os.path.join(tmp, "instant")
         proc = run_web_capture("--spec", spec_path, "--html", instant_path, "--out", instant_out, "--mode", "interaction")
         self.assertEqual(proc.returncode, 0, proc.stderr)

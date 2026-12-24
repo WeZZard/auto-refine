@@ -3,17 +3,16 @@
 from __future__ import annotations
 
 import os
-import tempfile
 import unittest
 
 from _autorefine.common import assert_within_real_root
 
-from tests.support.files import write_text
+from tests.support.files import make_temp_dir, write_text
 
 
 class FilesystemBoundsTests(unittest.TestCase):
     def test_assert_within_real_root_rejects_symlink_outside_root(self) -> None:
-        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        tmp = make_temp_dir(self)
         root_dir = os.path.join(tmp, "proto")
         os.makedirs(root_dir)
         outside = write_text(os.path.join(tmp, "secret.js"), "SECRET")
@@ -24,7 +23,7 @@ class FilesystemBoundsTests(unittest.TestCase):
             assert_within_real_root(os.path.realpath(root_dir), escaped_link)
 
     def test_assert_within_real_root_rejects_parent_traversal(self) -> None:
-        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        tmp = make_temp_dir(self)
         root_dir = os.path.join(tmp, "proto")
         os.makedirs(root_dir)
         outside = write_text(os.path.join(tmp, "outside.js"), "OUTSIDE")
@@ -34,7 +33,7 @@ class FilesystemBoundsTests(unittest.TestCase):
             assert_within_real_root(os.path.realpath(root_dir), traversal)
 
     def test_assert_within_real_root_accepts_file_inside_root(self) -> None:
-        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        tmp = make_temp_dir(self)
         root_dir = os.path.join(tmp, "proto")
         inside = write_text(os.path.join(root_dir, "assets", "bundle.js"), "window.READY = 1;")
 

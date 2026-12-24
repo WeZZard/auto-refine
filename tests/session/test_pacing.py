@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import datetime as dt
 import os
-import tempfile
 import unittest
 
 from _autorefine.session import (
@@ -18,9 +17,10 @@ from _autorefine.session import (
     record_round_state,
     start_round_state,
 )
+from _autorefine.session.controller import SessionController
 
 from tests.support.builders import SessionBuilder, controller_args
-from tests.support.files import read_json, write_json, write_text
+from tests.support.files import make_temp_dir, read_json, write_json, write_text
 
 
 def _init_state_file(session_dir: str, *argv: str) -> str:
@@ -35,7 +35,7 @@ def _init_state_file(session_dir: str, *argv: str) -> str:
 
 class SessionPacingTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.tmp = self.enterContext(tempfile.TemporaryDirectory())
+        self.tmp = make_temp_dir(self)
         self.builder = SessionBuilder(self.tmp)
 
     def test_corrupt_ledger_blocks_wrap_up(self) -> None:
@@ -424,6 +424,84 @@ class SessionPacingTests(unittest.TestCase):
         )
         recorded = read_json(spring_state_path)["rounds"][0]
         self.assertEqual(recorded["duration_sec"], 120.0)
+
+    def test_start_round_records_minimal_and_edge_bound_entries_in_process(self) -> None:
+        session_dir = self.builder.path("in_process_start_round")
+        state_path = _init_state_file(
+            session_dir,
+            "--mode", "rounds",
+            "--rounds", "2",
+            "--tz", "UTC",
+            "--now", "2026-12-21T12:00:00Z",
+        )
+        controller = SessionController(state_path)
+        minimal = controller.start_round(
+            controller_args(
+                "start-round",
+                "--session-dir", session_dir,
+                "--round-id", "round_minimal",
+                "--now", "2026-12-21T12:01:00Z",
+            )
+        )
+        self.assertEqual(minimal["round_id"], "round_minimal")
+        self.assertNotIn("edge_id", minimal)
+        self.assertNotIn("run_dir", minimal)
+
+        edge_bound = controller.start_round(
+            controller_args(
+                "start-round",
+                "--session-dir", session_dir,
+                "--round-id", "round_edge",
+                "--wave", "1",
+                "--edge-id", "e0",
+                "--run-dir", "run-1",
+                "--now", "2026-12-21T12:02:00Z",
+            )
+        )
+        self.assertEqual(edge_bound["edge_id"], "e0")
+        self.assertEqual(edge_bound["run_dir"], "run-1")
+        persisted = read_json(state_path)["active_rounds"]
+        self.assertEqual(set(persisted.keys()), {"round_minimal", "round_edge"})
+        self.assertEqual(persisted["round_edge"]["edge_id"], "e0")
+        self.assertEqual(persisted["round_edge"]["run_dir"], "run-1")
+
+    def test_record_round_falls_back_to_active_edge_when_identifier_is_falsy_non_string(self) -> None:
+        session_dir = self.builder.path("falsy_edge_id_fallback")
+        self.builder.exploration_map(os.path.join(session_dir, "exploration_map.json"))
+        state_path = _init_state_file(
+            session_dir,
+            "--mode", "rounds",
+            "--rounds", "2",
+            "--tz", "UTC",
+            "--now", "2026-12-21T12:00:00Z",
+        )
+        start_round_state(
+            state_path,
+            controller_args(
+                "start-round",
+                "--session-dir", session_dir,
+                "--round-id", "r_falsy",
+                "--wave", "1",
+                "--edge-id", "e0",
+                "--run-dir", "run-1",
+                "--now", "2026-12-21T12:01:00Z",
+            ),
+        )
+        args = controller_args(
+            "record-round",
+            "--session-dir", session_dir,
+            "--round-id", "r_falsy",
+            "--wave", "1",
+            "--status", "pass",
+            "--now", "2026-12-21T12:02:00Z",
+        )
+        args.edge_id = 0
+        args.run_dir = 0
+        rc, _ = record_round_state(state_path, args)
+        self.assertEqual(rc, 0)
+        recorded = read_json(state_path)["rounds"][0]
+        self.assertEqual(recorded["edge_id"], "e0")
+        self.assertEqual(recorded["run_dir"], "run-1")
 
 
 if __name__ == "__main__":

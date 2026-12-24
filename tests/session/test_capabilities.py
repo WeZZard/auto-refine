@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -16,7 +15,7 @@ from _autorefine.session import (
 )
 
 from tests.support.builders import SessionBuilder
-from tests.support.files import read_json, write_json, write_text
+from tests.support.files import make_temp_dir, read_json, write_json, write_text
 
 
 def _playwright_node_path() -> str:
@@ -33,12 +32,14 @@ _PLAYWRIGHT_NODE_PATH = _playwright_node_path()
 
 class CapabilitiesTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.tmp = self.enterContext(tempfile.TemporaryDirectory())
+        self.tmp = make_temp_dir(self)
         self.builder = SessionBuilder(self.tmp)
         if _PLAYWRIGHT_NODE_PATH:
             existing = os.environ.get("NODE_PATH", "")
             merged = _PLAYWRIGHT_NODE_PATH + (os.pathsep + existing if existing else "")
-            self.enterContext(patch.dict(os.environ, {"NODE_PATH": merged}))
+            patcher = patch.dict(os.environ, {"NODE_PATH": merged})
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
     def test_explicit_driver_override_resolves_product_source(self) -> None:
         brief = init_or_update_brief(

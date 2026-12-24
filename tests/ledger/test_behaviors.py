@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import tempfile
+import os
 import unittest
 
 from _autorefine.ledger import (
@@ -11,15 +11,16 @@ from _autorefine.ledger import (
     record_behavior_verdict,
     upsert_behavior,
 )
+from _autorefine.ledger.ledgers import BehaviorLedger, DefectLedger
 
 from tests.support.builders import SessionBuilder
-from tests.support.files import read_json
+from tests.support.files import make_temp_dir, read_json
 from tests.support.media import make_png
 
 
 class BehaviorLedgerTests(unittest.TestCase):
     def setUp(self) -> None:
-        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        tmp = make_temp_dir(self)
         self.builder = SessionBuilder(tmp)
         self.session_dir = self.builder.path("session")
         self.behaviors_path = self.builder.behaviors_path(self.session_dir)
@@ -120,6 +121,43 @@ class BehaviorLedgerTests(unittest.TestCase):
         self.assertEqual(updated["status"], "pending")
         self.assertIsNone(updated["app_observation"])
         self.assertEqual(updated["judges"], [])
+
+    def test_ledger_instances_stay_bound_to_initial_directory_after_chdir(self) -> None:
+        dir_a = self.builder.path("session_a")
+        dir_b = self.builder.path("session_b")
+        os.makedirs(dir_a, exist_ok=True)
+        os.makedirs(dir_b, exist_ok=True)
+        make_png(os.path.join(dir_a, "frame.png"), color="green")
+
+        orig_cwd = os.getcwd()
+        self.addCleanup(os.chdir, orig_cwd)
+        os.chdir(dir_a)
+
+        beh_ledger = BehaviorLedger("behaviors.json")
+        def_ledger = DefectLedger("defects.json")
+        beh_ledger.init()
+        def_ledger.init()
+
+        os.chdir(dir_b)
+        beh_ledger.upsert(
+            behavior_id="b_chdir",
+            edge_id="e1",
+            title="Stays bound",
+            given="Screen ready.",
+            when="Tap button.",
+            then_source="Banner appears.",
+            source_frames=["frame.png"],
+        )
+        beh_ledger.record_app_observation(
+            behavior_id="b_chdir",
+            then_app="Banner appears.",
+            app_frames=["frame.png"],
+        )
+        def_ledger.record(defect_id="d_chdir", title="Button clips")
+
+        self.assertEqual(os.listdir(dir_b), [])
+        self.assertEqual(read_json(os.path.join(dir_a, "behaviors.json"))["behaviors"][0]["behavior_id"], "b_chdir")
+        self.assertEqual(read_json(os.path.join(dir_a, "defects.json"))["defects"][0]["defect_id"], "d_chdir")
 
 
 if __name__ == "__main__":
