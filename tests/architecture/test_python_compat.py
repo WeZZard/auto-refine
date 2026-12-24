@@ -1,4 +1,4 @@
-"""Tests enforcing Python 3.9 syntax compatibility across governed Python files."""
+"""Tests enforcing the single pinned Python 3.15 runtime and syntax contract across governed Python files."""
 
 from __future__ import annotations
 
@@ -9,6 +9,8 @@ import unittest
 
 from tests.support.files import read_text
 from tests.support.paths import REPO_ROOT, SCRIPTS_DIR, TESTS_DIR, TOOLS_DIR
+
+PINNED_PYTHON_MAJOR_MINOR = (3, 15)
 
 
 def _iter_governed_python_files() -> list[str]:
@@ -26,55 +28,33 @@ def _iter_governed_python_files() -> list[str]:
 
 
 class PythonCompatibilityTests(unittest.TestCase):
-    def test_governed_python_files_parse_under_python_3_9(self) -> None:
+    def test_runtime_matches_pinned_python_3_15(self) -> None:
+        pin_file = os.path.join(REPO_ROOT, ".python-version")
+        self.assertTrue(os.path.isfile(pin_file), "Missing .python-version at repository root")
+        pinned = read_text(pin_file).strip()
+        expected = f"{PINNED_PYTHON_MAJOR_MINOR[0]}.{PINNED_PYTHON_MAJOR_MINOR[1]}"
+        self.assertEqual(pinned, expected)
+        self.assertGreaterEqual(
+            sys.version_info[:2],
+            PINNED_PYTHON_MAJOR_MINOR,
+            f"Expected Python {expected}+ runtime, got {sys.version_info.major}.{sys.version_info.minor}",
+        )
+
+    def test_governed_python_files_parse_under_python_3_15(self) -> None:
         violations: list[str] = []
 
         for py_path in _iter_governed_python_files():
             rel = os.path.relpath(py_path, REPO_ROOT)
             source = read_text(py_path)
             try:
-                tree = ast.parse(source, filename=rel, feature_version=(3, 9))
+                ast.parse(source, filename=rel, feature_version=PINNED_PYTHON_MAJOR_MINOR)
             except SyntaxError as exc:
                 violations.append(f"{rel}:{exc.lineno}: {exc.msg}")
-                continue
-
-            if sys.version_info >= (3, 12):
-                for node in ast.walk(tree):
-                    if isinstance(node, ast.FormattedValue):
-                        segment = ast.get_source_segment(source, node.value) or ""
-                        if "\\" in segment:
-                            violations.append(
-                                f"{rel}:{node.lineno}: f-string expression contains backslash (incompatible with Python 3.9)"
-                            )
 
         self.assertEqual(
             violations,
             [],
-            "Governed Python files incompatible with Python 3.9:\n" + "\n".join(violations),
-        )
-
-    def test_governed_tests_avoid_python_3_11_testcase_methods(self) -> None:
-        forbidden = frozenset({"enterContext", "enterClassContext", "assertNoLogs"})
-        violations: list[str] = []
-
-        for dirpath, dirnames, filenames in os.walk(TESTS_DIR):
-            dirnames[:] = [d for d in dirnames if d != "__pycache__"]
-            for fn in sorted(filenames):
-                if not fn.endswith(".py"):
-                    continue
-                py_path = os.path.join(dirpath, fn)
-                rel = os.path.relpath(py_path, REPO_ROOT)
-                tree = ast.parse(read_text(py_path), filename=rel)
-                for node in ast.walk(tree):
-                    if isinstance(node, ast.Attribute) and node.attr in forbidden:
-                        violations.append(
-                            f"{rel}:{node.lineno}: uses unittest.TestCase.{node.attr}() (unavailable in Python 3.9)"
-                        )
-
-        self.assertEqual(
-            violations,
-            [],
-            "Test files using Python 3.10+/3.11+ unittest.TestCase methods:\n" + "\n".join(violations),
+            "Governed Python files failed to parse under Python 3.15:\n" + "\n".join(violations),
         )
 
 

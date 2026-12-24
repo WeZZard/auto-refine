@@ -50,7 +50,7 @@ class ReportSourceAlignmentTests(unittest.TestCase):
         md_txt = read_text(rep["summary_md"])
         html_txt = read_text(rep["index_html"])
         self.assertIn("media/e0/source_reference.png", md_txt)
-        self.assertTrue(os.path.isfile(os.path.join(sdir, "report", "media", "e0", "source_reference.png")))
+        self.assertTrue(os.path.isfile(os.path.join(rep["media_dir"], "e0", "source_reference.png")))
         self.assertIn("compact_toolbar", md_txt)
         self.assertIn("toolbar_clip", md_txt)
         self.assertIn("ar-entrance-src-ref", html_txt)

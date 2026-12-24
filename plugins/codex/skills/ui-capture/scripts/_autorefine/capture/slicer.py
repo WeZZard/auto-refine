@@ -3,14 +3,32 @@
 from __future__ import annotations
 
 import bisect
+from dataclasses import dataclass
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
-from typing import Any, Sequence
+from typing import Any, Iterator, Mapping, Sequence
 
+from _autorefine.capture.integrity import RunManifestStore
 from _autorefine.common import link_or_copy_file, load_json, normalize_case_id, save_json
+
+_STRICT_INT_RE = re.compile(r"^[+-]?[0-9]+$")
+
+
+def _parse_strict_exit_code(raw: Any) -> int | None:
+    """Parse an integer exit code strictly without truncating floats or allowing overflow."""
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        raise ValueError(f"Boolean exit_code is not allowed: {raw!r}")
+    if isinstance(raw, int):
+        return raw
+    if isinstance(raw, str) and _STRICT_INT_RE.match(raw.strip()):
+        return int(raw.strip())
+    raise ValueError(f"Invalid non-integer exit_code: {raw!r}")
 
 
 # ---------------------------------------------------------------------------
@@ -80,25 +98,73 @@ def _resolve_portable_frame_rel_path(frame: dict[str, Any], old_run_dir: str) ->
 # ---------------------------------------------------------------------------
 
 
+@dataclass(frozen=True)
+class DecodedFrameRow:
+    """Immutable decoded video frame row supporting read-only dictionary-style lookups."""
+
+    index: int
+    pts_sec: float
+    pict_type: str = "?"
+
+    def __getitem__(self, key: str) -> Any:
+        if key == "index":
+            return self.index
+        if key == "pts_sec":
+            return self.pts_sec
+        if key == "pict_type":
+            return self.pict_type
+        raise KeyError(key)
+
+    def get(self, key: str, default: Any = None) -> Any:
+        try:
+            return self[key]
+        except KeyError:
+            return default
+
+    def keys(self) -> tuple[str, ...]:
+        return ("index", "pts_sec", "pict_type")
+
+    def items(self) -> tuple[tuple[str, Any], ...]:
+        return (("index", self.index), ("pts_sec", self.pts_sec), ("pict_type", self.pict_type))
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self.keys())
+
+    def __len__(self) -> int:
+        return 3
+
+
 class VideoFrameTable:
     """Immutable decoded video frame metadata, fixed-FPS grid lookup, window planning, and ffmpeg slicing."""
 
-    def __init__(self, rows: Sequence[dict[str, Any]], *, video_path: str | None = None) -> None:
-        self.rows: tuple[dict[str, Any], ...] = tuple(
-            {
-                "index": int(row["index"]),
-                "pts_sec": float(row["pts_sec"]),
-                "pict_type": str(row.get("pict_type", "?")),
-            }
+    def __init__(self, rows: Sequence[Mapping[str, Any]], *, video_path: str | None = None) -> None:
+        self._rows: tuple[DecodedFrameRow, ...] = tuple(
+            row if isinstance(row, DecodedFrameRow) else DecodedFrameRow(
+                index=int(row["index"]),
+                pts_sec=float(row["pts_sec"]),
+                pict_type=str(row.get("pict_type", "?")),
+            )
             for row in rows
         )
-        self.pts_list: tuple[float, ...] = tuple(float(row["pts_sec"]) for row in self.rows)
-        self.video_path = video_path
+        self._pts_list: tuple[float, ...] = tuple(row.pts_sec for row in self._rows)
+        self._video_path = video_path
+
+    @property
+    def rows(self) -> tuple[DecodedFrameRow, ...]:
+        return self._rows
+
+    @property
+    def pts_list(self) -> tuple[float, ...]:
+        return self._pts_list
+
+    @property
+    def video_path(self) -> str | None:
+        return self._video_path
 
     def plan_window_frames(self, start_frame_idx: int, end_frame_idx: int, fps: float) -> list[dict[str, Any]]:
         """Plan fixed-FPS grid slots using this table's cached immutable timestamps."""
         return self.plan_fixed_fps_window_frames(
-            self.rows, start_frame_idx, end_frame_idx, fps, pts_list=self.pts_list
+            self._rows, start_frame_idx, end_frame_idx, fps, pts_list=self._pts_list
         )
 
     @classmethod
@@ -396,15 +462,11 @@ class CaseSlicer:
         status_low = str(item.get("status") or "").strip().lower()
         if status_low == "failed" or bool(item.get("failure_reason")) or item.get("integrity_verified") is False:
             return True
-        raw_exit = item.get("exit_code")
-        if raw_exit is None:
-            return False
-        if isinstance(raw_exit, bool):
-            return True
         try:
-            return int(raw_exit) != 0
-        except (TypeError, ValueError):
+            exit_code = _parse_strict_exit_code(item.get("exit_code"))
+        except (TypeError, ValueError, OverflowError):
             return True
+        return exit_code is not None and exit_code != 0
 
     @classmethod
     def pick_settled_indices(
@@ -718,8 +780,8 @@ class CaseSlicer:
         min_update_window_sec: float = 0.02, filter_micro_update_windows: bool = True, dedup_static_holds: bool = False,
     ) -> dict[str, Any]:
         """Read disk artifacts under `self.run_dir`, slice fixed-FPS PNGs, and write `audit_plan.json`."""
-        manifest_path = os.path.join(self.run_dir, "run_manifest.json")
-        manifest = load_json(manifest_path) if os.path.isfile(manifest_path) else None
+        manifest_store = RunManifestStore(self.run_dir)
+        manifest = manifest_store.load(strict_unique=True) if os.path.isfile(manifest_store.path) else None
         cases = self.discover_cases(manifest)
 
         items: list[dict[str, Any]] = []

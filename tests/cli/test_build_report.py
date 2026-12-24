@@ -6,7 +6,7 @@ import os
 import unittest
 
 from tests.support.builders import SessionBuilder
-from tests.support.files import make_temp_dir, read_text
+from tests.support.files import make_temp_dir, read_json, read_text
 from tests.support.processes import run_cli_json
 
 
@@ -18,11 +18,16 @@ class BuildReportCliTests(unittest.TestCase):
         sb.exploration_map(os.path.join(sdir, "exploration_map.json"))
 
         payload = run_cli_json("build_report.py", "--session-dir", sdir, expect_rc=0)
-        summary_path = os.path.join(sdir, "report", "summary.md")
-        index_path = os.path.join(sdir, "report", "index.html")
+        current_path = os.path.join(sdir, "report", "current.json")
+        self.assertEqual(payload["current_json"], os.path.abspath(current_path))
+        self.assertTrue(os.path.isfile(current_path))
+        current = read_json(current_path)
+        summary_path = os.path.join(sdir, "report", current["summary_md"])
+        index_path = os.path.join(sdir, "report", current["index_html"])
         self.assertEqual(payload["summary_md"], os.path.abspath(summary_path))
         self.assertEqual(payload["index_html"], os.path.abspath(index_path))
         self.assertTrue(os.path.isfile(summary_path))
         self.assertTrue(os.path.isfile(index_path))
+        self.assertTrue(os.path.isfile(os.path.join(sdir, "report", "index.html")))
         self.assertIn("Before / After Comparison Summary", read_text(summary_path))
         self.assertIn("<html", read_text(index_path))

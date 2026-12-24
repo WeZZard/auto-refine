@@ -1,4 +1,4 @@
-"""Unit tests for final-frame freshness and localized stale-region detection."""
+"""Integration contract tests for final-frame freshness and localized stale-region detection (ffmpeg-backed)."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from tests.support.media import make_mp4, make_png, make_solid_mp4
 from tests.support.paths import AUTOREFINE_DIR, SCRIPTS_DIR
 
 
-class StaleFramesTests(unittest.TestCase):
+class StaleFramesContractTests(unittest.TestCase):
     def test_localized_missing_region_is_stale(self) -> None:
         tmp = make_temp_dir(self)
         ref_white = make_png(os.path.join(tmp, "white.png"), color="white", size="200x200")
@@ -82,3 +82,7 @@ class StaleFramesTests(unittest.TestCase):
         after_both = read_json(manifest_path)["cases"][0]
         self.assertTrue(after_both["stale_check_passed"])
         self.assertTrue(after_both["integrity_verified"])
+
+
+if __name__ == "__main__":
+    unittest.main()

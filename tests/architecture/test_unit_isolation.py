@@ -20,6 +20,7 @@ UNIT_DOMAIN_DIRS = (
     "workflows",
 )
 FORBIDDEN_MODULES = frozenset({"subprocess", "tests.support.processes"})
+FORBIDDEN_MEDIA_HELPERS = frozenset({"make_mp4", "make_solid_mp4"})
 
 
 class UnitTestIsolationTests(unittest.TestCase):
@@ -44,11 +45,15 @@ class UnitTestIsolationTests(unittest.TestCase):
                         elif isinstance(node, ast.ImportFrom) and node.module:
                             if node.module in FORBIDDEN_MODULES or node.module.startswith("subprocess."):
                                 violations.append(f"{rel}:{node.lineno} imports from '{node.module}'")
+                            elif node.module == "tests.support.media":
+                                for alias in node.names:
+                                    if alias.name in FORBIDDEN_MEDIA_HELPERS:
+                                        violations.append(f"{rel}:{node.lineno} imports ffmpeg helper '{alias.name}'")
 
         self.assertEqual(
             violations,
             [],
-            "Domain unit tests must call _autorefine APIs in-process without subprocesses:\n"
+            "Domain unit tests must call _autorefine APIs in-process without subprocesses or ffmpeg:\n"
             + "\n".join(violations),
         )
 

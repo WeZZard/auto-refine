@@ -20,6 +20,7 @@ import urllib.request
 import uuid
 from typing import Any, Callable
 
+from _autorefine.capture.integrity import RunManifestStore
 from _autorefine.capture.work_queue import host_machine_id
 from _autorefine.common.primitives import (
     allocate_session_and_run, load_json, save_json, sha256_bytes, sha256_file, sha256_text, slugify, utc_now_iso,
@@ -476,8 +477,11 @@ class ProbeToolchain:
         case_slug = slugify(case_id, "case")
         case_dir = os.path.join(run_abs, "cases", case_slug)
         resolved_dylib: str | None = None
-        if probe_dylib:
-            resolved_dylib = os.path.abspath(probe_dylib)
+        if probe_dylib is not None:
+            clean_dylib = str(probe_dylib).strip()
+            if not clean_dylib:
+                raise ValueError("Explicit --probe-dylib path must be non-empty.")
+            resolved_dylib = os.path.abspath(clean_dylib)
             if not os.path.isfile(resolved_dylib) or not os.access(resolved_dylib, os.R_OK):
                 raise FileNotFoundError(f"Probe dylib not found or unreadable: {resolved_dylib}")
         elif auto_build_probe:
@@ -538,11 +542,7 @@ class ProbeToolchain:
             "test_log": os.path.join(rel_case, "test.log"),
             "probe_log": os.path.join(rel_case, "probe.jsonl") if os.path.isfile(probe_log_path) else None,
         }
-        manifest = load_or_init_manifest(ctx["run_abs"], platform=platform, udid=udid)
-        existing_cases = [c for c in manifest.get("cases", []) if c.get("case_id") != ctx["case_slug"]]
-        manifest["cases"] = existing_cases + [case_entry]
-        save_json(os.path.join(ctx["run_abs"], "run_manifest.json"), manifest)
-        return case_entry
+        return RunManifestStore(ctx["run_abs"]).record_case(case_entry, platform=platform, udid=udid)
 
 
 class IosProbeRunner:

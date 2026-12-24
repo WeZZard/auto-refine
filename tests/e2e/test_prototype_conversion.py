@@ -246,9 +246,15 @@ class PrototypeConversionWorkflowTests(unittest.TestCase):
         )
         self.assertNotIn("source_", read_text(prep_judges["jobs"][0]["observe_app_prompt"]))
         self.assertIn(verbatim_quote, read_text(prep_judges["jobs"][0]["judge_1_prompt"]))
+        revs = {
+            beh_id: rev
+            for job in prep_judges["jobs"]
+            for beh_id, rev in (job.get("evidence_revisions") or {}).items()
+        }
 
         split_out = run_cli_json(
             "pair_audit_jobs.py", "reconcile", "--session-dir", session_dir, "--behavior-id", "sheet_closes_esc",
+            "--evidence-revision", revs["sheet_closes_esc"],
             "--judge1-verdict", "implemented", "--judge1-note", "Dismisses cleanly in app_00.",
             "--judge2-verdict", "missing", "--judge2-note", "Animates instead of instant cut in app_00 vs source_00.",
             expect_rc=11,
@@ -257,12 +263,14 @@ class PrototypeConversionWorkflowTests(unittest.TestCase):
 
         run_cli_json(
             "pair_audit_jobs.py", "reconcile", "--session-dir", session_dir, "--behavior-id", "sheet_closes_esc",
+            "--evidence-revision", revs["sheet_closes_esc"],
             "--judge1-verdict", "implemented", "--judge1-note", "Dismisses cleanly in app_00.",
             "--judge2-verdict", "missing", "--judge2-note", "Animates instead of instant cut in app_00 vs source_00.",
             "--tiebreaker-verdict", "implemented", "--tiebreaker-note", "Standard macOS sheet animation in app_00 implements source_00 close.",
         )
         run_cli_json(
             "pair_audit_jobs.py", "reconcile", "--session-dir", session_dir, "--behavior-id", "panel_slides_in",
+            "--evidence-revision", revs["panel_slides_in"],
             "--judge1-verdict", "implemented", "--judge1-note", "Panel slides smoothly across app_00 and app_01.",
             "--judge2-verdict", "implemented", "--judge2-note", "Confirmed in app_01 against source_01.",
         )

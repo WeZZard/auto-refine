@@ -7,11 +7,12 @@ import os
 import unittest
 from unittest import mock
 
+from _autorefine.ledger import record_defect
 from _autorefine.report import build_report
 from _autorefine.report import builder as report_builder_mod
 from _autorefine.report.builder import ReportBuilder
 from tests.support.builders import SessionBuilder
-from tests.support.files import make_temp_dir
+from tests.support.files import make_temp_dir, read_json
 
 
 class ReportAtomicPublicationTests(unittest.TestCase):
@@ -20,19 +21,40 @@ class ReportAtomicPublicationTests(unittest.TestCase):
         sb = SessionBuilder(tmp)
         sdir = sb.paired_session("session", destination_name="AtomicDemo", destination_platform="macOS")
         sb.exploration_map(os.path.join(sdir, "exploration_map.json"))
+        before_png = sb.png("media_src/before.png", color="red")
+        after_png = sb.png("media_src/after.png", color="green")
+        record_defect(
+            sb.defects_path(sdir),
+            defect_id="d1",
+            title="Initial defect title",
+            category="static",
+            severity="high",
+            status="fixed",
+            round_id="r1",
+            node_ids=["s0"],
+            edge_ids=["e0"],
+            before_frame=before_png,
+            after_frame=after_png,
+        )
 
         initial = build_report(session_dir=sdir)
-        report_dir = os.path.dirname(initial["index_html"])
+        report_dir = os.path.join(sdir, "report")
         with open(initial["index_html"], "rb") as fh:
             orig_html = fh.read()
         with open(initial["summary_md"], "rb") as fh:
             orig_md = fh.read()
         with open(initial["manifest_json"], "rb") as fh:
             orig_manifest = fh.read()
-        self.assertGreater(len(orig_html), 0)
-        self.assertGreater(len(orig_md), 0)
+        media_before_path = os.path.join(os.path.dirname(initial["index_html"]), "media", "e0", "d1", "before.png")
+        with open(media_before_path, "rb") as fh:
+            orig_media = fh.read()
+        self.assertIn(b"Initial defect title", orig_md)
 
-        # Case 1: template reading fails while rendering HTML.
+        # Mutate both defect title and source image before triggering rebuild failures so any partial overwrite is detectable.
+        sb.png("media_src/before.png", color="blue")
+        record_defect(sb.defects_path(sdir), defect_id="d1", title="Updated defect title during failed rebuild")
+
+        # Case 1: template reading fails AFTER media packaging.
         with mock.patch.object(report_builder_mod, "_read_template", side_effect=RuntimeError("template missing")):
             with self.assertRaisesRegex(RuntimeError, "template missing"):
                 build_report(session_dir=sdir)
@@ -43,6 +65,8 @@ class ReportAtomicPublicationTests(unittest.TestCase):
             self.assertEqual(fh.read(), orig_md)
         with open(initial["manifest_json"], "rb") as fh:
             self.assertEqual(fh.read(), orig_manifest)
+        with open(media_before_path, "rb") as fh:
+            self.assertEqual(fh.read(), orig_media)
         self.assertFalse([f for f in os.listdir(report_dir) if f.endswith(".tmp")])
 
         # Case 2: Markdown summary rendering fails after HTML succeeds.
@@ -58,6 +82,33 @@ class ReportAtomicPublicationTests(unittest.TestCase):
             self.assertEqual(fh.read(), orig_md)
         with open(initial["manifest_json"], "rb") as fh:
             self.assertEqual(fh.read(), orig_manifest)
+        with open(media_before_path, "rb") as fh:
+            self.assertEqual(fh.read(), orig_media)
+        self.assertFalse([f for f in os.listdir(report_dir) if f.endswith(".tmp")])
+
+        # Case 3: os.replace fails mid-publication (must never leave mixed new HTML + old Markdown or leaked .tmp).
+        real_replace = os.replace
+        replace_calls = {"count": 0}
+
+        def _fail_second_replace(src: str, dst: str) -> None:
+            replace_calls["count"] += 1
+            if replace_calls["count"] == 2:
+                raise OSError("simulated replace failure")
+            real_replace(src, dst)
+
+        with mock.patch("os.replace", side_effect=_fail_second_replace):
+            with self.assertRaises(OSError):
+                build_report(session_dir=sdir)
+
+        current_ptr = os.path.join(report_dir, "current.json")
+        self.assertTrue(os.path.isfile(current_ptr))
+        published = read_json(current_ptr)
+        active_html = os.path.join(report_dir, published["index_html"])
+        active_md = os.path.join(report_dir, published["summary_md"])
+        with open(active_html, "rb") as fh:
+            self.assertEqual(fh.read(), orig_html)
+        with open(active_md, "rb") as fh:
+            self.assertEqual(fh.read(), orig_md)
         self.assertFalse([f for f in os.listdir(report_dir) if f.endswith(".tmp")])
 
     def test_reconstruct_rounds_does_not_mutate_caller_packaged_paths_in_place(self) -> None:
@@ -92,10 +143,12 @@ class ReportAtomicPublicationTests(unittest.TestCase):
             ],
         }
 
-        rounds, explicit = ReportBuilder.reconstruct_rounds(sdir, raw_map, packaged_paths)
+        enriched_paths, rounds, explicit = ReportBuilder.reconstruct_rounds_and_enrich(sdir, raw_map, packaged_paths)
         self.assertTrue(explicit)
         self.assertEqual(len(rounds), 1)
         self.assertEqual(packaged_paths, snapshot_before)
+        self.assertEqual(enriched_paths[0]["defects"][0]["round_index"], 1)
+        self.assertEqual(enriched_paths[0]["defects"][0]["round_label"], "Round 1")
 
 
 if __name__ == "__main__":

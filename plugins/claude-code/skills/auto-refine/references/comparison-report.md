@@ -68,14 +68,15 @@ Run `build_report.py` at every wave checkpoint and during final wrap-up:
 python3 "$SKILL_SCRIPTS/build_report.py" --session-dir "$session_dir"
 ```
 
-Outputs under `<session_dir>/report/` (rendered and validated in memory, staged to sibling temporary files, and published via atomic `os.replace()` so rendering failures preserve any previously published report untouched):
+Outputs under `<session_dir>/report/` (staged into an immutable generation directory `report/generations/<gen_id>/` and committed atomically via a pure JSON pointer `report/current.json` with zero symlinks, so any mid-build failure leaves the previously published report and its media completely intact):
 
-- `index.html`: 100% offline interactive report projecting `exploration_map.json` v2 state nodes onto screens, packaging all `defects.json` screenshots/clips and annotations, and rendering `behaviors.json` checklists and committed baseline divergences.
-- `summary.md`: concise Markdown summary with relative links into `media/`.
-- `media/`: self-contained copy of all packaged screenshots and stitched H.264 clips.
-- `.auto-refine/latest-report.html`: offline relative redirect to the latest report.
+- `current.json`: atomic JSON pointer naming the active `generation_id`, `generation_dir`, `index_html`, `summary_md`, `manifest_json`, `media_dir`, `stats`, and `published_at`.
+- `generations/<gen_id>/index.html`: 100% offline interactive report projecting `exploration_map.json` v2 state nodes onto screens, packaging all `defects.json` screenshots/clips and annotations, and rendering `behaviors.json` checklists and committed baseline divergences.
+- `generations/<gen_id>/summary.md`: concise Markdown summary with relative links into `media/`.
+- `generations/<gen_id>/media/`: self-contained immutable copy of all packaged screenshots and stitched H.264 clips for that generation.
+- `index.html` and `.auto-refine/latest-report.html`: offline relative HTML redirects pointing to the active generation's `index.html`.
 
-Start or reuse the per-project HTTP Range streaming hub via:
+Start or reuse the per-project HTTP Range streaming hub via (which resolves `report/current.json` dynamically and computes file metadata via `os.fstat()` on the opened file descriptor):
 
 ```bash
 python3 <scripts_dir>/serve_reports.py ensure \

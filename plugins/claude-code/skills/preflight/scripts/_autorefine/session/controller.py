@@ -16,7 +16,7 @@ from _autorefine.common import (
 from _autorefine.ledger import init_defects_file, summarize_behaviors, summarize_defects
 from _autorefine.map import init_exploration_map, load_map
 from _autorefine.session.intake import (
-    compute_incremental_scope, init_or_update_brief, lock_source_artifact,
+    SourceLocker, compute_incremental_scope, init_or_update_brief,
     resolve_baseline_path, write_session_manifest,
 )
 
@@ -622,12 +622,10 @@ class SessionController:
 
             local_paths = [p for p in src_paths if not p.startswith(("http://", "https://"))]
             if local_paths:
-                lock_meta = lock_source_artifact(
-                    session_dir=session_dir, source_path=local_paths, kind=src_kind, self_reference=False,
+                SourceLocker(session_dir).lock_and_update_brief(
+                    local_paths, brief_path=brief_path, kind=src_kind, self_reference=False,
                 )
-                for key in ("locked_path", "entry_path", "sha256", "locked_at"):
-                    brief_obj["source"][key] = lock_meta[key]
-                save_json(brief_path, brief_obj)
+                brief_obj = load_json(brief_path)
 
             baseline_path = resolve_baseline_path(project_path, target_name, platform)
             inc_scope = compute_incremental_scope(baseline_path, brief_obj)

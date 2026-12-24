@@ -95,7 +95,7 @@ claude plugin install auto-refine@auto-refine
 
 ## Prerequisites & Built-In Capture Drivers
 
-Auto Refine requires `python3` and `ffmpeg` on the host machine and works with any target platform that provides a real-input driver and synchronized video capture. Built-in probes and capture adapters are included for the targets below:
+Auto Refine requires **Python 3.15** (`python3`, pinned in `.python-version`) and `ffmpeg` on the host machine and works with any target platform that provides a real-input driver and synchronized video capture. Built-in probes and capture adapters are included for the targets below:
 
 | Built-In Driver | Input & Capture Path | Prerequisites |
 | --- | --- | --- |

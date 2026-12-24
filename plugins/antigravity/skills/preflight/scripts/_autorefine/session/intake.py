@@ -327,6 +327,8 @@ class SessionBrief:
         artifacts: dict[str, Any] = {
             key: (rel if os.path.isfile(os.path.join(session_abs, rel)) else None) for key, rel in _MANIFEST_ARTIFACTS
         }
+        if os.path.isfile(os.path.join(session_abs, "report", "current.json")):
+            artifacts["report"] = "report/current.json"
         artifacts["datasets"] = datasets
         artifacts["capture_runs"] = [rel for _, rel in capture_runs]
 
@@ -341,11 +343,12 @@ class SessionBrief:
 
 
 class SourceLocker:
-    """Atomically snapshots and hashes source artifacts under `<session_dir>/source/snapshot`."""
+    """Atomically snapshots and hashes source artifacts into content-addressed `<session_dir>/source/snapshots/<sha16>`."""
 
     def __init__(self, session_dir: str) -> None:
         self.session_dir = os.path.abspath(session_dir)
         self.lock_dir = os.path.join(self.session_dir, "source")
+        self.snapshots_dir = os.path.join(self.lock_dir, "snapshots")
         self.manifest_path = os.path.join(self.lock_dir, "lock_manifest.json")
 
     @classmethod
@@ -476,38 +479,62 @@ class SourceLocker:
                     entry_rel = f"{sub_rel}/{sub_entry}" if sub_rel != "." else sub_entry
         return entry_rel
 
-    def _commit_snapshot_and_manifest(self, tmp_snap: str, lock_meta: dict[str, Any]) -> str:
-        """Atomically publish replacement snapshot + manifest, rolling back on any failure."""
-        snapshot_root = os.path.join(self.lock_dir, "snapshot")
-        old_backup: str | None = None
-        swapped_new = False
+    @classmethod
+    def _is_snapshot_intact(cls, lock_meta: dict[str, Any], expected_sha: str) -> bool:
+        locked_path = str(lock_meta.get("locked_path") or "").strip()
+        entry_path = str(lock_meta.get("entry_path") or "").strip()
+        if not locked_path or not os.path.isdir(locked_path):
+            return False
+        if entry_path and not os.path.exists(entry_path):
+            return False
+        try:
+            actual_sha = compute_tree_manifest(locked_path, include_build_dirs=True)["sha256"]
+        except (OSError, FileNotFoundError):
+            return False
+        return actual_sha == expected_sha
 
-        if os.path.exists(snapshot_root):
-            old_backup = tempfile.mkdtemp(prefix=".snapshot_old_", dir=self.lock_dir)
-            os.rmdir(old_backup)
-            os.replace(snapshot_root, old_backup)
+    def _publish_versioned_snapshot(
+        self, tmp_snap: str, snapshot_dir: str, lock_meta: dict[str, Any], previous_locked_path: str | None
+    ) -> str:
+        """Publish an immutable snapshot directory and atomically commit `lock_manifest.json`."""
+        os.makedirs(self.snapshots_dir, exist_ok=True)
+        existing_backup: str | None = None
+        placed_new = False
+
+        if os.path.exists(snapshot_dir):
+            existing_backup = tempfile.mkdtemp(prefix=".snapshot_old_", dir=self.snapshots_dir)
+            os.rmdir(existing_backup)
+            os.replace(snapshot_dir, existing_backup)
 
         try:
-            os.replace(tmp_snap, snapshot_root)
-            swapped_new = True
+            os.replace(tmp_snap, snapshot_dir)
+            placed_new = True
             save_json(self.manifest_path, lock_meta)
         except BaseException:
-            if swapped_new and os.path.exists(snapshot_root):
-                shutil.rmtree(snapshot_root, ignore_errors=True)
-            if old_backup and os.path.exists(old_backup):
-                os.replace(old_backup, snapshot_root)
-                old_backup = None
+            if placed_new and os.path.exists(snapshot_dir):
+                shutil.rmtree(snapshot_dir, ignore_errors=True)
+            if existing_backup and os.path.exists(existing_backup):
+                os.replace(existing_backup, snapshot_dir)
+                existing_backup = None
             raise
 
-        if old_backup and os.path.exists(old_backup):
-            shutil.rmtree(old_backup, ignore_errors=True)
-        return snapshot_root
+        if existing_backup and os.path.exists(existing_backup):
+            shutil.rmtree(existing_backup, ignore_errors=True)
+        if previous_locked_path and os.path.abspath(previous_locked_path) != os.path.abspath(snapshot_dir):
+            real_lock_dir = os.path.realpath(self.lock_dir)
+            try:
+                prev_real = assert_within_real_root(real_lock_dir, previous_locked_path)
+            except ValueError:
+                prev_real = ""
+            if prev_real and os.path.isdir(prev_real) and prev_real != real_lock_dir:
+                shutil.rmtree(prev_real, ignore_errors=True)
+        return snapshot_dir
 
     def lock(
         self, source_path: str | list[str], kind: str = "prototype", self_reference: bool = False,
         git_commit: str | None = None, force: bool = False,
     ) -> dict[str, Any]:
-        """Copy and lock one or more source paths into `<session_dir>/source/snapshot` without wiping sibling files."""
+        """Copy and lock one or more source paths into `<session_dir>/source/snapshots/<sha16>` without symlinks."""
         if kind not in VALID_SOURCE_KINDS:
             raise ValueError(f"Unsupported source kind '{kind}'; expected one of {VALID_SOURCE_KINDS}")
 
@@ -539,27 +566,58 @@ class SourceLocker:
             try:
                 entry_rel = self._stage_paths_into(abs_paths, tmp_snap)
                 tree = compute_tree_manifest(tmp_snap, include_build_dirs=True)
+                digest = str(tree["sha256"])
                 is_identical = self._check_existing_lock(
-                    existing_lock, tree["sha256"], force,
+                    existing_lock, digest, force,
                     "Session already has a locked source artifact with a different SHA-256; pass --force.",
                 )
-                if is_identical and existing_lock is not None:
+                if is_identical and existing_lock is not None and self._is_snapshot_intact(existing_lock, digest):
                     shutil.rmtree(tmp_snap, ignore_errors=True)
                     return existing_lock
 
-                snapshot_root = os.path.join(self.lock_dir, "snapshot")
+                snapshot_dir = os.path.join(self.snapshots_dir, digest[:16])
                 lock_meta: dict[str, Any] = {
-                    "kind": kind, "self_reference": False, "paths": abs_paths, "locked_path": snapshot_root,
-                    "entry_path": os.path.join(snapshot_root, entry_rel) if entry_rel else snapshot_root,
-                    "entry_rel": entry_rel, "git_commit": resolved_commit, "sha256": tree["sha256"],
+                    "kind": kind, "self_reference": False, "paths": abs_paths, "locked_path": snapshot_dir,
+                    "entry_path": os.path.join(snapshot_dir, entry_rel) if entry_rel else snapshot_dir,
+                    "entry_rel": entry_rel, "git_commit": resolved_commit, "sha256": digest,
                     "file_count": tree["file_count"], "files": tree["files"], "locked_at": now,
                 }
-                self._commit_snapshot_and_manifest(tmp_snap, lock_meta)
+                prev_path = str(existing_lock.get("locked_path") or "") if isinstance(existing_lock, dict) else None
+                self._publish_versioned_snapshot(tmp_snap, snapshot_dir, lock_meta, prev_path)
                 return lock_meta
             except BaseException:
                 if os.path.exists(tmp_snap):
                     shutil.rmtree(tmp_snap, ignore_errors=True)
                 raise
+
+    def lock_and_update_brief(
+        self, source_path: str | list[str], *, brief_path: str | None = None, kind: str = "prototype",
+        self_reference: bool = False, git_commit: str | None = None, force: bool = False,
+    ) -> dict[str, Any]:
+        """Atomically lock source artifacts and synchronize `brief.json` under the source-lock mutex."""
+        target_brief = os.path.abspath(brief_path or os.path.join(self.session_dir, "brief.json"))
+        with locked_file(self.manifest_path):
+            meta = self.lock(
+                source_path, kind=kind, self_reference=self_reference, git_commit=git_commit, force=force,
+            )
+            if os.path.isfile(target_brief):
+                with locked_file(target_brief):
+                    brief = load_json(target_brief)
+                    source_obj = brief.setdefault("source", {})
+                    source_obj.update(
+                        {
+                            "kind": meta["kind"],
+                            "locked_path": meta["locked_path"],
+                            "entry_path": meta["entry_path"],
+                            "sha256": meta["sha256"],
+                            "locked_at": meta["locked_at"],
+                        }
+                    )
+                    if not self_reference:
+                        source_obj["paths"] = meta["paths"]
+                    brief["updated_at"] = utc_now_iso()
+                    save_json(target_brief, brief)
+            return meta
 
 
 class CapabilityChecker:
@@ -907,23 +965,21 @@ class BaselineStore:
             "divergences": [d for d in (baseline.get("divergences") or []) if isinstance(d, dict)],
         }
 
-    @classmethod
     def bank(
-        cls, session_dir: str, brief: dict[str, Any], *, completed: bool,
-        watch_paths: list[str] | None = None, baseline_path: str | None = None,
+        self, session_dir: str, brief: dict[str, Any], *, completed: bool,
+        watch_paths: list[str] | None = None,
     ) -> dict[str, Any]:
-        """Write or update `<product_root>/.auto-refine/baselines/<target>-<platform>.json` from current session."""
+        """Write or update this baseline file (`self.path`) from the current session."""
         session_abs = os.path.abspath(session_dir)
         dest = brief.get("destination") or {}
         source = brief.get("source") or {}
         project_path = str(dest.get("project_path") or os.getcwd())
         target = str(dest.get("target") or dest.get("name") or "app")
         platform = str(dest.get("platform") or "default")
-        resolved_path = os.path.abspath(baseline_path) if baseline_path else cls.resolve_path(project_path, target, platform)
-        prev = _load_optional_json(resolved_path)
+        prev = _load_optional_json(self.path)
 
         src_paths = [str(p) for p in (source.get("paths") or []) if str(p).strip()]
-        repos, standalone = ([], []) if source.get("self_reference") else cls.collect_source_vcs_snapshot(src_paths)
+        repos, standalone = ([], []) if source.get("self_reference") else self.collect_source_vcs_snapshot(src_paths)
         dest_repo_root = _git_out(project_path, ["rev-parse", "--show-toplevel"]) if os.path.isdir(project_path) else None
         dest_commit = _git_out(dest_repo_root, ["rev-parse", "HEAD"]) if dest_repo_root else None
 
@@ -967,8 +1023,8 @@ class BaselineStore:
             "completed": bool(completed), "pending_items": pending_items,
             "divergences": list(prev.get("divergences") or []),
         }
-        _save_baseline_json(resolved_path, payload)
-        return {"baseline_path": resolved_path, **payload}
+        _save_baseline_json(self.path, payload)
+        return {"baseline_path": self.path, **payload}
 
     def record_divergence(
         self, *, divergence_id: str, summary: str, rationale: str = "", backport_suggestion: str = "",
@@ -1017,7 +1073,18 @@ canonical_platform_token = CapabilityChecker.canonical_platform_token
 check_session_capabilities = CapabilityChecker.check
 resolve_baseline_path = BaselineStore.resolve_path
 collect_source_vcs_snapshot = BaselineStore.collect_source_vcs_snapshot
-bank_baseline = BaselineStore.bank
+
+
+def bank_baseline(
+    session_dir: str, brief: dict[str, Any], *, completed: bool,
+    watch_paths: list[str] | None = None, baseline_path: str | None = None,
+) -> dict[str, Any]:
+    dest = brief.get("destination") or {}
+    project_path = str(dest.get("project_path") or os.getcwd())
+    target = str(dest.get("target") or dest.get("name") or "app")
+    platform = str(dest.get("platform") or "default")
+    resolved_path = os.path.abspath(baseline_path) if baseline_path else BaselineStore.resolve_path(project_path, target, platform)
+    return BaselineStore(resolved_path).bank(session_dir, brief, completed=completed, watch_paths=watch_paths)
 
 
 def guideline_matches_target(g: dict[str, Any], target: dict[str, Any]) -> bool:

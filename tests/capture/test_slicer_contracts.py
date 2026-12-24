@@ -7,7 +7,7 @@ import unittest
 from unittest import mock
 
 from _autorefine.capture.probe import ProbeToolchain
-from _autorefine.capture.slicer import VideoFrameTable, prepare_audit_jobs
+from _autorefine.capture.slicer import VideoFrameTable, is_failed_manifest_case, prepare_audit_jobs
 from tests.support.files import make_temp_dir, write_json
 
 
@@ -52,6 +52,19 @@ class SlicerContractTests(unittest.TestCase):
         self.assertEqual(len(table.rows), 2)
         self.assertEqual(table.rows[0]["pts_sec"], 0.0)
         self.assertEqual(list(table.pts_list), [0.0, 0.5])
+
+        with self.assertRaises(TypeError):
+            table.rows[0]["pts_sec"] = 99.0  # type: ignore[index]
+        with self.assertRaises(AttributeError):
+            table.rows = ()  # type: ignore[misc]
+
+    def test_failed_manifest_predicate_rejects_fractional_and_overflow_exit_codes(self) -> None:
+        self.assertTrue(is_failed_manifest_case({"case_id": "frac_pos", "exit_code": 0.5}))
+        self.assertTrue(is_failed_manifest_case({"case_id": "frac_neg", "exit_code": -0.125}))
+        self.assertTrue(is_failed_manifest_case({"case_id": "huge", "exit_code": float("inf")}))
+        self.assertTrue(is_failed_manifest_case({"case_id": "nan_ec", "exit_code": float("nan")}))
+        self.assertFalse(is_failed_manifest_case({"case_id": "zero_int", "exit_code": 0}))
+        self.assertFalse(is_failed_manifest_case({"case_id": "zero_str", "exit_code": "0"}))
 
 
 if __name__ == "__main__":

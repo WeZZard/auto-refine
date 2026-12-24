@@ -154,7 +154,23 @@ class SessionBuilder:
         self.observation(session_dir, behavior_id, frames=[app_frame])
         return self.prepare(session_dir, source_captures, app_captures)
 
+    def evidence_revision(self, session_dir: str, behavior_id: str) -> str | None:
+        plan_path = os.path.join(session_dir, "pair_jobs", "pair_audit_plan.json")
+        if not os.path.isfile(plan_path):
+            return None
+        plan = read_json(plan_path)
+        for job in plan.get("jobs") or []:
+            revs = job.get("evidence_revisions") or {}
+            if behavior_id in revs:
+                return str(revs[behavior_id])
+        return None
+
     def reconcile(self, session_dir: str, behavior_id: str, **verdicts: Any) -> dict[str, Any]:
+        uses_json = any(verdicts.get(k) is not None for k in ("judge1_json", "judge2_json", "tiebreaker_json"))
+        if "evidence_revision" not in verdicts and not uses_json:
+            rev = self.evidence_revision(session_dir, behavior_id)
+            if rev:
+                verdicts["evidence_revision"] = rev
         return reconcile_two_judges(behaviors_path=self.behaviors_path(session_dir), behavior_id=behavior_id, **verdicts)
 
     def _edge_of(self, session_dir: str, behavior_id: str) -> str:

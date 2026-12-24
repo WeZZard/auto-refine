@@ -159,6 +159,40 @@ class BehaviorLedgerTests(unittest.TestCase):
         self.assertEqual(read_json(os.path.join(dir_a, "behaviors.json"))["behaviors"][0]["behavior_id"], "b_chdir")
         self.assertEqual(read_json(os.path.join(dir_a, "defects.json"))["defects"][0]["defect_id"], "d_chdir")
 
+    def test_relative_evidence_frames_resolve_against_session_anchor_over_cwd_collision(self) -> None:
+        from _autorefine.common import sha256_file
+
+        dir_session = self.builder.path("session_anchor")
+        dir_cwd = self.builder.path("other_cwd")
+        os.makedirs(dir_session, exist_ok=True)
+        os.makedirs(dir_cwd, exist_ok=True)
+        session_frame = make_png(os.path.join(dir_session, "frame.png"), color="green")
+        cwd_frame = make_png(os.path.join(dir_cwd, "frame.png"), color="red")
+        self.assertNotEqual(sha256_file(session_frame), sha256_file(cwd_frame))
+
+        orig_cwd = os.getcwd()
+        self.addCleanup(os.chdir, orig_cwd)
+        os.chdir(dir_cwd)
+
+        ledger = BehaviorLedger(os.path.join(dir_session, "behaviors.json"))
+        ledger.init()
+        entry = ledger.upsert(
+            behavior_id="b_anchor",
+            edge_id="e1",
+            title="Anchor precedence",
+            given="Screen ready.",
+            when="Tap button.",
+            then_source="Banner appears.",
+            source_frames=["frame.png"],
+        )
+        self.assertEqual(entry["source_evidence"]["frame_sha256s"], [sha256_file(session_frame)])
+        obs = ledger.record_app_observation(
+            behavior_id="b_anchor",
+            then_app="Banner appears.",
+            app_frames=["frame.png"],
+        )
+        self.assertEqual(obs["app_observation"]["frame_sha256s"], [sha256_file(session_frame)])
+
 
 if __name__ == "__main__":
     unittest.main()

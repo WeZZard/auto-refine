@@ -11,14 +11,17 @@ import re
 import shutil
 import subprocess
 import tempfile
+import uuid
 from contextlib import suppress
 from typing import Any
 
 from _autorefine.capture.probe import resolve_simulator_display_profile
 from _autorefine.common import (
+    assert_within_real_root,
     atomic_write_text,
     is_real_image_file,
     load_json,
+    locked_file,
     probe_image_dimensions,
     save_json,
     utc_now_iso,
@@ -56,29 +59,30 @@ KNOWN_DISPLAY_SPECS: dict[tuple[int, int], tuple[str, float, float, str]] = {
 # ---------------------------------------------------------------------------
 
 
-def _publish_atomic_file_set(file_payloads: list[tuple[str, bytes]]) -> None:
-    """Stage every output file into a unique sibling temp file, then atomically replace all targets."""
-    staged: list[tuple[str, str]] = []
-    try:
-        for target_path, payload in file_payloads:
-            abs_target = os.path.abspath(target_path)
-            parent = os.path.dirname(abs_target)
-            os.makedirs(parent, exist_ok=True)
-            base = os.path.basename(abs_target)
-            with tempfile.NamedTemporaryFile(
-                mode="wb", dir=parent, prefix=f".{base}.", suffix=".tmp", delete=False
-            ) as fh:
-                tmp_path = fh.name
-                fh.write(payload)
-            staged.append((tmp_path, abs_target))
-        for tmp_path, abs_target in staged:
-            os.replace(tmp_path, abs_target)
-    except BaseException:
-        for tmp_path, _ in staged:
-            if os.path.lexists(tmp_path):
-                with suppress(OSError):
-                    os.unlink(tmp_path)
-        raise
+def resolve_published_report_dir(report_dir: str) -> str:
+    """Resolve active immutable generation directory via `report/current.json`, falling back to legacy `report/`."""
+    real_report = os.path.realpath(report_dir)
+    current_path = os.path.join(real_report, "current.json")
+    if os.path.isfile(current_path):
+        try:
+            current = load_json(current_path)
+        except (OSError, ValueError):
+            return real_report
+        gen_rel = str(current.get("generation_dir") or "").strip()
+        if gen_rel:
+            try:
+                resolved = assert_within_real_root(real_report, os.path.join(real_report, gen_rel))
+                if os.path.isdir(resolved):
+                    return resolved
+            except ValueError:
+                pass
+    return real_report
+
+
+def _write_generation_file(path: str, data: bytes) -> None:
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    with open(path, "wb") as fh:
+        fh.write(data)
 
 
 def _read_template(name: str) -> str:
@@ -1958,18 +1962,18 @@ class ReportBuilder:
         atomic_write_text(pointer_abs, content)
         return pointer_abs
 
-    def _package_paths(self, projected: dict[str, Any]) -> list[dict[str, Any]]:
-        packager = MediaPackager(self.session_dir, self.repo_root, self.out_dir, stitch_videos=self.stitch_videos)
+    def _package_paths(self, projected: dict[str, Any], target_out_dir: str) -> list[dict[str, Any]]:
+        packager = MediaPackager(self.session_dir, self.repo_root, target_out_dir, stitch_videos=self.stitch_videos)
         packaged_paths: list[dict[str, Any]] = []
         for path_obj in projected.get("paths", []):
             pid = str(path_obj["path_id"])
-            path_media_dir = os.path.join(self.out_dir, "media", pid)
+            path_media_dir = os.path.join(target_out_dir, "media", pid)
             base_pkg = packager.package_snapshot(path_obj.get("baseline"), path_media_dir, "baseline")
             fin_pkg = packager.package_snapshot(path_obj.get("final"), path_media_dir, "final")
             pkg_defects = [packager.package_defect(d, pid) for d in path_obj.get("defects", [])]
 
-            base_file = os.path.join(self.out_dir, base_pkg["frame_rel"]) if (base_pkg and base_pkg.get("frame_rel")) else None
-            fin_file = os.path.join(self.out_dir, fin_pkg["frame_rel"]) if (fin_pkg and fin_pkg.get("frame_rel")) else None
+            base_file = os.path.join(target_out_dir, base_pkg["frame_rel"]) if (base_pkg and base_pkg.get("frame_rel")) else None
+            fin_file = os.path.join(target_out_dir, fin_pkg["frame_rel"]) if (fin_pkg and fin_pkg.get("frame_rel")) else None
             entrance_changed = MediaPackager.frames_visually_differ(base_file, fin_file)
             entrance_anns = (
                 MediaPackager.detect_diff_annotations(base_file, fin_file)
@@ -1988,93 +1992,131 @@ class ReportBuilder:
         return packaged_paths
 
     def build(self) -> dict[str, Any]:
-        """Build self-contained offline Before/After comparison report for `self.session_dir`."""
+        """Build an immutable report generation under `report/generations/<gen_id>/` and atomically publish `report/current.json`."""
         if not os.path.isfile(self.map_path):
             raise FileNotFoundError(f"Missing exploration_map.json: {self.map_path}")
-        os.makedirs(os.path.join(self.out_dir, "media"), exist_ok=True)
 
-        raw_map = load_map(self.map_path)
-        diag = validate_map(self.map_path)
-        if not diag["valid"]:
-            raise ValueError("Invalid exploration_map.json (single-root validation failed): " + "; ".join(diag["errors"]))
+        current_json_path = os.path.join(self.out_dir, "current.json")
+        with locked_file(current_json_path):
+            raw_map = load_map(self.map_path)
+            diag = validate_map(self.map_path)
+            if not diag["valid"]:
+                raise ValueError("Invalid exploration_map.json (single-root validation failed): " + "; ".join(diag["errors"]))
 
-        projected = GraphLayoutEngine.project_v2_session(self.session_dir, raw_map)
-        root_screen = str(projected["root_screen"] or "")
-        packaged_paths = self._package_paths(projected)
+            projected = GraphLayoutEngine.project_v2_session(self.session_dir, raw_map)
+            root_screen = str(projected["root_screen"] or "")
 
-        all_defects = [d for p in packaged_paths for d in p["defects"]]
-        motion_defects = sum(1 for d in all_defects if d["category"] == "motion")
-        source_context = self.package_source_context(
-            session_dir=self.session_dir, raw_map=projected, packaged_paths=packaged_paths,
-            repo_root=self.repo_root, out_dir=self.out_dir, include_raw_instructions=self.include_raw_instructions,
-        )
-        packaged_media_files = sum(len(files) for _, _, files in os.walk(os.path.join(self.out_dir, "media")))
-        packaged_paths, packaged_rounds, rounds_explicit = self.reconstruct_rounds_and_enrich(
-            self.session_dir, projected, packaged_paths
-        )
-        display_profile = DisplaySpecResolver.resolve_for_session(self.session_dir, projected, packaged_paths)
-        screens = list(projected.get("screens") or [])
-        graph_layout = GraphLayoutEngine.compute_layout(screens, packaged_paths, root_screen=root_screen or None)
-        if len(graph_layout["nodes"]) != len(screens):
-            raise AssertionError(f"Graph layout node count ({len(graph_layout['nodes'])}) != screens_total ({len(screens)}).")
+            gen_id = f"gen-{dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:8]}"
+            gen_rel_dir = f"generations/{gen_id}"
+            gen_dir = os.path.join(self.out_dir, "generations", gen_id)
+            os.makedirs(os.path.join(gen_dir, "media"), exist_ok=True)
 
-        model: dict[str, Any] = {
-            "session_id": projected.get("session_id") or os.path.basename(self.session_dir),
-            "app_name": sanitize_display_label(projected.get("app_name") or "Application", "Application"),
-            "platform": projected.get("platform") or "", "root_screen": root_screen,
-            "discovery_sources": list(projected.get("discovery_sources") or []), "generated_at": utc_now_iso(),
-            "device_display": display_profile, "screens": screens, "paths": packaged_paths, "rounds": packaged_rounds,
-            "rounds_explicit": rounds_explicit, "graph_layout": graph_layout,
-            "stats": {
-                "screens_total": len(screens), "paths_total": len(packaged_paths),
-                "paths_passed": sum(1 for p in packaged_paths if p["status"] == "passed"),
-                "defects_total": len(all_defects), "defects_fixed": sum(1 for d in all_defects if d["status"] == "fixed"),
-                "defects_static": len(all_defects) - motion_defects, "defects_motion": motion_defects,
-                "rounds_total": len(packaged_rounds), "rounds_refined": sum(1 for r in packaged_rounds if r.get("refined")),
-                "packaged_media_files": packaged_media_files,
-            },
-        }
-        if source_context is not None:
-            model["source_context"] = source_context
+            published_pointer = False
+            try:
+                packaged_paths = self._package_paths(projected, gen_dir)
 
-        index_path = os.path.join(self.out_dir, "index.html")
-        summary_path = os.path.join(self.out_dir, "summary.md")
-        manifest_path = os.path.join(self.out_dir, "manifest.json")
+                all_defects = [d for p in packaged_paths for d in p["defects"]]
+                motion_defects = sum(1 for d in all_defects if d["category"] == "motion")
+                source_context = self.package_source_context(
+                    session_dir=self.session_dir, raw_map=projected, packaged_paths=packaged_paths,
+                    repo_root=self.repo_root, out_dir=gen_dir, include_raw_instructions=self.include_raw_instructions,
+                )
+                packaged_media_files = sum(len(files) for _, _, files in os.walk(os.path.join(gen_dir, "media")))
+                packaged_paths, packaged_rounds, rounds_explicit = self.reconstruct_rounds_and_enrich(
+                    self.session_dir, projected, packaged_paths
+                )
+                display_profile = DisplaySpecResolver.resolve_for_session(self.session_dir, projected, packaged_paths)
+                screens = list(projected.get("screens") or [])
+                graph_layout = GraphLayoutEngine.compute_layout(screens, packaged_paths, root_screen=root_screen or None)
+                if len(graph_layout["nodes"]) != len(screens):
+                    raise AssertionError(f"Graph layout node count ({len(graph_layout['nodes'])}) != screens_total ({len(screens)}).")
 
-        # Phase 1: render and validate all report outputs completely in memory before touching disk.
-        html_output = self.inject_source_html(self.render_offline_html(model), model)
-        summary_output = self.render_summary_markdown(model)
-        manifest_payload = {
-            "session_id": model["session_id"],
-            "report_dir": self.out_dir,
-            "index_html": index_path,
-            "summary_md": summary_path,
-            "stats": model["stats"],
-        }
-        manifest_output = json.dumps(manifest_payload, indent=2) + "\n"
+                published_at = utc_now_iso()
+                model: dict[str, Any] = {
+                    "session_id": projected.get("session_id") or os.path.basename(self.session_dir),
+                    "app_name": sanitize_display_label(projected.get("app_name") or "Application", "Application"),
+                    "platform": projected.get("platform") or "", "root_screen": root_screen,
+                    "discovery_sources": list(projected.get("discovery_sources") or []), "generated_at": published_at,
+                    "device_display": display_profile, "screens": screens, "paths": packaged_paths, "rounds": packaged_rounds,
+                    "rounds_explicit": rounds_explicit, "graph_layout": graph_layout,
+                    "stats": {
+                        "screens_total": len(screens), "paths_total": len(packaged_paths),
+                        "paths_passed": sum(1 for p in packaged_paths if p["status"] == "passed"),
+                        "defects_total": len(all_defects), "defects_fixed": sum(1 for d in all_defects if d["status"] == "fixed"),
+                        "defects_static": len(all_defects) - motion_defects, "defects_motion": motion_defects,
+                        "rounds_total": len(packaged_rounds), "rounds_refined": sum(1 for r in packaged_rounds if r.get("refined")),
+                        "packaged_media_files": packaged_media_files,
+                    },
+                }
+                if source_context is not None:
+                    model["source_context"] = source_context
 
-        # Phases 2 & 3: stage sibling temp files and atomically replace published report files.
-        _publish_atomic_file_set(
-            [
-                (index_path, html_output.encode("utf-8")),
-                (summary_path, summary_output.encode("utf-8")),
-                (manifest_path, manifest_output.encode("utf-8")),
-            ]
-        )
-        write_session_manifest(self.session_dir)
+                index_path = os.path.join(gen_dir, "index.html")
+                summary_path = os.path.join(gen_dir, "summary.md")
+                manifest_path = os.path.join(gen_dir, "manifest.json")
+                media_dir = os.path.join(gen_dir, "media")
 
-        if self.latest_pointer:
-            ptr_target: str | None = self.latest_pointer
-        elif os.path.basename(os.path.dirname(self.session_dir)) == "runs":
-            ptr_target = os.path.abspath(os.path.join(self.session_dir, "..", "..", "latest-report.html"))
-        else:
-            ptr_target = None
+                # Phase 1: render all report artifacts in memory before writing into the unpublished generation directory.
+                html_output = self.inject_source_html(self.render_offline_html(model), model)
+                summary_output = self.render_summary_markdown(model)
+                manifest_payload = {
+                    "session_id": model["session_id"],
+                    "generation_id": gen_id,
+                    "report_dir": gen_dir,
+                    "index_html": index_path,
+                    "summary_md": summary_path,
+                    "stats": model["stats"],
+                }
+                manifest_output = json.dumps(manifest_payload, indent=2) + "\n"
 
-        resolved_pointer = self.write_latest_pointer(ptr_target, index_path) if ptr_target else None
-        return {
-            "index_html": index_path, "summary_md": summary_path, "manifest_json": manifest_path,
-            "latest_pointer": resolved_pointer, "stats": model["stats"],
-        }
+                # Phase 2: write complete immutable generation bundle into private `generations/<gen_id>/`.
+                _write_generation_file(index_path, html_output.encode("utf-8"))
+                _write_generation_file(summary_path, summary_output.encode("utf-8"))
+                _write_generation_file(manifest_path, manifest_output.encode("utf-8"))
+
+                # Phase 3: single atomic JSON pointer commit via `report/current.json` (zero symlinks).
+                current_payload = {
+                    "schema_version": 1,
+                    "session_id": model["session_id"],
+                    "generation_id": gen_id,
+                    "generation_dir": gen_rel_dir,
+                    "index_html": f"{gen_rel_dir}/index.html",
+                    "summary_md": f"{gen_rel_dir}/summary.md",
+                    "manifest_json": f"{gen_rel_dir}/manifest.json",
+                    "media_dir": f"{gen_rel_dir}/media",
+                    "stats": model["stats"],
+                    "published_at": published_at,
+                }
+                save_json(current_json_path, current_payload)
+                published_pointer = True
+            except BaseException:
+                if not published_pointer and os.path.exists(gen_dir):
+                    shutil.rmtree(gen_dir, ignore_errors=True)
+                raise
+
+            # Offline convenience redirect at `report/index.html` and optional `.auto-refine/latest-report.html`.
+            self.write_latest_pointer(os.path.join(self.out_dir, "index.html"), index_path)
+            write_session_manifest(self.session_dir)
+
+            if self.latest_pointer:
+                ptr_target: str | None = self.latest_pointer
+            elif os.path.basename(os.path.dirname(self.session_dir)) == "runs":
+                ptr_target = os.path.abspath(os.path.join(self.session_dir, "..", "..", "latest-report.html"))
+            else:
+                ptr_target = None
+
+            resolved_pointer = self.write_latest_pointer(ptr_target, index_path) if ptr_target else None
+            return {
+                "generation_id": gen_id,
+                "generation_dir": gen_dir,
+                "current_json": current_json_path,
+                "media_dir": media_dir,
+                "index_html": index_path,
+                "summary_md": summary_path,
+                "manifest_json": manifest_path,
+                "latest_pointer": resolved_pointer,
+                "stats": model["stats"],
+            }
 
 
 # ---------------------------------------------------------------------------

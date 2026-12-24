@@ -38,7 +38,8 @@ def cmd_reconcile(args: argparse.Namespace) -> int:
             )
     session_dir = args.session_dir or (os.path.dirname(os.path.abspath(args.behaviors)) if args.behaviors else ".")
     behaviors_path = args.behaviors or os.path.join(session_dir, "behaviors.json")
-    map_path = args.map or os.path.join(session_dir, "exploration_map.json")
+    default_map = os.path.join(session_dir, "exploration_map.json")
+    map_path = args.map if args.map is not None else (default_map if os.path.isfile(default_map) else None)
     res = reconcile_two_judges(
         behaviors_path=behaviors_path,
         behavior_id=args.behavior_id,
@@ -51,7 +52,8 @@ def cmd_reconcile(args: argparse.Namespace) -> int:
         tiebreaker_verdict=args.tiebreaker_verdict,
         tiebreaker_note=args.tiebreaker_note,
         tiebreaker_json=args.tiebreaker_json,
-        map_path=map_path if os.path.isfile(map_path) else None,
+        evidence_revision=args.evidence_revision,
+        map_path=map_path,
         jobs_root=args.jobs_dir,
     )
     print(json.dumps(res, indent=2))
@@ -92,6 +94,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_rec.add_argument("--map", default=None)
     p_rec.add_argument("--jobs-dir", default=None)
     p_rec.add_argument("--behavior-id", required=True)
+    p_rec.add_argument(
+        "--evidence-revision",
+        default=None,
+        help="Exact prepared evidence_revision digest for scalar --judgeN-verdict calls (required when not embedded in --judgeN-json).",
+    )
     p_rec.add_argument("--judge1-verdict", default=None)
     p_rec.add_argument("--judge1-note", default="")
     p_rec.add_argument("--judge1-json", default=None, help="Structured JSON string or file path from Judge 1.")

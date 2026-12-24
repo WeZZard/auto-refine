@@ -12,6 +12,7 @@ import shutil
 import struct
 import subprocess
 import tempfile
+import threading
 from contextlib import contextmanager
 from typing import Any, Iterator
 from zoneinfo import ZoneInfo
@@ -72,15 +73,45 @@ def save_json(path: str, payload: dict[str, Any]) -> None:
     atomic_write_text(path, serialized)
 
 
+_FILE_LOCK_REGISTRY_GUARD = threading.Lock()
+_FILE_LOCK_REGISTRY: dict[str, threading.RLock] = {}
+_FILE_LOCK_THREAD_STATE = threading.local()
+
+
 @contextmanager
 def locked_file(target_path: str) -> Iterator[None]:
-    """Serialize concurrent read-modify-write operations on `target_path` via `fcntl.flock`."""
-    with open(f"{_ensure_parent_dir(target_path)}.lock", "a+", encoding="utf-8") as lfh:
-        fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
+    """Serialize concurrent read-modify-write operations on `target_path` across threads and processes (re-entrant per thread)."""
+    lock_path = f"{_ensure_parent_dir(target_path)}.lock"
+    lock_key = os.path.realpath(lock_path)
+    with _FILE_LOCK_REGISTRY_GUARD:
+        thread_lock = _FILE_LOCK_REGISTRY.get(lock_key)
+        if thread_lock is None:
+            thread_lock = threading.RLock()
+            _FILE_LOCK_REGISTRY[lock_key] = thread_lock
+
+    depths: dict[str, int] | None = getattr(_FILE_LOCK_THREAD_STATE, "depths", None)
+    if depths is None:
+        depths = {}
+        _FILE_LOCK_THREAD_STATE.depths = depths
+
+    with thread_lock:
+        depth = depths.get(lock_key, 0)
+        if depth > 0:
+            depths[lock_key] = depth + 1
+            try:
+                yield
+            finally:
+                depths[lock_key] = depth
+            return
+
+        with open(lock_path, "a+", encoding="utf-8") as lfh:
+            fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
+            depths[lock_key] = 1
+            try:
+                yield
+            finally:
+                depths.pop(lock_key, None)
+                fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
 
 
 def assert_within_real_root(real_root: str, candidate_path: str) -> str:
@@ -204,7 +235,8 @@ def validate_image_reference(raw_ref: str, *, anchor_dir: str | None = None, fie
         raise ValueError(f"{field_name} must be non-empty.")
     if os.path.splitext(cleaned)[1].lower() not in IMAGE_EXTENSIONS:
         raise ValueError(f"{field_name} '{cleaned}' must be an image file ({sorted(IMAGE_EXTENSIONS)}).")
-    for cand in ([cleaned, os.path.join(anchor_dir, cleaned)] if anchor_dir else [cleaned]):
+    candidates = [cleaned] if (not anchor_dir or os.path.isabs(cleaned)) else [os.path.join(anchor_dir, cleaned), cleaned]
+    for cand in candidates:
         if os.path.exists(cand):
             if not is_real_image_file(cand):
                 raise ValueError(f"{field_name} '{cleaned}' is not a valid raster image file.")

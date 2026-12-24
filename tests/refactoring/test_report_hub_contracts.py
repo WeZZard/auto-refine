@@ -100,8 +100,8 @@ class ReportAndHubContractTests(unittest.TestCase):
         self.assertEqual(manifest["session_id"], os.path.basename(session_dir))
         self.assertIn("Button clips at narrow width", read_text(report_out["summary_md"]))
 
-        # Drop a deterministic sample binary in report/media to verify HTTP 206 Byte-Range streaming.
-        media_dir = os.path.join(session_dir, "report", "media")
+        # Drop a deterministic sample binary in the active generation media directory to verify HTTP 206 Byte-Range streaming.
+        media_dir = report_out["media_dir"]
         os.makedirs(media_dir, exist_ok=True)
         sample_bin = os.path.join(media_dir, "sample.bin")
         with open(sample_bin, "wb") as fh:
@@ -275,9 +275,9 @@ class ReportAndHubContractTests(unittest.TestCase):
             after_mp4,
         )
 
-        run_cli_json("build_report.py", "--session-dir", session_dir, "--no-video-stitch")
-        dst_png = os.path.join(session_dir, "report", "media", "e0", "d1", "before.png")
-        dst_mp4 = os.path.join(session_dir, "report", "media", "e0", "d1", "before.mp4")
+        first_out = run_cli_json("build_report.py", "--session-dir", session_dir, "--no-video-stitch")
+        dst_png = os.path.join(first_out["media_dir"], "e0", "d1", "before.png")
+        dst_mp4 = os.path.join(first_out["media_dir"], "e0", "d1", "before.mp4")
         self.assertTrue(os.path.isfile(dst_png))
         self.assertTrue(os.path.isfile(dst_mp4))
         self.assertNotEqual(os.stat(before_png).st_ino, os.stat(dst_png).st_ino)
@@ -289,10 +289,12 @@ class ReportAndHubContractTests(unittest.TestCase):
         with open(dst_mp4, "ab") as fh:
             fh.write(b"mutated-report-video")
 
-        run_cli_json("build_report.py", "--session-dir", session_dir)
-        self.assertNotEqual(os.stat(before_png).st_ino, os.stat(dst_png).st_ino)
-        self.assertNotEqual(os.stat(before_mp4).st_ino, os.stat(dst_mp4).st_ino)
-        self.assertTrue(os.path.isfile(os.path.join(session_dir, "report", "media", "e0", "d1", "compare.mp4")))
+        second_out = run_cli_json("build_report.py", "--session-dir", session_dir)
+        dst_png2 = os.path.join(second_out["media_dir"], "e0", "d1", "before.png")
+        dst_mp42 = os.path.join(second_out["media_dir"], "e0", "d1", "before.mp4")
+        self.assertNotEqual(os.stat(before_png).st_ino, os.stat(dst_png2).st_ino)
+        self.assertNotEqual(os.stat(before_mp4).st_ino, os.stat(dst_mp42).st_ino)
+        self.assertTrue(os.path.isfile(os.path.join(second_out["media_dir"], "e0", "d1", "compare.mp4")))
         with open(before_png, "rb") as fh:
             self.assertEqual(fh.read(), orig_png_bytes)
         with open(before_mp4, "rb") as fh:
@@ -361,7 +363,13 @@ class ReportAndHubContractTests(unittest.TestCase):
     def test_failed_report_rebuild_keeps_served_report_intact(self) -> None:
         tmp = make_temp_dir(self)
         sb = SessionBuilder(tmp)
-        session_dir = sb.paired_session("session", destination_name="RebuildDemo", destination_platform="macOS")
+        runs_root = os.path.join(tmp, "runs")
+        os.makedirs(runs_root, exist_ok=True)
+        session_dir = sb.paired_session(
+            os.path.join("runs", "20261224T000001-rebuild-macos"),
+            destination_name="RebuildDemo",
+            destination_platform="macOS",
+        )
         sb.exploration_map(os.path.join(session_dir, "exploration_map.json"))
 
         first = run_cli_json("build_report.py", "--session-dir", session_dir)
@@ -370,12 +378,64 @@ class ReportAndHubContractTests(unittest.TestCase):
         self.assertIn("RebuildDemo", orig_html)
         self.assertIn("RebuildDemo", orig_md)
 
-        with mock.patch.object(report_builder_mod, "_read_template", side_effect=OSError("missing template")):
-            with self.assertRaises(OSError):
-                build_report(session_dir=session_dir)
+        state_file = os.path.join(tmp, "rebuild_server.json")
+        session_id = os.path.basename(session_dir)
+        started = run_cli_json(
+            "serve_reports.py", "ensure",
+            "--runs-root", runs_root, "--state-file", state_file,
+            "--host", "127.0.0.1", "--session", session_id, "--json",
+        )
+        try:
+            port = int(started["port"])
+            with mock.patch.object(report_builder_mod, "_read_template", side_effect=OSError("missing template")):
+                with self.assertRaises(OSError):
+                    build_report(session_dir=session_dir)
 
-        self.assertEqual(read_text(first["index_html"]), orig_html)
-        self.assertEqual(read_text(first["summary_md"]), orig_md)
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/runs/{session_id}/", timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(resp.read().decode("utf-8"), orig_html)
+            self.assertEqual(read_text(first["summary_md"]), orig_md)
+        finally:
+            run_cli_json("serve_reports.py", "stop", "--runs-root", runs_root, "--state-file", state_file, "--json")
+
+    def test_http_range_handler_uses_opened_descriptor_metadata_across_atomic_replacement(self) -> None:
+        from _autorefine.report.hub import ReportHubHandler, ReusableThreadingHTTPServer
+        import io
+
+        tmp = make_temp_dir(self)
+        target = write_text(os.path.join(tmp, "payload.bin"), "123456789")
+        replacement = write_text(os.path.join(tmp, "payload_short.bin"), "abc")
+
+        real_stat = os.stat
+        swapped = {"done": False}
+
+        def _swap_after_stat(path: object, *args: object, **kwargs: object) -> os.stat_result:
+            res = real_stat(path, *args, **kwargs)
+            if not swapped["done"] and os.path.abspath(str(path)) == os.path.abspath(target):
+                swapped["done"] = True
+                os.replace(replacement, target)
+            return res
+
+        # Build a minimal in-memory handler instance to test _serve_file_with_ranges directly.
+        handler = ReportHubHandler.__new__(ReportHubHandler)
+        handler.headers = {}  # type: ignore[assignment]
+        handler.wfile = io.BytesIO()  # type: ignore[assignment]
+        handler.close_connection = False
+        recorded_head: list[tuple[int, int]] = []
+
+        def _capture_head(status: int, content_type: str, content_length: int, extra_headers: object = None) -> None:
+            recorded_head.append((status, content_length))
+
+        handler._write_head = _capture_head  # type: ignore[method-assign]
+
+        with mock.patch("os.stat", side_effect=_swap_after_stat):
+            handler._serve_file_with_ranges(target, head_only=False)
+
+        self.assertEqual(len(recorded_head), 1)
+        status, advertised_len = recorded_head[0]
+        body = handler.wfile.getvalue()
+        self.assertEqual(status, 200)
+        self.assertEqual(advertised_len, len(body))
 
 
 if __name__ == "__main__":

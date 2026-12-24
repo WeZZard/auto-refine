@@ -10,7 +10,7 @@ import subprocess
 import tempfile
 from typing import Any
 
-from _autorefine.common import load_json, normalize_case_id, save_json
+from _autorefine.common import load_json, locked_file, normalize_case_id, save_json, utc_now_iso
 
 EXIT_INPUT_UNAVAILABLE = 18
 EXIT_CAPTURE_STALE = 19
@@ -146,6 +146,134 @@ def _parse_probe_intervals(probe_jsonl_path: str) -> list[dict[str, Any]]:
 # ---------------------------------------------------------------------------
 
 
+class RunManifestStore:
+    """Single authoritative locked store for `<run_dir>/run_manifest.json`."""
+
+    def __init__(self, run_dir: str) -> None:
+        self.run_dir = os.path.abspath(run_dir)
+        self.path = os.path.join(self.run_dir, "run_manifest.json")
+
+    @classmethod
+    def _validate_unique_cases(cls, manifest: dict[str, Any], path: str) -> None:
+        seen: set[str] = set()
+        for entry in manifest.get("cases") or []:
+            if not isinstance(entry, dict):
+                continue
+            cid = normalize_case_id(entry.get("case_id"))
+            if not cid:
+                continue
+            if cid in seen:
+                raise ValueError(f"Duplicate canonical case_id '{cid}' in {path}")
+            seen.add(cid)
+
+    def load(self, *, strict_unique: bool = True) -> dict[str, Any]:
+        """Load `run_manifest.json`, rejecting duplicate canonical case IDs when `strict_unique=True`."""
+        manifest = load_json(self.path)
+        if strict_unique:
+            self._validate_unique_cases(manifest, self.path)
+        return manifest
+
+    def _load_or_init_locked(self, *, platform: str = "", udid: str = "") -> dict[str, Any]:
+        if os.path.isfile(self.path):
+            return load_json(self.path)
+        run_name = os.path.basename(self.run_dir)
+        run_index = int(run_name.split("-", 1)[1]) if run_name.startswith("run-") and run_name.split("-", 1)[1].isdigit() else 1
+        manifest: dict[str, Any] = {
+            "session_id": os.path.basename(os.path.dirname(self.run_dir)),
+            "session_dir": os.path.dirname(self.run_dir),
+            "run_index": run_index,
+            "run_dir": self.run_dir,
+            "platform": platform,
+            "udid": udid,
+            "created_at_utc": utc_now_iso(),
+            "cases": [],
+        }
+        save_json(self.path, manifest)
+        return manifest
+
+    def record_case(self, case_entry: dict[str, Any], *, platform: str = "", udid: str = "") -> dict[str, Any]:
+        """Atomically replace all entries sharing the canonical `case_id` and reset prior verification."""
+        canonical_cid = normalize_case_id(case_entry.get("case_id"))
+        if not canonical_cid:
+            raise ValueError("Cannot record manifest case with empty case_id.")
+
+        with locked_file(self.path):
+            manifest = self._load_or_init_locked(platform=platform, udid=udid)
+            existing_cases = manifest.get("cases") or []
+            kept: list[dict[str, Any]] = []
+            max_gen = 0
+            for entry in existing_cases:
+                if not isinstance(entry, dict):
+                    continue
+                entry_cid = normalize_case_id(entry.get("case_id"))
+                entry_raw_cid = normalize_case_id(entry.get("raw_case_id"))
+                if canonical_cid in (entry_cid, entry_raw_cid):
+                    raw_gen = entry.get("capture_generation")
+                    if isinstance(raw_gen, int) and not isinstance(raw_gen, bool) and raw_gen > max_gen:
+                        max_gen = raw_gen
+                    continue
+                kept.append(entry)
+
+            normalized_entry = dict(case_entry)
+            normalized_entry["case_id"] = canonical_cid
+            normalized_entry["capture_generation"] = max_gen + 1
+            for stale_key in ("integrity_verified", "inputs_check_passed", "stale_check_passed", "status", "failure_reason"):
+                normalized_entry.pop(stale_key, None)
+
+            manifest["cases"] = [*kept, normalized_entry]
+            save_json(self.path, manifest)
+            return normalized_entry
+
+    def record_integrity_check(
+        self, case_id: Any, *, failed_reason: str | None = None, check_key: str | None = None,
+        expected_generation: int | None = None,
+    ) -> bool:
+        """Update integrity verification status under lock without letting a pass overwrite a failure."""
+        target_cid = normalize_case_id(case_id)
+        if not target_cid or not os.path.isfile(self.path):
+            return False
+
+        with locked_file(self.path):
+            try:
+                manifest = load_json(self.path)
+            except (OSError, ValueError):
+                return False
+
+            changed = False
+            for entry in manifest.get("cases") or []:
+                if not isinstance(entry, dict):
+                    continue
+                entry_cid = normalize_case_id(entry.get("case_id"))
+                entry_raw_cid = normalize_case_id(entry.get("raw_case_id"))
+                if target_cid not in (entry_cid, entry_raw_cid):
+                    continue
+                if expected_generation is not None and entry.get("capture_generation") != expected_generation:
+                    continue
+
+                if failed_reason:
+                    entry.update(status="failed", failure_reason=failed_reason, integrity_verified=False)
+                elif check_key:
+                    entry[check_key] = True
+                    already_failed = (
+                        str(entry.get("status") or "").strip().lower() == "failed"
+                        or bool(entry.get("failure_reason"))
+                    )
+                    if already_failed:
+                        entry["integrity_verified"] = False
+                    else:
+                        resolved_cid = entry_cid or target_cid
+                        settle_png = os.path.join(self.run_dir, "cases", resolved_cid, "settle_check.png")
+                        stale_required = bool(entry.get("stale_check_required")) or os.path.isfile(settle_png)
+                        entry["integrity_verified"] = bool(
+                            entry.get("inputs_check_passed") and (not stale_required or entry.get("stale_check_passed"))
+                        )
+                changed = True
+
+            if changed:
+                save_json(self.path, manifest)
+            return changed
+
+
 class CaptureIntegrityVerifier:
     """Verifies capture freshness, input-event delivery, and manifest integrity flags."""
 
@@ -177,37 +305,9 @@ class CaptureIntegrityVerifier:
         """Record pass/fail integrity state on the matching case entry in `run_manifest.json`."""
         if not self.update_manifest or not self.run_dir or not self.case_id:
             return
-        manifest_path = os.path.join(self.run_dir, "run_manifest.json")
-        if not os.path.isfile(manifest_path):
-            return
-        try:
-            manifest = load_json(manifest_path)
-        except (OSError, ValueError):
-            return
-
-        changed = False
-        for entry in manifest.get("cases") or []:
-            if not isinstance(entry, dict):
-                continue
-            entry_cid = normalize_case_id(entry.get("case_id"))
-            entry_raw_cid = normalize_case_id(entry.get("raw_case_id"))
-            if self.case_id not in (entry_cid, entry_raw_cid):
-                continue
-            if failed_reason:
-                entry.update(status="failed", failure_reason=failed_reason, integrity_verified=False)
-            elif check_key:
-                entry[check_key] = True
-                if entry.get("status") != "failed" and not entry.get("failure_reason"):
-                    resolved_cid = entry_cid or self.case_id
-                    settle_png = os.path.join(self.run_dir, "cases", resolved_cid, "settle_check.png")
-                    stale_required = bool(entry.get("stale_check_required")) or os.path.isfile(settle_png)
-                    entry["integrity_verified"] = bool(
-                        entry.get("inputs_check_passed") and (not stale_required or entry.get("stale_check_passed"))
-                    )
-            changed = True
-
-        if changed:
-            save_json(manifest_path, manifest)
+        RunManifestStore(self.run_dir).record_integrity_check(
+            self.case_id, failed_reason=failed_reason, check_key=check_key
+        )
 
     def _stale_failure(
         self, detail: str, *, max_mean_l1: float, max_block_l1: float,

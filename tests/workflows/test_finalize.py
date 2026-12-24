@@ -55,7 +55,7 @@ class FinalizeWorkflowTests(unittest.TestCase):
         self.assertIn("baseline", summary)
         self.assertTrue(os.path.isfile(summary["baseline"]["baseline_path"]))
         manifest = read_json(os.path.join(boot["session_dir"], "manifest.json"))
-        self.assertEqual(manifest["artifacts"]["report"], "report/manifest.json")
+        self.assertEqual(manifest["artifacts"]["report"], "report/current.json")
 
     def test_finalize_raises_invalid_map_error_when_map_is_invalid(self) -> None:
         config_path = self.builder.project()

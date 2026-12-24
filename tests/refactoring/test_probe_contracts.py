@@ -272,6 +272,28 @@ class ProbeSubsystemContractTests(unittest.TestCase):
         self.assertEqual(read_text(meta_path), '{"keep": true}\n')
         self.assertEqual(read_text(probe_path), '{"type": "probe_init"}\n')
 
+    def test_empty_explicit_probe_dylib_is_rejected_before_resetting_case_artifacts(self) -> None:
+        tmp = make_temp_dir(self)
+        run_dir = os.path.join(tmp, "run-1")
+        case_dir = os.path.join(run_dir, "cases", "c1")
+        os.makedirs(case_dir, exist_ok=True)
+        video_path = write_text(os.path.join(case_dir, "video.mp4"), "keep-empty-probe-video")
+        meta_path = write_text(os.path.join(case_dir, "recording_meta.json"), '{"keep": true}\n')
+        probe_path = write_text(os.path.join(case_dir, "probe.jsonl"), '{"type": "probe_init"}\n')
+
+        with self.assertRaisesRegex(ValueError, "probe"):
+            capture_probe.ProbeToolchain.preflight_case_workspace(
+                run_dir, "c1", ["true"], "", False, lambda: {}
+            )
+        with self.assertRaisesRegex(ValueError, "probe"):
+            capture_probe.ProbeToolchain.preflight_case_workspace(
+                run_dir, "c1", ["true"], "   ", False, lambda: {}
+            )
+
+        self.assertEqual(read_text(video_path), "keep-empty-probe-video")
+        self.assertEqual(read_text(meta_path), '{"keep": true}\n')
+        self.assertEqual(read_text(probe_path), '{"type": "probe_init"}\n')
+
 
 if __name__ == "__main__":
     unittest.main()

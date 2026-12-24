@@ -11,7 +11,7 @@ from typing import Any
 
 
 def make_temp_dir(case: unittest.TestCase) -> str:
-    """Allocate a temporary directory cleaned up automatically when `case` finishes (Python 3.9+)."""
+    """Allocate a temporary directory cleaned up automatically when `case` finishes."""
     temp_dir = tempfile.TemporaryDirectory()
     case.addCleanup(temp_dir.cleanup)
     return temp_dir.name

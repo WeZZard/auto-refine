@@ -12,18 +12,19 @@ import shutil
 import stat
 from typing import Any
 
+from _autorefine.capture.integrity import RunManifestStore
 from _autorefine.capture.slicer import is_failed_manifest_case
 from _autorefine.common import (
+    assert_within_real_root,
     link_or_copy_file,
     load_json,
-    locked_file,
     normalize_case_id,
     save_json,
     sha256_bytes,
     sha256_file,
     slug_variants,
 )
-from _autorefine.ledger import normalize_annotations, record_behavior_verdict
+from _autorefine.ledger import BehaviorLedger, normalize_annotations
 from _autorefine.map import extract_capture_frames, load_map, sync_edge_status_from_behaviors
 from _autorefine.session.controller import evaluate_state
 
@@ -112,7 +113,8 @@ class FrameStager:
             return None
 
         cand_set = set(slug_variants(pair_id) + slug_variants(scenario_id))
-        for item in load_json(manifest_path).get("cases") or []:
+        manifest = RunManifestStore(run_abs).load(strict_unique=True)
+        for item in manifest.get("cases") or []:
             if not isinstance(item, dict):
                 continue
             cid = normalize_case_id(item.get("case_id"))
@@ -414,7 +416,9 @@ class AuditPromptBuilder:
         return "\n".join(lines)
 
     @classmethod
-    def format_behavior_for_judge(cls, beh: dict[str, Any], *, source_label: str, app_label: str) -> str:
+    def format_behavior_for_judge(
+        cls, beh: dict[str, Any], *, source_label: str, app_label: str, evidence_revision: str | None = None
+    ) -> str:
         app_obs = cls.fence_untrusted_evidence(str((beh.get("app_observation") or {}).get("then_app") or ""))
         src_obs = cls.fence_untrusted_evidence(str(beh.get("then_source") or ""))
         mot_note = str((beh.get("source_evidence") or {}).get("motion_summary") or "").strip()
@@ -428,12 +432,13 @@ class AuditPromptBuilder:
 
         edge_id = str(beh.get("edge_id") or "").strip()
         edge_clause = f" [edge: `{edge_id}`]" if edge_id else ""
+        rev_clause = f"\n  Evidence revision: `{evidence_revision}`" if evidence_revision else ""
 
         title_txt = cls.fence_untrusted_evidence(str(beh.get("title") or ""))
         given_txt = cls.fence_untrusted_evidence(str(beh.get("given") or ""))
         when_txt = cls.fence_untrusted_evidence(str(beh.get("when") or ""))
         return (
-            f"- `{beh['behavior_id']}`{edge_clause} ({title_txt}):{env_clause}{dataset_clause}\n"
+            f"- `{beh['behavior_id']}`{edge_clause} ({title_txt}):{rev_clause}{env_clause}{dataset_clause}\n"
             f"  Given: {given_txt}\n"
             f"  When: {when_txt}\n"
             f"  Observed on {source_label}: {src_obs}{motion_clause}\n"
@@ -494,13 +499,15 @@ class PairedAuditCoordinator:
     """Plans isolated blind observation/comparison jobs and reconciles fail-closed judge verdicts."""
 
     _STANDARD_VERDICT_SCHEMA = (
-        "Cite exact `source_NN` / `app_NN` frame filenames in every `note`. "
-        'Return structured JSON with `verdicts`: `[{"behavior_id": "...", "verdict": "implemented" | "missing" | "capture_mismatch", '
+        "Cite exact `source_NN` / `app_NN` frame filenames in every `note`, and echo each behavior's exact `evidence_revision`. "
+        'Return structured JSON with `verdicts`: `[{"behavior_id": "...", "evidence_revision": "<exact revision from prompt>", '
+        '"verdict": "implemented" | "missing" | "capture_mismatch", '
         '"note": "concrete frame evidence", "annotations": [{"x": 0.0, "y": 0.0, "w": 0.2, "h": 0.2, "label": "...", "side": "both"}]}]`.'
     )
     _TIEBREAKER_VERDICT_SCHEMA = (
-        "Cite exact `source_NN` / `app_NN` frame filenames in every `note`. "
-        'Return structured JSON with `verdicts`: `[{"behavior_id": "...", "verdict": "implemented" | "missing" | "inconclusive" | "capture_mismatch", '
+        "Cite exact `source_NN` / `app_NN` frame filenames in every `note`, and echo each behavior's exact `evidence_revision`. "
+        'Return structured JSON with `verdicts`: `[{"behavior_id": "...", "evidence_revision": "<exact revision from prompt>", '
+        '"verdict": "implemented" | "missing" | "inconclusive" | "capture_mismatch", '
         '"note": "concrete frame evidence", "annotations": []}]`.'
     )
 
@@ -594,6 +601,8 @@ class PairedAuditCoordinator:
         staged_app: list[str] = list(obs_staged_app)
         phase, tiebreaker_body = "awaiting_app_observation", ""
 
+        behaviors_path = os.path.join(self.session_dir, "behaviors.json")
+        evidence_revisions: dict[str, str] = {}
         current_app_hash_set = set(app_frame_hashes)
         all_observed = all(
             FrameStager.observation_matches_capture(
@@ -615,9 +624,16 @@ class PairedAuditCoordinator:
                 if capture_notes
                 else "- Frames are ordered chronologically around the input."
             )
+            for beh in beh_list:
+                rev = self.compute_evidence_revision(behaviors_path, beh, attempt_token)
+                if rev:
+                    evidence_revisions[str(beh["behavior_id"])] = rev
             beh_lines = [
                 AuditPromptBuilder.format_behavior_for_judge(
-                    beh, source_label=prompt_shared["source_label"], app_label=prompt_shared["app_label"]
+                    beh,
+                    source_label=prompt_shared["source_label"],
+                    app_label=prompt_shared["app_label"],
+                    evidence_revision=evidence_revisions.get(str(beh["behavior_id"])),
                 )
                 for beh in beh_list
             ]
@@ -641,22 +657,18 @@ class PairedAuditCoordinator:
         public_job: dict[str, Any] = {
             "job_id": job_id, "edge_id": edge_id, "phase": phase, "read_tool": effective_read_tool,
             "regression_pass": regression_pass, "behavior_ids": [str(beh["behavior_id"]) for beh in beh_list],
+            "evidence_revisions": evidence_revisions,
             "observer_trigger_map": obs_token_map, "source_frame_count": len(src_raw), "app_frame_count": len(app_raw),
             "source_frames": staged_source, "app_frames": staged_app, "observe_app_prompt": obs_prompt_path,
             "judge_1_prompt": judge_prompts[1], "judge_2_prompt": judge_prompts[2],
         }
-        behaviors_path = os.path.join(self.session_dir, "behaviors.json")
         internal_entries = {
             str(beh["behavior_id"]): {
                 "job_id": job_id,
                 "edge_id": edge_id,
                 "phase": phase,
                 "attempt_token": attempt_token,
-                "evidence_revision": (
-                    self.compute_evidence_revision(behaviors_path, beh, attempt_token)
-                    if phase == "ready_for_judges"
-                    else None
-                ),
+                "evidence_revision": evidence_revisions.get(str(beh["behavior_id"])),
                 "judge_job_dir": judge_job_dir,
                 "tiebreaker_prompt_body": tiebreaker_body,
             }
@@ -754,10 +766,9 @@ class PairedAuditCoordinator:
         return {"plan_path": plan_path, **plan}
 
     @classmethod
-    def parse_structured_judge_input(
+    def _parse_structured_judge_entry(
         cls, raw_json_or_path: str | None, behavior_id: str, judge_label: str
-    ) -> tuple[str, str, list[dict[str, Any]]] | None:
-        """Parse `--judgeN-json` (inline JSON or file path) into `(verdict, note, normalized_annotations)`."""
+    ) -> dict[str, Any] | None:
         if raw_json_or_path is None or not str(raw_json_or_path).strip():
             return None
 
@@ -786,13 +797,30 @@ class PairedAuditCoordinator:
 
         raw_anns = chosen.get("annotations")
         annotations = normalize_annotations(raw_anns) if isinstance(raw_anns, list) else []
-        return (str(chosen.get("verdict") or "").strip(), str(chosen.get("note") or "").strip(), annotations)
+        top_rev = str(parsed.get("evidence_revision") or "").strip() if isinstance(parsed, dict) else ""
+        item_rev = str(chosen.get("evidence_revision") or "").strip()
+        return {
+            "verdict": str(chosen.get("verdict") or "").strip(),
+            "note": str(chosen.get("note") or "").strip(),
+            "annotations": annotations,
+            "evidence_revision": item_rev or top_rev,
+        }
+
+    @classmethod
+    def parse_structured_judge_input(
+        cls, raw_json_or_path: str | None, behavior_id: str, judge_label: str
+    ) -> tuple[str, str, list[dict[str, Any]]] | None:
+        """Parse `--judgeN-json` (inline JSON or file path) into `(verdict, note, normalized_annotations)`."""
+        entry = cls._parse_structured_judge_entry(raw_json_or_path, behavior_id, judge_label)
+        if entry is None:
+            return None
+        return (entry["verdict"], entry["note"], entry["annotations"])
 
     @classmethod
     def compute_evidence_revision(
         cls, behaviors_path: str, beh: dict[str, Any], attempt_token: str
     ) -> str | None:
-        """Compute deterministic revision digest binding a prepared judge plan to one session and observation."""
+        """Compute deterministic revision digest binding a prepared judge plan to one session, behavior, and observation."""
         app_obs = beh.get("app_observation")
         if not isinstance(app_obs, dict) or not str(app_obs.get("then_app") or "").strip():
             return None
@@ -801,6 +829,14 @@ class PairedAuditCoordinator:
             "behaviors_path": os.path.realpath(behaviors_path),
             "behavior_id": str(beh.get("behavior_id") or ""),
             "edge_id": str(beh.get("edge_id") or ""),
+            "environment": dict(beh.get("environment") or {}) if isinstance(beh.get("environment"), dict) else {},
+            "dataset_id": beh.get("dataset_id"),
+            "title": str(beh.get("title") or ""),
+            "given": str(beh.get("given") or ""),
+            "when": str(beh.get("when") or ""),
+            "then_source": str(beh.get("then_source") or ""),
+            "motion_summary": str(source_ev.get("motion_summary") or ""),
+            "source_frame_sha256s": [str(h) for h in (source_ev.get("frame_sha256s") or [])],
             "source_fingerprint": str(source_ev.get("fingerprint") or ""),
             "then_app": str(app_obs.get("then_app") or "").strip(),
             "app_frame_sha256s": [str(h) for h in (app_obs.get("frame_sha256s") or [])],
@@ -818,17 +854,59 @@ class PairedAuditCoordinator:
 
     @classmethod
     def _record_and_sync(
-        cls, *, behaviors_path: str, map_path: str | None, behavior_id: str, status: str, note_text: str,
+        cls, *, ledger: BehaviorLedger, map_path: str | None, behavior_id: str, status: str, note_text: str,
         judges_log: list[dict[str, str]], review_state: dict[str, Any],
         annotations: list[dict[str, Any]] | None = None, clear_app_obs: bool = False,
     ) -> None:
-        updated = record_behavior_verdict(
-            behaviors_path, behavior_id=behavior_id, status=status, verdict_note=note_text, judges=judges_log,
+        updated = ledger.record_verdict(
+            behavior_id=behavior_id, status=status, verdict_note=note_text, judges=judges_log,
             annotations=annotations, review_state=review_state, clear_app_observation=clear_app_obs,
             _internal_verified_reconcile=True,
         )
         if map_path and os.path.isfile(map_path) and updated.get("edge_id"):
-            sync_edge_status_from_behaviors(map_path, behaviors_path, str(updated["edge_id"]))
+            sync_edge_status_from_behaviors(map_path, ledger.path, str(updated["edge_id"]))
+
+    @classmethod
+    def _validate_submitted_revision(
+        cls, *, judge_label: str, behavior_id: str, expected_revision: str,
+        parsed_entry: dict[str, Any] | None, explicit_revision: str | None,
+    ) -> None:
+        explicit_clean = (explicit_revision or "").strip()
+        if parsed_entry is not None:
+            submitted = str(parsed_entry.get("evidence_revision") or "").strip()
+            if not submitted:
+                raise ValueError(
+                    f"Cannot reconcile '{behavior_id}': {judge_label} JSON is missing required 'evidence_revision'."
+                )
+            if explicit_clean and explicit_clean != submitted:
+                raise ValueError(
+                    f"Cannot reconcile '{behavior_id}': {judge_label} evidence_revision '{submitted}' "
+                    f"does not match explicit --evidence-revision '{explicit_clean}'."
+                )
+        else:
+            submitted = explicit_clean
+            if not submitted:
+                raise ValueError(
+                    f"Cannot reconcile '{behavior_id}': missing required evidence_revision for {judge_label}; "
+                    "pass --evidence-revision or include 'evidence_revision' in judge JSON."
+                )
+        if submitted != expected_revision:
+            raise ValueError(
+                f"Cannot reconcile '{behavior_id}': stale {judge_label} evidence_revision '{submitted}' "
+                f"(expected '{expected_revision}'); re-run judges on the active prepared prompts."
+            )
+
+    def _validate_map_path(self, map_path: str | None, behavior_id: str) -> str | None:
+        if map_path is None:
+            return None
+        real_session = os.path.realpath(self.session_dir)
+        try:
+            resolved = assert_within_real_root(real_session, map_path)
+        except ValueError as exc:
+            raise ValueError(
+                f"Cannot reconcile '{behavior_id}': map path '{map_path}' belongs outside session '{self.session_dir}'."
+            ) from exc
+        return resolved
 
     def _validate_plan_binding(
         self, plan_doc: dict[str, Any], behaviors_abs: str, behavior_id: str, target_beh: dict[str, Any],
@@ -875,19 +953,34 @@ class PairedAuditCoordinator:
         judge2_verdict: str | None = None, judge1_note: str = "", judge2_note: str = "",
         judge1_json: str | None = None, judge2_json: str | None = None,
         tiebreaker_verdict: str | None = None, tiebreaker_note: str = "",
-        tiebreaker_json: str | None = None, map_path: str | None = None,
+        tiebreaker_json: str | None = None, evidence_revision: str | None = None,
+        map_path: str | None = None,
     ) -> dict[str, Any]:
         """Fail-closed reconciliation of two independent blind judge verdicts for `behavior_id`."""
         behaviors_abs = os.path.abspath(behaviors_path)
         if not os.path.isfile(behaviors_abs):
             raise FileNotFoundError(f"behaviors.json not found at {behaviors_path}")
 
-        parsed_j1 = self.parse_structured_judge_input(judge1_json, behavior_id, "Judge #1")
-        eff_j1_v, eff_j1_n, anns_1 = parsed_j1 if parsed_j1 is not None else (judge1_verdict, judge1_note, [])
-        parsed_j2 = self.parse_structured_judge_input(judge2_json, behavior_id, "Judge #2")
-        eff_j2_v, eff_j2_n, anns_2 = parsed_j2 if parsed_j2 is not None else (judge2_verdict, judge2_note, [])
-        parsed_tb = self.parse_structured_judge_input(tiebreaker_json, behavior_id, "Tiebreaker Judge")
-        eff_tb_v, eff_tb_n, anns_tb = parsed_tb if parsed_tb is not None else (tiebreaker_verdict, tiebreaker_note, [])
+        resolved_map_path = self._validate_map_path(map_path, behavior_id)
+
+        parsed_j1 = self._parse_structured_judge_entry(judge1_json, behavior_id, "Judge #1")
+        eff_j1_v, eff_j1_n, anns_1 = (
+            (parsed_j1["verdict"], parsed_j1["note"], parsed_j1["annotations"])
+            if parsed_j1 is not None
+            else (judge1_verdict, judge1_note, [])
+        )
+        parsed_j2 = self._parse_structured_judge_entry(judge2_json, behavior_id, "Judge #2")
+        eff_j2_v, eff_j2_n, anns_2 = (
+            (parsed_j2["verdict"], parsed_j2["note"], parsed_j2["annotations"])
+            if parsed_j2 is not None
+            else (judge2_verdict, judge2_note, [])
+        )
+        parsed_tb = self._parse_structured_judge_entry(tiebreaker_json, behavior_id, "Tiebreaker Judge")
+        eff_tb_v, eff_tb_n, anns_tb = (
+            (parsed_tb["verdict"], parsed_tb["note"], parsed_tb["annotations"])
+            if parsed_tb is not None
+            else (tiebreaker_verdict, tiebreaker_note, [])
+        )
 
         if not (eff_j1_v or "").strip() or not (eff_j2_v or "").strip():
             raise ValueError("Both Judge #1 and Judge #2 verdicts are required (via --judgeN-json or --judgeN-verdict).")
@@ -898,7 +991,8 @@ class PairedAuditCoordinator:
                 f"Cannot reconcile '{behavior_id}': no prepared pair_audit_jobs plan found at '{internal_plan_path}'."
             )
 
-        with locked_file(behaviors_abs):
+        ledger = BehaviorLedger(behaviors_abs)
+        with ledger.transaction():
             plan_doc = load_json(internal_plan_path)
             all_behaviors = load_json(behaviors_abs).get("behaviors") or []
             target_beh = next(
@@ -909,6 +1003,63 @@ class PairedAuditCoordinator:
 
             job_meta = self._validate_plan_binding(plan_doc, behaviors_abs, behavior_id, target_beh)
             attempt_token = str(job_meta["attempt_token"])
+            expected_revision = str(job_meta["evidence_revision"])
+
+            self._validate_submitted_revision(
+                judge_label="Judge #1",
+                behavior_id=behavior_id,
+                expected_revision=expected_revision,
+                parsed_entry=parsed_j1,
+                explicit_revision=evidence_revision,
+            )
+            self._validate_submitted_revision(
+                judge_label="Judge #2",
+                behavior_id=behavior_id,
+                expected_revision=expected_revision,
+                parsed_entry=parsed_j2,
+                explicit_revision=evidence_revision,
+            )
+            if eff_tb_v is not None:
+                self._validate_submitted_revision(
+                    judge_label="Tiebreaker Judge",
+                    behavior_id=behavior_id,
+                    expected_revision=expected_revision,
+                    parsed_entry=parsed_tb,
+                    explicit_revision=evidence_revision,
+                )
+
+            prev_review = dict(target_beh.get("review_state") or {})
+            v1 = VerdictEvaluator.normalize_verdict(eff_j1_v or "")
+            v2 = VerdictEvaluator.normalize_verdict(eff_j2_v or "")
+            n1 = VerdictEvaluator.validate_judge_note(eff_j1_n, "Judge #1")
+            n2 = VerdictEvaluator.validate_judge_note(eff_j2_n, "Judge #2")
+            submitted_judges_log = [
+                {"judge_id": "judge_1", "verdict": v1, "note": n1},
+                {"judge_id": "judge_2", "verdict": v2, "note": n2},
+            ]
+            if eff_tb_v is not None:
+                vt = VerdictEvaluator.normalize_verdict(eff_tb_v, allow_inconclusive=True)
+                nt = VerdictEvaluator.validate_judge_note(eff_tb_n, "Tiebreaker Judge")
+                submitted_judges_log.append({"judge_id": "judge_tiebreaker", "verdict": vt, "note": nt})
+
+            if (
+                prev_review.get("state") == "final"
+                and prev_review.get("attempt_token") == attempt_token
+                and prev_review.get("evidence_revision") == expected_revision
+                and target_beh.get("judges") == submitted_judges_log
+            ):
+                if resolved_map_path and os.path.isfile(resolved_map_path) and target_beh.get("edge_id"):
+                    sync_edge_status_from_behaviors(resolved_map_path, behaviors_abs, str(target_beh["edge_id"]))
+                return {
+                    "behavior_id": behavior_id,
+                    "agreed": v1 == v2 and eff_tb_v is None,
+                    "action": "recorded_after_tiebreaker" if prev_review.get("tiebreaker_used") else "recorded",
+                    "final_status": str(target_beh.get("status") or ""),
+                    "verdict_note": str(target_beh.get("verdict_note") or ""),
+                    "annotations": list(target_beh.get("annotations") or []),
+                    "judges": submitted_judges_log,
+                }
+
             judge_job_dir = str(
                 job_meta.get("judge_job_dir") or os.path.join(self.jobs_root, "judges", job_meta["job_id"])
             )
@@ -917,7 +1068,8 @@ class PairedAuditCoordinator:
             decision = VerdictEvaluator.evaluate(
                 behavior_id=behavior_id,
                 attempt_token=attempt_token,
-                prev_review=dict(target_beh.get("review_state") or {}),
+                evidence_revision=expected_revision,
+                prev_review=prev_review,
                 judge1_verdict=eff_j1_v or "",
                 judge1_note=eff_j1_n,
                 judge1_annotations=anns_1,
@@ -937,8 +1089,8 @@ class PairedAuditCoordinator:
                     _write_text(tb_prompt_path, tb_body)
 
             self._record_and_sync(
-                behaviors_path=behaviors_abs,
-                map_path=map_path,
+                ledger=ledger,
+                map_path=resolved_map_path,
                 behavior_id=behavior_id,
                 status=decision["final_status"],
                 note_text=decision["note_text"],
@@ -993,7 +1145,7 @@ class VerdictEvaluator:
 
     @classmethod
     def evaluate(
-        cls, *, behavior_id: str, attempt_token: str, prev_review: dict[str, Any],
+        cls, *, behavior_id: str, attempt_token: str, evidence_revision: str, prev_review: dict[str, Any],
         judge1_verdict: str, judge1_note: str, judge1_annotations: list[dict[str, Any]],
         judge2_verdict: str, judge2_note: str, judge2_annotations: list[dict[str, Any]],
         tiebreaker_verdict: str | None, tiebreaker_note: str, tiebreaker_annotations: list[dict[str, Any]],
@@ -1008,9 +1160,13 @@ class VerdictEvaluator:
             {"judge_id": "judge_1", "verdict": v1, "note": n1},
             {"judge_id": "judge_2", "verdict": v2, "note": n2},
         ]
+        same_review_context = (
+            prev_review.get("attempt_token") == attempt_token
+            and prev_review.get("evidence_revision") == evidence_revision
+        )
 
         if tiebreaker_verdict is None:
-            if prev_review.get("attempt_token") == attempt_token and prev_review.get("tiebreaker_used"):
+            if same_review_context and prev_review.get("tiebreaker_used"):
                 raise ValueError(
                     f"Behavior '{behavior_id}' already consumed its single tiebreaker for this capture; "
                     "record a fresh capture and re-run prepare before re-judging."
@@ -1021,7 +1177,10 @@ class VerdictEvaluator:
                     "final_status": "pending",
                     "note_text": mismatch_note,
                     "judges_log": judges_log,
-                    "review_state": {"attempt_token": attempt_token, "state": "recapture_required", "tiebreaker_used": False},
+                    "review_state": {
+                        "attempt_token": attempt_token, "evidence_revision": evidence_revision,
+                        "state": "recapture_required", "tiebreaker_used": False,
+                    },
                     "annotations": [],
                     "clear_app_obs": True,
                     "write_tiebreaker_prompt": False,
@@ -1036,7 +1195,8 @@ class VerdictEvaluator:
                     "note_text": "Initial judges split; awaiting single blind tiebreaker review.",
                     "judges_log": judges_log,
                     "review_state": {
-                        "attempt_token": attempt_token, "state": "awaiting_tiebreaker", "tiebreaker_used": False,
+                        "attempt_token": attempt_token, "evidence_revision": evidence_revision,
+                        "state": "awaiting_tiebreaker", "tiebreaker_used": False,
                         "initial_judges": judges_log, "tiebreaker_prompt": tiebreaker_prompt_path,
                     },
                     "annotations": None,
@@ -1053,7 +1213,10 @@ class VerdictEvaluator:
                 "final_status": v1,
                 "note_text": n1,
                 "judges_log": judges_log,
-                "review_state": {"attempt_token": attempt_token, "state": "final", "tiebreaker_used": False},
+                "review_state": {
+                    "attempt_token": attempt_token, "evidence_revision": evidence_revision,
+                    "state": "final", "tiebreaker_used": False,
+                },
                 "annotations": resolved_anns,
                 "clear_app_obs": False,
                 "write_tiebreaker_prompt": False,
@@ -1063,7 +1226,7 @@ class VerdictEvaluator:
                 },
             }
 
-        if prev_review.get("attempt_token") != attempt_token or prev_review.get("state") != "awaiting_tiebreaker":
+        if not same_review_context or prev_review.get("state") != "awaiting_tiebreaker":
             raise ValueError(
                 f"Behavior '{behavior_id}' is not awaiting a tiebreaker on the active prepared attempt "
                 "(or tiebreaker was already consumed)."
@@ -1084,7 +1247,10 @@ class VerdictEvaluator:
                 "final_status": "pending",
                 "note_text": nt,
                 "judges_log": judges_log,
-                "review_state": {"attempt_token": attempt_token, "state": "recapture_required", "tiebreaker_used": False},
+                "review_state": {
+                    "attempt_token": attempt_token, "evidence_revision": evidence_revision,
+                    "state": "recapture_required", "tiebreaker_used": False,
+                },
                 "annotations": [],
                 "clear_app_obs": True,
                 "write_tiebreaker_prompt": False,
@@ -1106,7 +1272,10 @@ class VerdictEvaluator:
             "final_status": final_status,
             "note_text": nt,
             "judges_log": judges_log,
-            "review_state": {"attempt_token": attempt_token, "state": "final", "tiebreaker_used": True},
+            "review_state": {
+                "attempt_token": attempt_token, "evidence_revision": evidence_revision,
+                "state": "final", "tiebreaker_used": True,
+            },
             "annotations": resolved_anns,
             "clear_app_obs": False,
             "write_tiebreaker_prompt": False,
@@ -1144,12 +1313,12 @@ def reconcile_two_judges(
     *, behaviors_path: str, behavior_id: str, judge1_verdict: str | None = None, judge2_verdict: str | None = None,
     judge1_note: str = "", judge2_note: str = "", judge1_json: str | None = None, judge2_json: str | None = None,
     tiebreaker_verdict: str | None = None, tiebreaker_note: str = "", tiebreaker_json: str | None = None,
-    map_path: str | None = None, jobs_root: str | None = None,
+    evidence_revision: str | None = None, map_path: str | None = None, jobs_root: str | None = None,
 ) -> dict[str, Any]:
     session_dir = os.path.dirname(os.path.abspath(behaviors_path))
     return PairedAuditCoordinator(session_dir, jobs_root=jobs_root).reconcile(
         behaviors_path=behaviors_path, behavior_id=behavior_id, judge1_verdict=judge1_verdict,
         judge2_verdict=judge2_verdict, judge1_note=judge1_note, judge2_note=judge2_note, judge1_json=judge1_json,
         judge2_json=judge2_json, tiebreaker_verdict=tiebreaker_verdict, tiebreaker_note=tiebreaker_note,
-        tiebreaker_json=tiebreaker_json, map_path=map_path,
+        tiebreaker_json=tiebreaker_json, evidence_revision=evidence_revision, map_path=map_path,
     )

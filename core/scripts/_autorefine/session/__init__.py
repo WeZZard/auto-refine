@@ -46,7 +46,7 @@ from _autorefine.session.controller import (
     evaluate_state,
     inspect_session_artifacts,
 )
-from _autorefine.session.intake import lock_source_artifact
+from _autorefine.session.intake import SourceLocker, lock_source_artifact
 
 __all__ = [
     "BASELINE_SCHEMA_VERSION",
@@ -55,6 +55,7 @@ __all__ = [
     "OPTIONAL_STRING_KEYS",
     "REQUIRED_CONFIG_KEYS",
     "SessionIntegrityError",
+    "SourceLocker",
     "VALID_SOURCE_KINDS",
     "WRAP_UP_EXIT_CODE",
     "bank_baseline",

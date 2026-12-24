@@ -10,8 +10,8 @@ from _autorefine.capture import prepare_audit_jobs
 from _autorefine.capture.slicer import is_failed_manifest_case
 from _autorefine.session import record_round_state
 from tests.support.builders import SessionBuilder, controller_args
-from tests.support.files import make_temp_dir, read_json, write_json, write_jsonl, write_text
-from tests.support.media import make_mp4, make_png
+from tests.support.files import make_temp_dir, read_json, write_bytes, write_json, write_jsonl, write_text
+from tests.support.media import make_png
 
 
 class JobPlanningTests(unittest.TestCase):
@@ -112,7 +112,7 @@ class JobPlanningTests(unittest.TestCase):
         run_dir = os.path.join(sdir, "run-1")
         cdir = os.path.join(run_dir, "cases", "e1")
         make_png(os.path.join(cdir, "settle_check.png"), color="red")
-        make_mp4(os.path.join(cdir, "video.mp4"), "color=c=red:s=160x120:r=30:d=0.4")
+        write_bytes(os.path.join(cdir, "video.mp4"), b"unreadable-failed-case-video")
         write_json(
             os.path.join(cdir, "recording_meta.json"),
             {"case_id": "e1", "target_fps": 30, "record_start_media_time": 10.0},
@@ -256,7 +256,7 @@ class JobPlanningTests(unittest.TestCase):
             prepare_pair_jobs(session_dir=sdir, source_captures_dir=src_caps, app_run_dir=run_dir)
 
         orphan_dir = os.path.join(run_dir, "cases", "orphan_case")
-        make_mp4(os.path.join(orphan_dir, "video.mp4"), "color=c=blue:s=160x120:r=30:d=0.3")
+        write_bytes(os.path.join(orphan_dir, "video.mp4"), b"unmanifested-orphan-video")
         write_json(os.path.join(orphan_dir, "recording_meta.json"), {"case_id": "orphan_case", "target_fps": 30})
         write_json(os.path.join(run_dir, "run_manifest.json"), {"session_id": "s1", "run_index": 1, "cases": []})
         sliced = prepare_audit_jobs(run_dir=run_dir)

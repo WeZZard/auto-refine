@@ -18,7 +18,7 @@ For each listed `behavior_id`, determine whether the target application implemen
    - `"missing"` — the target app omits, breaks, or contradicts the behavior shown in the source artifact (or violates an explicit user instruction / platform guideline governing that behavior). Attach normalized bounding-box `annotations` (`0.0–1.0`) highlighting the discrepancy.
    - `"capture_mismatch"` — the staged `app_*` frames failed to capture the target scenario (for example, showing a locked desktop, wrong window, crashed blank screen, or missed trigger) so behavior fidelity cannot be graded from this capture.
    - `"inconclusive"` — allowed **only** when your prompt explicitly designates you as the **Tiebreaker Judge** and the visual evidence is genuinely ambiguous even after inspecting every frame.
-3. **Mandatory frame citations:** Every `note` MUST cite concrete `source_NN` and/or `app_NN` frame filenames (`source_00_...png`, `app_02_...png`).
+3. **Mandatory frame citations & evidence revision:** Every `note` MUST cite concrete `source_NN` and/or `app_NN` frame filenames (`source_00_...png`, `app_02_...png`), and every verdict object MUST echo the exact `evidence_revision` printed in the prompt for that `behavior_id`.
 
 ## Output Format
 
@@ -29,6 +29,7 @@ Return strictly one JSON object matching this schema:
   "verdicts": [
     {
       "behavior_id": "device_panel_open",
+      "evidence_revision": "<exact evidence_revision from prompt>",
       "verdict": "implemented",
       "note": "Compared source_00_before.png..source_04_settled.png with app_00_-33ms.png..app_05_+300ms.png: clicking the device row slides the inspector in smoothly from the trailing edge.",
       "annotations": []

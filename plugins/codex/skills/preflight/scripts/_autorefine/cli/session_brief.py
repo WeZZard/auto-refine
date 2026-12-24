@@ -10,12 +10,12 @@ from typing import Any
 
 from _autorefine.common import load_json, save_json, utc_now_iso
 from _autorefine.session import (
+    SourceLocker,
     VALID_SOURCE_KINDS,
     bank_baseline,
     check_session_capabilities,
     compute_incremental_scope,
     init_or_update_brief,
-    lock_source_artifact,
     record_baseline_divergence,
     resolve_baseline_path,
     save_guideline_page,
@@ -76,28 +76,14 @@ def cmd_lock_source(args: argparse.Namespace) -> int:
         raise ValueError("--source-path is required (or pass --self-reference for product refinement).")
 
     kind = args.kind or ((brief or {}).get("source") or {}).get("kind") or ("product" if self_ref else "prototype")
-    meta = lock_source_artifact(
-        session_dir=session_dir,
-        source_path=src_paths,
+    meta = SourceLocker(session_dir).lock_and_update_brief(
+        src_paths,
+        brief_path=brief_path,
         kind=str(kind),
         self_reference=self_ref,
         git_commit=args.git_commit,
         force=args.force,
     )
-    if brief is not None:
-        brief["source"].update(
-            {
-                "kind": meta["kind"],
-                "locked_path": meta["locked_path"],
-                "entry_path": meta["entry_path"],
-                "sha256": meta["sha256"],
-                "locked_at": meta["locked_at"],
-            }
-        )
-        if not self_ref:
-            brief["source"]["paths"] = meta["paths"]
-        brief["updated_at"] = utc_now_iso()
-        save_json(brief_path, brief)
     write_session_manifest(session_dir)
     print(json.dumps(meta, indent=2))
     return 0

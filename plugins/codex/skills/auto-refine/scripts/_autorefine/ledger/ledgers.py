@@ -5,10 +5,11 @@ from __future__ import annotations
 import json
 import os
 import re
-from typing import Any
+from contextlib import contextmanager
+from typing import Any, Iterator
 
 from _autorefine.common import (
-    is_real_image_file, load_json, save_json, sha256_file, sha256_text,
+    is_real_image_file, load_json, locked_file, save_json, sha256_file, sha256_text,
     utc_now_iso, validate_image_reference, validate_slug,
 )
 
@@ -108,7 +109,8 @@ def _validate_and_hash_frames(
 
     digests: list[str] = []
     for ref in validated:
-        resolved = next((cand for cand in (ref, os.path.join(anchor_dir, ref)) if os.path.isfile(cand)), None)
+        candidates = [ref] if (os.path.isabs(ref) or not anchor_dir) else [os.path.join(anchor_dir, ref), ref]
+        resolved = next((cand for cand in candidates if os.path.isfile(cand)), None)
         if resolved is None:
             if require_existing:
                 raise ValueError(f"{field_name} '{ref}' does not exist on disk.")
@@ -163,11 +165,18 @@ class BehaviorLedger:
         self.path = os.path.abspath(path)
         self.anchor_dir = os.path.dirname(self.path)
 
+    @contextmanager
+    def transaction(self) -> Iterator[None]:
+        """Serialize read-modify-write operations on `behaviors.json` across threads and processes."""
+        with locked_file(self.path):
+            yield
+
     def init(self, *, force_reset: bool = False) -> dict[str, Any]:
         """Initialize `<session_dir>/behaviors.json` (idempotent unless `force_reset=True`)."""
-        return _init_ledger_file(
-            self.path, "behaviors", BEHAVIORS_SCHEMA_VERSION, force_reset=force_reset, overwrite_version=True,
-        )
+        with self.transaction():
+            return _init_ledger_file(
+                self.path, "behaviors", BEHAVIORS_SCHEMA_VERSION, force_reset=force_reset, overwrite_version=True,
+            )
 
     def upsert(
         self, *, behavior_id: str, edge_id: str, title: str, given: str, when: str, then_source: str,
@@ -210,30 +219,41 @@ class BehaviorLedger:
             "motion_summary": clean_motion, "fingerprint": computed_fp,
         }
 
-        data, behaviors = _load_or_init_ledger(self.path, "behaviors", BEHAVIORS_SCHEMA_VERSION, overwrite_version=True)
-        now = utc_now_iso()
-        entry = _find_entry(behaviors, "behavior_id", bid)
-        if entry is None:
-            entry = {
-                "behavior_id": bid, "app_observation": None, "status": "pending",
-                "verdict_note": "", "annotations": [], "judges": [], "created_at": now,
-            }
-            behaviors.append(entry)
-        else:
-            prev_fp = str((entry.get("source_evidence") or {}).get("fingerprint") or "")
-            if prev_fp and prev_fp != computed_fp:
-                entry.update({"status": "pending", "app_observation": None, "judges": [], "annotations": [], "verdict_note": ""})
-                entry.pop("review_state", None)
+        with self.transaction():
+            data, behaviors = _load_or_init_ledger(self.path, "behaviors", BEHAVIORS_SCHEMA_VERSION, overwrite_version=True)
+            now = utc_now_iso()
+            entry = _find_entry(behaviors, "behavior_id", bid)
+            if entry is None:
+                entry = {
+                    "behavior_id": bid, "app_observation": None, "status": "pending",
+                    "verdict_note": "", "annotations": [], "judges": [], "created_at": now,
+                }
+                behaviors.append(entry)
+            else:
+                prev_src = entry.get("source_evidence") or {}
+                prev_fp = str(prev_src.get("fingerprint") or "")
+                prev_content = (
+                    entry.get("edge_id"), entry.get("environment"), entry.get("dataset_id"),
+                    entry.get("title"), entry.get("given"), entry.get("when"), entry.get("then_source"),
+                    prev_src.get("motion_summary"), list(prev_src.get("frame_sha256s") or []),
+                )
+                new_content = (
+                    eid, env_dict, ds_id, clean_title, clean_given, clean_when, clean_then,
+                    clean_motion, frame_sha256s,
+                )
+                if (prev_fp and prev_fp != computed_fp) or prev_content != new_content:
+                    entry.update({"status": "pending", "app_observation": None, "judges": [], "annotations": [], "verdict_note": ""})
+                    entry.pop("review_state", None)
 
-        entry.update({
-            "edge_id": eid, "environment": env_dict, "dataset_id": ds_id, "title": clean_title,
-            "given": clean_given, "when": clean_when, "then_source": clean_then,
-            "source_evidence": evidence, "updated_at": now,
-        })
-        data["schema_version"] = BEHAVIORS_SCHEMA_VERSION
-        data["updated_at"] = now
-        save_json(self.path, data)
-        return entry
+            entry.update({
+                "edge_id": eid, "environment": env_dict, "dataset_id": ds_id, "title": clean_title,
+                "given": clean_given, "when": clean_when, "then_source": clean_then,
+                "source_evidence": evidence, "updated_at": now,
+            })
+            data["schema_version"] = BEHAVIORS_SCHEMA_VERSION
+            data["updated_at"] = now
+            save_json(self.path, data)
+            return entry
 
     def record_app_observation(
         self, *, behavior_id: str, then_app: str, app_frames: list[str] | None = None,
@@ -247,17 +267,30 @@ class BehaviorLedger:
             empty_error="record_app_observation requires at least one verified image in app_frames.",
         )
 
-        data = load_json(self.path)
-        item = _require_entry(data.get("behaviors") or [], "behavior_id", bid, self.path)
-        now = utc_now_iso()
-        item["app_observation"] = {
-            "then_app": clean_then_app, "frames": validated_frames, "frame_sha256s": frame_sha256s,
-            "observer_id": observer_id.strip() or "blind-app-observer", "observed_at": now,
-        }
-        item["updated_at"] = now
-        data["updated_at"] = now
-        save_json(self.path, data)
-        return item
+        with self.transaction():
+            data = load_json(self.path)
+            item = _require_entry(data.get("behaviors") or [], "behavior_id", bid, self.path)
+            prev_obs = item.get("app_observation")
+            observation_changed = (
+                not isinstance(prev_obs, dict)
+                or str(prev_obs.get("then_app") or "") != clean_then_app
+                or list(prev_obs.get("frame_sha256s") or []) != frame_sha256s
+            )
+            now = utc_now_iso()
+            item["app_observation"] = {
+                "then_app": clean_then_app, "frames": validated_frames, "frame_sha256s": frame_sha256s,
+                "observer_id": observer_id.strip() or "blind-app-observer", "observed_at": now,
+            }
+            if observation_changed:
+                item["status"] = "pending"
+                item["verdict_note"] = ""
+                item["judges"] = []
+                item["annotations"] = []
+                item.pop("review_state", None)
+            item["updated_at"] = now
+            data["updated_at"] = now
+            save_json(self.path, data)
+            return item
 
     def record_verdict(
         self, *, behavior_id: str, status: str, verdict_note: str = "", judges: list[dict[str, Any]] | None = None,
@@ -275,31 +308,32 @@ class BehaviorLedger:
                 "after a prepared job, blind app observation, and two independent judges."
             )
 
-        data = load_json(self.path)
-        item = _require_entry(data.get("behaviors") or [], "behavior_id", bid, self.path)
-        now = utc_now_iso()
-        item["status"] = normalized_status
-        item["verdict_note"] = verdict_note.strip()
-        if clear_app_observation:
-            item["app_observation"] = None
-        if judges is not None:
-            item["judges"] = [
-                {
-                    "judge_id": str(j.get("judge_id") or "").strip(),
-                    "verdict": str(j.get("verdict") or "").strip().lower(),
-                    "note": str(j.get("note") or "").strip(),
-                }
-                for j in judges if isinstance(j, dict)
-            ]
-        if annotations is not None:
-            item["annotations"] = [ann for ann in annotations if isinstance(ann, dict)]
-        if review_state is not None:
-            item["review_state"] = review_state
+        with self.transaction():
+            data = load_json(self.path)
+            item = _require_entry(data.get("behaviors") or [], "behavior_id", bid, self.path)
+            now = utc_now_iso()
+            item["status"] = normalized_status
+            item["verdict_note"] = verdict_note.strip()
+            if clear_app_observation:
+                item["app_observation"] = None
+            if judges is not None:
+                item["judges"] = [
+                    {
+                        "judge_id": str(j.get("judge_id") or "").strip(),
+                        "verdict": str(j.get("verdict") or "").strip().lower(),
+                        "note": str(j.get("note") or "").strip(),
+                    }
+                    for j in judges if isinstance(j, dict)
+                ]
+            if annotations is not None:
+                item["annotations"] = [ann for ann in annotations if isinstance(ann, dict)]
+            if review_state is not None:
+                item["review_state"] = review_state
 
-        item["updated_at"] = now
-        data["updated_at"] = now
-        save_json(self.path, data)
-        return item
+            item["updated_at"] = now
+            data["updated_at"] = now
+            save_json(self.path, data)
+            return item
 
     def summarize(self) -> dict[str, Any] | None:
         """Summarize behavior implementation progress and two-judge agreement rate."""
@@ -433,7 +467,8 @@ class DefectLedger:
 
     def init(self, *, force_reset: bool = False) -> dict[str, Any]:
         """Initialize `<session_dir>/defects.json` (idempotent unless `force_reset=True`)."""
-        return _init_ledger_file(self.path, "defects", DEFECTS_SCHEMA_VERSION, force_reset=force_reset)
+        with locked_file(self.path):
+            return _init_ledger_file(self.path, "defects", DEFECTS_SCHEMA_VERSION, force_reset=force_reset)
 
     def record(
         self, *, defect_id: str, title: str | None = None, category: str | None = None, severity: str | None = None,
@@ -460,70 +495,71 @@ class DefectLedger:
             if value is not None and value not in allowed:
                 raise ValueError(f"Invalid {field_name} '{value}'; expected one of {allowed}")
 
-        data, defects = _load_or_init_ledger(self.path, "defects", DEFECTS_SCHEMA_VERSION)
-        existing = _find_entry(defects, "defect_id", did)
-        now = utc_now_iso()
+        with locked_file(self.path):
+            data, defects = _load_or_init_ledger(self.path, "defects", DEFECTS_SCHEMA_VERSION)
+            existing = _find_entry(defects, "defect_id", did)
+            now = utc_now_iso()
 
-        if existing is None:
-            if not title or not title.strip():
-                raise ValueError(f"Creating defect '{did}' requires --title.")
-            candidate: dict[str, Any] = {
-                "defect_id": did, "title": title.strip(), "category": "static", "severity": "medium", "status": "open",
-                "round_id": None, "wave": None, "node_ids": [], "edge_ids": [], "behavior_ids": [],
-                "source_frame": None, "source_note": "", "before": {}, "after": {},
-                "what_changed": [], "fix_summary": "", "changed_files": [], "created_at": now,
-            }
-        else:
-            candidate = dict(existing)
+            if existing is None:
+                if not title or not title.strip():
+                    raise ValueError(f"Creating defect '{did}' requires --title.")
+                candidate: dict[str, Any] = {
+                    "defect_id": did, "title": title.strip(), "category": "static", "severity": "medium", "status": "open",
+                    "round_id": None, "wave": None, "node_ids": [], "edge_ids": [], "behavior_ids": [],
+                    "source_frame": None, "source_note": "", "before": {}, "after": {},
+                    "what_changed": [], "fix_summary": "", "changed_files": [], "created_at": now,
+                }
+            else:
+                candidate = dict(existing)
 
-        if title is not None and title.strip():
-            candidate["title"] = title.strip()
-        if round_id is not None:
-            candidate["round_id"] = round_id.strip() or None
-        if source_frame is not None:
-            candidate["source_frame"] = source_frame.strip() or None
+            if title is not None and title.strip():
+                candidate["title"] = title.strip()
+            if round_id is not None:
+                candidate["round_id"] = round_id.strip() or None
+            if source_frame is not None:
+                candidate["source_frame"] = source_frame.strip() or None
 
-        scalar_updates: tuple[tuple[str, Any], ...] = (
-            ("category", category), ("severity", severity), ("status", status), ("wave", wave),
-            ("source_note", source_note.strip() if source_note is not None else None),
-            ("fix_summary", fix_summary.strip() if fix_summary is not None else None),
-            ("node_ids", _clean_slug_list(node_ids, "node_ids") if node_ids is not None else None),
-            ("edge_ids", _clean_slug_list(edge_ids, "edge_ids") if edge_ids is not None else None),
-            ("behavior_ids", _clean_slug_list(behavior_ids, "behavior_ids") if behavior_ids is not None else None),
-            ("what_changed", [str(x).strip() for x in what_changed if str(x).strip()] if what_changed is not None else None),
-            ("changed_files", [str(f).strip() for f in changed_files if str(f).strip()] if changed_files is not None else None),
-        )
-        for key, value in scalar_updates:
-            if value is not None:
-                candidate[key] = value
+            scalar_updates: tuple[tuple[str, Any], ...] = (
+                ("category", category), ("severity", severity), ("status", status), ("wave", wave),
+                ("source_note", source_note.strip() if source_note is not None else None),
+                ("fix_summary", fix_summary.strip() if fix_summary is not None else None),
+                ("node_ids", _clean_slug_list(node_ids, "node_ids") if node_ids is not None else None),
+                ("edge_ids", _clean_slug_list(edge_ids, "edge_ids") if edge_ids is not None else None),
+                ("behavior_ids", _clean_slug_list(behavior_ids, "behavior_ids") if behavior_ids is not None else None),
+                ("what_changed", [str(x).strip() for x in what_changed if str(x).strip()] if what_changed is not None else None),
+                ("changed_files", [str(f).strip() for f in changed_files if str(f).strip()] if changed_files is not None else None),
+            )
+            for key, value in scalar_updates:
+                if value is not None:
+                    candidate[key] = value
 
-        if annotations is not None and (annotations or existing is not None):
-            candidate["annotations"] = self.normalize_annotations(annotations, default_side="both")
+            if annotations is not None and (annotations or existing is not None):
+                candidate["annotations"] = self.normalize_annotations(annotations, default_side="both")
 
-        candidate["before"] = self._merge_side(
-            existing.get("before") if existing else None, frame=before_frame, video=before_video, start=before_start,
-            end=before_end, run_dir=before_run, note=before_note, annotations=before_annotations,
-            default_side="before", overwrite=True if existing is None else overwrite_before,
-        )
-        candidate["after"] = self._merge_side(
-            existing.get("after") if existing else None, frame=after_frame, video=after_video, start=after_start,
-            end=after_end, run_dir=after_run, note=after_note, annotations=after_annotations,
-            default_side="after", overwrite=True,
-        )
-        candidate["updated_at"] = now
-        self.validate_status_transition(candidate)
+            candidate["before"] = self._merge_side(
+                existing.get("before") if existing else None, frame=before_frame, video=before_video, start=before_start,
+                end=before_end, run_dir=before_run, note=before_note, annotations=before_annotations,
+                default_side="before", overwrite=True if existing is None else overwrite_before,
+            )
+            candidate["after"] = self._merge_side(
+                existing.get("after") if existing else None, frame=after_frame, video=after_video, start=after_start,
+                end=after_end, run_dir=after_run, note=after_note, annotations=after_annotations,
+                default_side="after", overwrite=True,
+            )
+            candidate["updated_at"] = now
+            self.validate_status_transition(candidate)
 
-        if existing is None:
-            defects.append(candidate)
-            entry = candidate
-        else:
-            existing.clear()
-            existing.update(candidate)
-            entry = existing
+            if existing is None:
+                defects.append(candidate)
+                entry = candidate
+            else:
+                existing.clear()
+                existing.update(candidate)
+                entry = existing
 
-        data["updated_at"] = now
-        save_json(self.path, data)
-        return entry
+            data["updated_at"] = now
+            save_json(self.path, data)
+            return entry
 
     def load(self) -> list[dict[str, Any]]:
         """Return validated list of defect dicts from `defects.json` (or `[]` if absent)."""

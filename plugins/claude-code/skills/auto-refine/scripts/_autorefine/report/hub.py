@@ -23,7 +23,13 @@ from contextlib import suppress
 from typing import Any
 
 from _autorefine.common import assert_within_real_root, save_json, utc_now_iso
-from _autorefine.report.builder import _extract_run_tokens, _load_json_safe, _parse_iso_utc, _read_template
+from _autorefine.report.builder import (
+    _extract_run_tokens,
+    _load_json_safe,
+    _parse_iso_utc,
+    _read_template,
+    resolve_published_report_dir,
+)
 
 DEFAULT_HOST = "0.0.0.0"
 PORT_RANGE_START = 41000
@@ -242,30 +248,33 @@ class SessionDiscovery:
         except OSError:
             return []
 
-        candidates: list[tuple[str, str]] = []
-        if os.path.isfile(os.path.join(abs_runs, "report", "index.html")):
-            candidates.append((os.path.basename(abs_runs), abs_runs))
+        candidates: list[tuple[str, str, str]] = []
+        root_active = resolve_published_report_dir(os.path.join(abs_runs, "report"))
+        if os.path.isfile(os.path.join(root_active, "index.html")):
+            candidates.append((os.path.basename(abs_runs), abs_runs, root_active))
         for name in entries:
             if not name or name.startswith(".") or not SESSION_ID_RE.match(name):
                 continue
             sdir = os.path.join(abs_runs, name)
-            if os.path.isdir(sdir) and os.path.isfile(os.path.join(sdir, "report", "index.html")):
-                candidates.append((name, sdir))
+            if os.path.isdir(sdir):
+                active_report_dir = resolve_published_report_dir(os.path.join(sdir, "report"))
+                if os.path.isfile(os.path.join(active_report_dir, "index.html")):
+                    candidates.append((name, sdir, active_report_dir))
 
         discovered: list[dict[str, Any]] = []
         seen_ids: set[str] = set()
-        for folder_id, sdir in candidates:
+        for folder_id, sdir, active_report_dir in candidates:
             if folder_id in seen_ids:
                 continue
             seen_ids.add(folder_id)
 
-            manifest = _load_json_safe(os.path.join(sdir, "report", "manifest.json"))
+            manifest = _load_json_safe(os.path.join(active_report_dir, "manifest.json"))
             emap = _load_json_safe(os.path.join(sdir, "exploration_map.json"))
             brief = _load_json_safe(os.path.join(sdir, "brief.json"))
             defects_doc = _load_json_safe(os.path.join(sdir, "defects.json"))
             state = _load_json_safe(os.path.join(sdir, "state.json"))
             try:
-                index_mtime = os.path.getmtime(os.path.join(sdir, "report", "index.html"))
+                index_mtime = os.path.getmtime(os.path.join(active_report_dir, "index.html"))
             except OSError:
                 index_mtime = 0.0
 
@@ -429,42 +438,48 @@ class RangeHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
 
     def _serve_file_with_ranges(self, file_path: str, *, head_only: bool = False) -> None:
         try:
-            st = os.stat(file_path)
+            fh = open(file_path, "rb")
         except OSError:
             self._send_bytes(404, "text/plain; charset=utf-8", b"Not Found", head_only=head_only)
             return
 
-        file_size = st.st_size
-        ext = os.path.splitext(file_path)[1].lower()
-        content_type = EXTRA_MIME_TYPES.get(ext) or mimetypes.guess_type(file_path)[0] or "application/octet-stream"
-        etag, last_modified = f'"{st.st_mtime_ns:x}-{file_size:x}"', self.date_time_string(st.st_mtime)
-        headers = {
-            "Accept-Ranges": "bytes", "ETag": etag, "Last-Modified": last_modified,
-            "Cache-Control": "no-store" if ext in NO_STORE_EXTENSIONS else "public, max-age=60",
-        }
-
-        range_header, if_range = self.headers.get("Range"), self.headers.get("If-Range")
-        if range_header and if_range and if_range.strip() not in (etag, last_modified):
-            range_header = None
-
-        parsed: tuple[int, int] | None = None
-        if range_header:
-            parsed = parse_byte_range(range_header, file_size)
-            if parsed is None:
-                self._send_bytes(
-                    416, content_type, b"", head_only=True, no_store=False,
-                    extra_headers={**headers, "Content-Range": f"bytes */{file_size}"},
-                )
+        with fh:
+            try:
+                st = os.fstat(fh.fileno())
+            except OSError:
+                self._send_bytes(404, "text/plain; charset=utf-8", b"Not Found", head_only=head_only)
                 return
-            headers["Content-Range"] = f"bytes {parsed[0]}-{parsed[1]}/{file_size}"
 
-        start = parsed[0] if parsed else 0
-        length = (parsed[1] - parsed[0] + 1) if parsed else file_size
-        try:
-            self._write_head(206 if parsed else 200, content_type, length, headers)
-            if head_only:
-                return
-            with open(file_path, "rb") as fh:
+            file_size = st.st_size
+            ext = os.path.splitext(file_path)[1].lower()
+            content_type = EXTRA_MIME_TYPES.get(ext) or mimetypes.guess_type(file_path)[0] or "application/octet-stream"
+            etag, last_modified = f'"{st.st_mtime_ns:x}-{file_size:x}"', self.date_time_string(st.st_mtime)
+            headers = {
+                "Accept-Ranges": "bytes", "ETag": etag, "Last-Modified": last_modified,
+                "Cache-Control": "no-store" if ext in NO_STORE_EXTENSIONS else "public, max-age=60",
+            }
+
+            range_header, if_range = self.headers.get("Range"), self.headers.get("If-Range")
+            if range_header and if_range and if_range.strip() not in (etag, last_modified):
+                range_header = None
+
+            parsed: tuple[int, int] | None = None
+            if range_header:
+                parsed = parse_byte_range(range_header, file_size)
+                if parsed is None:
+                    self._send_bytes(
+                        416, content_type, b"", head_only=True, no_store=False,
+                        extra_headers={**headers, "Content-Range": f"bytes */{file_size}"},
+                    )
+                    return
+                headers["Content-Range"] = f"bytes {parsed[0]}-{parsed[1]}/{file_size}"
+
+            start = parsed[0] if parsed else 0
+            length = (parsed[1] - parsed[0] + 1) if parsed else file_size
+            try:
+                self._write_head(206 if parsed else 200, content_type, length, headers)
+                if head_only:
+                    return
                 if start:
                     fh.seek(start)
                 remaining = length
@@ -474,8 +489,8 @@ class RangeHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
                         break
                     self.wfile.write(chunk)
                     remaining -= len(chunk)
-        except _CONN_ERRORS:
-            self.close_connection = True
+            except _CONN_ERRORS:
+                self.close_connection = True
 
     def _resolve_run_asset(self, session_id: str, rel_subpath: str) -> tuple[int, str | None]:
         if "\x00" in session_id or "\x00" in rel_subpath:
@@ -499,11 +514,12 @@ class RangeHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
             else:
                 return (404, None)
 
-        candidate = os.path.join(report_dir, os.path.join(*raw_parts) if raw_parts else "index.html")
+        active_dir = resolve_published_report_dir(report_dir)
+        candidate = os.path.join(active_dir, os.path.join(*raw_parts) if raw_parts else "index.html")
         if os.path.isdir(candidate):
             candidate = os.path.join(candidate, "index.html")
         try:
-            real_target = assert_within_real_root(report_dir, candidate)
+            real_target = assert_within_real_root(active_dir, candidate)
         except ValueError:
             return (403, None)
         return (200, real_target) if os.path.isfile(real_target) else (404, None)

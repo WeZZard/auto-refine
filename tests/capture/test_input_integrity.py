@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import os
+import threading
 import unittest
+from unittest import mock
 
 from _autorefine.capture.integrity import check_input_events
-from tests.support.files import make_temp_dir, read_json, write_json, write_jsonl
+from _autorefine.capture.probe import ProbeToolchain
+from tests.support.files import make_temp_dir, read_json, write_json, write_jsonl, write_text
 
 
 class InputIntegrityTests(unittest.TestCase):
@@ -212,3 +215,75 @@ class InputIntegrityTests(unittest.TestCase):
         after_ok = read_json(manifest_path)["cases"][0]
         self.assertTrue(after_ok["inputs_check_passed"])
         self.assertTrue(after_ok["integrity_verified"])
+
+    def test_rerecording_numeric_zero_case_replaces_prior_entry_and_clears_verification(self) -> None:
+        tmp = make_temp_dir(self)
+        run_dir = os.path.join(tmp, "run-1")
+        case_dir = os.path.join(run_dir, "cases", "0")
+        os.makedirs(case_dir, exist_ok=True)
+        video_path = write_text(os.path.join(case_dir, "video.mp4"), "nonempty-video")
+        meta_path = os.path.join(case_dir, "recording_meta.json")
+        probe_path = os.path.join(case_dir, "probe.jsonl")
+        test_log_path = write_text(os.path.join(case_dir, "test.log"), "failed run")
+        manifest_path = write_json(
+            os.path.join(run_dir, "run_manifest.json"),
+            {
+                "session_id": "s1",
+                "run_index": 1,
+                "cases": [{"case_id": 0, "exit_code": 0, "integrity_verified": True}],
+            },
+        )
+        ctx = {
+            "run_abs": os.path.abspath(run_dir),
+            "case_slug": "0",
+            "case_dir": case_dir,
+            "video_path": video_path,
+            "meta_path": meta_path,
+            "probe_log_path": probe_path,
+            "test_log_path": test_log_path,
+        }
+        ProbeToolchain.finalize_case_recording(
+            ctx=ctx,
+            platform="macos",
+            udid="native-sck",
+            cmd_rc=1,
+            probe_active=False,
+            probe_mode="off",
+            probe_err_hint="",
+            empty_video_detail="",
+            rec_meta_fields={"record_start_media_time": 10.0},
+        )
+        cases = read_json(manifest_path)["cases"]
+        self.assertEqual(len(cases), 1)
+        self.assertEqual(cases[0]["case_id"], "0")
+        self.assertEqual(cases[0]["exit_code"], 1)
+        self.assertNotEqual(cases[0].get("integrity_verified"), True)
+
+    def test_passing_integrity_check_cannot_overwrite_prior_failure_on_same_case(self) -> None:
+        tmp = make_temp_dir(self)
+        run_dir = os.path.join(tmp, "run-1")
+        manifest_path = write_json(
+            os.path.join(run_dir, "run_manifest.json"),
+            {
+                "session_id": "s1",
+                "run_index": 1,
+                "cases": [
+                    {
+                        "case_id": "c1",
+                        "exit_code": 0,
+                        "status": "failed",
+                        "failure_reason": "capture_stale",
+                        "integrity_verified": False,
+                    }
+                ],
+            },
+        )
+        ok_events = write_jsonl(
+            os.path.join(run_dir, "cases", "c1", "ok.jsonl"),
+            [{"t": 1.0, "phase": "test", "class": "pointer", "path": "browser", "target": "btn", "result": {"ok": True}}],
+        )
+        check_input_events(ok_events, run_dir=run_dir, case_id="c1")
+        case = read_json(manifest_path)["cases"][0]
+        self.assertEqual(case["status"], "failed")
+        self.assertEqual(case["failure_reason"], "capture_stale")
+        self.assertFalse(case["integrity_verified"])

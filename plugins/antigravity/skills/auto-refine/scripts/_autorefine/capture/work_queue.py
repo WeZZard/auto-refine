@@ -22,7 +22,7 @@ if __name__ == "__main__":
     if _scripts_root not in sys.path:
         sys.path.insert(0, _scripts_root)
 
-from _autorefine.common import load_json, locked_file, save_json
+from _autorefine.common import atomic_write_text, load_json, locked_file, save_json
 
 TEST_QUEUE = "test"
 DEFAULT_TIMEOUTS = {"test": 3600.0, "merge": 1800.0}
@@ -103,6 +103,7 @@ class QueueStore:
             raise QueueError("queue_name must be a non-empty string")
         self.queue_name = clean_name
         self._writer = writer or self.write_json_atomic
+        self._lock_depth = 0
 
     @classmethod
     def host_machine_id(cls) -> str:
@@ -222,10 +223,21 @@ class QueueStore:
 
     @contextlib.contextmanager
     def lock(self) -> Iterator[None]:
-        """Short critical section for reading and changing this queue's items."""
+        """Re-entrant critical section for reading and changing this queue's items."""
+        if self._lock_depth > 0:
+            self._lock_depth += 1
+            try:
+                yield
+            finally:
+                self._lock_depth -= 1
+            return
         self.items_dir.mkdir(parents=True, exist_ok=True)
         with locked_file(str(self.queue_dir / "queue")):
-            yield
+            self._lock_depth += 1
+            try:
+                yield
+            finally:
+                self._lock_depth -= 1
 
     def read_item(self, seq: int) -> dict[str, Any] | None:
         return _read_json_safe(self.item_paths(seq)["json"])
@@ -243,24 +255,51 @@ class QueueStore:
             raise QueueError(
                 f"Refusing to write seq={seq} while updating seq={expected_seq} in queue {self.queue_name!r}"
             )
+        expected_id = f"{self.queue_name}.{seq}"
+        raw_id = str(item.get("id") or "").strip()
+        if raw_id != expected_id:
+            raise QueueError(
+                f"Item id {raw_id!r} does not match expected queue identity {expected_id!r}"
+            )
         return seq
 
     def write_item(self, item: dict[str, Any]) -> None:
-        seq = self._validate_item_ownership(item)
-        self._writer(self.item_paths(seq)["json"], item)
+        with self.lock():
+            seq = self._validate_item_ownership(item)
+            self._writer(self.item_paths(seq)["json"], item)
 
     def save_item(self, item: dict[str, Any]) -> None:
-        """Persist an item through this queue store after validating queue ownership."""
+        """Persist an item through this queue store under lock after validating queue identity."""
         self.write_item(item)
 
+    def _highest_existing_seq(self) -> int:
+        highest = 0
+        if self.items_dir.is_dir():
+            for path in self.items_dir.glob("*.json"):
+                if path.name.startswith("."):
+                    continue
+                if path.stem.isdigit():
+                    highest = max(highest, int(path.stem))
+                data = _read_json_safe(path)
+                if isinstance(data, dict):
+                    raw_seq = data.get("seq")
+                    if isinstance(raw_seq, int) and not isinstance(raw_seq, bool):
+                        highest = max(highest, raw_seq)
+        return highest
+
     def allocate_seq(self) -> int:
-        seq_path = self.queue_dir / "next_seq"
-        try:
-            seq = int(seq_path.read_text().strip() or "1")
-        except (OSError, ValueError):
-            seq = 1
-        seq_path.write_text(f"{seq + 1}\n")
-        return seq
+        with self.lock():
+            seq_path = self.queue_dir / "next_seq"
+            parsed = 0
+            try:
+                raw_val = int(seq_path.read_text(encoding="utf-8").strip())
+                if raw_val >= 1:
+                    parsed = raw_val
+            except (OSError, ValueError):
+                parsed = 0
+            seq = max(parsed, self._highest_existing_seq() + 1)
+            atomic_write_text(str(seq_path), f"{seq + 1}\n")
+            return seq
 
     def load_items(self) -> list[dict[str, Any]]:
         if not self.items_dir.is_dir():
@@ -270,29 +309,37 @@ class QueueStore:
             if path.name.startswith("."):
                 continue
             data = _read_json_safe(path)
-            if data is not None:
-                loaded.append(data)
+            if data is None:
+                continue
+            expected_seq = int(path.stem) if path.stem.isdigit() else None
+            try:
+                self._validate_item_ownership(data, expected_seq=expected_seq)
+            except QueueError:
+                continue
+            loaded.append(data)
         loaded.sort(key=lambda it: it.get("seq", 0))
         return loaded
 
     def prune(self, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        now = time.time()
-        kept: list[dict[str, Any]] = []
-        for item in items:
-            if item.get("state") in ("queued", "running") and not self.runner_alive(item, now):
-                if item.get("pgid"):
-                    with contextlib.suppress(ProcessLookupError, PermissionError):
-                        os.killpg(int(item["pgid"]), signal.SIGKILL)
-                item.update(state="abandoned", finished_at=now)
-                self.save_item(item)
+        with self.lock():
+            now = time.time()
+            kept: list[dict[str, Any]] = []
+            for item in items:
+                seq = self._validate_item_ownership(item)
+                if item.get("state") in ("queued", "running") and not self.runner_alive(item, now):
+                    if item.get("pgid"):
+                        with contextlib.suppress(ProcessLookupError, PermissionError):
+                            os.killpg(int(item["pgid"]), signal.SIGKILL)
+                    item.update(state="abandoned", finished_at=now)
+                    self.write_item(item)
 
-            if item.get("state") in TERMINAL_STATES and now - float(item.get("finished_at") or now) > RETENTION_SEC:
-                for path in self.item_paths(item["seq"]).values():
-                    with contextlib.suppress(OSError):
-                        path.unlink()
-                continue
-            kept.append(item)
-        return kept
+                if item.get("state") in TERMINAL_STATES and now - float(item.get("finished_at") or now) > RETENTION_SEC:
+                    for path in self.item_paths(seq).values():
+                        with contextlib.suppress(OSError):
+                            path.unlink()
+                    continue
+                kept.append(item)
+            return kept
 
     def pruned_items(self) -> list[dict[str, Any]]:
         with self.lock():

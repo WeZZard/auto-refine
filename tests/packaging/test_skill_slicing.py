@@ -8,7 +8,7 @@ import sys
 import unittest
 from typing import Any
 
-from tests.support.files import read_json
+from tests.support.files import make_temp_dir, read_json
 from tests.support.paths import CORE_DIR, PLATFORMS, PLUGINS_DIR, REPO_ROOT, TESTS_DIR
 
 FORBIDDEN_FIXTURE_NAMES = frozenset({"slide_panel.html", "instant_panel.html", "fixture_spec.json"})
@@ -132,9 +132,6 @@ class SkillSlicingTests(unittest.TestCase):
 
     def test_packaged_internal_work_queue_bootstraps_without_pythonpath(self) -> None:
         clean_env = {"PATH": os.environ["PATH"]}
-        interpreters = [sys.executable]
-        if os.path.isfile("/usr/bin/python3") and os.path.realpath("/usr/bin/python3") != os.path.realpath(sys.executable):
-            interpreters.append("/usr/bin/python3")
 
         for platform in PLATFORMS:
             for skill_name, spec in _load_skills_manifest().items():
@@ -151,21 +148,37 @@ class SkillSlicingTests(unittest.TestCase):
                     "work_queue.py",
                 )
                 self.assertTrue(os.path.isfile(internal_wq), f"Missing internal work_queue.py at {internal_wq}")
-                for interp in interpreters:
-                    with self.subTest(platform=platform, skill=skill_name, interpreter=interp):
-                        proc = subprocess.run(
-                            [interp, internal_wq],
-                            env=clean_env,
-                            capture_output=True,
-                            text=True,
-                            check=False,
-                        )
-                        self.assertEqual(
-                            proc.returncode,
-                            2,
-                            f"{platform}/{skill_name} work_queue.py failed bootstrap:\n{proc.stderr}",
-                        )
-                        self.assertNotIn("ModuleNotFoundError", proc.stderr)
+                with self.subTest(platform=platform, skill=skill_name):
+                    proc = subprocess.run(
+                        [sys.executable, internal_wq],
+                        env=clean_env,
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(
+                        proc.returncode,
+                        2,
+                        f"{platform}/{skill_name} work_queue.py failed bootstrap:\n{proc.stderr}",
+                    )
+                    self.assertNotIn("ModuleNotFoundError", proc.stderr)
+
+        # Verify an actual packaged work_queue.py CLI run executes end-to-end without PYTHONPATH.
+        queue_root = make_temp_dir(self)
+        first_platform = PLATFORMS[0]
+        packaged_wq = os.path.join(
+            PLUGINS_DIR, first_platform, "skills", "ui-capture", "scripts", "work_queue.py"
+        )
+        run_env = {"PATH": os.environ["PATH"], "AUTO_REFINE_QUEUE_ROOT": queue_root}
+        run_proc = subprocess.run(
+            [sys.executable, packaged_wq, "run", "--label", "packaged-smoke", "--", sys.executable, "-c", "print('PACKAGED_OK')"],
+            env=run_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(run_proc.returncode, 0, run_proc.stderr)
+        self.assertIn("PACKAGED_OK", run_proc.stdout)
 
 
 if __name__ == "__main__":

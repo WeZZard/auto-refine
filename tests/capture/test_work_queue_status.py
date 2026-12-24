@@ -183,6 +183,47 @@ class WorkQueueStatusIsolationTests(unittest.TestCase):
 
             self.assertFalse(os.path.exists(os.path.join(qroot, "merge-deadbeef")))
 
+    def test_queue_store_validates_id_seq_prune_ownership_and_recovers_corrupt_counter(self) -> None:
+        tmp = make_temp_dir(self)
+        qroot = os.path.join(tmp, "queues")
+        with mock.patch.dict(os.environ, {ENV_ROOT: qroot}):
+            store = work_queue.QueueStore(TEST_QUEUE)
+            seed = {
+                "id": "test.1",
+                "seq": 1,
+                "queue": TEST_QUEUE,
+                "label": "seed",
+                "command": ["true"],
+                "cwd": tmp,
+                "timeout_sec": 60.0,
+                "state": "done",
+                "exit_code": 0,
+                "submitted_at": time.time(),
+                "started_at": time.time(),
+                "finished_at": time.time(),
+                "submitter_pid": os.getpid(),
+                "runner_pid": None,
+                "log": str(store.item_paths(1)["log"]),
+            }
+            store.write_item(seed)
+
+            # Mismatched id vs seq must be rejected.
+            bad_id = dict(seed, id="test.1", seq=2)
+            with self.assertRaises(work_queue.QueueError):
+                store.write_item(bad_id)
+
+            # Pruning an expired item belonging to a foreign queue must not unlink test queue's seq=1 files.
+            expired_foreign = dict(seed, queue="merge-deadbeef", id="merge-deadbeef.1", finished_at=0.0)
+            with self.assertRaises(work_queue.QueueError):
+                store.prune([expired_foreign])
+            self.assertTrue(store.item_paths(1)["json"].exists())
+
+            # Corrupt next_seq file must recover above max existing seq (2, never colliding with seq=1).
+            seq_file = store.queue_dir / "next_seq"
+            seq_file.write_text("corrupted\n", encoding="utf-8")
+            allocated = store.allocate_seq()
+            self.assertEqual(allocated, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -55,10 +55,8 @@ class SourceLockTests(unittest.TestCase):
             )
 
         self.assertTrue(os.path.isfile(env_file))
-        self.assertEqual(
-            read_text(os.path.join(session_dir, "source", "snapshot", "good.html")),
-            "<p>Good</p>",
-        )
+        initial_entry = read_json(boot["brief_path"])["source"]["entry_path"]
+        self.assertEqual(read_text(initial_entry), "<p>Good</p>")
 
     def test_reference_product_is_copied_and_hashed_by_content(self) -> None:
         source_app = self.builder.path("RefApp.app")
@@ -154,13 +152,29 @@ class SourceLockTests(unittest.TestCase):
             with self.assertRaises(OSError):
                 lock_source_artifact(session_dir=session_dir, source_path=proto_file, kind="prototype", force=True)
 
-        self.assertEqual(read_text(os.path.join(session_dir, "source", "snapshot", "index.html")), "<p>Version 1</p>")
+        self.assertEqual(read_text(first_lock["entry_path"]), "<p>Version 1</p>")
         self.assertEqual(read_json(manifest_path)["sha256"], first_lock["sha256"])
         leftovers = [
             name for name in os.listdir(os.path.join(session_dir, "source"))
             if name.startswith((".snapshot_old_", ".snapshot_stage_"))
         ]
         self.assertEqual(leftovers, [])
+
+    def test_identical_digest_relock_verifies_snapshot_integrity_and_rebuilds_if_missing(self) -> None:
+        proto_file = write_text(self.builder.path("proto_recover", "index.html"), "<p>Recoverable</p>")
+        session_dir = self.builder.path("session_recover")
+        first_lock = lock_source_artifact(session_dir=session_dir, source_path=proto_file, kind="prototype")
+        self.assertIn(os.path.join("source", "snapshots"), first_lock["locked_path"])
+
+        # Corrupt/delete the referenced snapshot directory while lock_manifest.json still claims it exists.
+        import shutil
+        shutil.rmtree(first_lock["locked_path"])
+        self.assertFalse(os.path.exists(first_lock["locked_path"]))
+
+        relocked = lock_source_artifact(session_dir=session_dir, source_path=proto_file, kind="prototype")
+        self.assertTrue(os.path.isfile(relocked["entry_path"]))
+        self.assertEqual(read_text(relocked["entry_path"]), "<p>Recoverable</p>")
+        self.assertEqual(relocked["sha256"], first_lock["sha256"])
 
 
 if __name__ == "__main__":
