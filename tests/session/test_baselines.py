@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import unittest
 
-from _autorefine.common import ensure_auto_refine_gitignore
+from _autorefine.primitives import ensure_auto_refine_gitignore
 from _autorefine.session import (
     bank_baseline,
     compute_incremental_scope,

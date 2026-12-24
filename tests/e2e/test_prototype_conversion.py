@@ -54,7 +54,7 @@ class PrototypeConversionWorkflowTests(unittest.TestCase):
         self, conv_repo: str, cfg_conv: str, proto_html: str, verbatim_quote: str
     ) -> tuple[dict[str, Any], str]:
         run_cli_json(
-            "refine_controller.py", "init-config",
+            "autorefine.py", "session", "init-config",
             "--config", cfg_conv,
             "--app-name", "Computer",
             "--platform", "macOS 27",
@@ -63,7 +63,7 @@ class PrototypeConversionWorkflowTests(unittest.TestCase):
             "--full-test-command", "true",
         )
         boot = run_cli_json(
-            "refine_controller.py", "bootstrap-session",
+            "autorefine.py", "session", "bootstrap",
             "--config", cfg_conv,
             "--runs-root", os.path.join(conv_repo, ".auto-refine", "runs"),
             "--project-path", conv_repo,
@@ -93,7 +93,7 @@ class PrototypeConversionWorkflowTests(unittest.TestCase):
         write_text(os.path.join(boot["session_dir"], "source", "data_schema.json"), '{"type": "object"}')
         write_text(os.path.join(boot["session_dir"], "source", "datasets", "standard_devices.json"), '{"devices": []}')
         write_text(os.path.join(boot["session_dir"], "source", "data_flow.json"), '{"schema_version": 1, "flows": []}')
-        refreshed = run_cli_json("session_brief.py", "refresh-manifest", "--session-dir", boot["session_dir"])
+        refreshed = run_cli_json("autorefine.py", "session", "refresh-manifest", "--session-dir", boot["session_dir"])
         self.assertEqual(refreshed["artifacts"]["environment"], "source/environment.json")
         self.assertEqual(refreshed["artifacts"]["datasets"], ["source/datasets/standard_devices.json"])
 
@@ -106,7 +106,7 @@ class PrototypeConversionWorkflowTests(unittest.TestCase):
 
     def _verify_guidelines_and_capability_gate(self, tmp: str, conv_repo: str, session_dir: str) -> None:
         guide = run_cli_json(
-            "session_brief.py", "save-guideline",
+            "autorefine.py", "session", "save-guideline",
             "--guidelines-root", os.path.join(conv_repo, ".auto-refine", "guidelines"),
             "--session-dir", session_dir,
             "--platform", "macOS", "--version", "27",
@@ -118,13 +118,13 @@ class PrototypeConversionWorkflowTests(unittest.TestCase):
 
         unsup_dir = os.path.join(tmp, "unsupported_session")
         run_cli_json(
-            "session_brief.py", "init",
+            "autorefine.py", "session", "init-brief",
             "--session-dir", unsup_dir,
             "--self-reference",
             "--destination-platform", "Android", "--destination-version", "16",
         )
         cap_out = run_cli_json(
-            "session_brief.py", "check-capabilities",
+            "autorefine.py", "session", "check-capabilities",
             "--session-dir", unsup_dir, "--skip-live-doctor",
             expect_rc=2,
         )
@@ -134,24 +134,24 @@ class PrototypeConversionWorkflowTests(unittest.TestCase):
         self, session_dir: str, map_path: str, green_png: str, red_png: str
     ) -> tuple[str, str]:
         run_cli_json(
-            "exploration_map.py", "upsert-node",
+            "autorefine.py", "exploration-map", "upsert-node",
             "--map", map_path, "--node-id", "s0", "--screen", "devices_canvas", "--title", "Devices",
             "--environment-json", '{"appearance":"light","window_size":"1280x800","network":"online"}',
             "--dataset-id", "standard_devices",
         )
         run_cli_json(
-            "exploration_map.py", "upsert-node",
+            "autorefine.py", "exploration-map", "upsert-node",
             "--map", map_path, "--node-id", "s1", "--screen", "device_inspector", "--title", "Inspector",
             "--environment-json", '{"appearance":"light","window_size":"1280x800","network":"online"}',
             "--dataset-id", "standard_devices",
         )
         run_cli_json(
-            "exploration_map.py", "upsert-edge",
+            "autorefine.py", "exploration-map", "upsert-edge",
             "--map", map_path, "--edge-id", "e0", "--kind", "launch", "--from-node", "entry", "--to-node", "s0",
             "--status", "passed",
         )
         run_cli_json(
-            "exploration_map.py", "upsert-edge",
+            "autorefine.py", "exploration-map", "upsert-edge",
             "--map", map_path, "--edge-id", "e1", "--kind", "ui_action", "--from-node", "s0", "--to-node", "s1",
             "--action", "Click MacBook-Air",
             "--surface-json", '{"kind":"responder_chain","target":"selectDevice:"}',
@@ -159,7 +159,7 @@ class PrototypeConversionWorkflowTests(unittest.TestCase):
             "--status", "pending",
         )
         run_cli_json(
-            "exploration_map.py", "upsert-edge",
+            "autorefine.py", "exploration-map", "upsert-edge",
             "--map", map_path, "--edge-id", "e2", "--kind", "ui_action", "--from-node", "s1", "--to-node", "s0",
             "--action", "Press Escape",
             "--surface-json", '{"kind":"keyboard","target":"Escape"}',
@@ -178,9 +178,9 @@ class PrototypeConversionWorkflowTests(unittest.TestCase):
         shutil.copy2(green_png, os.path.join(app_caps, "e1", "settled.png"))
         shutil.copy2(green_png, os.path.join(app_caps, "e2.png"))
 
-        run_cli_json("behaviors.py", "init", "--session-dir", session_dir)
+        run_cli_json("autorefine.py", "behaviors", "init", "--session-dir", session_dir)
         run_cli_json(
-            "behaviors.py", "upsert",
+            "autorefine.py", "behaviors", "upsert",
             "--session-dir", session_dir, "--behavior-id", "bad_selector", "--edge-id", "e1",
             "--title", "Open panel", "--given", "Canvas is visible.", "--when", "Click device.",
             "--then-source", "Element .floating-inspector slides in.",
@@ -188,7 +188,7 @@ class PrototypeConversionWorkflowTests(unittest.TestCase):
             expect_rc=2,
         )
         run_cli_json(
-            "behaviors.py", "upsert",
+            "autorefine.py", "behaviors", "upsert",
             "--session-dir", session_dir, "--behavior-id", "panel_slides_in", "--edge-id", "e1",
             "--environment-json", '{"appearance":"light","window_size":"1280x800","network":"online"}',
             "--dataset-id", "standard_devices",
@@ -200,7 +200,7 @@ class PrototypeConversionWorkflowTests(unittest.TestCase):
             "--source-frames", green_png,
         )
         run_cli_json(
-            "behaviors.py", "upsert",
+            "autorefine.py", "behaviors", "upsert",
             "--session-dir", session_dir, "--behavior-id", "sheet_closes_esc", "--edge-id", "e2",
             "--environment-json", '{"appearance":"light","window_size":"1280x800","network":"online"}',
             "--dataset-id", "standard_devices",
@@ -216,32 +216,32 @@ class PrototypeConversionWorkflowTests(unittest.TestCase):
         self, session_dir: str, map_path: str, src_caps: str, app_caps: str, green_png: str, verbatim_quote: str
     ) -> None:
         run_cli_json(
-            "refine_controller.py", "record-round",
+            "autorefine.py", "session", "record-round",
             "--session-dir", session_dir, "--wave", "1", "--round-id", "round_01", "--edge-id", "e1",
             "--status", "pass", "--duration-sec", "90", "--now", "2026-12-21T10:02:00Z",
         )
-        chk_inc = run_cli_json("refine_controller.py", "check", "--session-dir", session_dir, "--for-wave", expect_rc=0)
+        chk_inc = run_cli_json("autorefine.py", "session", "check", "--session-dir", session_dir, "--for-wave", expect_rc=0)
         self.assertEqual(chk_inc["behaviors_remaining"], 2)
 
         prep_obs = run_cli_json(
-            "pair_audit_jobs.py", "prepare",
+            "autorefine.py", "audit", "prepare",
             "--session-dir", session_dir, "--source-captures", src_caps, "--app-captures", app_caps,
         )
         self.assertIsNone(prep_obs["jobs"][0]["judge_1_prompt"])
 
         run_cli_json(
-            "behaviors.py", "record-app-observation",
+            "autorefine.py", "behaviors", "record-app-observation",
             "--session-dir", session_dir, "--behavior-id", "panel_slides_in",
             "--then-app", "The details panel slides in from the right edge over 280 ms.", "--app-frames", green_png,
         )
         run_cli_json(
-            "behaviors.py", "record-app-observation",
+            "autorefine.py", "behaviors", "record-app-observation",
             "--session-dir", session_dir, "--behavior-id", "sheet_closes_esc",
             "--then-app", "The Add Device sheet slides and fades out smoothly on Escape.", "--app-frames", green_png,
         )
 
         prep_judges = run_cli_json(
-            "pair_audit_jobs.py", "prepare",
+            "autorefine.py", "audit", "prepare",
             "--session-dir", session_dir, "--source-captures", src_caps, "--app-captures", app_caps,
         )
         self.assertNotIn("source_", read_text(prep_judges["jobs"][0]["observe_app_prompt"]))
@@ -253,7 +253,7 @@ class PrototypeConversionWorkflowTests(unittest.TestCase):
         }
 
         split_out = run_cli_json(
-            "pair_audit_jobs.py", "reconcile", "--session-dir", session_dir, "--behavior-id", "sheet_closes_esc",
+            "autorefine.py", "audit", "reconcile", "--session-dir", session_dir, "--behavior-id", "sheet_closes_esc",
             "--evidence-revision", revs["sheet_closes_esc"],
             "--judge1-verdict", "implemented", "--judge1-note", "Dismisses cleanly in app_00.",
             "--judge2-verdict", "missing", "--judge2-note", "Animates instead of instant cut in app_00 vs source_00.",
@@ -262,27 +262,27 @@ class PrototypeConversionWorkflowTests(unittest.TestCase):
         self.assertEqual(split_out["action"], "rejudge_once")
 
         run_cli_json(
-            "pair_audit_jobs.py", "reconcile", "--session-dir", session_dir, "--behavior-id", "sheet_closes_esc",
+            "autorefine.py", "audit", "reconcile", "--session-dir", session_dir, "--behavior-id", "sheet_closes_esc",
             "--evidence-revision", revs["sheet_closes_esc"],
             "--judge1-verdict", "implemented", "--judge1-note", "Dismisses cleanly in app_00.",
             "--judge2-verdict", "missing", "--judge2-note", "Animates instead of instant cut in app_00 vs source_00.",
             "--tiebreaker-verdict", "implemented", "--tiebreaker-note", "Standard macOS sheet animation in app_00 implements source_00 close.",
         )
         run_cli_json(
-            "pair_audit_jobs.py", "reconcile", "--session-dir", session_dir, "--behavior-id", "panel_slides_in",
+            "autorefine.py", "audit", "reconcile", "--session-dir", session_dir, "--behavior-id", "panel_slides_in",
             "--evidence-revision", revs["panel_slides_in"],
             "--judge1-verdict", "implemented", "--judge1-note", "Panel slides smoothly across app_00 and app_01.",
             "--judge2-verdict", "implemented", "--judge2-note", "Confirmed in app_01 against source_01.",
         )
 
-        chk_done = run_cli_json("refine_controller.py", "check", "--session-dir", session_dir, "--for-wave", expect_rc=10)
+        chk_done = run_cli_json("autorefine.py", "session", "check", "--session-dir", session_dir, "--for-wave", expect_rc=10)
         self.assertEqual(chk_done["completion_status"], "complete")
 
     def _record_defect_divergence_build_report_and_bank_baseline(
         self, conv_repo: str, session_dir: str, map_path: str, green_png: str, red_png: str
     ) -> str:
         run_cli_json(
-            "defects.py", "record",
+            "autorefine.py", "defects", "record",
             "--session-dir", session_dir, "--defect-id", "panel_slide",
             "--title", "Inspector panel appears without entrance slide transition",
             "--category", "motion", "--severity", "high", "--status", "fixed",
@@ -294,19 +294,19 @@ class PrototypeConversionWorkflowTests(unittest.TestCase):
             "--changed-files", "Sources/DevicesViewController.swift",
             "--round-id", "round_01", "--wave", "1",
         )
-        banked = run_cli_json("session_brief.py", "bank-baseline", "--session-dir", session_dir)
+        banked = run_cli_json("autorefine.py", "session", "bank-baseline", "--session-dir", session_dir)
         baseline_path = banked["baseline_path"]
         self.assertTrue(os.path.isfile(baseline_path))
 
         run_cli_json(
-            "session_brief.py", "record-divergence",
+            "autorefine.py", "session", "record-divergence",
             "--baseline", baseline_path, "--divergence-id", "narrow_toolbar_spacing",
             "--edge-id", "e1", "--defect-id", "panel_slide",
             "--summary", "Toolbar buttons compact spacing at narrow window widths.",
             "--backport-suggestion", "Reduce toolbar gap below 1100 px in the prototype.",
         )
 
-        report_out = run_cli_json("build_report.py", "--session-dir", session_dir)
+        report_out = run_cli_json("autorefine.py", "report", "build", "--session-dir", session_dir)
         summary_md = read_text(report_out["summary_md"])
         index_html = read_text(report_out["index_html"])
         self.assertNotIn("source_artifact", summary_md)
@@ -330,7 +330,7 @@ class PrototypeConversionWorkflowTests(unittest.TestCase):
             '<!doctype html><link rel="stylesheet" href="tokens.css"><body><h1>Devices v3 Changed</h1></body>\n',
         )
         second_boot = run_cli_json(
-            "refine_controller.py", "bootstrap-session",
+            "autorefine.py", "session", "bootstrap",
             "--config", cfg_conv,
             "--runs-root", os.path.join(conv_repo, ".auto-refine", "runs"),
             "--project-path", conv_repo,
@@ -349,16 +349,16 @@ class PrototypeConversionWorkflowTests(unittest.TestCase):
         self.assertTrue(second_boot["incremental_scope"]["source_changed"])
         self.assertEqual(len(second_boot["incremental_scope"]["divergences"]), 1)
 
-        run_cli_json("behaviors.py", "init", "--session-dir", second_session_dir)
+        run_cli_json("autorefine.py", "behaviors", "init", "--session-dir", second_session_dir)
         run_cli_json(
-            "behaviors.py", "upsert",
+            "autorefine.py", "behaviors", "upsert",
             "--session-dir", second_session_dir, "--behavior-id", "panel_v3_delta", "--edge-id", "e1",
             "--title", "Updated v3 header", "--given", "Devices canvas open.", "--when", "App opens.",
             "--then-source", "Displays Devices v3 header.", "--source-frames", green_png,
         )
 
         chk_cut = run_cli_json(
-            "refine_controller.py", "check",
+            "autorefine.py", "session", "check",
             "--session-dir", second_session_dir, "--for-wave", "--now", "2026-12-21T10:45:00Z",
             expect_rc=10,
         )
@@ -366,7 +366,7 @@ class PrototypeConversionWorkflowTests(unittest.TestCase):
         self.assertEqual([beh["behavior_id"] for beh in chk_cut["missing_behaviors"]], ["panel_v3_delta"])
 
         incomplete_bank = run_cli_json(
-            "session_brief.py", "bank-baseline",
+            "autorefine.py", "session", "bank-baseline",
             "--session-dir", second_session_dir, "--baseline", baseline_path, "--incomplete",
         )
         self.assertFalse(incomplete_bank["completed"])

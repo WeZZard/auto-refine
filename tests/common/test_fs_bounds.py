@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import unittest
 
-from _autorefine.common import assert_within_real_root
+from _autorefine.primitives import assert_within_real_root
 
 from tests.support.files import make_temp_dir, write_text
 

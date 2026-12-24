@@ -6,7 +6,7 @@ import os
 import shutil
 import unittest
 
-from _autorefine.capture.probe import build_ios_probe
+from _autorefine.capture import build_ios_probe
 from tests.support.files import make_temp_dir, read_text
 from tests.support.paths import PROBES_DIR
 

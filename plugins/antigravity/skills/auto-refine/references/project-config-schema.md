@@ -1,6 +1,6 @@
 # Project Configuration Schema (`.auto-refine/config.json`)
 
-Every target workspace uses `.auto-refine/config.json` as its explicit, versioned contract for project identity, design philosophy, build/record/test commands, and auditor settings. Always create or validate it via `refine_controller.py init-config` and `refine_controller.py validate-config`.
+Every target workspace uses `.auto-refine/config.json` as its explicit, versioned contract for project identity, design philosophy, build/record/test commands, and auditor settings. Always create or validate it via `autorefine.py session init-config` and `autorefine.py session validate-config`.
 
 ## Artifact & Run Directory Convention
 

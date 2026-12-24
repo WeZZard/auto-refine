@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import unittest
 
-from _autorefine.common import validate_slug
+from _autorefine.primitives import validate_slug
 
 
 class SlugValidationTests(unittest.TestCase):

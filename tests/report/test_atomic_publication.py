@@ -7,10 +7,10 @@ import os
 import unittest
 from unittest import mock
 
-from _autorefine.ledger import record_defect
+from _autorefine.ledgers import record_defect
 from _autorefine.report import build_report
-from _autorefine.report import builder as report_builder_mod
-from _autorefine.report.builder import ReportBuilder
+from _autorefine import report as report_builder_mod
+from _autorefine.report import ReportBuilder
 from tests.support.builders import SessionBuilder
 from tests.support.files import make_temp_dir, read_json
 

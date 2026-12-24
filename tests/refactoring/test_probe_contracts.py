@@ -8,7 +8,7 @@ import stat
 import unittest
 from unittest import mock
 
-from _autorefine.capture import probe as capture_probe
+from _autorefine import capture as capture_probe
 from tests.support.files import make_temp_dir, read_text, write_text
 from tests.support.processes import run_cli, run_cli_json
 
@@ -19,7 +19,7 @@ class ProbeSubsystemContractTests(unittest.TestCase):
         runs_root = os.path.join(tmp, "runs")
 
         ios_first = run_cli_json(
-            "record_ios_probe.py",
+            "autorefine.py", "capture", "ios",
             "init-session",
             "--runs-root",
             runs_root,
@@ -36,7 +36,7 @@ class ProbeSubsystemContractTests(unittest.TestCase):
         self.assertTrue(os.path.isfile(os.path.join(ios_first["run_dir"], "run_manifest.json")))
 
         ios_second = run_cli_json(
-            "record_ios_probe.py",
+            "autorefine.py", "capture", "ios",
             "init-session",
             "--session-dir",
             ios_first["session_dir"],
@@ -51,7 +51,7 @@ class ProbeSubsystemContractTests(unittest.TestCase):
         self.assertEqual(ios_second["session_dir"], ios_first["session_dir"])
 
         mac_first = run_cli_json(
-            "record_macos_probe.py",
+            "autorefine.py", "capture", "macos",
             "init-session",
             "--runs-root",
             runs_root,
@@ -70,7 +70,7 @@ class ProbeSubsystemContractTests(unittest.TestCase):
         cfg_path = os.path.join(tmp, "macos-env.json")
 
         saved = run_cli_json(
-            "record_macos_probe.py",
+            "autorefine.py", "capture", "macos",
             "env-config",
             "--config",
             cfg_path,
@@ -89,12 +89,12 @@ class ProbeSubsystemContractTests(unittest.TestCase):
         self.assertEqual(saved["os_version"], "macos27")
         self.assertTrue(os.path.isfile(cfg_path))
 
-        shown = run_cli_json("record_macos_probe.py", "env-config", "--config", cfg_path, "--show")
+        shown = run_cli_json("autorefine.py", "capture", "macos", "env-config", "--config", cfg_path, "--show")
         self.assertEqual(shown["config"]["macos_execution_mode"], "isolated-vm")
         self.assertIn("targets", shown["config"])
 
         declined = run_cli_json(
-            "record_macos_probe.py",
+            "autorefine.py", "capture", "macos",
             "env-config",
             "--config",
             cfg_path,
@@ -103,7 +103,7 @@ class ProbeSubsystemContractTests(unittest.TestCase):
         self.assertTrue(declined["declined_vm_recommendation"])
 
         cleared = run_cli_json(
-            "record_macos_probe.py",
+            "autorefine.py", "capture", "macos",
             "env-config",
             "--config",
             cfg_path,
@@ -118,7 +118,7 @@ class ProbeSubsystemContractTests(unittest.TestCase):
         write_text(os.path.join(fake_app, "marker"), "keep")
 
         dry = run_cli_json(
-            "record_macos_probe.py",
+            "autorefine.py", "capture", "macos",
             "uninstall-recorder",
             "--app-path",
             fake_app,
@@ -130,7 +130,7 @@ class ProbeSubsystemContractTests(unittest.TestCase):
         self.assertTrue(os.path.exists(os.path.join(fake_app, "marker")))
 
         missing_app = os.path.join(tmp, "DoesNotExist.app")
-        doc_proc = run_cli("record_macos_probe.py", "doctor", "--recorder-app", missing_app)
+        doc_proc = run_cli("autorefine.py", "capture", "macos", "doctor", "--recorder-app", missing_app)
         payload = json.loads(doc_proc.stdout)
         if os.path.exists(capture_probe.LEGACY_APPLICATIONS_APP_PATH):
             self.assertEqual(doc_proc.returncode, capture_probe.EXIT_DUPLICATE_LEGACY_APP)
@@ -150,7 +150,7 @@ class ProbeSubsystemContractTests(unittest.TestCase):
         archive = os.path.join(tmp, "fake.zip")
         write_text(archive, "not a real archive")
         proc = run_cli(
-            "record_macos_probe.py",
+            "autorefine.py", "capture", "macos",
             "install-recorder",
             "--from-archive",
             archive,
@@ -181,7 +181,7 @@ class ProbeSubsystemContractTests(unittest.TestCase):
             {"PATH": bin_dir, "AUTO_REFINE_QUEUE_ROOT": os.path.join(tmp, "queues")},
         ):
             ios_proc = run_cli(
-                "record_ios_probe.py",
+                "autorefine.py", "capture", "ios",
                 "record-case",
                 "--run-dir",
                 run_dir,
@@ -224,7 +224,7 @@ class ProbeSubsystemContractTests(unittest.TestCase):
         os.chmod(xcrun_stub, os.stat(xcrun_stub).st_mode | stat.S_IXUSR)
 
         with mock.patch.dict(os.environ, {"PATH": bin_dir}):
-            proc = run_cli("record_macos_probe.py", "check-probe-compat", "--target-app", target_app)
+            proc = run_cli("autorefine.py", "capture", "macos", "check-probe-compat", "--target-app", target_app)
         self.assertEqual(proc.returncode, capture_probe.EXIT_PROBE_COMPAT)
         payload = json.loads(proc.stdout)
         self.assertFalse(payload["compatible"])
@@ -244,7 +244,7 @@ class ProbeSubsystemContractTests(unittest.TestCase):
 
         with mock.patch.dict(os.environ, {"AUTO_REFINE_QUEUE_ROOT": os.path.join(tmp, "queues")}):
             ios_proc = run_cli(
-                "record_ios_probe.py",
+                "autorefine.py", "capture", "ios",
                 "record-case",
                 "--run-dir", run_dir,
                 "--case-id", "c1",

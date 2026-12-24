@@ -18,7 +18,7 @@ Internally, every `auto-refine` session follows one general model with two input
 - **Verbatim instructions & named references:** Store every user quote word for word in `instructions[]` (`--instruction "<exact quote>"`), never paraphrased. Record third-party visual references mentioned by name in `named_references[]` (never as `source`).
 
 ```bash
-python3 "$SKILL_SCRIPTS/session_brief.py" init \
+python3 "$SKILL_SCRIPTS/autorefine.py session" init \
   --session-dir "$session_dir" \
   --source-kind prototype \
   --source-path "artifacts/design/studio.html" \
@@ -35,20 +35,20 @@ python3 "$SKILL_SCRIPTS/session_brief.py" init \
 
 ## 2. Locking Source, Per-Target Baselines & Run Index (`manifest.json`)
 
-- **Lock source paths immediately:** `session_brief.py lock-source --session-dir "$session_dir"` copies all `source.paths` (plus local relative HTML/CSS assets) into a content-addressed immutable snapshot directory `<session_dir>/source/snapshots/<sha256[:16]>/`, publishes `<session_dir>/source/lock_manifest.json` (pure JSON pointer, zero symlinks), and synchronizes `brief.json` under the source-lock mutex. Identical-digest re-locks verify the existing snapshot's on-disk tree hash and rebuild it if missing or damaged, while manifest write failures leave the previous snapshot intact. All prototype inspection and capture during the session MUST read from the locked snapshot.
+- **Lock source paths immediately:** `autorefine.py session lock-source --session-dir "$session_dir"` copies all `source.paths` (plus local relative HTML/CSS assets) into a content-addressed immutable snapshot directory `<session_dir>/source/snapshots/<sha256[:16]>/`, publishes `<session_dir>/source/lock_manifest.json` (pure JSON pointer, zero symlinks), and synchronizes `brief.json` under the source-lock mutex. Identical-digest re-locks verify the existing snapshot's on-disk tree hash and rebuild it if missing or damaged, while manifest write failures leave the previous snapshot intact. All prototype inspection and capture during the session MUST read from the locked snapshot.
 - **Per-target committed baseline (`<product_root>/.auto-refine/baselines/<target>-<platform>.json`):**
   - Ephemeral per-run files under `.auto-refine/runs/<session_id>/` stay gitignored and are indexed by `<session_dir>/manifest.json` (`brief`, `state`, `source_lock`, `environment`, `data_schema`, `datasets`, `data_flow`, `behaviors`, `exploration_map`, `defects`, `capture_runs`, `report`, plus `baseline_ref`).
   - Committed per-target baselines store clustered Git `source.repos[]` (`remote`, `commit`, `dirty`, `paths`, per-file SHA-256 `files`) + `standalone_files`, destination `commit` + `watch_paths`, `completed`, `pending_items`, and product-only `divergences[]`.
-  - Check incremental build scope at session start via `session_brief.py diff-baseline --session-dir "$session_dir"`, which runs path-scoped `git diff <commit> -- <paths>` on both prototype repos and destination `watch_paths`, plus carried `pending_items` and OS version changes.
-  - Record intentional product-only fixes that differ from the prototype in the committed baseline via `session_brief.py record-divergence --baseline <baseline.json> ...` so future syncs preserve them and surface back-port suggestions.
+  - Check incremental build scope at session start via `autorefine.py session diff-baseline --session-dir "$session_dir"`, which runs path-scoped `git diff <commit> -- <paths>` on both prototype repos and destination `watch_paths`, plus carried `pending_items` and OS version changes.
+  - Record intentional product-only fixes that differ from the prototype in the committed baseline via `autorefine.py session record-divergence --baseline <baseline.json> ...` so future syncs preserve them and surface back-port suggestions.
 - **Truth precedence:** (1) Observed live prototype behavior, (2) verbatim user instructions, (3) observed environment controls and data flow, (4) optional user stories or docs (supplementary context only — never required, and live observed behavior always wins on conflict).
 
 ---
 
 ## 3. Official Versioned Platform Guidelines & Capability Gate
 
-1. Search the platform vendor's official documentation for the exact `(platform, version)` target (reusing matching cached pages under `.auto-refine/guidelines/<platform>-<version>/`) and save retrieved pages via `session_brief.py save-guideline`.
-2. Verify capture readiness via `session_brief.py check-capabilities --session-dir "$session_dir"` (passing `--source-driver` / `--destination-driver` when NLU selects a non-obvious driver). **Fail closed** if any required driver or recorder is unavailable.
+1. Search the platform vendor's official documentation for the exact `(platform, version)` target (reusing matching cached pages under `.auto-refine/guidelines/<platform>-<version>/`) and save retrieved pages via `autorefine.py session save-guideline`.
+2. Verify capture readiness via `autorefine.py session check-capabilities --session-dir "$session_dir"` (passing `--source-driver` / `--destination-driver` when NLU selects a non-obvious driver). **Fail closed** if any required driver or recorder is unavailable.
 
 ---
 
@@ -90,8 +90,8 @@ Operate the locked prototype directly and write four focused JSON files under `<
 - On incremental sync runs, record only the behaviors inside this run's incremental scope (plus carried `pending_items`); `behaviors.json` stays ephemeral and is never committed to Git.
 
 ```bash
-python3 "$SKILL_SCRIPTS/behaviors.py" init --session-dir "$session_dir"
-python3 "$SKILL_SCRIPTS/behaviors.py" upsert \
+python3 "$SKILL_SCRIPTS/autorefine.py behaviors" init --session-dir "$session_dir"
+python3 "$SKILL_SCRIPTS/autorefine.py behaviors" upsert \
   --session-dir "$session_dir" \
   --behavior-id "device_panel_open" \
   --edge-id "e1" \
@@ -123,15 +123,15 @@ In Job 1 sessions (`source.kind == "prototype"`):
 2. Prepare blind observer and gated two-judge jobs grouped by `edge_id`:
 
    ```bash
-   python3 "$SKILL_SCRIPTS/pair_audit_jobs.py" prepare \
+   python3 "$SKILL_SCRIPTS/autorefine.py audit" prepare \
      --session-dir "$session_dir" \
      --source-captures "$session_dir/source/captures" \
      --app-run-dir "$run_dir"
    ```
 
-3. Dispatch the blind `behavior-observer` subagent using the opaque `observe_app_prompt` path from `pair_audit_plan.json` (seeing ONLY `app_*` frames and opaque `obs_NN` trigger tokens) and record its plain-language observation via `behaviors.py record-app-observation` (recording a changed observation atomically resets any prior verdict and `review_state` to `pending`). Re-run `pair_audit_jobs.py prepare` to emit the gated `judge_1_prompt.md`, `judge_2_prompt.md`, and per-behavior `evidence_revisions`.
-4. Dispatch two independent read-only `behavior-judge` subagents (reading 1 PNG per turn and echoing each behavior's exact `evidence_revision` in their verdict JSON) and reconcile via `pair_audit_jobs.py reconcile --judge1-json ... --judge2-json ...` (or `--evidence-revision <rev>` with scalar `--judgeN-verdict` flags). Reconciliation runs inside one `BehaviorLedger` transaction, validates `--map` containment within the session root before mutating anything, strictly enforces matching `evidence_revision` on every judge verdict, and supports idempotent retry if map sync fails transiently:
+3. Dispatch the blind `behavior-observer` subagent using the opaque `observe_app_prompt` path from `pair_audit_plan.json` (seeing ONLY `app_*` frames and opaque `obs_NN` trigger tokens) and record its plain-language observation via `autorefine.py behaviors record-app-observation` (recording a changed observation atomically resets any prior verdict and `review_state` to `pending`). Re-run `autorefine.py audit prepare` to emit the gated `judge_1_prompt.md`, `judge_2_prompt.md`, and per-behavior `evidence_revisions`.
+4. Dispatch two independent read-only `behavior-judge` subagents (reading 1 PNG per turn and echoing each behavior's exact `evidence_revision` in their verdict JSON) and reconcile via `autorefine.py audit reconcile --judge1-json ... --judge2-json ...` (or `--evidence-revision <rev>` with scalar `--judgeN-verdict` flags). Reconciliation runs inside one `BehaviorLedger` transaction, validates `--map` containment within the session root before mutating anything, strictly enforces matching `evidence_revision` on every judge verdict, and supports idempotent retry if map sync fails transiently:
    - Unanimous `implemented` or `missing` commits the verdict and refreshes the linked edge status in `exploration_map.json`.
    - `capture_mismatch` (`exit 14`) reopens the behavior as `pending` for re-capture instead of recording a false `missing` defect.
    - Disagreement (`exit 11`) transitions the behavior to `under_review` and emits `judge_tiebreaker_prompt.md` for at most one fresh blind tiebreaker judge.
-5. Record every `missing` behavior or visual issue in `<session_dir>/defects.json` via `defects.py record`, fix, re-capture, and re-verify until passing.
+5. Record every `missing` behavior or visual issue in `<session_dir>/defects.json` via `autorefine.py defects record`, fix, re-capture, and re-verify until passing.

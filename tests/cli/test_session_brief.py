@@ -20,15 +20,16 @@ class SessionBriefCliTests(unittest.TestCase):
     def test_check_capabilities_exits_two_and_persists_failed_gate_for_unsupported_target(self) -> None:
         session_dir = self._path("unsupported_session")
         run_cli_json(
-            "session_brief.py",
-            "init",
+            "autorefine.py",
+            "session",
+            "init-brief",
             "--session-dir", session_dir,
             "--self-reference",
             "--destination-platform", "Android",
             "--destination-version", "16",
         )
         result = run_cli_json(
-            "session_brief.py",
+            "autorefine.py", "session",
             "check-capabilities",
             "--session-dir", session_dir,
             "--skip-live-doctor",
@@ -43,8 +44,9 @@ class SessionBriefCliTests(unittest.TestCase):
         proto_html = write_text(self._path("prototype.html"), "<p>Proto</p>")
         future_project = self._path("not_created_yet", "MyMacApp")
         run_cli_json(
-            "session_brief.py",
-            "init",
+            "autorefine.py",
+            "session",
+            "init-brief",
             "--session-dir", session_dir,
             "--source-kind", "prototype",
             "--source-path", proto_html,
@@ -56,7 +58,7 @@ class SessionBriefCliTests(unittest.TestCase):
             "--project-path", future_project,
         )
         proc = run_cli(
-            "session_brief.py",
+            "autorefine.py", "session",
             "check-capabilities",
             "--session-dir", session_dir,
             "--workspace-dir", self.tmp,
@@ -74,15 +76,16 @@ class SessionBriefCliTests(unittest.TestCase):
         )
         session_dir = self._path("session")
         run_cli_json(
-            "session_brief.py",
-            "init",
+            "autorefine.py",
+            "session",
+            "init-brief",
             "--session-dir", session_dir,
             "--source-kind", "prototype",
             "--source-path", html_file,
             "--destination-platform", "macOS",
         )
         lock_meta = run_cli_json(
-            "session_brief.py",
+            "autorefine.py", "session",
             "lock-source",
             "--session-dir", session_dir,
         )
@@ -103,7 +106,7 @@ class SessionBriefCliTests(unittest.TestCase):
         subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=source_app, check=True)
 
         first_lock = run_cli_json(
-            "session_brief.py",
+            "autorefine.py", "session",
             "lock-source",
             "--session-dir", self._path("session_one"),
             "--source-path", source_app,
@@ -115,7 +118,7 @@ class SessionBriefCliTests(unittest.TestCase):
         self.assertEqual(read_text(os.path.join(first_lock["locked_path"], "Info.plist")), "v1")
 
         second_lock = run_cli_json(
-            "session_brief.py",
+            "autorefine.py", "session",
             "lock-source",
             "--session-dir", self._path("session_two"),
             "--source-path", source_app,
@@ -127,15 +130,16 @@ class SessionBriefCliTests(unittest.TestCase):
         guidelines_root = self._path("guidelines")
         session_dir = self._path("session")
         run_cli_json(
-            "session_brief.py",
-            "init",
+            "autorefine.py",
+            "session",
+            "init-brief",
             "--session-dir", session_dir,
             "--self-reference",
             "--destination-platform", "macOS",
             "--destination-version", "26",
         )
         entry = run_cli_json(
-            "session_brief.py",
+            "autorefine.py", "session",
             "save-guideline",
             "--guidelines-root", guidelines_root,
             "--session-dir", session_dir,
@@ -151,8 +155,9 @@ class SessionBriefCliTests(unittest.TestCase):
         self.assertEqual(read_json(brief_path)["guidelines"][0]["sha256"], entry["sha256"])
 
         run_cli_json(
-            "session_brief.py",
-            "init",
+            "autorefine.py",
+            "session",
+            "init-brief",
             "--session-dir", session_dir,
             "--destination-version", "27",
         )
@@ -162,15 +167,16 @@ class SessionBriefCliTests(unittest.TestCase):
         guidelines_root = self._path("guidelines")
         session_dir = self._path("session")
         run_cli_json(
-            "session_brief.py",
-            "init",
+            "autorefine.py",
+            "session",
+            "init-brief",
             "--session-dir", session_dir,
             "--self-reference",
             "--destination-platform", "macOS",
             "--destination-version", "27",
         )
         proc = run_cli(
-            "session_brief.py",
+            "autorefine.py", "session",
             "save-guideline",
             "--guidelines-root", guidelines_root,
             "--session-dir", session_dir,

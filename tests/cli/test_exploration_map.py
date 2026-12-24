@@ -18,7 +18,7 @@ class ExplorationMapCliTests(unittest.TestCase):
     def test_validate_and_record_capture_work_on_v2_edges(self) -> None:
         png = self.builder.png("frame.png")
         run_cli_json(
-            "exploration_map.py",
+            "autorefine.py", "exploration-map",
             "record-capture",
             "--map", self.map_path,
             "--edge-id", "e0",
@@ -26,7 +26,7 @@ class ExplorationMapCliTests(unittest.TestCase):
             "--capture", png,
         )
         dup = run_cli(
-            "exploration_map.py",
+            "autorefine.py", "exploration-map",
             "record-capture",
             "--map", self.map_path,
             "--edge-id", "e0",
@@ -35,7 +35,7 @@ class ExplorationMapCliTests(unittest.TestCase):
         )
         self.assertEqual(dup.returncode, 2)
 
-        diagnostics = run_cli_json("exploration_map.py", "validate", "--map", self.map_path)
+        diagnostics = run_cli_json("autorefine.py", "exploration-map", "validate", "--map", self.map_path)
         self.assertTrue(diagnostics["valid"])
         self.assertEqual(diagnostics["entry_node_id"], "entry")
 
@@ -45,7 +45,7 @@ class ExplorationMapCliTests(unittest.TestCase):
         final_png = self.builder.png("final.png")
         for slot, frame in (("source_capture", src_png), ("initial_capture", init_png), ("final_capture", final_png)):
             run_cli_json(
-                "exploration_map.py",
+                "autorefine.py", "exploration-map",
                 "record-capture",
                 "--map", self.map_path,
                 "--edge-id", "e0",
@@ -54,7 +54,7 @@ class ExplorationMapCliTests(unittest.TestCase):
             )
 
         run_cli_json(
-            "exploration_map.py",
+            "autorefine.py", "exploration-map",
             "upsert-edge",
             "--map", self.map_path,
             "--edge-id", "e0",

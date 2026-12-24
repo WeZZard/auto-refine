@@ -6,7 +6,7 @@ import json
 import os
 import unittest
 
-from _autorefine.ledger import record_app_observation
+from _autorefine.ledgers import record_app_observation
 from tests.support.builders import SessionBuilder
 from tests.support.files import make_temp_dir, read_json, read_text, write_json
 from tests.support.media import make_png

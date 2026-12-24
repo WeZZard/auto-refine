@@ -6,8 +6,8 @@ import os
 import unittest
 
 from _autorefine.audit import collect_native_run_frames, prepare_pair_jobs
-from _autorefine.capture import prepare_audit_jobs
-from _autorefine.capture.slicer import is_failed_manifest_case
+from _autorefine.slicer import prepare_audit_jobs
+from _autorefine.slicer import is_failed_manifest_case
 from _autorefine.session import record_round_state
 from tests.support.builders import SessionBuilder, controller_args
 from tests.support.files import make_temp_dir, read_json, write_bytes, write_json, write_jsonl, write_text

@@ -10,10 +10,10 @@ import os
 from typing import Any
 
 from _autorefine.audit import prepare_pair_jobs, reconcile_two_judges
-from _autorefine.cli.refine_controller import build_parser as build_controller_parser
-from _autorefine.common import save_json
-from _autorefine.ledger import init_behaviors_file, init_defects_file, record_app_observation, record_defect, upsert_behavior
-from _autorefine.map import init_exploration_map, upsert_edge, upsert_node
+from _autorefine.session import build_controller_parser
+from _autorefine.primitives import save_json
+from _autorefine.ledgers import init_behaviors_file, init_defects_file, record_app_observation, record_defect, upsert_behavior
+from _autorefine.exploration_map import init_exploration_map, upsert_edge, upsert_node
 from _autorefine.session import bootstrap_session_state, init_config_payload, init_or_update_brief
 
 from tests.support.files import read_json, write_text
@@ -230,7 +230,7 @@ class SessionBuilder:
         """Bootstrap a session in the repository that owns `config_path` and return the bootstrap payload."""
         repo = os.path.dirname(os.path.dirname(config_path))
         args = controller_args(
-            "bootstrap-session",
+            "bootstrap",
             "--config", config_path,
             "--runs-root", os.path.join(repo, ".auto-refine", "runs"),
             "--project-path", repo,

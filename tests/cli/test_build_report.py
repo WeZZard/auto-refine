@@ -17,7 +17,7 @@ class BuildReportCliTests(unittest.TestCase):
         sdir = sb.path("session")
         sb.exploration_map(os.path.join(sdir, "exploration_map.json"))
 
-        payload = run_cli_json("build_report.py", "--session-dir", sdir, expect_rc=0)
+        payload = run_cli_json("autorefine.py", "report", "build", "--session-dir", sdir, expect_rc=0)
         current_path = os.path.join(sdir, "report", "current.json")
         self.assertEqual(payload["current_json"], os.path.abspath(current_path))
         self.assertTrue(os.path.isfile(current_path))

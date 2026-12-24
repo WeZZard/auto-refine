@@ -6,7 +6,7 @@ import os
 import unittest
 from unittest import mock
 
-from _autorefine.session import intake as session_intake
+from _autorefine import session as session_intake
 from _autorefine.session import lock_source_artifact
 
 from tests.support.builders import SessionBuilder

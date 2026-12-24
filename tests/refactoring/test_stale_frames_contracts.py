@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import unittest
 
-from _autorefine.capture.integrity import check_input_events, check_stale_frame
+from _autorefine.slicer import check_input_events, check_stale_frame
 from tests.support.files import make_temp_dir, read_json, read_text, write_json, write_jsonl
 from tests.support.media import make_mp4, make_png, make_solid_mp4
 from tests.support.paths import AUTOREFINE_DIR, SCRIPTS_DIR
@@ -25,10 +25,8 @@ class StaleFramesContractTests(unittest.TestCase):
         self.assertGreater(res["max_tile_l1"], res["max_block_l1"])
 
     def test_last_frame_is_used_not_first(self) -> None:
-        wrapper_src = read_text(os.path.join(SCRIPTS_DIR, "verify_capture_integrity.py"))
-        cli_src = read_text(os.path.join(AUTOREFINE_DIR, "cli", "verify_capture_integrity.py"))
-        impl_src = read_text(os.path.join(AUTOREFINE_DIR, "capture", "integrity.py"))
-        self.assertNotIn("eq(n,0)", wrapper_src)
+        cli_src = read_text(os.path.join(SCRIPTS_DIR, "autorefine.py"))
+        impl_src = read_text(os.path.join(AUTOREFINE_DIR, "slicer.py"))
         self.assertNotIn("eq(n,0)", cli_src)
         self.assertNotIn("eq(n,0)", impl_src)
 

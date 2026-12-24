@@ -7,8 +7,8 @@ import threading
 import unittest
 from unittest import mock
 
-from _autorefine.capture.integrity import check_input_events
-from _autorefine.capture.probe import ProbeToolchain
+from _autorefine.slicer import check_input_events
+from _autorefine.capture import ProbeToolchain
 from tests.support.files import make_temp_dir, read_json, write_json, write_jsonl, write_text
 
 

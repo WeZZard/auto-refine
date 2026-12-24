@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import unittest
 
-from _autorefine.map import record_edge_capture
+from _autorefine.exploration_map import record_edge_capture
 from _autorefine.report import build_report
 from _autorefine.session import record_baseline_divergence, resolve_baseline_path
 from tests.support.builders import SessionBuilder

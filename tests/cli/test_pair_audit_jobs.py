@@ -22,7 +22,7 @@ class PairAuditJobsCliTests(unittest.TestCase):
         rev = plan["jobs"][0]["evidence_revisions"]["b1"]
 
         payload = run_cli_json(
-            "pair_audit_jobs.py",
+            "autorefine.py", "audit",
             "reconcile",
             "--session-dir", sdir,
             "--behavior-id", "b1",
@@ -53,7 +53,7 @@ class PairAuditJobsCliTests(unittest.TestCase):
             }
         )
         payload = run_cli_json(
-            "pair_audit_jobs.py",
+            "autorefine.py", "audit",
             "reconcile",
             "--session-dir", sdir,
             "--behavior-id", "b1",
@@ -74,7 +74,7 @@ class PairAuditJobsCliTests(unittest.TestCase):
         empty_run = sb.path("run-2")
         os.makedirs(os.path.join(empty_run, "cases"), exist_ok=True)
         proc = run_cli(
-            "pair_audit_jobs.py",
+            "autorefine.py", "audit",
             "prepare",
             "--session-dir", sdir,
             "--source-captures", src_caps,
@@ -97,7 +97,7 @@ class PairAuditJobsCliTests(unittest.TestCase):
         sb.observation(session_b, "b1", frames=[app_b], then_app="Session B observation.")
 
         proc = run_cli(
-            "pair_audit_jobs.py",
+            "autorefine.py", "audit",
             "reconcile",
             "--session-dir", session_b,
             "--jobs-dir", os.path.join(session_a, "pair_jobs"),
@@ -123,7 +123,7 @@ class PairAuditJobsCliTests(unittest.TestCase):
         rev = plan["jobs"][0]["evidence_revisions"]["b1"]
 
         proc = run_cli(
-            "pair_audit_jobs.py",
+            "autorefine.py", "audit",
             "reconcile",
             "--session-dir", session_a,
             "--map", map_b,

@@ -5,13 +5,13 @@ from __future__ import annotations
 import os
 import unittest
 
-from _autorefine.ledger import (
+from _autorefine.ledgers import (
     init_behaviors_file,
     record_app_observation,
     record_behavior_verdict,
     upsert_behavior,
 )
-from _autorefine.ledger.ledgers import BehaviorLedger, DefectLedger
+from _autorefine.ledgers import BehaviorLedger, DefectLedger
 
 from tests.support.builders import SessionBuilder
 from tests.support.files import make_temp_dir, read_json
@@ -160,7 +160,7 @@ class BehaviorLedgerTests(unittest.TestCase):
         self.assertEqual(read_json(os.path.join(dir_a, "defects.json"))["defects"][0]["defect_id"], "d_chdir")
 
     def test_relative_evidence_frames_resolve_against_session_anchor_over_cwd_collision(self) -> None:
-        from _autorefine.common import sha256_file
+        from _autorefine.primitives import sha256_file
 
         dir_session = self.builder.path("session_anchor")
         dir_cwd = self.builder.path("other_cwd")

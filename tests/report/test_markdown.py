@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import unittest
 
-from _autorefine.ledger import init_behaviors_file
+from _autorefine.ledgers import init_behaviors_file
 from _autorefine.report import build_report
 from _autorefine.session import init_or_update_brief
 from tests.support.builders import SessionBuilder

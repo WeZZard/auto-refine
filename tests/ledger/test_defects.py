@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import unittest
 
-from _autorefine.ledger import init_defects_file, load_defects, record_defect, summarize_defects
+from _autorefine.ledgers import init_defects_file, load_defects, record_defect, summarize_defects
 
 from tests.support.files import make_temp_dir
 from tests.support.builders import SessionBuilder

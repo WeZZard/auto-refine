@@ -3,30 +3,21 @@
     "auto-refine": {
       "prompt": "auto-refine.skill.md",
       "scripts": [
-        "refine_controller.py",
-        "session_brief.py",
-        "behaviors.py",
-        "defects.py",
-        "pair_audit_jobs.py",
-        "exploration_map.py",
-        "prepare_audit_jobs.py",
-        "verify_capture_integrity.py",
-        "build_report.py",
-        "serve_reports.py",
-        "work_queue.py",
+        "autorefine.py",
         "web_capture/html_capture.mjs"
       ],
-      "packages": [
-        "common",
-        "ledger",
-        "map",
-        "session",
+      "modules": [
+        "primitives",
+        "ledgers",
+        "work_queue",
+        "exploration_map",
+        "slicer",
         "capture",
+        "session",
         "audit",
-        "report",
-        "workflows",
-        "templates"
+        "report"
       ],
+      "include_templates": true,
       "include_probes": false,
       "references": [
         "prototype-conversion.md",
@@ -48,18 +39,18 @@
     "preflight": {
       "prompt": "preflight.skill.md",
       "scripts": [
-        "session_brief.py",
-        "record_ios_probe.py",
-        "record_macos_probe.py",
-        "work_queue.py"
+        "autorefine.py"
       ],
-      "packages": [
-        "common",
-        "ledger",
-        "map",
-        "session",
-        "capture"
+      "modules": [
+        "primitives",
+        "ledgers",
+        "work_queue",
+        "exploration_map",
+        "slicer",
+        "capture",
+        "session"
       ],
+      "include_templates": false,
       "include_probes": false,
       "references": [
         "continuity-probe.md",
@@ -75,20 +66,16 @@
     "ui-capture": {
       "prompt": "ui-capture.skill.md",
       "scripts": [
-        "build_ios_probe.py",
-        "build_macos_probe.py",
-        "record_ios_probe.py",
-        "record_macos_probe.py",
-        "verify_capture_integrity.py",
-        "prepare_audit_jobs.py",
-        "stage_workspace.py",
-        "work_queue.py",
+        "autorefine.py",
         "web_capture/html_capture.mjs"
       ],
-      "packages": [
-        "common",
+      "modules": [
+        "primitives",
+        "work_queue",
+        "slicer",
         "capture"
       ],
+      "include_templates": false,
       "include_probes": true,
       "references": [
         "continuity-probe.md",

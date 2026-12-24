@@ -6,8 +6,8 @@ import os
 import unittest
 from unittest import mock
 
-from _autorefine.capture.probe import ProbeToolchain
-from _autorefine.capture.slicer import VideoFrameTable, is_failed_manifest_case, prepare_audit_jobs
+from _autorefine.capture import ProbeToolchain
+from _autorefine.slicer import VideoFrameTable, is_failed_manifest_case, prepare_audit_jobs
 from tests.support.files import make_temp_dir, write_json
 
 

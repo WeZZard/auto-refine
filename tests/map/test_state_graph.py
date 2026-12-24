@@ -5,8 +5,8 @@ from __future__ import annotations
 import os
 import unittest
 
-from _autorefine.ledger import record_defect
-from _autorefine.map import (
+from _autorefine.ledgers import record_defect
+from _autorefine.exploration_map import (
     delete_edge,
     delete_node,
     init_exploration_map,
@@ -18,7 +18,7 @@ from _autorefine.map import (
     upsert_node,
     validate_map,
 )
-from _autorefine.map.state_graph import ExplorationMap
+from _autorefine.exploration_map import ExplorationMap
 from tests.support.builders import SessionBuilder
 from tests.support.files import make_temp_dir, read_json
 

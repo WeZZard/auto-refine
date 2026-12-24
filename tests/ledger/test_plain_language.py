@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import unittest
 
-from _autorefine.ledger import validate_plain_behavior_text
+from _autorefine.ledgers import validate_plain_behavior_text
 
 
 class PlainLanguageValidationTests(unittest.TestCase):

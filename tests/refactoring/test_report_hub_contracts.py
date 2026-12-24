@@ -10,8 +10,8 @@ import urllib.request
 from unittest import mock
 
 from _autorefine.report import build_report
-from _autorefine.report import builder as report_builder_mod
-from _autorefine.report.builder import trim_or_transcode_clip
+from _autorefine import report as report_builder_mod
+from _autorefine.report import trim_or_transcode_clip
 from _autorefine.session import record_baseline_divergence, resolve_baseline_path
 from tests.support.builders import SessionBuilder
 from tests.support.files import make_temp_dir, read_json, read_text, write_json, write_text
@@ -33,13 +33,13 @@ class ReportAndHubContractTests(unittest.TestCase):
         before_png = sb.png("before.png", color="red")
         after_png = sb.png("after.png", color="green")
         run_cli_json(
-            "exploration_map.py",
+            "autorefine.py", "exploration-map",
             "init",
             "--map",
             os.path.join(session_dir, "exploration_map.json"),
         )
         run_cli_json(
-            "exploration_map.py",
+            "autorefine.py", "exploration-map",
             "upsert-node",
             "--map",
             os.path.join(session_dir, "exploration_map.json"),
@@ -53,7 +53,7 @@ class ReportAndHubContractTests(unittest.TestCase):
             "standard",
         )
         run_cli_json(
-            "exploration_map.py",
+            "autorefine.py", "exploration-map",
             "upsert-edge",
             "--map",
             os.path.join(session_dir, "exploration_map.json"),
@@ -67,7 +67,7 @@ class ReportAndHubContractTests(unittest.TestCase):
             "s1",
         )
         run_cli_json(
-            "defects.py",
+            "autorefine.py", "defects",
             "record",
             "--session-dir",
             session_dir,
@@ -93,7 +93,7 @@ class ReportAndHubContractTests(unittest.TestCase):
             "Adjusted toolbar spacing.",
         )
 
-        report_out = run_cli_json("build_report.py", "--session-dir", session_dir)
+        report_out = run_cli_json("autorefine.py", "report", "build", "--session-dir", session_dir)
         self.assertTrue(os.path.isfile(report_out["index_html"]))
         self.assertTrue(os.path.isfile(report_out["summary_md"]))
         manifest = read_json(report_out["manifest_json"])
@@ -111,7 +111,7 @@ class ReportAndHubContractTests(unittest.TestCase):
         session_id = os.path.basename(session_dir)
 
         started = run_cli_json(
-            "serve_reports.py",
+            "autorefine.py", "report",
             "ensure",
             "--runs-root",
             runs_root,
@@ -130,7 +130,7 @@ class ReportAndHubContractTests(unittest.TestCase):
 
             # 1. Status reports running
             st = run_cli_json(
-                "serve_reports.py",
+                "autorefine.py", "report",
                 "status",
                 "--runs-root",
                 runs_root,
@@ -209,7 +209,7 @@ class ReportAndHubContractTests(unittest.TestCase):
                 self.assertEqual(ctx.exception.code, 403)
         finally:
             stopped = run_cli_json(
-                "serve_reports.py",
+                "autorefine.py", "report",
                 "stop",
                 "--runs-root",
                 runs_root,
@@ -220,7 +220,7 @@ class ReportAndHubContractTests(unittest.TestCase):
             self.assertTrue(stopped.get("stopped"))
 
         after = run_cli_json(
-            "serve_reports.py",
+            "autorefine.py", "report",
             "status",
             "--runs-root",
             runs_root,
@@ -245,7 +245,7 @@ class ReportAndHubContractTests(unittest.TestCase):
             orig_mp4_bytes = fh.read()
 
         run_cli_json(
-            "defects.py",
+            "autorefine.py", "defects",
             "record",
             "--session-dir",
             session_dir,
@@ -275,7 +275,7 @@ class ReportAndHubContractTests(unittest.TestCase):
             after_mp4,
         )
 
-        first_out = run_cli_json("build_report.py", "--session-dir", session_dir, "--no-video-stitch")
+        first_out = run_cli_json("autorefine.py", "report", "build", "--session-dir", session_dir, "--no-video-stitch")
         dst_png = os.path.join(first_out["media_dir"], "e0", "d1", "before.png")
         dst_mp4 = os.path.join(first_out["media_dir"], "e0", "d1", "before.mp4")
         self.assertTrue(os.path.isfile(dst_png))
@@ -289,7 +289,7 @@ class ReportAndHubContractTests(unittest.TestCase):
         with open(dst_mp4, "ab") as fh:
             fh.write(b"mutated-report-video")
 
-        second_out = run_cli_json("build_report.py", "--session-dir", session_dir)
+        second_out = run_cli_json("autorefine.py", "report", "build", "--session-dir", session_dir)
         dst_png2 = os.path.join(second_out["media_dir"], "e0", "d1", "before.png")
         dst_mp42 = os.path.join(second_out["media_dir"], "e0", "d1", "before.mp4")
         self.assertNotEqual(os.stat(before_png).st_ino, os.stat(dst_png2).st_ino)
@@ -323,7 +323,7 @@ class ReportAndHubContractTests(unittest.TestCase):
         sb.exploration_map(os.path.join(session_dir, "exploration_map.json"))
         write_text(os.path.join(session_dir, "state.json"), "{corrupt json")
 
-        proc = run_cli("build_report.py", "--session-dir", session_dir)
+        proc = run_cli("autorefine.py", "report", "build", "--session-dir", session_dir)
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("JSONDecodeError", proc.stderr)
         self.assertFalse(os.path.isfile(os.path.join(session_dir, "report", "index.html")))
@@ -353,7 +353,7 @@ class ReportAndHubContractTests(unittest.TestCase):
         write_json(os.path.join(tmp, explicit_rel), {"schema_version": 1, "divergences": []})
         write_json(os.path.join(session_dir, "manifest.json"), {"baseline_ref": explicit_rel})
 
-        report_out = run_cli_json("build_report.py", "--session-dir", session_dir)
+        report_out = run_cli_json("autorefine.py", "report", "build", "--session-dir", session_dir)
         summary_txt = read_text(report_out["summary_md"])
         html_txt = read_text(report_out["index_html"])
         self.assertNotIn("unrelated_default_divergence", summary_txt)
@@ -372,7 +372,7 @@ class ReportAndHubContractTests(unittest.TestCase):
         )
         sb.exploration_map(os.path.join(session_dir, "exploration_map.json"))
 
-        first = run_cli_json("build_report.py", "--session-dir", session_dir)
+        first = run_cli_json("autorefine.py", "report", "build", "--session-dir", session_dir)
         orig_html = read_text(first["index_html"])
         orig_md = read_text(first["summary_md"])
         self.assertIn("RebuildDemo", orig_html)
@@ -381,7 +381,7 @@ class ReportAndHubContractTests(unittest.TestCase):
         state_file = os.path.join(tmp, "rebuild_server.json")
         session_id = os.path.basename(session_dir)
         started = run_cli_json(
-            "serve_reports.py", "ensure",
+            "autorefine.py", "report", "ensure",
             "--runs-root", runs_root, "--state-file", state_file,
             "--host", "127.0.0.1", "--session", session_id, "--json",
         )
@@ -396,10 +396,10 @@ class ReportAndHubContractTests(unittest.TestCase):
                 self.assertEqual(resp.read().decode("utf-8"), orig_html)
             self.assertEqual(read_text(first["summary_md"]), orig_md)
         finally:
-            run_cli_json("serve_reports.py", "stop", "--runs-root", runs_root, "--state-file", state_file, "--json")
+            run_cli_json("autorefine.py", "report", "stop", "--runs-root", runs_root, "--state-file", state_file, "--json")
 
     def test_http_range_handler_uses_opened_descriptor_metadata_across_atomic_replacement(self) -> None:
-        from _autorefine.report.hub import ReportHubHandler, ReusableThreadingHTTPServer
+        from _autorefine.report import ReportHubHandler, ReusableThreadingHTTPServer
         import io
 
         tmp = make_temp_dir(self)

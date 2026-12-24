@@ -14,7 +14,7 @@ Execute UI test suites or scripted playtest commands in an isolated execution co
 
 Own every external resource acquired during this capture run from start to finish:
 
-- Acquire any external VM lease, GUI driver session, or `work_queue.py` `test` slot at the start of the capture task and tear it down unconditionally (`try / finally`, closing every acquired VM lease, GUI driver session, or queue slot) before returning to the parent orchestrator.
+- Acquire any external VM lease, GUI driver session, or `autorefine.py work-queue` `test` slot at the start of the capture task and tear it down unconditionally (`try / finally`, closing every acquired VM lease, GUI driver session, or queue slot) before returning to the parent orchestrator.
 - Never leak open VM leases, background recorder processes, or bulky raw frame dumps into the parent orchestrator conversation; hand off strictly on-disk artifacts under `.auto-refine/runs/<session_id>/run-<N>/`.
 
 ## On-Disk Output Contract
@@ -48,15 +48,15 @@ Drive the target only through its real event path, as a person or the device wou
 - **Never** use accessibility actions on the app under test (`AXPress`, `AXShowMenu`, `AXPick`, `AXConfirm`, `AXCancel`, `AXOpen`) or direct state entry in place of an interaction. A launch scenario (such as DEBUG fixture arguments like `-AutoRefineScenario <id>`) may set the starting state; the interaction under test must use an allowed path.
 - **Pass a consistent `cua-driver` `session` (`macos`).** When driving macOS via `cua-driver`, pass the same `session` identifier on every call—including disabling the visual agent cursor upfront (`set_agent_cursor_enabled` with `enabled: false` and `session`)—so the red agent cursor never appears in recorded frames and input latency stays minimal.
 - **Record every input** in `cases/<case_id>/input_events.jsonl`, one line per input: `t` (`CLOCK_UPTIME_RAW` seconds), `phase` (`"setup"` for pre-test window activation such as `bring_to_front`, or `"test"` for the interaction under test; defaults to `"test"`), `class` (from the table), `path` (`hardware`, `xcuitest`, `simulator_control`, `browser`, or `accessibility`), the target description, and the driver's raw result.
-- **Verify delivery & frame freshness.** Run interaction cases with the probe attached and validate `input_events.jsonl` via `python3 {{SCRIPT_PREFIX}}/verify_capture_integrity.py check-inputs --input-events "$case_dir/input_events.jsonl" --probe-jsonl "$case_dir/probe.jsonl" --run-dir "$run_dir" --case-id "<case_id>"` (`phase: "setup"` inputs are ignored; every `phase: "test"` input must match a probe interval across `mouse`, `keyboard`, `touch`, `gesture`, `scroll`; motion/shake events are verified on video and noted in `test.log`). At each final settle point where an independent window/display screenshot is captured (`settle_check.png`), run `python3 {{SCRIPT_PREFIX}}/verify_capture_integrity.py check-stale --video "$case_dir/video.mp4" --reference-image "$case_dir/settle_check.png" --run-dir "$run_dir" --case-id "<case_id>"` so stale or window-lost recordings fail closed as `capture_stale` (`exit 19`).
+- **Verify delivery & frame freshness.** Run interaction cases with the probe attached and validate `input_events.jsonl` via `python3 {{SCRIPT_PREFIX}}/autorefine.py capture check-inputs --input-events "$case_dir/input_events.jsonl" --probe-jsonl "$case_dir/probe.jsonl" --run-dir "$run_dir" --case-id "<case_id>"` (`phase: "setup"` inputs are ignored; every `phase: "test"` input must match a probe interval across `mouse`, `keyboard`, `touch`, `gesture`, `scroll`; motion/shake events are verified on video and noted in `test.log`). At each final settle point where an independent window/display screenshot is captured (`settle_check.png`), run `python3 {{SCRIPT_PREFIX}}/autorefine.py capture check-stale --video "$case_dir/video.mp4" --reference-image "$case_dir/settle_check.png" --run-dir "$run_dir" --case-id "<case_id>"` so stale or window-lost recordings fail closed as `capture_stale` (`exit 19`).
 - **Fail closed.** When an input class cannot reach the target on the current host, mark the case `failed` with reason `hardware_input_unavailable` (`exit 18`) in `test.log` and `run_manifest.json` (or `capture_stale` on stale video frames). Do not fall back to accessibility actions; report the gap to the caller.
 
 ## Workflow
 
 1. **Initialize or Reuse Run Directory & Verify Target Readiness**
-   - When executing on an external worker or VM, confirm single-tenant isolation and required platform tools (falling back to the local `test` queue if no isolated external worker is available, or waiting non-blockingly when temporarily busy), stage sources cleanly via `stage_workspace.py pack` / `unpack`, and confirm `record_ios_probe.py doctor` (`ios`/`ipados`) or `record_macos_probe.py doctor` (`macos`) exits `0` before recording.
+   - When executing on an external worker or VM, confirm single-tenant isolation and required platform tools (falling back to the local `test` queue if no isolated external worker is available, or waiting non-blockingly when temporarily busy), stage sources cleanly via `autorefine.py capture pack` / `unpack`, and confirm `autorefine.py capture ios doctor` (`ios`/`ipados`) or `autorefine.py capture macos doctor` (`macos`) exits `0` before recording.
    - When the caller passes an existing `--run-dir` or `--session-dir`, use it directly.
-   - Otherwise allocate the next `run-<N>` directory using `record_ios_probe.py init-session` (`ios`/`ipados`) or `record_macos_probe.py init-session` (`macos`):
+   - Otherwise allocate the next `run-<N>` directory using `autorefine.py capture ios init-session` (`ios`/`ipados`) or `autorefine.py capture macos init-session` (`macos`):
 
      ```bash
      python3 {{SCRIPT_PREFIX}}/record_<ios|macos>_probe.py init-session \
@@ -71,22 +71,22 @@ Drive the target only through its real event path, as a person or the device wou
    - For iOS/iPadOS Simulator or device targets:
 
      ```bash
-     python3 {{SCRIPT_PREFIX}}/build_ios_probe.py --sdk iphonesimulator --arch arm64
+     python3 {{SCRIPT_PREFIX}}/autorefine.py capture build-ios-probe --sdk iphonesimulator --arch arm64
      ```
 
    - For macOS AppKit targets (`mouse`, `keyboard`, `gesture`, `scroll`, `appkit_anim`, `ca_anim`, `window`, `metal_draw`):
 
      ```bash
-     python3 {{SCRIPT_PREFIX}}/build_macos_probe.py --sdk macosx --arch arm64
+     python3 {{SCRIPT_PREFIX}}/autorefine.py capture build-macos-probe --sdk macosx --arch arm64
      ```
 
-     Never download, compile, install, or request permissions for `~/Library/Application Support/AutoRefine/AutoRefineMacRecorder.app` during capture. When `record_macos_probe.py doctor` or `record_macos_probe.py record-case` exits non-zero, stop and report its exit code and output to the parent agent.
+     Never download, compile, install, or request permissions for `~/Library/Application Support/AutoRefine/AutoRefineMacRecorder.app` during capture. When `autorefine.py capture macos doctor` or `autorefine.py capture macos record-case` exits non-zero, stop and report its exit code and output to the parent agent.
 
 3. **Run Test Command with Synchronized Recording & Instrumentation**
-   - **iOS / iPadOS Simulator runs**: invoke `record_ios_probe.py record-case`:
+   - **iOS / iPadOS Simulator runs**: invoke `autorefine.py capture ios record-case`:
 
      ```bash
-     python3 {{SCRIPT_PREFIX}}/record_ios_probe.py record-case \
+     python3 {{SCRIPT_PREFIX}}/autorefine.py capture ios record-case \
        --run-dir "$run_dir" \
        --case-id "<case_id>" \
        --udid "<udid>" \
@@ -96,7 +96,7 @@ Drive the target only through its real event path, as a person or the device wou
      ```
 
      - All probe environment variables MUST use the unified `AUTO_REFINE_*` prefix (never `AUTOREFINE_*`).
-     - In `xcuitest` mode (default whenever `<test_command...>` does not directly invoke `simctl launch`), `record_ios_probe.py` exports `AUTO_REFINE_*` and `TEST_RUNNER_AUTO_REFINE_*` and NEVER exports `SIMCTL_CHILD_DYLD_INSERT_LIBRARIES` or `TEST_RUNNER_DYLD_INSERT_LIBRARIES`. Forward them inside `XCTestCase` via:
+     - In `xcuitest` mode (default whenever `<test_command...>` does not directly invoke `simctl launch`), `autorefine.py capture ios` exports `AUTO_REFINE_*` and `TEST_RUNNER_AUTO_REFINE_*` and NEVER exports `SIMCTL_CHILD_DYLD_INSERT_LIBRARIES` or `TEST_RUNNER_DYLD_INSERT_LIBRARIES`. Forward them inside `XCTestCase` via:
 
        ```swift
        let env = ProcessInfo.processInfo.environment
@@ -109,10 +109,10 @@ Drive the target only through its real event path, as a person or the device wou
        ```
 
      - Only direct `simctl launch --terminate-running-process` invocations use `--probe-mode direct`.
-   - **macOS AppKit runs**: invoke `record_macos_probe.py record-case`:
+   - **macOS AppKit runs**: invoke `autorefine.py capture macos record-case`:
 
      ```bash
-     python3 {{SCRIPT_PREFIX}}/record_macos_probe.py record-case \
+     python3 {{SCRIPT_PREFIX}}/autorefine.py capture macos record-case \
        --run-dir "$run_dir" \
        --case-id "<case_id>" \
        --probe-mode direct \
@@ -125,5 +125,5 @@ Drive the target only through its real event path, as a person or the device wou
    - **HTML prototypes / wireframes & Web targets**: capture locked HTML prototypes via `node {{SCRIPT_PREFIX}}/web_capture/html_capture.mjs --session-dir "$session_dir" --spec <spec.json> --out <out_dir> --mode <inventory|static|interaction>` (which enforces locked snapshot containment, delivers real Playwright clicks/keys, steps finite animations from `document.getAnimations()` across their full `endTime` without artificial duration caps, purges stale capture files, and writes `motion.json` + `input_events.jsonl`). For standalone Web app targets, write the standard `cases/<case_id>/` files (`video.mp4`, `recording_meta.json` with positive `target_fps`, `test.log`, `input_events.jsonl`, and optional `probe.jsonl`) and register them in `run_manifest.json`.
 
 4. **Slice Remotely (When Offloaded) & Return Compact Handoff**
-   - When running inside an isolated external worker or VM, run `prepare_audit_jobs.py --run-dir "$run_dir"` inside the guest so the host only runs `prepare_audit_jobs.py --rebase-only --run-dir "$host_run_dir"` after retrieving the artifacts.
+   - When running inside an isolated external worker or VM, run `autorefine.py capture slice --run-dir "$run_dir"` inside the guest so the host only runs `autorefine.py capture slice --rebase-only --run-dir "$host_run_dir"` after retrieving the artifacts.
    - Report ONLY `session_id`, `run_index`, `run_dir`, `run_manifest.json` path, the exact host destination path of any retrieved `run-<N>/` artifact directory (never leaving the parent agent to guess paths with `find -name`), recorded `case_id` list, and pass/fail exit codes to the parent agent. Keep noisy build/xcodebuild logs in `test.log`.

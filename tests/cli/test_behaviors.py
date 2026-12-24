@@ -18,9 +18,9 @@ class BehaviorsCliTests(unittest.TestCase):
             src_png = make_png(os.path.join(tmp, "src.png"), color="green")
             app_png = make_png(os.path.join(tmp, "app.png"), color="blue")
 
-            run_cli_json("behaviors.py", "init", "--session-dir", sdir)
+            run_cli_json("autorefine.py", "behaviors", "init", "--session-dir", sdir)
             run_cli_json(
-                "behaviors.py",
+                "autorefine.py", "behaviors",
                 "upsert",
                 "--session-dir", sdir,
                 "--behavior-id", "panel_open",
@@ -34,13 +34,13 @@ class BehaviorsCliTests(unittest.TestCase):
                 "--source-frames", src_png,
             )
             run_cli_json(
-                "behaviors.py",
+                "autorefine.py", "behaviors",
                 "record-app-observation",
                 "--session-dir", sdir,
                 "--behavior-id", "panel_open",
                 "--then-app", "The detail panel slides open.",
                 "--app-frames", app_png,
             )
-            payload = run_cli_json("behaviors.py", "summarize", "--session-dir", sdir)
+            payload = run_cli_json("autorefine.py", "behaviors", "summarize", "--session-dir", sdir)
             self.assertEqual(payload["total"], 1)
             self.assertEqual(payload["remaining_count"], 1)

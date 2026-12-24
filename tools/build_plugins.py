@@ -163,11 +163,15 @@ def _populate_sliced_skill(
             raise FileNotFoundError(f"Manifest script missing for skill '{skill_name}': {src_script}")
         copy_file_normalized(src_script, os.path.join(dst_scripts, script_rel), executable=True)
 
-    packages = list(spec.get("packages") or [])
-    if packages:
+    modules = list(spec.get("modules") or [])
+    if modules:
         src_pkg_root = os.path.join(scripts_dir, "_autorefine")
         dst_pkg_root = os.path.join(dst_scripts, "_autorefine")
-        copy_file_normalized(os.path.join(src_pkg_root, "__init__.py"), os.path.join(dst_pkg_root, "__init__.py"), executable=False)
+        copy_file_normalized(
+            os.path.join(src_pkg_root, "__init__.py"),
+            os.path.join(dst_pkg_root, "__init__.py"),
+            executable=False,
+        )
         write_json(
             os.path.join(dst_pkg_root, "adapter_runtime.json"),
             {
@@ -175,23 +179,16 @@ def _populate_sliced_skill(
                 "read_image_tool": adapter["raw_read_image_tool"],
             },
         )
-        for subpkg in packages:
-            src_sub = os.path.join(src_pkg_root, subpkg)
-            if not os.path.isdir(src_sub):
-                raise FileNotFoundError(f"Manifest package missing for skill '{skill_name}': {src_sub}")
-            copy_dir_files(src_sub, os.path.join(dst_pkg_root, subpkg), executable=False)
-
-        # Each Python entrypoint launches `_autorefine/cli/<name>.py`; copy only the ones this skill ships.
-        src_cli = os.path.join(src_pkg_root, "cli")
-        dst_cli = os.path.join(dst_pkg_root, "cli")
-        copy_file_normalized(os.path.join(src_cli, "__init__.py"), os.path.join(dst_cli, "__init__.py"), executable=False)
-        for script_rel in spec.get("scripts") or []:
-            if "/" in script_rel or not script_rel.endswith(".py"):
-                continue
-            src_cli_module = os.path.join(src_cli, script_rel)
-            if not os.path.isfile(src_cli_module):
-                raise FileNotFoundError(f"CLI module missing for entrypoint '{script_rel}': {src_cli_module}")
-            copy_file_normalized(src_cli_module, os.path.join(dst_cli, script_rel), executable=False)
+        for mod_name in modules:
+            src_mod = os.path.join(src_pkg_root, f"{mod_name}.py")
+            if not os.path.isfile(src_mod):
+                raise FileNotFoundError(f"Manifest module missing for skill '{skill_name}': {src_mod}")
+            copy_file_normalized(src_mod, os.path.join(dst_pkg_root, f"{mod_name}.py"), executable=False)
+        if spec.get("include_templates"):
+            src_templates = os.path.join(src_pkg_root, "templates")
+            if not os.path.isdir(src_templates):
+                raise FileNotFoundError(f"Templates directory missing for skill '{skill_name}': {src_templates}")
+            copy_dir_files(src_templates, os.path.join(dst_pkg_root, "templates"), executable=False)
 
     if spec.get("include_probes") and os.path.isdir(probes_dir):
         copy_dir_files(probes_dir, os.path.join(skill_dir, "probes"), executable=False)

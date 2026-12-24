@@ -7,7 +7,7 @@ import shutil
 import tarfile
 import unittest
 
-from _autorefine.capture.slicer import prepare_audit_jobs
+from _autorefine.slicer import prepare_audit_jobs
 from tests.support.files import make_temp_dir, read_json, read_text, write_json, write_jsonl, write_text
 from tests.support.media import make_mp4
 from tests.support.processes import run_cli, run_cli_json
@@ -21,19 +21,19 @@ class CaptureSubsystemContractTests(unittest.TestCase):
         write_text(os.path.join(src, "Sources", "App.swift"), "struct App {}\n")
 
         archive = os.path.join(tmp, "stage.tar.gz")
-        packed = run_cli_json("stage_workspace.py", "pack", "--repo", src, "--out", archive)
+        packed = run_cli_json("autorefine.py", "capture", "pack", "--repo", src, "--out", archive)
         self.assertTrue(os.path.isfile(archive))
         self.assertEqual(packed["archive_path"], os.path.abspath(archive))
         self.assertGreaterEqual(packed["file_count"], 1)
 
         dest = os.path.join(tmp, "unpacked")
-        unpacked = run_cli_json("stage_workspace.py", "unpack", "--archive", archive, "--dest", dest)
+        unpacked = run_cli_json("autorefine.py", "capture", "unpack", "--archive", archive, "--dest", dest)
         self.assertEqual(unpacked["extracted_count"], packed["file_count"])
         self.assertEqual(read_text(os.path.join(dest, "Sources", "App.swift")), "struct App {}\n")
 
         # Escaping symlink fails closed during pack
         os.symlink("/etc/hosts", os.path.join(src, "unsafe_link"))
-        esc_proc = run_cli("stage_workspace.py", "pack", "--repo", src, "--out", os.path.join(tmp, "esc.tar.gz"))
+        esc_proc = run_cli("autorefine.py", "capture", "pack", "--repo", src, "--out", os.path.join(tmp, "esc.tar.gz"))
         self.assertNotEqual(esc_proc.returncode, 0)
         self.assertIn("Symlink escapes root boundary", esc_proc.stderr + esc_proc.stdout)
 
@@ -42,7 +42,7 @@ class CaptureSubsystemContractTests(unittest.TestCase):
             payload = os.path.join(tmp, "p.txt")
             write_text(payload, "evil")
             tf.add(payload, arcname="../escape.txt")
-        proc = run_cli("stage_workspace.py", "unpack", "--archive", bad_tar, "--dest", os.path.join(tmp, "bad_dest"))
+        proc = run_cli("autorefine.py", "capture", "unpack", "--archive", bad_tar, "--dest", os.path.join(tmp, "bad_dest"))
         self.assertNotEqual(proc.returncode, 0)
 
     def test_work_queue_host_id_run_and_status(self) -> None:
@@ -51,18 +51,18 @@ class CaptureSubsystemContractTests(unittest.TestCase):
         old_root = os.environ.get("AUTO_REFINE_QUEUE_ROOT")
         os.environ["AUTO_REFINE_QUEUE_ROOT"] = qroot
         try:
-            host = run_cli_json("work_queue.py", "host-id")
+            host = run_cli_json("autorefine.py", "work-queue", "host-id")
             self.assertTrue(host["host_id"])
             self.assertTrue(host["platform"])
 
-            proc = run_cli("work_queue.py", "run", "--label", "echo check", "--", "python3", "-c", "print('hello_q')")
+            proc = run_cli("autorefine.py", "work-queue", "run", "--label", "echo check", "--", "python3", "-c", "print('hello_q')")
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertIn("hello_q", proc.stdout)
 
-            fail_proc = run_cli("work_queue.py", "run", "--label", "fail check", "--", "python3", "-c", "import sys; sys.exit(7)")
+            fail_proc = run_cli("autorefine.py", "work-queue", "run", "--label", "fail check", "--", "python3", "-c", "import sys; sys.exit(7)")
             self.assertEqual(fail_proc.returncode, 7)
 
-            st = run_cli_json("work_queue.py", "status")
+            st = run_cli_json("autorefine.py", "work-queue", "status")
             self.assertIn("queues", st)
             self.assertEqual(st["queues"][0]["queue"], "test")
             self.assertGreaterEqual(len(st["queues"][0]["items"]), 2)
@@ -143,7 +143,7 @@ class CaptureSubsystemContractTests(unittest.TestCase):
             },
         )
 
-        rebased = run_cli_json("prepare_audit_jobs.py", "--rebase-only", "--run-dir", run_dir)
+        rebased = run_cli_json("autorefine.py", "capture", "slice", "--rebase-only", "--run-dir", run_dir)
         self.assertEqual(os.path.realpath(rebased["run_dir"]), os.path.realpath(run_dir))
         self.assertEqual(rebased["rebased_frames"], 2)
         self.assertEqual(rebased["job_count"], 2)
@@ -198,7 +198,7 @@ class CaptureSubsystemContractTests(unittest.TestCase):
             [{"t": 10.1, "phase": "test", "class": "pointer", "path": "browser", "target": "btn", "result": {"ok": True}}],
         )
         check_res = run_cli_json(
-            "verify_capture_integrity.py",
+            "autorefine.py", "capture",
             "check-inputs",
             "--input-events", ok_events,
             "--run-dir", run_dir,
@@ -241,7 +241,7 @@ class CaptureSubsystemContractTests(unittest.TestCase):
         os.makedirs(os.path.dirname(host_run), exist_ok=True)
         shutil.move(guest_run, host_run)
 
-        rebased = run_cli_json("prepare_audit_jobs.py", "--rebase-only", "--run-dir", host_run)
+        rebased = run_cli_json("autorefine.py", "capture", "slice", "--rebase-only", "--run-dir", host_run)
         self.assertEqual(os.path.realpath(rebased["run_dir"]), os.path.realpath(host_run))
         self.assertGreaterEqual(rebased["rebased_frames"], 1)
 

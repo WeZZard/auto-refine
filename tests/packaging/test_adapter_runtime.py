@@ -57,16 +57,17 @@ class AdapterRuntimeTests(unittest.TestCase):
                     when="Click item.",
                     then_source="Detail view appears.",
                 )
-                plugin_planner = os.path.join(
+                plugin_cli = os.path.join(
                     PLUGINS_DIR,
                     platform,
                     "skills",
                     "auto-refine",
                     "scripts",
-                    "pair_audit_jobs.py",
+                    "autorefine.py",
                 )
                 proc = run_python(
-                    plugin_planner,
+                    plugin_cli,
+                    "audit",
                     "prepare",
                     "--session-dir",
                     session_dir,
@@ -86,7 +87,8 @@ class AdapterRuntimeTests(unittest.TestCase):
                     then_app="Detail view appears cleanly.",
                 )
                 proc_j = run_python(
-                    plugin_planner,
+                    plugin_cli,
+                    "audit",
                     "prepare",
                     "--session-dir",
                     session_dir,
@@ -114,10 +116,11 @@ class AdapterRuntimeTests(unittest.TestCase):
                     "skills",
                     "auto-refine",
                     "scripts",
-                    "refine_controller.py",
+                    "autorefine.py",
                 )
                 proc = run_python(
                     controller,
+                    "session",
                     "init-config",
                     "--config",
                     cfg_path,
@@ -143,13 +146,13 @@ class AdapterRuntimeTests(unittest.TestCase):
                     bad_cfg[blank_key] = "   "
                     with open(cfg_path, "w", encoding="utf-8") as fh:
                         json.dump(bad_cfg, fh, indent=2)
-                    proc_blank = run_python(controller, "validate-config", "--config", cfg_path)
+                    proc_blank = run_python(controller, "session", "validate-config", "--config", cfg_path)
                     self.assertNotEqual(proc_blank.returncode, 0, f"{platform} validate-config must reject blank {blank_key}")
 
                 cfg["auditor_reasoning_effort"] = "persistent"
                 with open(cfg_path, "w", encoding="utf-8") as fh:
                     json.dump(cfg, fh, indent=2)
-                proc_custom = run_python(controller, "validate-config", "--config", cfg_path)
+                proc_custom = run_python(controller, "session", "validate-config", "--config", cfg_path)
                 self.assertEqual(proc_custom.returncode, 0, proc_custom.stderr)
 
 

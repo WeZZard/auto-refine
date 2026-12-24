@@ -8,8 +8,8 @@ import threading
 import unittest
 from unittest import mock
 
-from _autorefine.audit.paired_audit import PairedAuditCoordinator
-from _autorefine.ledger.ledgers import BehaviorLedger
+from _autorefine.audit import PairedAuditCoordinator
+from _autorefine.ledgers import BehaviorLedger
 from _autorefine.session import evaluate_state, record_round_state
 from tests.support.builders import SessionBuilder, controller_args
 from tests.support.files import make_temp_dir, read_json, write_text
@@ -427,7 +427,7 @@ class ReconcileTests(unittest.TestCase):
             map_path=map_a,
         )
         with mock.patch(
-            "_autorefine.audit.paired_audit.sync_edge_status_from_behaviors",
+            "_autorefine.audit.sync_edge_status_from_behaviors",
             side_effect=OSError("transient map write failure"),
         ):
             with self.assertRaises(OSError):

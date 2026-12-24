@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import unittest
 
-from _autorefine.map import upsert_edge, upsert_node
+from _autorefine.exploration_map import upsert_edge, upsert_node
 from _autorefine.report import build_report
 from tests.support.builders import SessionBuilder
 from tests.support.files import make_temp_dir, read_text, write_text

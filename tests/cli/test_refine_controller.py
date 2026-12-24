@@ -19,8 +19,9 @@ class RefineControllerCliTests(unittest.TestCase):
         config_path = self.builder.project()
         repo_dir = os.path.dirname(os.path.dirname(config_path))
         boot = run_cli_json(
-            "refine_controller.py",
-            "bootstrap-session",
+            "autorefine.py",
+            "session",
+            "bootstrap",
             "--config", config_path,
             "--runs-root", os.path.join(repo_dir, ".auto-refine", "runs"),
             "--task", "polish",
@@ -30,7 +31,7 @@ class RefineControllerCliTests(unittest.TestCase):
         session_dir = boot["session_dir"]
 
         continue_res = run_cli_json(
-            "refine_controller.py",
+            "autorefine.py", "session",
             "check",
             "--session-dir", session_dir,
             "--for-wave",
@@ -39,7 +40,7 @@ class RefineControllerCliTests(unittest.TestCase):
         self.assertEqual(continue_res["action"], "continue")
 
         run_cli_json(
-            "refine_controller.py",
+            "autorefine.py", "session",
             "record-round",
             "--session-dir", session_dir,
             "--wave", "1",
@@ -48,7 +49,7 @@ class RefineControllerCliTests(unittest.TestCase):
             "--duration-sec", "30",
         )
         wrap_res = run_cli_json(
-            "refine_controller.py",
+            "autorefine.py", "session",
             "check",
             "--session-dir", session_dir,
             "--for-wave",
@@ -61,8 +62,9 @@ class RefineControllerCliTests(unittest.TestCase):
         repo_dir = os.path.dirname(os.path.dirname(config_path))
         proto_html = write_text(os.path.join(repo_dir, "proto.html"), "<p>Proto</p>")
         boot = run_cli_json(
-            "refine_controller.py",
-            "bootstrap-session",
+            "autorefine.py",
+            "session",
+            "bootstrap",
             "--config", config_path,
             "--runs-root", os.path.join(repo_dir, ".auto-refine", "runs"),
             "--task", "convert",
@@ -74,7 +76,7 @@ class RefineControllerCliTests(unittest.TestCase):
         )
         session_dir = boot["session_dir"]
         run_cli_json(
-            "refine_controller.py",
+            "autorefine.py", "session",
             "record-round",
             "--session-dir", session_dir,
             "--wave", "1",
@@ -84,7 +86,7 @@ class RefineControllerCliTests(unittest.TestCase):
         )
         write_text(os.path.join(session_dir, "behaviors.json"), "{corrupted json")
 
-        proc = run_cli("refine_controller.py", "check", "--session-dir", session_dir, "--for-wave")
+        proc = run_cli("autorefine.py", "session", "check", "--session-dir", session_dir, "--for-wave")
         self.assertNotEqual(proc.returncode, 10)
         self.assertNotEqual(proc.returncode, 0)
         self.assertEqual(proc.returncode, 2)
@@ -93,8 +95,9 @@ class RefineControllerCliTests(unittest.TestCase):
         config_path = self.builder.project()
         repo_dir = os.path.dirname(os.path.dirname(config_path))
         boot = run_cli_json(
-            "refine_controller.py",
-            "bootstrap-session",
+            "autorefine.py",
+            "session",
+            "bootstrap",
             "--config", config_path,
             "--runs-root", os.path.join(repo_dir, ".auto-refine", "runs"),
             "--task", "task",
@@ -105,21 +108,22 @@ class RefineControllerCliTests(unittest.TestCase):
         session_dir = boot["session_dir"]
 
         run_cli_json(
-            "session_brief.py",
-            "init",
+            "autorefine.py",
+            "session",
+            "init-brief",
             "--session-dir", session_dir,
             "--destination-platform", "Android",
             "--destination-version", "16",
         )
         run_cli_json(
-            "session_brief.py",
+            "autorefine.py", "session",
             "check-capabilities",
             "--session-dir", session_dir,
             "--skip-live-doctor",
             expect_rc=2,
         )
 
-        proc = run_cli("refine_controller.py", "check", "--session-dir", session_dir, "--for-wave")
+        proc = run_cli("autorefine.py", "session", "check", "--session-dir", session_dir, "--for-wave")
         self.assertNotEqual(proc.returncode, 0)
         self.assertNotEqual(proc.returncode, 10)
         self.assertEqual(proc.returncode, 2)
@@ -130,8 +134,9 @@ class RefineControllerCliTests(unittest.TestCase):
         os.makedirs(session_dir)
 
         evaluation = run_cli_json(
-            "refine_controller.py",
-            "init",
+            "autorefine.py",
+            "session",
+            "init-state",
             "--session-dir", session_dir,
             "--mode", "until",
             "--until", "2026-12-21T13:00:00Z",
@@ -150,8 +155,9 @@ class RefineControllerCliTests(unittest.TestCase):
         repo_dir = self.builder.path("scratch_repo")
         proto_html = write_text(os.path.join(repo_dir, "wireframe.html"), "<p>Wireframe</p>")
         boot = run_cli_json(
-            "refine_controller.py",
-            "bootstrap-session",
+            "autorefine.py",
+            "session",
+            "bootstrap",
             "--allow-pending-config",
             "--config", os.path.join(repo_dir, ".auto-refine", "config.json"),
             "--runs-root", os.path.join(repo_dir, ".auto-refine", "runs"),
@@ -168,7 +174,7 @@ class RefineControllerCliTests(unittest.TestCase):
             "--now", "2026-12-21T06:30:00Z",
         )
         check_res = run_cli_json(
-            "refine_controller.py",
+            "autorefine.py", "session",
             "check",
             "--session-dir", boot["session_dir"],
             "--for-wave",
@@ -181,8 +187,9 @@ class RefineControllerCliTests(unittest.TestCase):
         session_dir = self.builder.path("session")
         os.makedirs(session_dir)
         run_cli_json(
-            "refine_controller.py",
-            "init",
+            "autorefine.py",
+            "session",
+            "init-state",
             "--session-dir", session_dir,
             "--mode", "until",
             "--until", "2026-12-21T13:00:00Z",
@@ -191,7 +198,7 @@ class RefineControllerCliTests(unittest.TestCase):
             "--now", "2026-12-21T12:00:00Z",
         )
         proc = run_cli(
-            "refine_controller.py",
+            "autorefine.py", "session",
             "extend",
             "--session-dir", session_dir,
             "--until", "2026-12-21T12:30:00Z",
@@ -205,8 +212,9 @@ class RefineControllerCliTests(unittest.TestCase):
         runs_root = os.path.join(repo_dir, ".auto-refine", "runs")
 
         boot_mac = run_cli_json(
-            "refine_controller.py",
-            "bootstrap-session",
+            "autorefine.py",
+            "session",
+            "bootstrap",
             "--config", config_path,
             "--runs-root", runs_root,
             "--task", "mac-polish",
@@ -214,8 +222,9 @@ class RefineControllerCliTests(unittest.TestCase):
             "--rounds", "1",
         )
         boot_ios = run_cli_json(
-            "refine_controller.py",
-            "bootstrap-session",
+            "autorefine.py",
+            "session",
+            "bootstrap",
             "--config", config_path,
             "--runs-root", runs_root,
             "--task", "ios-polish",
@@ -225,16 +234,16 @@ class RefineControllerCliTests(unittest.TestCase):
         )
 
         # Two unfinalized sessions make unqualified CWD resolution fail closed with exit 2.
-        ambig = run_cli("refine_controller.py", "check", "--for-wave", cwd=repo_dir)
+        ambig = run_cli("autorefine.py", "session", "check", "--for-wave", cwd=repo_dir)
         self.assertEqual(ambig.returncode, 2, ambig.stderr)
         self.assertIn("Multiple unfinalized sessions", ambig.stderr)
 
         # Finalizing both sessions marks state.json finalized_at and blocks unqualified check.
-        run_cli_json("refine_controller.py", "finalize-session", "--session-dir", boot_mac["session_dir"], "--no-serve")
-        run_cli_json("refine_controller.py", "finalize-session", "--session-dir", boot_ios["session_dir"], "--no-serve")
+        run_cli_json("autorefine.py", "session", "finalize", "--session-dir", boot_mac["session_dir"], "--no-serve")
+        run_cli_json("autorefine.py", "session", "finalize", "--session-dir", boot_ios["session_dir"], "--no-serve")
         self.assertIn("finalized_at", read_json(boot_ios["state_path"]))
 
-        closed = run_cli("refine_controller.py", "check", "--for-wave", cwd=repo_dir)
+        closed = run_cli("autorefine.py", "session", "check", "--for-wave", cwd=repo_dir)
         self.assertEqual(closed.returncode, 2, closed.stderr)
         self.assertIn("already finalized", closed.stderr)
 
@@ -242,8 +251,9 @@ class RefineControllerCliTests(unittest.TestCase):
         config_path = self.builder.project("start_round_repo")
         repo_dir = os.path.dirname(os.path.dirname(config_path))
         boot = run_cli_json(
-            "refine_controller.py",
-            "bootstrap-session",
+            "autorefine.py",
+            "session",
+            "bootstrap",
             "--config", config_path,
             "--runs-root", os.path.join(repo_dir, ".auto-refine", "runs"),
             "--task", "polish",
@@ -255,7 +265,7 @@ class RefineControllerCliTests(unittest.TestCase):
         state_path = boot["state_path"]
 
         minimal = run_cli_json(
-            "refine_controller.py",
+            "autorefine.py", "session",
             "start-round",
             "--session-dir", session_dir,
             "--round-id", "round_minimal",
@@ -267,7 +277,7 @@ class RefineControllerCliTests(unittest.TestCase):
         self.assertNotIn("run_dir", minimal)
 
         with_meta = run_cli_json(
-            "refine_controller.py",
+            "autorefine.py", "session",
             "start-round",
             "--session-dir", session_dir,
             "--round-id", "round_with_edge",

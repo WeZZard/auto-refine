@@ -42,7 +42,7 @@ class PrepareAuditJobsCliTests(unittest.TestCase):
         )
 
         with mock.patch.dict(os.environ, {"AUTO_REFINE_QUEUE_ROOT": os.path.join(tmp, "queues")}):
-            proc = run_cli("prepare_audit_jobs.py", "--run-dir", run_dir)
+            proc = run_cli("autorefine.py", "capture", "slice", "--run-dir", run_dir)
         self.assertNotIn("Traceback", proc.stderr)
         if proc.returncode == 0:
             plan_native = read_json(os.path.join(run_dir, "audit_plan.json"))
@@ -77,7 +77,7 @@ class PrepareAuditJobsCliTests(unittest.TestCase):
         )
 
         with mock.patch.dict(os.environ, {"AUTO_REFINE_QUEUE_ROOT": os.path.join(tmp, "queues")}):
-            proc = run_cli("prepare_audit_jobs.py", "--run-dir", run_dir)
+            proc = run_cli("autorefine.py", "capture", "slice", "--run-dir", run_dir)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         plan = read_json(os.path.join(run_dir, "audit_plan.json"))
         self.assertEqual(plan["case_count"], 1)

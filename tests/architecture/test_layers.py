@@ -1,4 +1,4 @@
-"""Tests enforcing the layered dependency order across _autorefine subpackages."""
+"""Tests enforcing the flat module layout and acyclic dependency ranks across _autorefine."""
 
 from __future__ import annotations
 
@@ -10,15 +10,15 @@ from tests.support.files import read_text
 from tests.support.paths import AUTOREFINE_DIR, REPO_ROOT, SCRIPTS_DIR
 
 LAYER_RANK: dict[str, int] = {
-    "common": 0,  # Shared file I/O, hashing, time, slugs, image checks, and path boundaries.
-    "ledger": 1,  # Behavior ledger and plain-language validation depending only on common.
-    "capture": 1,  # Recording, probes, frame slicing, integrity checks, and work queues.
-    "map": 2,  # Exploration map state and step-level interaction pair verdicts.
-    "session": 3,  # Project config, brief, source locking, guidelines, capabilities, and pacing.
-    "audit": 4,  # Single-app and paired audit job planning, prompts, and judge reconciliation.
-    "report": 4,  # Offline HTML and Markdown comparison report builder and HTTP report server.
-    "workflows": 5,  # Cross-domain orchestration such as session finalization and prototype re-sync.
-    "cli": 6,  # Command-line argument parsing, sub-command dispatch, and JSON printing.
+    "primitives": 0,       # Shared file I/O, locking, hashing, time, slugs, image checks, and path boundaries.
+    "ledgers": 1,          # behaviors.json and defects.json ledgers and plain-language validation.
+    "work_queue": 1,       # Machine-local FIFO test queue and per-target merge queue.
+    "exploration_map": 2,  # exploration_map.json v2 single-root state graph and status guards.
+    "slicer": 2,           # RunManifestStore, capture integrity checks, decoded frame table, and slicing.
+    "capture": 3,          # iOS/macOS probe builds, doctor diagnostics, recording, and workspace staging.
+    "session": 3,          # Project config, brief, source locking, guidelines, capabilities, baselines, and pacing.
+    "audit": 4,            # Blind observer/judge prompt generation, frame staging, and verdict reconciliation.
+    "report": 4,           # Versioned offline HTML/Markdown report builder, HTTP Range hub, and session finalization.
 }
 
 STATIC_ASSET_DIRS = frozenset({"templates"})
@@ -34,11 +34,9 @@ def _iter_py_files(root: str) -> list[str]:
     return sorted(found)
 
 
-def _iter_autorefine_targets(tree: ast.AST, rel_parts: list[str]) -> list[tuple[int, str]]:
-    """Extract `(lineno, subpackage)` for every `_autorefine.<subpackage>` import in `tree`."""
+def _iter_autorefine_targets(tree: ast.AST) -> list[tuple[int, str]]:
+    """Extract `(lineno, module_name)` for every `_autorefine.<module>` import in `tree`."""
     targets: list[tuple[int, str]] = []
-    curr_pkg = ("_autorefine", *rel_parts[:-1])
-
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
@@ -55,73 +53,62 @@ def _iter_autorefine_targets(tree: ast.AST, rel_parts: list[str]) -> list[tuple[
                     parts = node.module.split(".")
                     if parts[0] == "_autorefine" and len(parts) >= 2:
                         targets.append((node.lineno, parts[1]))
-            elif level > 0 and level <= len(curr_pkg):
-                base = curr_pkg[: len(curr_pkg) - (level - 1)]
+            elif level == 1:
                 if node.module:
-                    full = (*base, *node.module.split("."))
-                    if len(full) >= 2 and full[0] == "_autorefine":
-                        targets.append((node.lineno, full[1]))
-                elif base == ("_autorefine",):
+                    targets.append((node.lineno, node.module.split(".")[0]))
+                else:
                     for alias in node.names:
                         targets.append((node.lineno, alias.name))
-                elif len(base) >= 2 and base[0] == "_autorefine":
-                    targets.append((node.lineno, base[1]))
-
     return targets
 
 
 class LayerArchitectureTests(unittest.TestCase):
-    def test_autorefine_subpackages_are_all_ranked(self) -> None:
-        unknown_dirs: list[str] = []
+    def test_autorefine_is_flat_and_every_module_is_ranked(self) -> None:
+        unexpected_dirs: list[str] = []
         python_in_static: list[str] = []
+        found_modules: set[str] = set()
 
         for entry in sorted(os.listdir(AUTOREFINE_DIR)):
-            if entry == "__pycache__":
+            if entry == "__pycache__" or entry == "adapter_runtime.json":
                 continue
             full = os.path.join(AUTOREFINE_DIR, entry)
-            if not os.path.isdir(full):
-                continue
-            if entry in STATIC_ASSET_DIRS:
-                python_in_static.extend(
-                    os.path.relpath(p, REPO_ROOT) for p in _iter_py_files(full)
-                )
-            elif entry not in LAYER_RANK:
-                unknown_dirs.append(entry)
+            if os.path.isdir(full):
+                if entry in STATIC_ASSET_DIRS:
+                    python_in_static.extend(os.path.relpath(p, REPO_ROOT) for p in _iter_py_files(full))
+                else:
+                    unexpected_dirs.append(entry)
+            elif entry.endswith(".py") and entry != "__init__.py":
+                found_modules.add(os.path.splitext(entry)[0])
 
         self.assertEqual(python_in_static, [], f"Static asset folder must contain no Python: {python_in_static}")
-        self.assertEqual(unknown_dirs, [], f"Unranked _autorefine subpackages: {unknown_dirs}")
+        self.assertEqual(unexpected_dirs, [], f"Nested subpackages are forbidden in flat _autorefine: {unexpected_dirs}")
+        self.assertEqual(found_modules, set(LAYER_RANK), f"_autorefine modules must match LAYER_RANK")
 
-    def test_cross_package_imports_follow_layer_ranks(self) -> None:
+    def test_cross_module_imports_follow_layer_ranks(self) -> None:
         unknown_imports: list[str] = []
         rank_violations: list[str] = []
 
         for py_path in _iter_py_files(AUTOREFINE_DIR):
             rel = os.path.relpath(py_path, REPO_ROOT)
-            rel_parts = os.path.relpath(py_path, AUTOREFINE_DIR).split(os.sep)
+            stem = os.path.splitext(os.path.basename(py_path))[0]
+            src_mod = None if stem == "__init__" else stem
             tree = ast.parse(read_text(py_path), filename=rel)
 
-            src_pkg: str | None = None
-            if len(rel_parts) >= 2:
-                src_pkg = rel_parts[0]
-                if src_pkg not in LAYER_RANK:
-                    unknown_imports.append(f"{rel} resides in unranked subpackage '{src_pkg}'")
+            for lineno, dst_mod in _iter_autorefine_targets(tree):
+                if dst_mod in STATIC_ASSET_DIRS:
                     continue
-
-            for lineno, dst_pkg in _iter_autorefine_targets(tree, rel_parts):
-                if dst_pkg in STATIC_ASSET_DIRS:
+                if dst_mod not in LAYER_RANK:
+                    unknown_imports.append(f"{rel}:{lineno} imports unknown module '_autorefine.{dst_mod}'")
                     continue
-                if dst_pkg not in LAYER_RANK:
-                    unknown_imports.append(f"{rel}:{lineno} imports unknown subpackage '_autorefine.{dst_pkg}'")
-                    continue
-                if src_pkg is None:
-                    rank_violations.append(f"{rel}:{lineno} (_autorefine.__init__ -> {dst_pkg})")
-                elif dst_pkg != src_pkg and LAYER_RANK[dst_pkg] >= LAYER_RANK[src_pkg]:
+                if src_mod is None:
+                    rank_violations.append(f"{rel}:{lineno} (_autorefine.__init__ -> {dst_mod})")
+                elif dst_mod != src_mod and LAYER_RANK[dst_mod] >= LAYER_RANK[src_mod]:
                     rank_violations.append(
-                        f"{rel}:{lineno} ({src_pkg}[rank {LAYER_RANK[src_pkg]}] -> "
-                        f"{dst_pkg}[rank {LAYER_RANK[dst_pkg]}])"
+                        f"{rel}:{lineno} ({src_mod}[rank {LAYER_RANK[src_mod]}] -> "
+                        f"{dst_mod}[rank {LAYER_RANK[dst_mod]}])"
                     )
 
-        self.assertEqual(unknown_imports, [], f"Unknown _autorefine subpackages: {unknown_imports}")
+        self.assertEqual(unknown_imports, [], f"Unknown _autorefine modules: {unknown_imports}")
         self.assertEqual(rank_violations, [], f"_autorefine layer violations: {rank_violations}")
 
     def test_scripts_do_not_import_importlib(self) -> None:

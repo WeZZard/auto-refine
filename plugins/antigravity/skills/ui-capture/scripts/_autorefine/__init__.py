@@ -2,4 +2,4 @@
 
 from __future__ import annotations
 
-__all__ = ["common", "session", "ledger", "map", "capture", "audit", "report"]
+__all__ = ["primitives", "ledgers", "work_queue", "exploration_map", "slicer", "capture", "session", "audit", "report"]

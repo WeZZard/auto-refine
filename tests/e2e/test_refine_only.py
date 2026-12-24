@@ -17,7 +17,7 @@ class RefineOnlyWorkflowTests(unittest.TestCase):
         cfg_ref = os.path.join(ref_repo, ".auto-refine", "config.json")
 
         run_cli_json(
-            "refine_controller.py",
+            "autorefine.py", "session",
             "init-config",
             "--config", cfg_ref,
             "--app-name", "SoloApp",
@@ -27,8 +27,9 @@ class RefineOnlyWorkflowTests(unittest.TestCase):
             "--full-test-command", "true",
         )
         boot_ref = run_cli_json(
-            "refine_controller.py",
-            "bootstrap-session",
+            "autorefine.py",
+            "session",
+            "bootstrap",
             "--config", cfg_ref,
             "--runs-root", os.path.join(ref_repo, ".auto-refine", "runs"),
             "--project-path", ref_repo,
@@ -42,14 +43,14 @@ class RefineOnlyWorkflowTests(unittest.TestCase):
 
         ref_sdir = boot_ref["session_dir"]
         ref_map = boot_ref["exploration_map_path"]
-        run_cli_json("exploration_map.py", "upsert-node", "--map", ref_map, "--node-id", "s0", "--screen", "home", "--title", "Home")
+        run_cli_json("autorefine.py", "exploration-map", "upsert-node", "--map", ref_map, "--node-id", "s0", "--screen", "home", "--title", "Home")
         run_cli_json(
-            "exploration_map.py", "upsert-edge",
+            "autorefine.py", "exploration-map", "upsert-edge",
             "--map", ref_map, "--edge-id", "e0", "--kind", "launch", "--from-node", "entry", "--to-node", "s0",
             "--status", "passed",
         )
         run_cli_json(
-            "refine_controller.py",
+            "autorefine.py", "session",
             "record-round",
             "--session-dir", ref_sdir,
             "--wave", "1",
@@ -61,7 +62,7 @@ class RefineOnlyWorkflowTests(unittest.TestCase):
         )
 
         chk_ref = run_cli_json(
-            "refine_controller.py",
+            "autorefine.py", "session",
             "check",
             "--session-dir", ref_sdir,
             "--for-wave",
@@ -70,6 +71,6 @@ class RefineOnlyWorkflowTests(unittest.TestCase):
         self.assertEqual(chk_ref["action"], "wrap_up")
         self.assertNotIn("completion_status", chk_ref)
 
-        rep_ref = run_cli_json("build_report.py", "--session-dir", ref_sdir)
+        rep_ref = run_cli_json("autorefine.py", "report", "build", "--session-dir", ref_sdir)
         html_ref = read_text(rep_ref["index_html"])
         self.assertNotIn("ar-source-context-script", html_ref)

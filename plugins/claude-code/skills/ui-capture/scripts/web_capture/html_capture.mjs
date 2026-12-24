@@ -132,7 +132,7 @@ function resolveValidatedHtmlUrl(rawHtml, specDir, sessionDir) {
   if (sessionDir) {
     const lockManifestPath = path.join(path.resolve(sessionDir), 'source', 'lock_manifest.json');
     if (!fs.existsSync(lockManifestPath)) {
-      throw new Error(`Locked source manifest not found at '${lockManifestPath}'. Run session_brief.py lock-source first.`);
+      throw new Error(`Locked source manifest not found at '${lockManifestPath}'. Run autorefine.py session lock-source first.`);
     }
     const lockMeta = JSON.parse(fs.readFileSync(lockManifestPath, 'utf8'));
     const lockedRoot = fs.realpathSync(lockMeta.locked_path);

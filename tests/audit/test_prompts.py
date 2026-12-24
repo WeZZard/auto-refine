@@ -7,7 +7,7 @@ import os
 import unittest
 
 from _autorefine.audit import fence_untrusted_evidence
-from _autorefine.audit.paired_audit import MAX_INLINE_GUIDELINE_CHARS, format_guidelines_block
+from _autorefine.audit import MAX_INLINE_GUIDELINE_CHARS, format_guidelines_block
 from _autorefine.session import save_guideline_page
 from tests.support.builders import SessionBuilder
 from tests.support.files import make_temp_dir, read_json, read_text

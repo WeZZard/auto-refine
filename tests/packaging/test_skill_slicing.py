@@ -1,4 +1,4 @@
-"""Tests for manifest-driven per-skill slicing and standalone entrypoint imports."""
+"""Tests for manifest-driven per-skill slicing and standalone packaged autorefine.py execution."""
 
 from __future__ import annotations
 
@@ -38,41 +38,25 @@ class SkillSlicingTests(unittest.TestCase):
                             f"Missing nested manifest script {nested} in {platform}/{skill_name}",
                         )
 
-    def test_autorefine_subpackages_match_manifest_plus_cli(self) -> None:
+    def test_autorefine_flat_modules_and_templates_match_manifest(self) -> None:
         for platform in PLATFORMS:
             for skill_name, spec in _load_skills_manifest().items():
                 with self.subTest(platform=platform, skill=skill_name):
                     ar_root = os.path.join(PLUGINS_DIR, platform, "skills", skill_name, "scripts", "_autorefine")
-                    expected_pkgs = sorted([*spec["packages"], "cli"])
-                    actual_pkgs = sorted(
+                    expected_py = sorted(["__init__.py", *(f"{m}.py" for m in spec["modules"])])
+                    actual_py = sorted(
+                        fn
+                        for fn in os.listdir(ar_root)
+                        if fn.endswith(".py") and os.path.isfile(os.path.join(ar_root, fn))
+                    )
+                    self.assertEqual(actual_py, expected_py)
+                    actual_dirs = sorted(
                         d
                         for d in os.listdir(ar_root)
                         if os.path.isdir(os.path.join(ar_root, d)) and d != "__pycache__"
                     )
-                    self.assertEqual(actual_pkgs, expected_pkgs)
-
-    def test_cli_subpackage_matches_manifest_python_entrypoints(self) -> None:
-        for platform in PLATFORMS:
-            for skill_name, spec in _load_skills_manifest().items():
-                with self.subTest(platform=platform, skill=skill_name):
-                    cli_root = os.path.join(
-                        PLUGINS_DIR,
-                        platform,
-                        "skills",
-                        skill_name,
-                        "scripts",
-                        "_autorefine",
-                        "cli",
-                    )
-                    expected_cli = sorted(
-                        ["__init__.py", *(s for s in spec["scripts"] if "/" not in s and s.endswith(".py"))]
-                    )
-                    actual_cli = sorted(
-                        fn
-                        for fn in os.listdir(cli_root)
-                        if os.path.isfile(os.path.join(cli_root, fn)) and not fn.startswith(".")
-                    )
-                    self.assertEqual(actual_cli, expected_cli)
+                    expected_dirs = ["templates"] if spec.get("include_templates") else []
+                    self.assertEqual(actual_dirs, expected_dirs)
 
     def test_references_match_manifest(self) -> None:
         for platform in PLATFORMS:
@@ -109,69 +93,43 @@ class SkillSlicingTests(unittest.TestCase):
 
         self.assertEqual(shipped_fixtures, [], f"Test fixtures leaked into plugins/: {shipped_fixtures}")
 
-    def test_generated_entrypoints_run_help_without_pythonpath(self) -> None:
+    def test_packaged_autorefine_runs_help_and_work_queue_without_pythonpath(self) -> None:
         clean_env = {"PATH": os.environ["PATH"]}
         for platform in PLATFORMS:
             for skill_name, spec in _load_skills_manifest().items():
-                scripts_root = os.path.join(PLUGINS_DIR, platform, "skills", skill_name, "scripts")
-                py_entrypoints = sorted(s for s in spec["scripts"] if "/" not in s and s.endswith(".py"))
-                for script_name in py_entrypoints:
-                    with self.subTest(platform=platform, skill=skill_name, script=script_name):
-                        proc = subprocess.run(
-                            [sys.executable, os.path.join(scripts_root, script_name), "--help"],
-                            env=clean_env,
-                            capture_output=True,
-                            text=True,
-                            check=False,
-                        )
-                        self.assertEqual(
-                            proc.returncode,
-                            0,
-                            f"{platform}/{skill_name}/scripts/{script_name} --help failed:\n{proc.stderr}",
-                        )
-
-    def test_packaged_internal_work_queue_bootstraps_without_pythonpath(self) -> None:
-        clean_env = {"PATH": os.environ["PATH"]}
-
-        for platform in PLATFORMS:
-            for skill_name, spec in _load_skills_manifest().items():
-                if "capture" not in spec["packages"]:
-                    continue
-                internal_wq = os.path.join(
-                    PLUGINS_DIR,
-                    platform,
-                    "skills",
-                    skill_name,
-                    "scripts",
-                    "_autorefine",
-                    "capture",
-                    "work_queue.py",
-                )
-                self.assertTrue(os.path.isfile(internal_wq), f"Missing internal work_queue.py at {internal_wq}")
-                with self.subTest(platform=platform, skill=skill_name):
+                cli_path = os.path.join(PLUGINS_DIR, platform, "skills", skill_name, "scripts", "autorefine.py")
+                with self.subTest(platform=platform, skill=skill_name, check="root-help"):
                     proc = subprocess.run(
-                        [sys.executable, internal_wq],
+                        [sys.executable, cli_path, "--help"],
                         env=clean_env,
                         capture_output=True,
                         text=True,
                         check=False,
                     )
-                    self.assertEqual(
-                        proc.returncode,
-                        2,
-                        f"{platform}/{skill_name} work_queue.py failed bootstrap:\n{proc.stderr}",
-                    )
-                    self.assertNotIn("ModuleNotFoundError", proc.stderr)
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                if "work_queue" in spec["modules"]:
+                    with self.subTest(platform=platform, skill=skill_name, check="work-queue-help"):
+                        proc_wq = subprocess.run(
+                            [sys.executable, cli_path, "work-queue", "--help"],
+                            env=clean_env,
+                            capture_output=True,
+                            text=True,
+                            check=False,
+                        )
+                        self.assertEqual(proc_wq.returncode, 0, proc_wq.stderr)
 
-        # Verify an actual packaged work_queue.py CLI run executes end-to-end without PYTHONPATH.
+        # Verify an actual packaged `autorefine.py work-queue run` executes end-to-end without PYTHONPATH.
         queue_root = make_temp_dir(self)
-        first_platform = PLATFORMS[0]
-        packaged_wq = os.path.join(
-            PLUGINS_DIR, first_platform, "skills", "ui-capture", "scripts", "work_queue.py"
+        packaged_cli = os.path.join(
+            PLUGINS_DIR, PLATFORMS[0], "skills", "ui-capture", "scripts", "autorefine.py"
         )
         run_env = {"PATH": os.environ["PATH"], "AUTO_REFINE_QUEUE_ROOT": queue_root}
         run_proc = subprocess.run(
-            [sys.executable, packaged_wq, "run", "--label", "packaged-smoke", "--", sys.executable, "-c", "print('PACKAGED_OK')"],
+            [
+                sys.executable, packaged_cli, "work-queue", "run",
+                "--label", "packaged-smoke", "--",
+                sys.executable, "-c", "print('PACKAGED_OK')",
+            ],
             env=run_env,
             capture_output=True,
             text=True,

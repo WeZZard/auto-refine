@@ -41,7 +41,7 @@ class VerifyCaptureIntegrityCliTests(unittest.TestCase):
             ],
         )
         payload = run_cli_json(
-            "verify_capture_integrity.py",
+            "autorefine.py", "capture",
             "check-inputs",
             "--input-events", bad_events,
             "--probe-jsonl", probe_file,
@@ -55,7 +55,7 @@ class VerifyCaptureIntegrityCliTests(unittest.TestCase):
         green_mp4 = make_solid_mp4(os.path.join(tmp, "green.mp4"), color="green")
         red_png = make_png(os.path.join(tmp, "red.png"), color="red")
         payload = run_cli_json(
-            "verify_capture_integrity.py",
+            "autorefine.py", "capture",
             "check-stale",
             "--video", green_mp4,
             "--reference-image", red_png,
@@ -69,7 +69,7 @@ class VerifyCaptureIntegrityCliTests(unittest.TestCase):
         green_mp4 = make_solid_mp4(os.path.join(tmp, "green.mp4"), color="green")
         green_png = make_png(os.path.join(tmp, "green.png"), color="green")
         payload = run_cli_json(
-            "verify_capture_integrity.py",
+            "autorefine.py", "capture",
             "check-stale",
             "--video", green_mp4,
             "--reference-image", green_png,
@@ -106,7 +106,7 @@ class VerifyCaptureIntegrityCliTests(unittest.TestCase):
             ],
         )
         payload = run_cli_json(
-            "verify_capture_integrity.py",
+            "autorefine.py", "capture",
             "check-inputs",
             "--input-events", events_file,
             "--probe-jsonl", probe_file,

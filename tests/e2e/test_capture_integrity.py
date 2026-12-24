@@ -35,7 +35,7 @@ class CaptureIntegrityWorkflowTests(unittest.TestCase):
         )
 
         valid_inputs = run_cli_json(
-            "verify_capture_integrity.py", "check-inputs",
+            "autorefine.py", "capture", "check-inputs",
             "--input-events", events_file, "--probe-jsonl", probe_file,
         )
         self.assertTrue(valid_inputs["ok"])
@@ -45,21 +45,21 @@ class CaptureIntegrityWorkflowTests(unittest.TestCase):
             [{"t": 105.1, "phase": "test", "class": "pointer", "path": "accessibility", "target": "AXPress button", "result": "ok"}],
         )
         rejected_inputs = run_cli_json(
-            "verify_capture_integrity.py", "check-inputs",
+            "autorefine.py", "capture", "check-inputs",
             "--input-events", bad_events, "--probe-jsonl", probe_file,
             expect_rc=18,
         )
         self.assertFalse(rejected_inputs["ok"])
 
         fresh_video = run_cli_json(
-            "verify_capture_integrity.py", "check-stale",
+            "autorefine.py", "capture", "check-stale",
             "--video", green_mp4, "--reference-image", green_png,
             expect_rc=0,
         )
         self.assertTrue(fresh_video["ok"])
 
         stale_video = run_cli_json(
-            "verify_capture_integrity.py", "check-stale",
+            "autorefine.py", "capture", "check-stale",
             "--video", green_mp4, "--reference-image", red_png,
             expect_rc=19,
         )

@@ -5,9 +5,9 @@ from __future__ import annotations
 import os
 import unittest
 
-from _autorefine.map import upsert_edge, upsert_node
+from _autorefine.exploration_map import upsert_edge, upsert_node
 from _autorefine.session import record_round_state
-from _autorefine.workflows import InvalidMapError, finalize_session
+from _autorefine.report import InvalidMapError, finalize_session
 
 from tests.support.builders import SessionBuilder, controller_args
 from tests.support.files import make_temp_dir, read_json, write_json

@@ -17,7 +17,7 @@ from _autorefine.session import (
     record_round_state,
     start_round_state,
 )
-from _autorefine.session.controller import SessionController
+from _autorefine.session import SessionController
 
 from tests.support.builders import SessionBuilder, controller_args
 from tests.support.files import make_temp_dir, read_json, write_json, write_text
@@ -27,7 +27,7 @@ def _init_state_file(session_dir: str, *argv: str) -> str:
     os.makedirs(session_dir, exist_ok=True)
     state_path = os.path.join(session_dir, "state.json")
     state, _ = build_initial_state(
-        controller_args("init", "--session-dir", session_dir, *argv),
+        controller_args("init-state", "--session-dir", session_dir, *argv),
         state_path,
     )
     return write_json(state_path, state)
@@ -78,7 +78,7 @@ class SessionPacingTests(unittest.TestCase):
 
         boot = bootstrap_session_state(
             controller_args(
-                "bootstrap-session",
+                "bootstrap",
                 "--allow-pending-config",
                 "--config", os.path.join(repo_dir, ".auto-refine", "config.json"),
                 "--runs-root", os.path.join(repo_dir, ".auto-refine", "runs"),
@@ -217,7 +217,7 @@ class SessionPacingTests(unittest.TestCase):
         proto_html = write_text(os.path.join(repo_dir, "wireframe.html"), "<p>Wireframe</p>")
         boot = bootstrap_session_state(
             controller_args(
-                "bootstrap-session",
+                "bootstrap",
                 "--allow-pending-config",
                 "--config", cfg_path,
                 "--runs-root", os.path.join(repo_dir, ".auto-refine", "runs"),

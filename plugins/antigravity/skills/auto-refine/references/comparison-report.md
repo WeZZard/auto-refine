@@ -1,4 +1,4 @@
-# Offline Before / After Comparison Report (`build_report.py` & `defects.py`)
+# Offline Before / After Comparison Report (`autorefine.py report build` & `autorefine.py defects`)
 
 Every `auto-refine` session produces a **100% offline, self-contained comparison deliverable** under `<session_dir>/report/` built from `exploration_map.json`, `behaviors.json`, `defects.json`, `brief.json`, and committed baseline divergences.
 
@@ -7,23 +7,23 @@ Every `auto-refine` session produces a **100% offline, self-contained comparison
 To ensure clean Before/After comparisons survive intermediate retries and raw-frame pruning:
 
 1. **Initial Edge Capture (First Capture Only):**
-   - Immediately after the first verified capture of an edge, attach `initial_capture` (and `source_capture` when comparing against a prototype) via `exploration_map.py record-capture`. `initial_capture` is preserved across retries unless `--overwrite` is passed.
+   - Immediately after the first verified capture of an edge, attach `initial_capture` (and `source_capture` when comparing against a prototype) via `autorefine.py exploration-map record-capture`. `initial_capture` is preserved across retries unless `--overwrite` is passed.
 
    ```bash
-   python3 "$SKILL_SCRIPTS/exploration_map.py" record-capture \
+   python3 "$SKILL_SCRIPTS/autorefine.py exploration-map" record-capture \
      --map "$session_dir/exploration_map.json" \
      --edge-id "e1" --slot initial_capture \
      --capture-json '{"run_dir":"run-1","case_id":"e1","frames":["run-1/slices/e1/window_1/frame_00010.png"],"settled_frame":"run-1/slices/e1/window_1/frame_00010.png"}'
    ```
 
-2. **Per-Defect Before Evidence (`defects.py record` Before Editing Code):**
+2. **Per-Defect Before Evidence (`autorefine.py defects record` Before Editing Code):**
    - When `visual-auditor` or `behavior-judge` confirms a defect, record it in `<session_dir>/defects.json` immediately before changing product code, referencing every affected `--node-ids`, `--edge-ids`, and `--behavior-ids`:
    - For **static** defects (`--category static`): attach `--before-frame`, `--before-annotations-json`, and a plain-language `--before-note` describing only visible UI behavior.
    - For **motion** defects (`--category motion`): attach both a freeze-frame (`--before-frame`) and the recorded video clip window (`--before-video`, `--before-start`, `--before-end`).
    - Attach `--source-frame` when comparing against a prototype so the offline report renders a 3-up `Prototype | Before | After` view.
 
    ```bash
-   python3 "$SKILL_SCRIPTS/defects.py" record \
+   python3 "$SKILL_SCRIPTS/autorefine.py defects" record \
      --session-dir "$session_dir" \
      --defect-id "toolbar_clip" \
      --round-id "round_01" --wave 1 \
@@ -41,7 +41,7 @@ To ensure clean Before/After comparisons survive intermediate retries and raw-fr
    - Then attach `final_capture` and set the edge `passed` on `exploration_map.json`:
 
    ```bash
-   python3 "$SKILL_SCRIPTS/defects.py" record \
+   python3 "$SKILL_SCRIPTS/autorefine.py defects" record \
      --session-dir "$session_dir" \
      --defect-id "toolbar_clip" \
      --status fixed \
@@ -50,22 +50,22 @@ To ensure clean Before/After comparisons survive intermediate retries and raw-fr
      --fix-summary "Switch toolbar stack spacing to compact breakpoint below 820pt." \
      --changed-files "Sources/DetailToolbarView.swift"
 
-   python3 "$SKILL_SCRIPTS/exploration_map.py" record-capture \
+   python3 "$SKILL_SCRIPTS/autorefine.py exploration-map" record-capture \
      --map "$session_dir/exploration_map.json" \
      --edge-id "e2" --slot final_capture \
      --capture "run-3/slices/e2/visual/frame_00070.png"
 
-   python3 "$SKILL_SCRIPTS/exploration_map.py" set-edge-status \
+   python3 "$SKILL_SCRIPTS/autorefine.py exploration-map" set-edge-status \
      --map "$session_dir/exploration_map.json" \
      --edge-id "e2" --status passed
    ```
 
 ## 2. Building the Offline Report & Streaming Hub
 
-Run `build_report.py` at every wave checkpoint and during final wrap-up:
+Run `autorefine.py report build` at every wave checkpoint and during final wrap-up:
 
 ```bash
-python3 "$SKILL_SCRIPTS/build_report.py" --session-dir "$session_dir"
+python3 "$SKILL_SCRIPTS/autorefine.py report build" --session-dir "$session_dir"
 ```
 
 Outputs under `<session_dir>/report/` (staged into an immutable generation directory `report/generations/<gen_id>/` and committed atomically via a pure JSON pointer `report/current.json` with zero symlinks, so any mid-build failure leaves the previously published report and its media completely intact):
@@ -79,7 +79,7 @@ Outputs under `<session_dir>/report/` (staged into an immutable generation direc
 Start or reuse the per-project HTTP Range streaming hub via (which resolves `report/current.json` dynamically and computes file metadata via `os.fstat()` on the opened file descriptor):
 
 ```bash
-python3 <scripts_dir>/serve_reports.py ensure \
+python3 <scripts_dir>/autorefine.py report ensure \
   --runs-root .auto-refine/runs \
   --session "<session_id>"
 ```

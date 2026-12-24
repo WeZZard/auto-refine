@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import unittest
 
-from _autorefine.common import validate_image_reference
+from _autorefine.primitives import validate_image_reference
 
 from tests.support.files import make_temp_dir, write_text
 from tests.support.media import make_png

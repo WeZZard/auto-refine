@@ -19,7 +19,7 @@ class DefectsCliTests(unittest.TestCase):
             after_png = make_png(os.path.join(tmp, "after.png"), color="green")
 
             run_cli_json(
-                "defects.py",
+                "autorefine.py", "defects",
                 "record",
                 "--session-dir", sdir,
                 "--defect-id", "toolbar_clip",
@@ -30,7 +30,7 @@ class DefectsCliTests(unittest.TestCase):
                 "--before-annotations-json", '[{"x":0.6,"y":0.02,"w":0.35,"h":0.07,"label":"Clipped"}]',
             )
             run_cli_json(
-                "defects.py",
+                "autorefine.py", "defects",
                 "record",
                 "--session-dir", sdir,
                 "--defect-id", "toolbar_clip",
@@ -38,6 +38,6 @@ class DefectsCliTests(unittest.TestCase):
                 "--after-frame", after_png,
                 "--what-changed", "Toolbar pills collapse spacing cleanly at narrow widths.",
             )
-            payload = run_cli_json("defects.py", "summarize", "--session-dir", sdir)
+            payload = run_cli_json("autorefine.py", "defects", "summarize", "--session-dir", sdir)
             self.assertEqual(payload["fixed_count"], 1)
             self.assertEqual(payload["open_count"], 0)

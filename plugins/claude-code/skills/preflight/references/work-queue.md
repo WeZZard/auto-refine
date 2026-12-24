@@ -1,4 +1,4 @@
-# Machine-Local Test-Time Queue and Per-Target Merge Queues (`work_queue.py`)
+# Machine-Local Test-Time Queue and Per-Target Merge Queues (`autorefine.py work-queue`)
 
 Several `auto-refine` sessions, in any agent runtime, may run on one machine at the same time. Local sessions share the host CPU, so local test-time workloads run one at a time through one machine-local `test` queue, and branch landings onto a shared branch run through that branch's isolated merge queue.
 
@@ -12,15 +12,15 @@ Several `auto-refine` sessions, in any agent runtime, may run on one machine at 
 
 ## 2. What Goes Through the Local Test-Time Queue
 
-- `record_ios_probe.py record-case`, `record_macos_probe.py record-case`, and `prepare_audit_jobs.py` (when decoding frames, not under `--rebase-only`) queue themselves on the machine where they run. Call them as usual; they wait for their turn and return their own output and exit code.
+- `autorefine.py capture ios record-case`, `autorefine.py capture macos record-case`, and `autorefine.py capture slice` (when decoding frames, not under `--rebase-only`) queue themselves on the machine where they run. Call them as usual; they wait for their turn and return their own output and exit code.
 - `full_test_command` and any other full local build or test run: submit it to the `test` queue yourself (Section 3).
-- Lightweight read-only inspection and host metadata commands (`work_queue.py host-id`, `record_ios_probe.py doctor`, `record_macos_probe.py doctor`, and `prepare_audit_jobs.py --rebase-only`) never enter the `test` queue.
+- Lightweight read-only inspection and host metadata commands (`autorefine.py work-queue host-id`, `autorefine.py capture ios doctor`, `autorefine.py capture macos doctor`, and `autorefine.py capture slice --rebase-only`) never enter the `test` queue.
 - Never wrap these commands in your own lock, and never hold anything open across commands.
 
 ## 3. Submitting, Waiting, and Host Identity
 
 ```bash
-Q="python3 <SCRIPT_PREFIX>/work_queue.py"
+Q="python3 <SCRIPT_PREFIX>/autorefine.py work-queue"
 $Q host-id                                                      # prints {"host_id", "platform"} without touching queues
 $Q submit --label "full tests" -- sh -c '<full_test_command>'   # prints JSON with "id"
 $Q wait <id>            # streams output; exits with the command's exit code

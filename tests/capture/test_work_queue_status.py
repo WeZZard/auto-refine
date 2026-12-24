@@ -11,8 +11,8 @@ import unittest
 from tests.support.files import make_temp_dir
 from unittest import mock
 
-from _autorefine.capture import work_queue
-from _autorefine.capture.work_queue import (
+from _autorefine import work_queue
+from _autorefine.work_queue import (
     ENV_ROOT,
     TERMINAL_STATES,
     TEST_QUEUE,
@@ -132,7 +132,7 @@ class WorkQueueStatusIsolationTests(unittest.TestCase):
 
             with (
                 mock.patch(
-                    "_autorefine.capture.work_queue.subprocess.Popen",
+                    "_autorefine.work_queue.subprocess.Popen",
                     side_effect=OSError(errno.ENOENT, "No such file or directory"),
                 ),
                 mock.patch.object(work_queue.QueueStore, "write_item", autospec=True, side_effect=_observe_write_item),
