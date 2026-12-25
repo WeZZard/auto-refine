@@ -176,6 +176,133 @@ class SourceLockTests(unittest.TestCase):
         self.assertEqual(read_text(relocked["entry_path"]), "<p>Recoverable</p>")
         self.assertEqual(relocked["sha256"], first_lock["sha256"])
 
+    def test_force_relock_reuses_intact_snapshot_and_retains_previous_snapshots(self) -> None:
+        proto_file = write_text(self.builder.path("proto_force", "index.html"), "<p>V1</p>")
+        session_dir = self.builder.path("session_force")
+        first_lock = lock_source_artifact(session_dir=session_dir, source_path=proto_file, kind="prototype")
+        v1_dir = first_lock["locked_path"]
+        v1_inode = os.stat(v1_dir).st_ino
+
+        # Identical content with --force must reuse the intact content-addressed directory without moving it aside.
+        forced_same = lock_source_artifact(
+            session_dir=session_dir, source_path=proto_file, kind="prototype", force=True
+        )
+        self.assertEqual(forced_same["locked_path"], v1_dir)
+        self.assertEqual(os.stat(v1_dir).st_ino, v1_inode)
+
+        # Updating to V2 with --force must publish V2 at a new path while retaining V1 for active readers.
+        write_text(proto_file, "<p>V2</p>")
+        v2_lock = lock_source_artifact(
+            session_dir=session_dir, source_path=proto_file, kind="prototype", force=True
+        )
+        self.assertNotEqual(v2_lock["locked_path"], v1_dir)
+        self.assertTrue(os.path.isdir(v2_lock["locked_path"]))
+        self.assertTrue(os.path.isdir(v1_dir), "Previous snapshot directory must be retained on force relock")
+        self.assertEqual(read_text(first_lock["entry_path"]), "<p>V1</p>")
+        self.assertEqual(read_text(v2_lock["entry_path"]), "<p>V2</p>")
+
+    def test_html_lock_hashes_staged_node_modules_asset_and_updates_entry_on_reorder(self) -> None:
+        proto_dir = self.builder.path("proto_nm")
+        nm_js = write_text(os.path.join(proto_dir, "node_modules", "widget.js"), "window.W = 1;")
+        html_a = write_text(os.path.join(proto_dir, "a.html"), '<script src="node_modules/widget.js"></script>')
+        html_b = write_text(os.path.join(proto_dir, "b.html"), "<p>B</p>")
+
+        lock_1 = lock_source_artifact(session_dir=self.builder.path("s_nm_1"), source_path=[html_a, html_b], kind="prototype")
+        self.assertTrue(os.path.isfile(os.path.join(lock_1["locked_path"], "node_modules", "widget.js")))
+
+        # Modifying the referenced node_modules asset must change the snapshot digest.
+        write_text(nm_js, "window.W = 2;")
+        lock_2 = lock_source_artifact(session_dir=self.builder.path("s_nm_2"), source_path=[html_a, html_b], kind="prototype")
+        self.assertNotEqual(lock_1["sha256"], lock_2["sha256"])
+
+        # Reordering identical files must update entry_path even when content digest matches.
+        reordered = lock_source_artifact(
+            session_dir=self.builder.path("s_nm_2"), source_path=[html_b, html_a], kind="prototype"
+        )
+        self.assertTrue(reordered["entry_path"].endswith("/b.html"), f"Expected b.html entry, got {reordered['entry_path']}")
+
+    def test_lock_and_update_brief_preserves_urls_syncs_self_reference_and_clears_stale_capabilities(self) -> None:
+        from _autorefine.session import SourceLocker, init_or_update_brief
+
+        # Case 1: mixed local + URL prototype retains declared remote URLs when local paths are locked.
+        sdir_mix = self.builder.path("session_urls")
+        brief_mix = os.path.join(sdir_mix, "brief.json")
+        local_html = write_text(self.builder.path("proto_u", "index.html"), "<p>Local</p>")
+        remote_url = "https://example.com/prototype"
+        init_or_update_brief(
+            brief_mix,
+            source_kind="prototype",
+            source_paths=[local_html, remote_url],
+            destination_name="Demo",
+            destination_platform="macOS",
+        )
+        SourceLocker(sdir_mix).lock_and_update_brief(
+            [local_html], brief_path=brief_mix, kind="prototype", self_reference=False
+        )
+        updated_mix = read_json(brief_mix)
+        self.assertIn(remote_url, updated_mix["source"].get("paths") or [])
+        self.assertIn(os.path.abspath(local_html), updated_mix["source"].get("paths") or [])
+
+        # Case 2: switching a product self_reference session to a prototype clears self_reference and stale capabilities.
+        sdir_sw = self.builder.path("session_switch")
+        brief_sw = os.path.join(sdir_sw, "brief.json")
+        init_or_update_brief(
+            brief_sw,
+            source_kind="product",
+            self_reference=True,
+            destination_name="Demo",
+            destination_platform="macOS",
+        )
+        brief = read_json(brief_sw)
+        brief["capabilities"] = {"ready": True, "verified": True}
+        session_intake.save_json(brief_sw, brief)
+
+        SourceLocker(sdir_sw).lock_and_update_brief(
+            [local_html], brief_path=brief_sw, kind="prototype", self_reference=False
+        )
+        updated_sw = read_json(brief_sw)
+        self.assertFalse(updated_sw["source"].get("self_reference"))
+        self.assertIsNone(updated_sw.get("capabilities"), "Changing effective source mode must invalidate stale capabilities")
+
+    def test_capability_check_command_does_not_clobber_concurrent_source_lock(self) -> None:
+        from _autorefine.session import SourceLocker, _brief_cmd_check_capabilities, init_or_update_brief
+        import argparse
+
+        sdir = self.builder.path("session_cap_race")
+        brief_path = os.path.join(sdir, "brief.json")
+        proto_v1 = write_text(self.builder.path("cap_proto", "index.html"), "<p>V1</p>")
+        init_or_update_brief(
+            brief_path,
+            source_kind="prototype",
+            source_paths=[proto_v1],
+            self_reference=False,
+            destination_name="Demo",
+            project_path=self.tmp,
+            destination_platform="macOS",
+        )
+        locked_during_doctor = {"meta": None}
+
+        def _slow_doctor(*args: object, **kwargs: object) -> dict[str, object]:
+            locked_during_doctor["meta"] = SourceLocker(sdir).lock_and_update_brief(
+                [proto_v1], brief_path=brief_path, kind="prototype", self_reference=False
+            )
+            return {"ready": True, "verified": False, "preliminary": True}
+
+        args = argparse.Namespace(
+            session_dir=sdir, brief=brief_path, workspace_dir=self.tmp,
+            skip_live_doctor=True, source_driver="web", destination_driver="macos",
+        )
+        with mock.patch.object(session_intake, "check_session_capabilities", side_effect=_slow_doctor):
+            rc = _brief_cmd_check_capabilities(args)
+        self.assertEqual(rc, 0)
+        final_brief = read_json(brief_path)
+        self.assertIsNotNone(locked_during_doctor["meta"])
+        self.assertEqual(
+            final_brief["source"].get("sha256"),
+            locked_during_doctor["meta"]["sha256"],
+            "Capability check clobbered concurrent source lock update in brief.json",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

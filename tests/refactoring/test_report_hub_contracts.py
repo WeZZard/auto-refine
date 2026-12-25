@@ -535,6 +535,132 @@ class ReportAndHubContractTests(unittest.TestCase):
                 )
                 self.assertTrue(separated, f"Nodes overlap: {a} vs {b}")
 
+    def test_http_hub_redirects_session_alias_to_immutable_generation_url_across_rebuilds(self) -> None:
+        tmp = make_temp_dir(self)
+        sb = SessionBuilder(tmp)
+        runs_root = os.path.join(tmp, "runs")
+        os.makedirs(runs_root, exist_ok=True)
+        session_dir = sb.paired_session(
+            os.path.join("runs", "20261224T010101-geniso-macos"),
+            destination_name="GenIso",
+            destination_platform="macOS",
+        )
+        sb.exploration_map(os.path.join(session_dir, "exploration_map.json"))
+        gen_a = build_report(session_dir=session_dir)
+        with open(os.path.join(gen_a["media_dir"], "asset.bin"), "wb") as fh:
+            fh.write(b"GENERATION_A_PAYLOAD")
+
+        state_file = os.path.join(tmp, "server.json")
+        session_id = os.path.basename(session_dir)
+        started = report_builder_mod.ensure_server(
+            runs_root, host="127.0.0.1", state_file=state_file, session_id=session_id
+        )
+        try:
+            port = int(started["port"])
+            base = f"http://127.0.0.1:{port}"
+
+            class _NoRedirect(urllib.request.HTTPRedirectHandler):
+                def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+                    return None
+
+            opener = urllib.request.build_opener(_NoRedirect)
+            with self.assertRaises(urllib.error.HTTPError) as redir_a:
+                opener.open(f"{base}/runs/{session_id}/", timeout=5)
+            self.assertEqual(redir_a.exception.code, 302)
+            loc_a = redir_a.exception.headers.get("Location") or ""
+            self.assertIn(f"/runs/{session_id}/g/{gen_a['generation_id']}/", loc_a)
+            self.assertEqual(redir_a.exception.headers.get("Cache-Control"), "no-store")
+            redir_a.exception.close()
+
+            # Publish generation B with different asset bytes under the same relative path.
+            gen_b = build_report(session_dir=session_dir)
+            self.assertNotEqual(gen_a["generation_id"], gen_b["generation_id"])
+            with open(os.path.join(gen_b["media_dir"], "asset.bin"), "wb") as fh:
+                fh.write(b"GENERATION_B_NEW")
+
+            # Generation A's immutable URL must still serve generation A's exact bytes and immutable cache headers.
+            with urllib.request.urlopen(
+                f"{base}/runs/{session_id}/g/{gen_a['generation_id']}/media/asset.bin", timeout=5
+            ) as resp_a:
+                self.assertEqual(resp_a.status, 200)
+                self.assertEqual(resp_a.read(), b"GENERATION_A_PAYLOAD")
+                self.assertIn("immutable", resp_a.headers.get("Cache-Control") or "")
+                self.assertIn(gen_a["generation_id"], resp_a.headers.get("ETag") or "")
+
+            # Session alias now points to generation B, whose immutable URL serves generation B's bytes.
+            with self.assertRaises(urllib.error.HTTPError) as redir_b:
+                opener.open(f"{base}/runs/{session_id}/", timeout=5)
+            self.assertEqual(redir_b.exception.code, 302)
+            self.assertIn(f"/runs/{session_id}/g/{gen_b['generation_id']}/", redir_b.exception.headers.get("Location") or "")
+            redir_b.exception.close()
+
+            with urllib.request.urlopen(
+                f"{base}/runs/{session_id}/g/{gen_b['generation_id']}/media/asset.bin", timeout=5
+            ) as resp_b:
+                self.assertEqual(resp_b.status, 200)
+                self.assertEqual(resp_b.read(), b"GENERATION_B_NEW")
+        finally:
+            report_builder_mod.stop_server(runs_root, state_file=state_file)
+
+    def test_concurrent_ensure_server_starts_single_process_and_cleans_up_timed_out_child(self) -> None:
+        import threading
+
+        tmp = make_temp_dir(self)
+        runs_root = os.path.join(tmp, "runs")
+        os.makedirs(runs_root, exist_ok=True)
+        state_file = os.path.join(tmp, "server.json")
+
+        barrier = threading.Barrier(3)
+        results: list[dict[str, object]] = []
+        errors: list[BaseException] = []
+        guard = threading.Lock()
+
+        def _ensure() -> None:
+            try:
+                barrier.wait(timeout=5.0)
+                res = report_builder_mod.ensure_server(runs_root, host="127.0.0.1", state_file=state_file)
+                with guard:
+                    results.append(res)
+            except BaseException as exc:  # pragma: no cover - surfaced below
+                with guard:
+                    errors.append(exc)
+
+        threads = [threading.Thread(target=_ensure) for _ in range(3)]
+        try:
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=15.0)
+            self.assertEqual(errors, [])
+            self.assertEqual(len(results), 3)
+            pids = {r["pid"] for r in results}
+            ports = {r["port"] for r in results}
+            self.assertEqual(len(pids), 1, f"Concurrent ensure_server spawned multiple servers: {pids}")
+            self.assertEqual(len(ports), 1, f"Concurrent ensure_server returned divergent ports: {ports}")
+            health = report_builder_mod.ReportHubServer.probe_health("127.0.0.1", int(results[0]["port"]), runs_root)
+            self.assertIsNotNone(health)
+            self.assertGreaterEqual(int(health.get("protocol_version") or 0), 2)
+        finally:
+            report_builder_mod.stop_server(runs_root, state_file=state_file)
+
+        # Verify a timed-out startup terminates its spawned child process before raising.
+        timeout_state = os.path.join(tmp, "timeout_server.json")
+        fake_proc = mock.MagicMock()
+        fake_proc.pid = 424242
+        fake_proc.poll.return_value = None
+        with (
+            mock.patch.object(report_builder_mod.subprocess, "Popen", return_value=fake_proc),
+            mock.patch.object(report_builder_mod.ReportHubServer, "probe_health", return_value=None),
+        ):
+            with self.assertRaises(RuntimeError):
+                report_builder_mod.ensure_server(
+                    runs_root, host="127.0.0.1", state_file=timeout_state, wait_timeout=0.05
+                )
+        self.assertTrue(
+            fake_proc.terminate.called or fake_proc.kill.called,
+            "Timed-out ensure_server must terminate the spawned child process",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

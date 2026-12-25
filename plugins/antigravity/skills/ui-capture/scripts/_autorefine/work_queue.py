@@ -77,15 +77,37 @@ def _heartbeat_loop(path: Path, stop: threading.Event) -> None:
         stop.wait(HEARTBEAT_INTERVAL_SEC)
 
 
+def _pgid_alive(pgid: int) -> bool:
+    if pgid <= 0:
+        return False
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
 def _terminate_group(proc: subprocess.Popen[Any]) -> None:
+    pgid = proc.pid
     with contextlib.suppress(ProcessLookupError, PermissionError):
-        os.killpg(proc.pid, signal.SIGTERM)
+        os.killpg(pgid, signal.SIGTERM)
+    deadline = time.monotonic() + TERM_GRACE_SEC
     try:
         proc.wait(timeout=TERM_GRACE_SEC)
     except subprocess.TimeoutExpired:
+        pass
+    while time.monotonic() < deadline and _pgid_alive(pgid):
+        time.sleep(0.02)
+    if proc.poll() is None or _pgid_alive(pgid):
         with contextlib.suppress(ProcessLookupError, PermissionError):
-            os.killpg(proc.pid, signal.SIGKILL)
-        proc.wait()
+            os.killpg(pgid, signal.SIGKILL)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=1.0)
+        kill_deadline = time.monotonic() + 1.0
+        while time.monotonic() < kill_deadline and _pgid_alive(pgid):
+            time.sleep(0.02)
 
 
 # ---------------------------------------------------------------------------
@@ -438,6 +460,24 @@ class WorkQueueRunner:
                     return mine
             time.sleep(POLL_INTERVAL_SEC)
 
+    _LAUNCH_GATE_SCRIPT = (
+        "import os, sys\n"
+        "fd = int(sys.argv[1])\n"
+        "cmd = sys.argv[2:]\n"
+        "try:\n"
+        "    sig = os.read(fd, 1)\n"
+        "finally:\n"
+        "    os.close(fd)\n"
+        "if sig != b'1':\n"
+        "    raise SystemExit(125)\n"
+        "try:\n"
+        "    os.execvpe(cmd[0], cmd, os.environ)\n"
+        "except OSError as exc:\n"
+        "    sys.stderr.write(f'[work-queue] failed to start command: {exc}\\n')\n"
+        "    sys.stderr.flush()\n"
+        "    raise SystemExit(127)\n"
+    )
+
     def _execute_command(
         self, item: dict[str, Any], seq: int, log_path: Path, cancelled: threading.Event
     ) -> tuple[str, int]:
@@ -446,17 +486,34 @@ class WorkQueueRunner:
         state = "done"
 
         with open(log_path, "ab") as log:
+            r_fd, w_fd = os.pipe()
+            os.set_inheritable(r_fd, True)
             try:
                 proc = subprocess.Popen(
-                    item["command"], cwd=item["cwd"], env=env, stdin=subprocess.DEVNULL,
+                    [sys.executable, "-c", self._LAUNCH_GATE_SCRIPT, str(r_fd), *item["command"]],
+                    cwd=item["cwd"], env=env, stdin=subprocess.DEVNULL,
                     stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
+                    pass_fds=(r_fd,),
                 )
             except OSError as exc:
+                os.close(r_fd)
+                os.close(w_fd)
                 log.write(f"[work-queue] failed to start command: {exc}\n".encode("utf-8"))
                 log.flush()
                 return state, 127
+            os.close(r_fd)
 
-            self.store.update_item(seq, item, pgid=proc.pid)
+            try:
+                self.store.update_item(seq, item, pgid=proc.pid)
+                os.write(w_fd, b"1")
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    os.close(w_fd)
+                _terminate_group(proc)
+                raise
+            with contextlib.suppress(OSError):
+                os.close(w_fd)
+
             deadline = time.time() + timeout if timeout > 0 else None
             code: int | None = None
             while code is None:
@@ -608,13 +665,18 @@ class WorkQueueRunner:
         return QueueStore.public_view(item)
 
     @classmethod
-    def ensure_queued(cls, label: str | None = None, timeout: float | None = None) -> None:
-        """Re-run the current script through the `test` queue, then exit."""
+    def ensure_queued(
+        cls, label: str | None = None, timeout: float | None = None,
+        *, argv: list[str] | None = None, script_path: str | None = None,
+    ) -> None:
+        """Re-run the current command through the `test` queue using explicit argv when provided, then exit."""
         if QueueStore.queue_disabled() or os.environ.get(ENV_ITEM) == TEST_QUEUE:
             return
-        command = [sys.executable, os.path.abspath(sys.argv[0])] + sys.argv[1:]
-        sub = next((arg for arg in sys.argv[1:] if not arg.startswith("-")), "")
-        eff_label = label or f"{os.path.basename(sys.argv[0])} {sub}".strip()
+        resolved_script = os.path.abspath(script_path if script_path is not None else sys.argv[0])
+        resolved_argv = list(sys.argv[1:] if argv is None else argv)
+        command = [sys.executable, resolved_script, *resolved_argv]
+        sub = next((arg for arg in resolved_argv if not arg.startswith("-")), "")
+        eff_label = label or f"{os.path.basename(resolved_script)} {sub}".strip()
         try:
             code = cls(TEST_QUEUE).run(command, cwd=os.getcwd(), timeout=timeout, label=eff_label)
         except QueueError as exc:
@@ -623,10 +685,22 @@ class WorkQueueRunner:
         sys.exit(code)
 
     @classmethod
+    def _parse_runner_seq(cls, raw_seq: str) -> int | None:
+        try:
+            val = int(raw_seq)
+        except ValueError:
+            return None
+        return val if val >= 1 else None
+
+    @classmethod
     def main(cls, argv: list[str] | None = None) -> int:
         args = sys.argv[1:] if argv is None else argv
         if args[:1] == ["_runner"] and len(args) >= 3:
-            return cls(args[1]).run_item(int(args[2]))
+            seq = cls._parse_runner_seq(args[2])
+            if seq is None:
+                note_stderr(f"invalid runner sequence number: {args[2]!r}")
+                return EXIT_USAGE
+            return cls(args[1]).run_item(seq)
         return EXIT_USAGE
 
 
@@ -738,8 +812,8 @@ def _cli_split_command(argv: list[str]) -> tuple[list[str], list[str]]:
 def cli_main(argv: list[str] | None = None) -> int:
     """Entrypoint for `autorefine.py work-queue ...`."""
     raw_argv = list(sys.argv[1:] if argv is None else argv)
-    if raw_argv[:1] == ["_runner"] and len(raw_argv) >= 3:
-        return run_item(raw_argv[1], int(raw_argv[2]))
+    if raw_argv[:1] == ["_runner"]:
+        return WorkQueueRunner.main(raw_argv)
     own, command = _cli_split_command(raw_argv)
 
     parser = _argparse.ArgumentParser(

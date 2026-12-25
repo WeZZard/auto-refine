@@ -78,6 +78,17 @@ _FILE_LOCK_REGISTRY: dict[str, threading.RLock] = {}
 _FILE_LOCK_THREAD_STATE = threading.local()
 
 
+def _reset_file_lock_state_after_fork() -> None:
+    global _FILE_LOCK_REGISTRY_GUARD, _FILE_LOCK_REGISTRY, _FILE_LOCK_THREAD_STATE
+    _FILE_LOCK_REGISTRY_GUARD = threading.Lock()
+    _FILE_LOCK_REGISTRY = {}
+    _FILE_LOCK_THREAD_STATE = threading.local()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_file_lock_state_after_fork)
+
+
 @contextmanager
 def locked_file(target_path: str) -> Iterator[None]:
     """Serialize concurrent read-modify-write operations on `target_path` across threads and processes (re-entrant per thread)."""
@@ -189,7 +200,9 @@ def sha256_file(path: str) -> str:
     return digest.hexdigest()
 
 
-def compute_tree_manifest(root_path: str, *, include_build_dirs: bool = True) -> dict[str, Any]:
+def compute_tree_manifest(
+    root_path: str, *, include_build_dirs: bool = True, exclude_standard: bool = True
+) -> dict[str, Any]:
     """Compute deterministic per-file and aggregate SHA-256 manifest for a file or directory."""
     abs_root = os.path.abspath(root_path)
     if os.path.isfile(abs_root):
@@ -198,12 +211,15 @@ def compute_tree_manifest(root_path: str, *, include_build_dirs: bool = True) ->
     if not os.path.isdir(abs_root):
         raise FileNotFoundError(f"Path does not exist: {abs_root}")
 
-    excluded = {".git", ".auto-refine", "node_modules", "__pycache__"} | (set() if include_build_dirs else {".build", "DerivedData"})
+    if exclude_standard:
+        excluded = {".git", ".auto-refine", "node_modules", "__pycache__"} | (set() if include_build_dirs else {".build", "DerivedData"})
+    else:
+        excluded = set()
     entries, agg = [], hashlib.sha256()
     for dirpath, dirnames, filenames in os.walk(abs_root):
         dirnames[:] = sorted(d for d in dirnames if d not in excluded)
         for fn in sorted(filenames):
-            if fn == ".DS_Store" or fn.endswith(".pyc"):
+            if exclude_standard and (fn == ".DS_Store" or fn.endswith(".pyc")):
                 continue
             full = os.path.join(dirpath, fn)
             if os.path.islink(full) and not os.path.exists(full):
@@ -379,7 +395,8 @@ def allocate_session_and_run(
     run_index, run_dir = _allocate_next_run_dir(resolved_session)
     manifest: dict[str, Any] = {
         "session_id": resolved_id, "session_dir": resolved_session, "run_index": run_index, "run_dir": run_dir,
-        "task": task, "product": product, "platform": platform, "device": device, "created_at_utc": utc_now_iso(), "cases": [],
+        "task": task, "product": product, "platform": platform, "device": device, "udid": device,
+        "created_at_utc": utc_now_iso(), "cases": [],
     }
     save_json(os.path.join(run_dir, "run_manifest.json"), manifest)
     return manifest

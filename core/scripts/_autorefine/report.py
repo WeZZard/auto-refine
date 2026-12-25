@@ -27,7 +27,7 @@ from _autorefine.primitives import (
     utc_now_iso,
 )
 from _autorefine.ledgers import load_defects, normalize_annotations, summarize_behaviors
-from _autorefine.exploration_map import ENTRY_NODE_ID, extract_capture_settled_frame, load_map, validate_map
+from _autorefine.exploration_map import ENTRY_NODE_ID, ExplorationMap, extract_capture_settled_frame, load_map, validate_map
 from _autorefine.session import evaluate_session_completion, resolve_baseline_path, write_session_manifest
 
 TEMPLATES_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "templates"))
@@ -59,30 +59,61 @@ KNOWN_DISPLAY_SPECS: dict[tuple[int, int], tuple[str, float, float, str]] = {
 # ---------------------------------------------------------------------------
 
 
-def resolve_published_report_dir(report_dir: str) -> str:
-    """Resolve active immutable generation directory via `report/current.json`, falling back to legacy `report/`."""
+def resolve_published_generation(report_dir: str) -> tuple[str | None, str]:
+    """Resolve `(generation_id, resolved_dir)` via `report/current.json`, falling back to `(None, report_dir)`."""
     real_report = os.path.realpath(report_dir)
     current_path = os.path.join(real_report, "current.json")
     if os.path.isfile(current_path):
         try:
             current = load_json(current_path)
         except (OSError, ValueError):
-            return real_report
+            return (None, real_report)
         gen_rel = str(current.get("generation_dir") or "").strip()
+        gen_id = str(current.get("generation_id") or "").strip() or None
         if gen_rel:
             try:
                 resolved = assert_within_real_root(real_report, os.path.join(real_report, gen_rel))
                 if os.path.isdir(resolved):
-                    return resolved
+                    return (gen_id, resolved)
             except ValueError:
                 pass
-    return real_report
+    return (None, real_report)
+
+
+def resolve_published_report_dir(report_dir: str) -> str:
+    """Resolve active immutable generation directory via `report/current.json`, falling back to legacy `report/`."""
+    return resolve_published_generation(report_dir)[1]
+
+
+def _fsync_dir(dir_path: str) -> None:
+    with suppress(OSError):
+        fd = os.open(dir_path, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
 
 
 def _write_generation_file(path: str, data: bytes) -> None:
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     with open(path, "wb") as fh:
         fh.write(data)
+        fh.flush()
+        with suppress(OSError):
+            os.fsync(fh.fileno())
+
+
+def _is_generation_safe_to_remove(current_json_path: str, gen_id: str) -> bool:
+    """Return True only when `current.json` definitely does not point at `gen_id`."""
+    if not os.path.lexists(current_json_path):
+        return True
+    try:
+        current = load_json(current_json_path)
+    except (OSError, ValueError):
+        return False
+    if not isinstance(current, dict):
+        return False
+    return str(current.get("generation_id") or "") != gen_id
 
 
 def _read_template(name: str) -> str:
@@ -1752,7 +1783,18 @@ class ReportBuilder:
         current_json_path = os.path.join(self.out_dir, "current.json")
         with locked_file(current_json_path):
             raw_map = load_map(self.map_path)
-            diag = validate_map(self.map_path)
+            behaviors_path = os.path.join(self.session_dir, "behaviors.json")
+            defects_path = os.path.join(self.session_dir, "defects.json")
+            beh_index: dict[str, dict[str, Any]] | None = None
+            if os.path.isfile(behaviors_path):
+                raw_beh = load_json(behaviors_path)
+                beh_index = {
+                    str(b.get("behavior_id") or ""): b
+                    for b in (raw_beh.get("behaviors") or [])
+                    if isinstance(b, dict) and b.get("behavior_id")
+                }
+            defects_list = load_defects(defects_path) if os.path.isfile(defects_path) else None
+            diag = ExplorationMap.validate_data(raw_map, behaviors_index=beh_index, defects_list=defects_list)
             if not diag["valid"]:
                 raise ValueError("Invalid exploration_map.json (single-root validation failed): " + "; ".join(diag["errors"]))
 
@@ -1764,7 +1806,6 @@ class ReportBuilder:
             gen_dir = os.path.join(self.out_dir, "generations", gen_id)
             os.makedirs(os.path.join(gen_dir, "media"), exist_ok=True)
 
-            published_pointer = False
             try:
                 packaged_paths = self._package_paths(projected, gen_dir)
 
@@ -1826,10 +1867,12 @@ class ReportBuilder:
                 }
                 manifest_output = json.dumps(manifest_payload, indent=2) + "\n"
 
-                # Phase 2: write complete immutable generation bundle into private `generations/<gen_id>/`.
+                # Phase 2: write and fsync complete immutable generation bundle into private `generations/<gen_id>/`.
                 _write_generation_file(index_path, html_output.encode("utf-8"))
                 _write_generation_file(summary_path, summary_output.encode("utf-8"))
                 _write_generation_file(manifest_path, manifest_output.encode("utf-8"))
+                _fsync_dir(media_dir)
+                _fsync_dir(gen_dir)
 
                 # Phase 3: single atomic JSON pointer commit via `report/current.json` (zero symlinks).
                 current_payload = {
@@ -1845,9 +1888,9 @@ class ReportBuilder:
                     "published_at": published_at,
                 }
                 save_json(current_json_path, current_payload)
-                published_pointer = True
+                _fsync_dir(self.out_dir)
             except BaseException:
-                if not published_pointer and os.path.exists(gen_dir):
+                if os.path.exists(gen_dir) and _is_generation_safe_to_remove(current_json_path, gen_id):
                     shutil.rmtree(gen_dir, ignore_errors=True)
                 raise
 
@@ -1958,7 +2001,9 @@ from _autorefine.primitives import assert_within_real_root, save_json, utc_now_i
 DEFAULT_HOST = "0.0.0.0"
 PORT_RANGE_START = 41000
 PORT_RANGE_SPAN = 8000
+HUB_PROTOCOL_VERSION = 2
 SESSION_ID_RE = re.compile(r"^[A-Za-z0-9.+_-]+$")
+GEN_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 CHUNK_SIZE = 64 * 1024
 _CONN_ERRORS = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError, socket.timeout, OSError)
 
@@ -2360,7 +2405,10 @@ class RangeHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
         body = json.dumps(payload, indent=2).encode("utf-8")
         self._send_bytes(status, "application/json; charset=utf-8", body, head_only=head_only)
 
-    def _serve_file_with_ranges(self, file_path: str, *, head_only: bool = False) -> None:
+    def _serve_file_with_ranges(
+        self, file_path: str, *, head_only: bool = False,
+        generation_id: str | None = None, immutable: bool = False,
+    ) -> None:
         try:
             fh = open(file_path, "rb")
         except OSError:
@@ -2377,10 +2425,16 @@ class RangeHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
             file_size = st.st_size
             ext = os.path.splitext(file_path)[1].lower()
             content_type = EXTRA_MIME_TYPES.get(ext) or mimetypes.guess_type(file_path)[0] or "application/octet-stream"
-            etag, last_modified = f'"{st.st_mtime_ns:x}-{file_size:x}"', self.date_time_string(st.st_mtime)
+            etag_core = f"{generation_id}:{st.st_mtime_ns:x}-{file_size:x}" if generation_id else f"{st.st_mtime_ns:x}-{file_size:x}"
+            etag, last_modified = f'"{etag_core}"', self.date_time_string(st.st_mtime)
+            cache_control = (
+                "public, max-age=31536000, immutable"
+                if (immutable and ext not in NO_STORE_EXTENSIONS)
+                else "no-store"
+            )
             headers = {
                 "Accept-Ranges": "bytes", "ETag": etag, "Last-Modified": last_modified,
-                "Cache-Control": "no-store" if ext in NO_STORE_EXTENSIONS else "public, max-age=60",
+                "Cache-Control": cache_control,
             }
 
             range_header, if_range = self.headers.get("Range"), self.headers.get("If-Range")
@@ -2416,37 +2470,55 @@ class RangeHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
             except _CONN_ERRORS:
                 self.close_connection = True
 
-    def _resolve_run_asset(self, session_id: str, rel_subpath: str) -> tuple[int, str | None]:
-        if "\x00" in session_id or "\x00" in rel_subpath:
+    def _resolve_session_report_dir(self, session_id: str) -> tuple[int, str | None]:
+        if "\x00" in session_id or session_id in (".", "..") or not SESSION_ID_RE.match(session_id):
             return (403, None)
-        if session_id in (".", "..") or not SESSION_ID_RE.match(session_id):
-            return (403, None)
-
-        raw_parts = [part for part in rel_subpath.split("/") if part]
-        if any(part in (".", "..") or "\\" in part for part in raw_parts):
-            return (403, None)
-
         runs_root = self.server.runs_root  # type: ignore[attr-defined]
         try:
             report_dir = assert_within_real_root(runs_root, os.path.join(runs_root, session_id, "report"))
         except ValueError:
             return (403, None)
-
         if not os.path.isdir(report_dir):
             if os.path.basename(runs_root) == session_id and os.path.isdir(os.path.join(runs_root, "report")):
                 report_dir = os.path.realpath(os.path.join(runs_root, "report"))
             else:
                 return (404, None)
+        return (200, report_dir)
 
-        active_dir = resolve_published_report_dir(report_dir)
+    def _resolve_run_asset(
+        self, session_id: str, rel_subpath: str, *, generation_id: str | None = None
+    ) -> tuple[int, str | None, str | None]:
+        if "\x00" in rel_subpath:
+            return (403, None, None)
+        status, report_dir = self._resolve_session_report_dir(session_id)
+        if status != 200 or not report_dir:
+            return (status, None, None)
+
+        raw_parts = [part for part in rel_subpath.split("/") if part]
+        if any(part in (".", "..") or "\\" in part for part in raw_parts):
+            return (403, None, None)
+
+        if generation_id is not None:
+            if generation_id in (".", "..") or not GEN_ID_RE.match(generation_id):
+                return (403, None, None)
+            try:
+                active_dir = assert_within_real_root(report_dir, os.path.join(report_dir, "generations", generation_id))
+            except ValueError:
+                return (403, None, None)
+            if not os.path.isdir(active_dir):
+                return (404, None, None)
+            resolved_gen: str | None = generation_id
+        else:
+            resolved_gen, active_dir = resolve_published_generation(report_dir)
+
         candidate = os.path.join(active_dir, os.path.join(*raw_parts) if raw_parts else "index.html")
         if os.path.isdir(candidate):
             candidate = os.path.join(candidate, "index.html")
         try:
             real_target = assert_within_real_root(active_dir, candidate)
         except ValueError:
-            return (403, None)
-        return (200, real_target) if os.path.isfile(real_target) else (404, None)
+            return (403, None, None)
+        return (200, real_target, resolved_gen) if os.path.isfile(real_target) else (404, None, None)
 
     def _handle_request(self, *, head_only: bool = False) -> None:
         runs_root = self.server.runs_root  # type: ignore[attr-defined]
@@ -2462,6 +2534,7 @@ class RangeHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
                 200,
                 {
                     "ok": True, "pid": os.getpid(), "port": self.server.server_port,  # type: ignore[attr-defined]
+                    "protocol_version": HUB_PROTOCOL_VERSION,
                     "runs_root": runs_root, "run_count": len(discovery.discover()),
                 },
                 head_only=head_only,
@@ -2514,12 +2587,54 @@ class RangeHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
             return
 
         session_id, rel_subpath = tail.split("/", 1)
-        status, resolved = self._resolve_run_asset(session_id, rel_subpath)
+        # Immutable generation-qualified route: `/runs/<session_id>/g/<gen_id>/<rel_subpath>`
+        if rel_subpath.startswith("g/"):
+            gen_tail = rel_subpath[2:]
+            if "/" not in gen_tail:
+                gen_id = gen_tail
+                if not gen_id or gen_id in (".", "..") or not GEN_ID_RE.match(gen_id):
+                    self._send_bytes(403, "text/plain; charset=utf-8", b"Forbidden", head_only=head_only)
+                    return
+                loc = f"{prefix}{urllib.parse.quote(session_id, safe='+-_.')}/g/{urllib.parse.quote(gen_id, safe='._-')}/index.html"
+                self._send_bytes(
+                    302, "text/plain; charset=utf-8", f"Redirecting to {loc}\n".encode("utf-8"),
+                    head_only=head_only, extra_headers={"Location": loc},
+                )
+                return
+            gen_id, gen_rel_path = gen_tail.split("/", 1)
+            status, resolved, resolved_gen = self._resolve_run_asset(session_id, gen_rel_path, generation_id=gen_id)
+            if status != 200 or not resolved:
+                body = b"Forbidden" if status == 403 else b"Not Found"
+                self._send_bytes(status, "text/plain; charset=utf-8", body, head_only=head_only)
+                return
+            self._serve_file_with_ranges(resolved, head_only=head_only, generation_id=resolved_gen, immutable=True)
+            return
+
+        # Mutable session alias entry: redirect once to the immutable generation-qualified URL so HTML & media never mix.
+        if rel_subpath in ("", "index.html"):
+            st_dir, report_dir = self._resolve_session_report_dir(session_id)
+            if st_dir != 200 or not report_dir:
+                body = b"Forbidden" if st_dir == 403 else b"Not Found"
+                self._send_bytes(st_dir, "text/plain; charset=utf-8", body, head_only=head_only)
+                return
+            active_gen_id, _ = resolve_published_generation(report_dir)
+            if active_gen_id:
+                loc = (
+                    f"{prefix}{urllib.parse.quote(session_id, safe='+-_.')}"
+                    f"/g/{urllib.parse.quote(active_gen_id, safe='._-')}/index.html"
+                )
+                self._send_bytes(
+                    302, "text/plain; charset=utf-8", f"Redirecting to {loc}\n".encode("utf-8"),
+                    head_only=head_only, extra_headers={"Location": loc, "Cache-Control": "no-store"},
+                )
+                return
+
+        status, resolved, resolved_gen = self._resolve_run_asset(session_id, rel_subpath)
         if status != 200 or not resolved:
             body = b"Forbidden" if status == 403 else b"Not Found"
             self._send_bytes(status, "text/plain; charset=utf-8", body, head_only=head_only)
             return
-        self._serve_file_with_ranges(resolved, head_only=head_only)
+        self._serve_file_with_ranges(resolved, head_only=head_only, generation_id=resolved_gen, immutable=False)
 
     def do_GET(self) -> None:
         self._handle_request(head_only=False)
@@ -2615,6 +2730,8 @@ class ReportHubServer:
 
         if not isinstance(payload, dict) or payload.get("ok") is not True:
             return None
+        if int(payload.get("protocol_version") or 0) != HUB_PROTOCOL_VERSION:
+            return None
         if os.path.realpath(str(payload.get("runs_root", ""))) != os.path.realpath(runs_root):
             return None
         return payload
@@ -2624,8 +2741,9 @@ class ReportHubServer:
         *, session_id: str | None = None, reused: bool | None = None, log_file: str | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
-            "running": True, "pid": pid, "port": port, "runs_root": self.runs_root,
-            "state_file": self.state_file, "run_count": health.get("run_count", 0),
+            "running": True, "pid": pid, "port": port, "protocol_version": HUB_PROTOCOL_VERSION,
+            "runs_root": self.runs_root, "state_file": self.state_file,
+            "run_count": health.get("run_count", 0),
             **self._build_urls(port, session_id=session_id),
         }
         if reused is not None:
@@ -2648,7 +2766,7 @@ class ReportHubServer:
         if match_requested_port and self.port is not None and self.port != old_port:
             return None
         health = self.probe_health("127.0.0.1", old_port, self.runs_root)
-        if health is None:
+        if health is None or health.get("pid") != old_pid or health.get("port") != old_port:
             return None
         return self._running_payload(old_pid, old_port, health, session_id=session_id, reused=reused)
 
@@ -2656,11 +2774,19 @@ class ReportHubServer:
         """Run the foreground HTTP server until SIGINT/SIGTERM."""
         os.makedirs(self.runs_root, exist_ok=True)
         bind_port = self.port if self.port is not None else self.default_port_for(self.runs_root)
-        httpd = ThreadingHTTPServer(
-            (self.host, bind_port), RangeHTTPRequestHandler, runs_root=self.runs_root, state_file=self.state_file
-        )
+        try:
+            httpd = ThreadingHTTPServer(
+                (self.host, bind_port), RangeHTTPRequestHandler, runs_root=self.runs_root, state_file=self.state_file
+            )
+        except OSError:
+            if self.port is not None and self.port != 0:
+                raise
+            httpd = ThreadingHTTPServer(
+                (self.host, 0), RangeHTTPRequestHandler, runs_root=self.runs_root, state_file=self.state_file
+            )
         save_json(self.state_file, {
             "pid": os.getpid(), "host": self.host, "port": int(httpd.server_port),
+            "protocol_version": HUB_PROTOCOL_VERSION,
             "runs_root": self.runs_root, "started_at": utc_now_iso(),
         })
 
@@ -2678,61 +2804,78 @@ class ReportHubServer:
                     os.unlink(self.state_file)
         return 0
 
+    @staticmethod
+    def _terminate_child(proc: subprocess.Popen[Any]) -> None:
+        if proc.poll() is not None:
+            return
+        with suppress(OSError):
+            proc.terminate()
+        with suppress(subprocess.TimeoutExpired, OSError):
+            proc.wait(timeout=1.0)
+            return
+        with suppress(OSError):
+            proc.kill()
+        with suppress(subprocess.TimeoutExpired, OSError):
+            proc.wait(timeout=1.0)
+
     def ensure_running(self, *, session_id: str | None = None, wait_timeout: float = 5.0) -> dict[str, Any]:
         """Ensure a single background streaming server is running for `self.runs_root`."""
         os.makedirs(self.runs_root, exist_ok=True)
-        live = self._probe_recorded(session_id=session_id, reused=True, match_requested_port=True)
-        if live is not None:
-            return live
+        os.makedirs(os.path.dirname(self.state_file), exist_ok=True)
+        with locked_file(self.state_file + ".startup"):
+            live = self._probe_recorded(session_id=session_id, reused=True, match_requested_port=True)
+            if live is not None:
+                return live
 
-        probe_port = self.port if self.port is not None else self.default_port_for(self.runs_root)
-        health = self.probe_health("127.0.0.1", probe_port, self.runs_root)
-        if health is not None and isinstance(health.get("pid"), int):
-            live_pid = int(health["pid"])
-            save_json(self.state_file, {
-                "pid": live_pid, "host": self.host, "port": probe_port,
-                "runs_root": self.runs_root, "started_at": utc_now_iso(),
-            })
-            return self._running_payload(live_pid, probe_port, health, session_id=session_id, reused=True)
+            probe_port = self.port if self.port is not None else self.default_port_for(self.runs_root)
+            health = self.probe_health("127.0.0.1", probe_port, self.runs_root)
+            if health is not None and isinstance(health.get("pid"), int):
+                live_pid = int(health["pid"])
+                save_json(self.state_file, {
+                    "pid": live_pid, "host": self.host, "port": probe_port,
+                    "protocol_version": HUB_PROTOCOL_VERSION,
+                    "runs_root": self.runs_root, "started_at": utc_now_iso(),
+                })
+                return self._running_payload(live_pid, probe_port, health, session_id=session_id, reused=True)
 
-        chosen_port = probe_port
-        if self.port is None:
-            try:
-                _bind_tcp(self.host, probe_port)
-            except OSError:
-                chosen_port = _bind_tcp(self.host, 0)
+            with suppress(OSError):
+                os.unlink(self.state_file)
 
-        with suppress(OSError):
-            os.unlink(self.state_file)
+            cli = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "autorefine.py"))
+            log_path = self.default_log_path(self.state_file)
+            os.makedirs(os.path.dirname(log_path), exist_ok=True)
+            cmd = [
+                sys.executable, "-B", cli, "report", "serve", "--runs-root", self.runs_root,
+                "--host", self.host, "--state-file", self.state_file,
+            ]
+            if self.port is not None:
+                cmd.extend(["--port", str(self.port)])
 
-        cli = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "autorefine.py"))
-        log_path = self.default_log_path(self.state_file)
-        os.makedirs(os.path.dirname(log_path), exist_ok=True)
-        with open(log_path, "ab") as log_fh:
-            proc = subprocess.Popen(
-                [
-                    sys.executable, "-B", cli, "report", "serve", "--runs-root", self.runs_root,
-                    "--host", self.host, "--port", str(chosen_port), "--state-file", self.state_file,
-                ],
-                start_new_session=True, stdin=subprocess.DEVNULL, stdout=log_fh, stderr=subprocess.STDOUT, close_fds=True,
+            with open(log_path, "ab") as log_fh:
+                proc = subprocess.Popen(
+                    cmd,
+                    start_new_session=True, stdin=subprocess.DEVNULL, stdout=log_fh, stderr=subprocess.STDOUT, close_fds=True,
+                )
+
+            deadline = time.monotonic() + wait_timeout
+            while time.monotonic() < deadline and proc.poll() is None:
+                cur_state = _load_json_safe(self.state_file)
+                if cur_state.get("pid") == proc.pid and isinstance(cur_state.get("port"), int) and cur_state["port"] > 0:
+                    live_port = int(cur_state["port"])
+                    live_health = self.probe_health("127.0.0.1", live_port, self.runs_root, timeout=0.35)
+                    if live_health is not None and live_health.get("pid") == proc.pid:
+                        return self._running_payload(
+                            proc.pid, live_port, live_health, session_id=session_id, reused=False, log_file=log_path
+                        )
+                time.sleep(0.05)
+
+            self._terminate_child(proc)
+            with suppress(OSError):
+                if _load_json_safe(self.state_file).get("pid") == proc.pid:
+                    os.unlink(self.state_file)
+            raise RuntimeError(
+                f"Failed to start autorefine.py report serve on {self.host} within {wait_timeout}s; check {log_path}"
             )
-
-        deadline = time.monotonic() + wait_timeout
-        while time.monotonic() < deadline and proc.poll() is None:
-            cur_state = _load_json_safe(self.state_file)
-            live_port = int(cur_state["port"]) if isinstance(cur_state.get("port"), int) else chosen_port
-            if live_port > 0:
-                live_health = self.probe_health("127.0.0.1", live_port, self.runs_root, timeout=0.35)
-                if live_health is not None:
-                    live_pid = int(live_health.get("pid") or proc.pid)
-                    return self._running_payload(
-                        live_pid, live_port, live_health, session_id=session_id, reused=False, log_file=log_path
-                    )
-            time.sleep(0.05)
-
-        raise RuntimeError(
-            f"Failed to start autorefine.py report serve on {self.host}:{chosen_port} within {wait_timeout}s; check {log_path}"
-        )
 
     def status(self, *, session_id: str | None = None) -> dict[str, Any]:
         """Return status metadata for the per-project server."""
@@ -2832,31 +2975,59 @@ class InvalidMapError(ValueError):
         self.validation = validation
 
 
-def finalize_session(state_path: str, *, now: str | None, serve: bool, host: str, port: int) -> dict[str, Any]:
-    """Return the finalize summary for the session that owns `state_path`."""
-    state = load_json(state_path)
+def _compute_session_revision(session_dir: str) -> str:
+    """Compute a deterministic digest across mutable session artifacts for optimistic revision checks."""
+    import hashlib
+
+    h = hashlib.sha256()
+    for rel in ("state.json", "brief.json", "exploration_map.json", "behaviors.json", "defects.json"):
+        fp = os.path.join(session_dir, rel)
+        h.update(rel.encode("utf-8") + b"\0")
+        if os.path.isfile(fp):
+            with open(fp, "rb") as fh:
+                h.update(fh.read())
+        h.update(b"\0")
+    return h.hexdigest()
+
+
+def finalize_session(state_path: str, *, now: str | None, serve: bool, host: str, port: int | None) -> dict[str, Any]:
+    """Return the finalize summary for the session that owns `state_path`, reconciling mid-build mutations."""
     session_dir = os.path.dirname(os.path.abspath(state_path))
     session_id, runs_root = os.path.basename(session_dir), os.path.dirname(session_dir)
     map_path = os.path.join(session_dir, "exploration_map.json")
-    evaluation = evaluate_state(state, now, for_wave=True, session_dir=session_dir)
 
-    report_payload = map_summary = None
-    if os.path.isfile(map_path):
-        validation = validate_map(map_path)
-        if not validation.get("valid"):
-            raise InvalidMapError(validation)
-        report_payload, map_summary = build_report(session_dir), summarize_map(map_path)
+    state: dict[str, Any] = {}
+    evaluation: dict[str, Any] = {}
+    report_payload = map_summary = behavior_summary = defect_summary = None
+    completion_status = "in_progress"
+    finalized_at = ""
+
+    for attempt in range(3):
+        rev_before = _compute_session_revision(session_dir)
+        state = load_json(state_path)
+        evaluation = evaluate_state(state, now, for_wave=True, session_dir=session_dir)
+
+        report_payload = map_summary = None
+        if os.path.isfile(map_path):
+            validation = validate_map(map_path)
+            if not validation.get("valid"):
+                raise InvalidMapError(validation)
+            report_payload, map_summary = build_report(session_dir), summarize_map(map_path)
+
+        behavior_summary = summarize_behaviors(bp) if os.path.isfile(bp := os.path.join(session_dir, "behaviors.json")) else None
+        defect_summary = summarize_defects(dp) if os.path.isfile(dp := os.path.join(session_dir, "defects.json")) else None
+        completion_status = evaluation.get("completion_status") or ("complete" if evaluation["action"] == "wrap_up" else "in_progress")
+        finalized_at = str(evaluation.get("now") or "")
+
+        with locked_file(state_path):
+            if _compute_session_revision(session_dir) != rev_before and attempt < 2:
+                continue
+            state = load_json(state_path)
+            state["finalized_at"], state["final_completion_status"] = finalized_at, completion_status
+            save_json(state_path, state)
+        break
 
     server_payload = ensure_server(runs_root, host=host, port=port, session_id=session_id) if (serve and report_payload is not None) else None
-    behavior_summary = summarize_behaviors(bp) if os.path.isfile(bp := os.path.join(session_dir, "behaviors.json")) else None
-    defect_summary = summarize_defects(dp) if os.path.isfile(dp := os.path.join(session_dir, "defects.json")) else None
-
-    completion_status = evaluation.get("completion_status") or ("complete" if evaluation["action"] == "wrap_up" else "in_progress")
-    finalized_at = str(evaluation.get("now") or "")
-    with locked_file(state_path):
-        state = load_json(state_path)
-        state["finalized_at"], state["final_completion_status"] = finalized_at, completion_status
-        save_json(state_path, state)
 
     baseline_payload = baseline_ref = None
     if os.path.isfile(brief_path := os.path.join(session_dir, "brief.json")):
@@ -2924,20 +3095,20 @@ def build_cli_main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    result = build_report(
-        session_dir=args.session_dir,
-        map_path=args.map,
-        out_dir=args.out_dir,
-        latest_pointer=args.latest_pointer,
-        stitch_videos=not args.no_video_stitch,
-        include_raw_instructions=args.include_raw_instructions,
-    )
+    try:
+        result = build_report(
+            session_dir=args.session_dir,
+            map_path=args.map,
+            out_dir=args.out_dir,
+            latest_pointer=args.latest_pointer,
+            stitch_videos=not args.no_video_stitch,
+            include_raw_instructions=args.include_raw_instructions,
+        )
+    except (FileNotFoundError, ValueError) as exc:
+        print(f"Error ({type(exc).__name__}): {exc}", file=sys.stderr)
+        return 2
     print(json.dumps(result, indent=2))
     return 0
-
-import argparse
-import json
-
 
 
 def _build_serve_parser() -> argparse.ArgumentParser:

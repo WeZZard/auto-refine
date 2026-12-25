@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import uuid
 from typing import Any, Iterator
 from urllib.parse import unquote, urlparse, urlsplit
 
@@ -253,53 +254,96 @@ class SessionBrief:
         destination_target: str | None = None, destination_platform: str | None = None,
         destination_version: str | None = None, named_references: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
-        """Create or incrementally update `<session_dir>/brief.json` with Prototype / Product schemas."""
-        now = utc_now_iso()
-        existing = _load_optional_json(self.brief_path)
-        prev_source = dict(existing.get("source") or {})
-        prev_source_sig = (prev_source.get("kind"), tuple(prev_source.get("paths") or []), prev_source.get("self_reference"))
+        """Create or incrementally update `<session_dir>/brief.json` under the brief transaction lock."""
+        with locked_file(self.brief_path):
+            now = utc_now_iso()
+            existing = _load_optional_json(self.brief_path)
+            prev_source = dict(existing.get("source") or {})
+            prev_source_sig = (prev_source.get("kind"), tuple(prev_source.get("paths") or []), prev_source.get("self_reference"))
 
-        source = self._resolve_source(
-            prev_source, source_kind=source_kind, source_paths=source_paths, self_reference=self_reference,
+            source = self._resolve_source(
+                prev_source, source_kind=source_kind, source_paths=source_paths, self_reference=self_reference,
+            )
+            new_source_sig = (source.get("kind"), tuple(source.get("paths") or []), source.get("self_reference"))
+            source_changed = bool(existing and prev_source_sig != new_source_sig)
+
+            inst_list = [dict(item) for item in (existing.get("instructions") or []) if isinstance(item, dict)]
+            for raw_quote in instructions or []:
+                if str(raw_quote).strip():
+                    inst_list.append({"sequence": len(inst_list) + 1, "quote": str(raw_quote), "added_at": now})
+
+            prev_dest = dict(existing.get("destination") or {})
+            destination, target_changed = self._resolve_destination(
+                prev_dest, destination_name=destination_name, project_path=project_path,
+                destination_target=destination_target, destination_platform=destination_platform,
+                destination_version=destination_version,
+            )
+
+            guidelines_list = [g for g in (existing.get("guidelines") or []) if isinstance(g, dict)]
+            if target_changed:
+                guidelines_list = [g for g in guidelines_list if GuidelineStore.matches_target(g, destination)]
+
+            refs = list(existing.get("named_references") or [])
+            if named_references:
+                by_name = {str(r.get("name") or ""): r for r in refs if isinstance(r, dict)}
+                for ref in named_references:
+                    if not isinstance(ref, dict):
+                        continue
+                    ref_name = str(ref.get("name") or "").strip()
+                    if ref_name:
+                        by_name[ref_name] = ref
+                refs = list(by_name.values())
+
+            brief: dict[str, Any] = {
+                "schema_version": BRIEF_SCHEMA_VERSION, "created_at": existing.get("created_at") or now,
+                "updated_at": now, "source": source, "instructions": inst_list, "named_references": refs,
+                "destination": destination, "guidelines": guidelines_list,
+                "capabilities": None if (target_changed or source_changed) else existing.get("capabilities"),
+            }
+            save_json(self.brief_path, brief)
+            return brief
+
+    @staticmethod
+    def _capability_input_signature(brief: dict[str, Any]) -> tuple[Any, ...]:
+        src = brief.get("source") or {}
+        dst = brief.get("destination") or {}
+        return (
+            src.get("kind"),
+            bool(src.get("self_reference")),
+            tuple(src.get("paths") or []),
+            dst.get("platform"),
+            dst.get("version"),
+            dst.get("project_path"),
         )
-        new_source_sig = (source.get("kind"), tuple(source.get("paths") or []), source.get("self_reference"))
-        source_changed = bool(existing and prev_source_sig != new_source_sig)
 
-        inst_list = [dict(item) for item in (existing.get("instructions") or []) if isinstance(item, dict)]
-        for raw_quote in instructions or []:
-            if str(raw_quote).strip():
-                inst_list.append({"sequence": len(inst_list) + 1, "quote": str(raw_quote), "added_at": now})
+    def attach_guideline(self, entry: dict[str, Any]) -> dict[str, Any]:
+        """Transactionally attach a verified vendor guideline entry to `brief.json`."""
+        with locked_file(self.brief_path):
+            brief = load_json(self.brief_path)
+            dest = brief.get("destination") or {}
+            if not GuidelineStore.matches_target(entry, dest):
+                raise ValueError(
+                    f"Guideline ({entry['platform']} {entry['version']}) does not match brief destination "
+                    f"({dest.get('platform')} {dest.get('version', '')})."
+                )
+            guidelines = [
+                g for g in (brief.get("guidelines") or []) if isinstance(g, dict) and g.get("slug") != entry["slug"]
+            ]
+            guidelines.append(entry)
+            brief["guidelines"] = guidelines
+            brief["updated_at"] = utc_now_iso()
+            save_json(self.brief_path, brief)
+            return brief
 
-        prev_dest = dict(existing.get("destination") or {})
-        destination, target_changed = self._resolve_destination(
-            prev_dest, destination_name=destination_name, project_path=project_path,
-            destination_target=destination_target, destination_platform=destination_platform,
-            destination_version=destination_version,
-        )
-
-        guidelines_list = [g for g in (existing.get("guidelines") or []) if isinstance(g, dict)]
-        if target_changed:
-            guidelines_list = [g for g in guidelines_list if GuidelineStore.matches_target(g, destination)]
-
-        refs = list(existing.get("named_references") or [])
-        if named_references:
-            by_name = {str(r.get("name") or ""): r for r in refs if isinstance(r, dict)}
-            for ref in named_references:
-                if not isinstance(ref, dict):
-                    continue
-                ref_name = str(ref.get("name") or "").strip()
-                if ref_name:
-                    by_name[ref_name] = ref
-            refs = list(by_name.values())
-
-        brief: dict[str, Any] = {
-            "schema_version": BRIEF_SCHEMA_VERSION, "created_at": existing.get("created_at") or now,
-            "updated_at": now, "source": source, "instructions": inst_list, "named_references": refs,
-            "destination": destination, "guidelines": guidelines_list,
-            "capabilities": None if (target_changed or source_changed) else existing.get("capabilities"),
-        }
-        save_json(self.brief_path, brief)
-        return brief
+    def merge_capabilities(self, expected_sig: tuple[Any, ...], capabilities: dict[str, Any]) -> dict[str, Any]:
+        """Transactionally merge capability check results into `brief.json` without clobbering concurrent edits."""
+        with locked_file(self.brief_path):
+            current = load_json(self.brief_path)
+            if self._capability_input_signature(current) == expected_sig:
+                current["capabilities"] = capabilities
+                current["updated_at"] = utc_now_iso()
+                save_json(self.brief_path, current)
+            return current
 
     @classmethod
     def write_manifest(cls, session_dir: str, *, baseline_ref: str | None = None) -> dict[str, Any]:
@@ -480,6 +524,18 @@ class SourceLocker:
         return entry_rel
 
     @classmethod
+    def _is_snapshot_dir_intact(cls, snapshot_dir: str, expected_sha: str, entry_rel: str | None = None) -> bool:
+        if not snapshot_dir or not os.path.isdir(snapshot_dir):
+            return False
+        if entry_rel and not os.path.exists(os.path.join(snapshot_dir, entry_rel)):
+            return False
+        try:
+            actual_sha = compute_tree_manifest(snapshot_dir, include_build_dirs=True, exclude_standard=False)["sha256"]
+        except (OSError, FileNotFoundError):
+            return False
+        return actual_sha == expected_sha
+
+    @classmethod
     def _is_snapshot_intact(cls, lock_meta: dict[str, Any], expected_sha: str) -> bool:
         locked_path = str(lock_meta.get("locked_path") or "").strip()
         entry_path = str(lock_meta.get("entry_path") or "").strip()
@@ -487,48 +543,49 @@ class SourceLocker:
             return False
         if entry_path and not os.path.exists(entry_path):
             return False
-        try:
-            actual_sha = compute_tree_manifest(locked_path, include_build_dirs=True)["sha256"]
-        except (OSError, FileNotFoundError):
-            return False
-        return actual_sha == expected_sha
+        return cls._is_snapshot_dir_intact(locked_path, expected_sha)
 
-    def _publish_versioned_snapshot(
-        self, tmp_snap: str, snapshot_dir: str, lock_meta: dict[str, Any], previous_locked_path: str | None
-    ) -> str:
-        """Publish an immutable snapshot directory and atomically commit `lock_manifest.json`."""
+    def _publish_immutable_snapshot(self, tmp_snap: str, digest: str, lock_meta: dict[str, Any]) -> str:
+        """Publish a content-addressed immutable snapshot without ever moving aside or deleting live snapshots."""
         os.makedirs(self.snapshots_dir, exist_ok=True)
-        existing_backup: str | None = None
+        canonical_dir = os.path.join(self.snapshots_dir, digest[:16])
+        entry_rel = lock_meta.get("entry_rel")
+
+        if self._is_snapshot_dir_intact(canonical_dir, digest, entry_rel=entry_rel):
+            # Reuse intact immutable content-addressed directory in place; never rename or unlink it.
+            target_dir = canonical_dir
+            lock_meta["locked_path"] = target_dir
+            lock_meta["entry_path"] = os.path.join(target_dir, entry_rel) if entry_rel else target_dir
+            save_json(self.manifest_path, lock_meta)
+            shutil.rmtree(tmp_snap, ignore_errors=True)
+            return target_dir
+
+        if not os.path.exists(canonical_dir):
+            target_dir = canonical_dir
+        else:
+            # Existing canonical dir is damaged; repair into a fresh immutable directory instead of moving it aside.
+            target_dir = os.path.join(self.snapshots_dir, f"{digest[:16]}-r{uuid.uuid4().hex[:6]}")
+
+        lock_meta["locked_path"] = target_dir
+        lock_meta["entry_path"] = os.path.join(target_dir, entry_rel) if entry_rel else target_dir
         placed_new = False
-
-        if os.path.exists(snapshot_dir):
-            existing_backup = tempfile.mkdtemp(prefix=".snapshot_old_", dir=self.snapshots_dir)
-            os.rmdir(existing_backup)
-            os.replace(snapshot_dir, existing_backup)
-
         try:
-            os.replace(tmp_snap, snapshot_dir)
+            os.replace(tmp_snap, target_dir)
             placed_new = True
             save_json(self.manifest_path, lock_meta)
         except BaseException:
-            if placed_new and os.path.exists(snapshot_dir):
-                shutil.rmtree(snapshot_dir, ignore_errors=True)
-            if existing_backup and os.path.exists(existing_backup):
-                os.replace(existing_backup, snapshot_dir)
-                existing_backup = None
+            if placed_new and os.path.exists(target_dir):
+                committed = False
+                if os.path.isfile(self.manifest_path):
+                    try:
+                        cur = load_json(self.manifest_path)
+                        committed = str(cur.get("locked_path") or "") == target_dir
+                    except (OSError, ValueError):
+                        committed = True
+                if not committed:
+                    shutil.rmtree(target_dir, ignore_errors=True)
             raise
-
-        if existing_backup and os.path.exists(existing_backup):
-            shutil.rmtree(existing_backup, ignore_errors=True)
-        if previous_locked_path and os.path.abspath(previous_locked_path) != os.path.abspath(snapshot_dir):
-            real_lock_dir = os.path.realpath(self.lock_dir)
-            try:
-                prev_real = assert_within_real_root(real_lock_dir, previous_locked_path)
-            except ValueError:
-                prev_real = ""
-            if prev_real and os.path.isdir(prev_real) and prev_real != real_lock_dir:
-                shutil.rmtree(prev_real, ignore_errors=True)
-        return snapshot_dir
+        return target_dir
 
     def lock(
         self, source_path: str | list[str], kind: str = "prototype", self_reference: bool = False,
@@ -565,25 +622,31 @@ class SourceLocker:
             tmp_snap = tempfile.mkdtemp(prefix=".snapshot_stage_", dir=self.lock_dir)
             try:
                 entry_rel = self._stage_paths_into(abs_paths, tmp_snap)
-                tree = compute_tree_manifest(tmp_snap, include_build_dirs=True)
+                tree = compute_tree_manifest(tmp_snap, include_build_dirs=True, exclude_standard=False)
                 digest = str(tree["sha256"])
                 is_identical = self._check_existing_lock(
                     existing_lock, digest, force,
                     "Session already has a locked source artifact with a different SHA-256; pass --force.",
                 )
-                if is_identical and existing_lock is not None and self._is_snapshot_intact(existing_lock, digest):
+                vcs_repos, vcs_standalone = BaselineStore.collect_source_vcs_snapshot(abs_paths)
+                if (
+                    is_identical
+                    and existing_lock is not None
+                    and self._is_snapshot_intact(existing_lock, digest)
+                    and existing_lock.get("entry_rel") == entry_rel
+                    and existing_lock.get("paths") == abs_paths
+                    and existing_lock.get("kind") == kind
+                ):
                     shutil.rmtree(tmp_snap, ignore_errors=True)
                     return existing_lock
 
-                snapshot_dir = os.path.join(self.snapshots_dir, digest[:16])
                 lock_meta: dict[str, Any] = {
-                    "kind": kind, "self_reference": False, "paths": abs_paths, "locked_path": snapshot_dir,
-                    "entry_path": os.path.join(snapshot_dir, entry_rel) if entry_rel else snapshot_dir,
-                    "entry_rel": entry_rel, "git_commit": resolved_commit, "sha256": digest,
-                    "file_count": tree["file_count"], "files": tree["files"], "locked_at": now,
+                    "kind": kind, "self_reference": False, "paths": abs_paths, "locked_path": "",
+                    "entry_path": "", "entry_rel": entry_rel, "git_commit": resolved_commit,
+                    "sha256": digest, "file_count": tree["file_count"], "files": tree["files"],
+                    "vcs_repos": vcs_repos, "vcs_standalone_files": vcs_standalone, "locked_at": now,
                 }
-                prev_path = str(existing_lock.get("locked_path") or "") if isinstance(existing_lock, dict) else None
-                self._publish_versioned_snapshot(tmp_snap, snapshot_dir, lock_meta, prev_path)
+                self._publish_immutable_snapshot(tmp_snap, digest, lock_meta)
                 return lock_meta
             except BaseException:
                 if os.path.exists(tmp_snap):
@@ -594,7 +657,7 @@ class SourceLocker:
         self, source_path: str | list[str], *, brief_path: str | None = None, kind: str = "prototype",
         self_reference: bool = False, git_commit: str | None = None, force: bool = False,
     ) -> dict[str, Any]:
-        """Atomically lock source artifacts and synchronize `brief.json` under the source-lock mutex."""
+        """Atomically lock source artifacts and synchronize `brief.json` under consistent lock order (source -> brief)."""
         target_brief = os.path.abspath(brief_path or os.path.join(self.session_dir, "brief.json"))
         with locked_file(self.manifest_path):
             meta = self.lock(
@@ -604,9 +667,15 @@ class SourceLocker:
                 with locked_file(target_brief):
                     brief = load_json(target_brief)
                     source_obj = brief.setdefault("source", {})
+                    prev_sig = SessionBrief._capability_input_signature(brief)
+                    existing_urls = [
+                        str(p) for p in (source_obj.get("paths") or [])
+                        if isinstance(p, str) and p.startswith(("http://", "https://"))
+                    ]
                     source_obj.update(
                         {
                             "kind": meta["kind"],
+                            "self_reference": bool(self_reference),
                             "locked_path": meta["locked_path"],
                             "entry_path": meta["entry_path"],
                             "sha256": meta["sha256"],
@@ -614,7 +683,9 @@ class SourceLocker:
                         }
                     )
                     if not self_reference:
-                        source_obj["paths"] = meta["paths"]
+                        source_obj["paths"] = list(dict.fromkeys([*meta["paths"], *existing_urls]))
+                    if SessionBrief._capability_input_signature(brief) != prev_sig:
+                        brief["capabilities"] = None
                     brief["updated_at"] = utc_now_iso()
                     save_json(target_brief, brief)
             return meta
@@ -912,9 +983,35 @@ class BaselineStore:
         baseline = load_json(self.path)
         src_base = baseline.get("source") or {}
         dest_base = baseline.get("destination") or {}
+        curr_src = brief.get("source") or {}
         curr_dest = brief.get("destination") or {}
 
         changed_source: list[str] = []
+        selection_changed = False
+
+        prev_kind = str(src_base.get("kind") or "").strip()
+        curr_kind = str(curr_src.get("kind") or "").strip()
+        if prev_kind and curr_kind and prev_kind != curr_kind:
+            selection_changed = True
+        if bool(src_base.get("self_reference")) != bool(curr_src.get("self_reference")):
+            selection_changed = True
+
+        prev_paths = sorted(
+            os.path.realpath(p) if not str(p).startswith(("http://", "https://")) and os.path.exists(str(p)) else str(p)
+            for p in (src_base.get("paths") or []) if str(p).strip()
+        )
+        curr_paths = sorted(
+            os.path.realpath(p) if not str(p).startswith(("http://", "https://")) and os.path.exists(str(p)) else str(p)
+            for p in (curr_src.get("paths") or []) if str(p).strip()
+        )
+        if prev_paths and curr_paths != prev_paths:
+            selection_changed = True
+
+        prev_locked_sha = str(src_base.get("sha256") or "").strip()
+        curr_locked_sha = str(curr_src.get("sha256") or "").strip()
+        if prev_locked_sha and curr_locked_sha and prev_locked_sha != curr_locked_sha:
+            selection_changed = True
+
         for repo in src_base.get("repos") or []:
             if not isinstance(repo, dict):
                 continue
@@ -958,7 +1055,8 @@ class BaselineStore:
         curr_ver = str(curr_dest.get("version") or "").strip()
         return {
             "has_baseline": True, "baseline_path": self.path, "full_build_required": False,
-            "source_changed": bool(changed_source), "destination_changed": bool(changed_dest),
+            "source_changed": bool(changed_source or selection_changed),
+            "destination_changed": bool(changed_dest),
             "os_version_changed": bool(prev_ver and curr_ver and prev_ver != curr_ver),
             "changed_source_files": sorted(set(changed_source)), "changed_destination_files": sorted(set(changed_dest)),
             "pending_items": [p for p in (baseline.get("pending_items") or []) if isinstance(p, dict)],
@@ -969,7 +1067,7 @@ class BaselineStore:
         self, session_dir: str, brief: dict[str, Any], *, completed: bool,
         watch_paths: list[str] | None = None,
     ) -> dict[str, Any]:
-        """Write or update this baseline file (`self.path`) from the current session."""
+        """Write or update this baseline file (`self.path`) from the session's locked source provenance."""
         session_abs = os.path.abspath(session_dir)
         dest = brief.get("destination") or {}
         source = brief.get("source") or {}
@@ -979,7 +1077,21 @@ class BaselineStore:
         prev = _load_optional_json(self.path)
 
         src_paths = [str(p) for p in (source.get("paths") or []) if str(p).strip()]
-        repos, standalone = ([], []) if source.get("self_reference") else self.collect_source_vcs_snapshot(src_paths)
+        lock_manifest = _load_optional_json(os.path.join(session_abs, "source", "lock_manifest.json"), ignore_errors=True)
+        locked_sha = str(lock_manifest.get("sha256") or source.get("sha256") or "").strip() or None
+        if source.get("self_reference"):
+            repos, standalone = [], []
+        elif (
+            isinstance(lock_manifest, dict)
+            and lock_manifest.get("sha256")
+            and isinstance(lock_manifest.get("vcs_repos"), list)
+            and isinstance(lock_manifest.get("vcs_standalone_files"), list)
+        ):
+            # Bank the exact provenance recorded when the source was locked, never mutable live files edited later.
+            repos = list(lock_manifest["vcs_repos"])
+            standalone = list(lock_manifest["vcs_standalone_files"])
+        else:
+            repos, standalone = self.collect_source_vcs_snapshot(src_paths)
         dest_repo_root = _git_out(project_path, ["rev-parse", "--show-toplevel"]) if os.path.isdir(project_path) else None
         dest_commit = _git_out(dest_repo_root, ["rev-parse", "HEAD"]) if dest_repo_root else None
 
@@ -1008,7 +1120,14 @@ class BaselineStore:
         if source.get("self_reference"):
             source_payload: dict[str, Any] = {"kind": "product", "self_reference": True}
         else:
-            source_payload = {"kind": str(source.get("kind") or "prototype"), "repos": repos, "standalone_files": standalone}
+            source_payload = {
+                "kind": str(source.get("kind") or "prototype"),
+                "paths": src_paths,
+                "repos": repos,
+                "standalone_files": standalone,
+            }
+            if locked_sha:
+                source_payload["sha256"] = locked_sha
 
         dest_payload: dict[str, Any] = {
             "kind": "product", "name": str(dest.get("name") or target), "target": target,
@@ -1562,22 +1681,23 @@ class SessionPacer:
         beh, df, is_paired = artifacts["beh_summary"], artifacts["def_summary"], artifacts["is_paired"]
         allow_zero = bool(self.state.get("incremental_zero_behavior_delta"))
         open_defects = int((df or {}).get("open_count") or 0)
+        has_source = bool(artifacts["has_source_tracking"])
 
-        if not artifacts["has_source_tracking"]:
-            return (action, reason, recommended_wave_size, {"open_defects": open_defects} if open_defects > 0 else {})
-
-        tot = int(beh["total"]) if beh else 0
-        impl = int(beh["implemented_count"]) if beh else 0
-        rem = int(beh["remaining_count"]) if beh else 0
-        beh_ready = allow_zero if (is_paired and tot == 0) else (bool(beh and beh["all_implemented"]) if tot > 0 else True)
+        tot = int(beh["total"]) if (has_source and beh) else 0
+        impl = int(beh["implemented_count"]) if (has_source and beh) else 0
+        rem = int(beh["remaining_count"]) if (has_source and beh) else 0
+        if not has_source:
+            beh_ready = True
+        else:
+            beh_ready = allow_zero if (is_paired and tot == 0) else (bool(beh and beh["all_implemented"]) if tot > 0 else True)
 
         if beh_ready and open_defects == 0:
             completion_status = "complete" if action == "wrap_up" else "in_progress"
         elif action == "wrap_up" and mode == "rounds":
             action, completion_status = "continue", "in_progress"
-            if is_paired and tot == 0 and not allow_zero:
+            if has_source and is_paired and tot == 0 and not allow_zero:
                 reason = "behaviors_not_recorded_yet"
-            elif not beh_ready:
+            elif has_source and not beh_ready:
                 reason = f"behaviors_incomplete ({impl}/{tot} implemented)"
             else:
                 reason = f"open_defects_remaining ({open_defects})"
@@ -1585,14 +1705,16 @@ class SessionPacer:
         else:
             completion_status = "incomplete" if action == "wrap_up" else "in_progress"
 
-        extra: dict[str, Any] = {
-            "completion_status": completion_status,
-            "behaviors_implemented": impl,
-            "behaviors_total": tot,
-            "behaviors_remaining": rem,
-            "open_defects": open_defects,
-        }
-        if beh and not beh_ready and completion_status == "incomplete":
+        extra: dict[str, Any] = {"completion_status": completion_status}
+        if has_source:
+            extra.update({
+                "behaviors_implemented": impl,
+                "behaviors_total": tot,
+                "behaviors_remaining": rem,
+            })
+        if has_source or open_defects > 0:
+            extra["open_defects"] = open_defects
+        if has_source and beh and not beh_ready and completion_status == "incomplete":
             extra["missing_behaviors"] = beh["missing_behaviors"]
         return (action, reason, recommended_wave_size, extra)
 
@@ -2401,19 +2523,7 @@ def _brief_cmd_save_guideline(args: argparse.Namespace) -> int:
     if args.session_dir:
         brief_path = os.path.join(os.path.abspath(args.session_dir), "brief.json")
         if os.path.isfile(brief_path):
-            brief = load_json(brief_path)
-            
-            dest = brief.get("destination") or {}
-            if not guideline_matches_target(entry, dest):
-                raise ValueError(
-                    f"Guideline ({entry['platform']} {entry['version']}) does not match brief destination "
-                    f"({dest.get('platform')} {dest.get('version', '')})."
-                )
-            guidelines = [g for g in (brief.get("guidelines") or []) if isinstance(g, dict) and g.get("slug") != entry["slug"]]
-            guidelines.append(entry)
-            brief["guidelines"] = guidelines
-            brief["updated_at"] = utc_now_iso()
-            save_json(brief_path, brief)
+            SessionBrief(brief_path).attach_guideline(entry)
     print(json.dumps(entry, indent=2))
     return 0
 
@@ -2422,7 +2532,10 @@ def _brief_cmd_check_capabilities(args: argparse.Namespace) -> int:
     brief_path = _resolve_brief_path(args)
     if not os.path.isfile(brief_path):
         raise FileNotFoundError(f"brief.json not found at {brief_path}")
-    brief = load_json(brief_path)
+    store = SessionBrief(brief_path)
+    with locked_file(brief_path):
+        brief = load_json(brief_path)
+        expected_sig = SessionBrief._capability_input_signature(brief)
     ws = args.workspace_dir or (brief.get("destination") or {}).get("project_path") or os.getcwd()
     res = check_session_capabilities(
         brief,
@@ -2431,9 +2544,7 @@ def _brief_cmd_check_capabilities(args: argparse.Namespace) -> int:
         source_driver=args.source_driver,
         destination_driver=args.destination_driver,
     )
-    brief["capabilities"] = res
-    brief["updated_at"] = utc_now_iso()
-    save_json(brief_path, brief)
+    store.merge_capabilities(expected_sig, res)
     print(json.dumps(res, indent=2))
     return 0 if res["ready"] else 2
 

@@ -268,7 +268,7 @@ class FrameStager:
                 if not os.path.isfile(dst):
                     shutil.copy2(src_p, dst)
             else:
-                link_or_copy_file(src_p, dst)
+                shutil.copy2(src_p, dst)
             staged.append(dst)
         return staged
 
@@ -573,6 +573,25 @@ class PairedAuditCoordinator:
             app_raw, os.path.join(obs_job_dir, "frames"), "app", neutral_labels=True, copy_if_missing=True
         )
 
+        notes_txt = (
+            "\n".join(f"- {note}" for note in capture_notes)
+            if capture_notes
+            else "- Frames are ordered chronologically around the input."
+        )
+        attempt_hasher.update(
+            json.dumps(
+                {
+                    "source_kind": prompt_shared["source_kind"],
+                    "source_label": prompt_shared["source_label"],
+                    "app_label": prompt_shared["app_label"],
+                    "instructions_txt": prompt_shared["instructions_txt"],
+                    "guidelines_txt": prompt_shared["guidelines_txt"],
+                    "named_refs_txt": prompt_shared["named_refs_txt"],
+                    "notes_txt": notes_txt,
+                },
+                sort_keys=True,
+            ).encode("utf-8")
+        )
         obs_token_map: dict[str, str] = {}
         trigger_lines: list[str] = []
         for trigger_idx, beh in enumerate(beh_list, start=1):
@@ -592,9 +611,8 @@ class PairedAuditCoordinator:
             ),
         )
 
-        judge_job_dir = os.path.join(judges_root, job_id)
-        if os.path.exists(judge_job_dir):
-            shutil.rmtree(judge_job_dir)
+        # Immutable per-attempt judge bundle directory so a later prepare never clobbers in-flight judge files.
+        judge_job_dir = os.path.join(judges_root, f"{job_id}_{attempt_token[:12]}")
 
         judge_prompts: dict[int, str | None] = {1: None, 2: None}
         staged_source: list[str] = []
@@ -614,15 +632,10 @@ class PairedAuditCoordinator:
             phase = "ready_for_judges"
             judge_frames_dir = os.path.join(judge_job_dir, "frames")
             staged_source = FrameStager.stage_frames(
-                src_raw, judge_frames_dir, "source", neutral_labels=False, copy_if_missing=False
+                src_raw, judge_frames_dir, "source", neutral_labels=False, copy_if_missing=True
             )
             staged_app = FrameStager.stage_frames(
-                app_raw, judge_frames_dir, "app", neutral_labels=True, copy_if_missing=False
-            )
-            notes_txt = (
-                "\n".join(f"- {note}" for note in capture_notes)
-                if capture_notes
-                else "- Frames are ordered chronologically around the input."
+                app_raw, judge_frames_dir, "app", neutral_labels=True, copy_if_missing=True
             )
             for beh in beh_list:
                 rev = self.compute_evidence_revision(behaviors_path, beh, attempt_token)
@@ -783,27 +796,52 @@ class PairedAuditCoordinator:
                 raise ValueError(f"{judge_label} JSON payload is neither a valid file nor valid JSON: {exc}") from exc
 
         if isinstance(parsed, dict):
-            candidates = [x for x in parsed["verdicts"] if isinstance(x, dict)] if isinstance(parsed.get("verdicts"), list) else [parsed]
+            if "verdicts" in parsed:
+                if not isinstance(parsed["verdicts"], list):
+                    raise ValueError(f"{judge_label} JSON 'verdicts' field must be an array of verdict objects.")
+                raw_candidates = parsed["verdicts"]
+            else:
+                raw_candidates = [parsed]
         elif isinstance(parsed, list):
-            candidates = [x for x in parsed if isinstance(x, dict)]
+            raw_candidates = parsed
         else:
             raise ValueError(f"{judge_label} JSON payload must be an object or array of verdict objects.")
 
-        chosen = next((item for item in candidates if str(item.get("behavior_id") or "").strip() == behavior_id), None)
-        if chosen is None and len(candidates) == 1 and not str(candidates[0].get("behavior_id") or "").strip():
+        if any(not isinstance(item, dict) for item in raw_candidates):
+            raise ValueError(f"{judge_label} JSON verdicts array contains a non-object entry.")
+        candidates: list[dict[str, Any]] = list(raw_candidates)
+
+        seen_ids: set[str] = set()
+        matches: list[dict[str, Any]] = []
+        for item in candidates:
+            item_bid = str(item.get("behavior_id") or "").strip()
+            if item_bid:
+                if item_bid in seen_ids:
+                    raise ValueError(f"{judge_label} JSON payload contains duplicate behavior_id '{item_bid}'.")
+                seen_ids.add(item_bid)
+                if item_bid == behavior_id:
+                    matches.append(item)
+
+        if matches:
+            chosen = matches[0]
+        elif len(candidates) == 1 and not str(candidates[0].get("behavior_id") or "").strip():
             chosen = candidates[0]
-        if chosen is None:
+        else:
             raise ValueError(f"{judge_label} JSON payload does not contain an entry for behavior_id '{behavior_id}'.")
 
         raw_anns = chosen.get("annotations")
         annotations = normalize_annotations(raw_anns) if isinstance(raw_anns, list) else []
-        top_rev = str(parsed.get("evidence_revision") or "").strip() if isinstance(parsed, dict) else ""
+        top_rev = str(parsed.get("evidence_revision") or "").strip() if isinstance(parsed, dict) and "verdicts" in parsed else ""
         item_rev = str(chosen.get("evidence_revision") or "").strip()
+        if top_rev and item_rev and top_rev != item_rev:
+            raise ValueError(
+                f"{judge_label} JSON enclosing evidence_revision '{top_rev}' contradicts item evidence_revision '{item_rev}'."
+            )
         return {
             "verdict": str(chosen.get("verdict") or "").strip(),
             "note": str(chosen.get("note") or "").strip(),
             "annotations": annotations,
-            "evidence_revision": item_rev or top_rev,
+            "evidence_revision": item_rev,
         }
 
     @classmethod
@@ -896,7 +934,7 @@ class PairedAuditCoordinator:
                 f"(expected '{expected_revision}'); re-run judges on the active prepared prompts."
             )
 
-    def _validate_map_path(self, map_path: str | None, behavior_id: str) -> str | None:
+    def _validate_map_path(self, map_path: str | None, behavior_id: str, edge_id: str | None = None) -> str | None:
         if map_path is None:
             return None
         real_session = os.path.realpath(self.session_dir)
@@ -906,10 +944,21 @@ class PairedAuditCoordinator:
             raise ValueError(
                 f"Cannot reconcile '{behavior_id}': map path '{map_path}' belongs outside session '{self.session_dir}'."
             ) from exc
+        if not os.path.isfile(resolved):
+            raise FileNotFoundError(
+                f"Cannot reconcile '{behavior_id}': explicit exploration map does not exist at '{map_path}'."
+            )
+        if edge_id:
+            raw_map = load_map(resolved)
+            if not any(isinstance(e, dict) and str(e.get("id") or "") == edge_id for e in (raw_map.get("edges") or [])):
+                raise ValueError(
+                    f"Cannot reconcile '{behavior_id}': edge '{edge_id}' does not exist in explicit exploration map '{map_path}'."
+                )
         return resolved
 
     def _validate_plan_binding(
         self, plan_doc: dict[str, Any], behaviors_abs: str, behavior_id: str, target_beh: dict[str, Any],
+        *, require_live_observation: bool = True,
     ) -> dict[str, Any]:
         plan_session = str(plan_doc.get("session_dir") or "").strip()
         plan_behaviors = str(plan_doc.get("behaviors_path") or "").strip()
@@ -934,19 +983,30 @@ class PairedAuditCoordinator:
                 "(record blind app observation first, then re-run autorefine.py audit prepare)."
             )
 
-        app_obs = target_beh.get("app_observation")
-        if not isinstance(app_obs, dict) or not str(app_obs.get("then_app") or "").strip():
-            raise ValueError(f"Cannot reconcile '{behavior_id}': blind app observation is missing.")
+        if require_live_observation:
+            app_obs = target_beh.get("app_observation")
+            if not isinstance(app_obs, dict) or not str(app_obs.get("then_app") or "").strip():
+                raise ValueError(f"Cannot reconcile '{behavior_id}': blind app observation is missing.")
 
-        attempt_token = str(job_meta["attempt_token"])
-        live_revision = self.compute_evidence_revision(behaviors_abs, target_beh, attempt_token)
-        expected_revision = job_meta.get("evidence_revision")
-        if not expected_revision or live_revision != expected_revision:
-            raise ValueError(
-                f"Cannot reconcile '{behavior_id}': prepared plan is stale relative to current "
-                "behavior or blind app observation; re-run autorefine.py audit prepare."
-            )
+            attempt_token = str(job_meta["attempt_token"])
+            live_revision = self.compute_evidence_revision(behaviors_abs, target_beh, attempt_token)
+            expected_revision = job_meta.get("evidence_revision")
+            if not expected_revision or live_revision != expected_revision:
+                raise ValueError(
+                    f"Cannot reconcile '{behavior_id}': prepared plan is stale relative to current "
+                    "behavior or blind app observation; re-run autorefine.py audit prepare."
+                )
         return job_meta
+
+    @staticmethod
+    def _reconcile_request_fingerprint(
+        judges_log: list[dict[str, str]],
+        anns_1: list[dict[str, Any]],
+        anns_2: list[dict[str, Any]],
+        anns_tb: list[dict[str, Any]],
+    ) -> str:
+        payload = {"judges": judges_log, "anns_1": anns_1, "anns_2": anns_2, "anns_tb": anns_tb}
+        return sha256_bytes(json.dumps(payload, sort_keys=True).encode("utf-8"))
 
     def reconcile(
         self, *, behaviors_path: str, behavior_id: str, judge1_verdict: str | None = None,
@@ -1001,9 +1061,17 @@ class PairedAuditCoordinator:
             if target_beh is None:
                 raise KeyError(f"Unknown behavior_id '{behavior_id}' in {behaviors_path}")
 
-            job_meta = self._validate_plan_binding(plan_doc, behaviors_abs, behavior_id, target_beh)
+            # Validate explicit map contains the target behavior's edge BEFORE mutating the ledger.
+            if resolved_map_path is not None:
+                self._validate_map_path(map_path, behavior_id, edge_id=str(target_beh.get("edge_id") or "") or None)
+
+            job_meta = self._validate_plan_binding(
+                plan_doc, behaviors_abs, behavior_id, target_beh, require_live_observation=False
+            )
             attempt_token = str(job_meta["attempt_token"])
-            expected_revision = str(job_meta["evidence_revision"])
+            expected_revision = str(job_meta.get("evidence_revision") or "")
+            if not expected_revision:
+                raise ValueError(f"Cannot reconcile '{behavior_id}': prepared plan is missing evidence_revision.")
 
             self._validate_submitted_revision(
                 judge_label="Judge #1",
@@ -1042,23 +1110,24 @@ class PairedAuditCoordinator:
                 nt = VerdictEvaluator.validate_judge_note(eff_tb_n, "Tiebreaker Judge")
                 submitted_judges_log.append({"judge_id": "judge_tiebreaker", "verdict": vt, "note": nt})
 
+            request_fp = self._reconcile_request_fingerprint(submitted_judges_log, anns_1, anns_2, anns_tb)
+            committed_state = str(prev_review.get("state") or "")
             if (
-                prev_review.get("state") == "final"
+                committed_state in ("final", "recapture_required", "awaiting_tiebreaker")
                 and prev_review.get("attempt_token") == attempt_token
                 and prev_review.get("evidence_revision") == expected_revision
-                and target_beh.get("judges") == submitted_judges_log
+                and prev_review.get("last_request_fingerprint") == request_fp
+                and str(target_beh.get("status") or "") == str(prev_review.get("committed_status") or "")
+                and isinstance(prev_review.get("committed_response"), dict)
             ):
-                if resolved_map_path and os.path.isfile(resolved_map_path) and target_beh.get("edge_id"):
+                if resolved_map_path and target_beh.get("edge_id"):
                     sync_edge_status_from_behaviors(resolved_map_path, behaviors_abs, str(target_beh["edge_id"]))
-                return {
-                    "behavior_id": behavior_id,
-                    "agreed": v1 == v2 and eff_tb_v is None,
-                    "action": "recorded_after_tiebreaker" if prev_review.get("tiebreaker_used") else "recorded",
-                    "final_status": str(target_beh.get("status") or ""),
-                    "verdict_note": str(target_beh.get("verdict_note") or ""),
-                    "annotations": list(target_beh.get("annotations") or []),
-                    "judges": submitted_judges_log,
-                }
+                return dict(prev_review["committed_response"])
+
+            # Non-replay path: enforce live observation and revision match before applying state transition.
+            self._validate_plan_binding(
+                plan_doc, behaviors_abs, behavior_id, target_beh, require_live_observation=True
+            )
 
             judge_job_dir = str(
                 job_meta.get("judge_job_dir") or os.path.join(self.jobs_root, "judges", job_meta["job_id"])
@@ -1081,6 +1150,9 @@ class PairedAuditCoordinator:
                 tiebreaker_annotations=anns_tb,
                 tiebreaker_prompt_path=tb_prompt_path,
             )
+            decision["review_state"]["last_request_fingerprint"] = request_fp
+            decision["review_state"]["committed_status"] = decision["final_status"]
+            decision["review_state"]["committed_response"] = dict(decision["response"])
 
             if decision["write_tiebreaker_prompt"]:
                 os.makedirs(judge_job_dir, exist_ok=True)
@@ -1166,6 +1238,25 @@ class VerdictEvaluator:
         )
 
         if tiebreaker_verdict is None:
+            if same_review_context and prev_review.get("state") == "final":
+                raise ValueError(
+                    f"Behavior '{behavior_id}' already has a finalized decision for this evidence_revision; "
+                    "record a fresh capture and re-run prepare before re-judging."
+                )
+            if same_review_context and prev_review.get("state") == "awaiting_tiebreaker":
+                raise ValueError(
+                    f"Behavior '{behavior_id}' already recorded a split decision and is awaiting a single tiebreaker "
+                    "for this evidence_revision; primary verdicts cannot be altered."
+                )
+            if same_review_context and prev_review.get("state") == "recapture_required":
+                raise ValueError(
+                    f"Behavior '{behavior_id}' requires recapture for this evidence_revision before re-judging."
+                )
+            if same_review_context and prev_review.get("state") == "manually_overridden":
+                raise ValueError(
+                    f"Behavior '{behavior_id}' was manually overridden for this evidence_revision; "
+                    "record a fresh observation and re-run prepare before re-judging."
+                )
             if same_review_context and prev_review.get("tiebreaker_used"):
                 raise ValueError(
                     f"Behavior '{behavior_id}' already consumed its single tiebreaker for this capture; "

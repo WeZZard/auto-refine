@@ -111,3 +111,81 @@ class BaselinesAndManifestTests(unittest.TestCase):
 
         result = ensure_auto_refine_gitignore(os.path.join(auto_dir, "baselines", "app.json"))
         self.assertEqual(result, os.path.abspath(gi_path))
+
+    def test_baseline_banks_locked_source_provenance_and_detects_changed_source_selection(self) -> None:
+        from _autorefine.session import SourceLocker
+
+        proj = self.sb.path("apps", "notes")
+        os.makedirs(proj, exist_ok=True)
+        proto_a = write_text(self.sb.path("protos", "a.html"), "<h1>Version A1</h1>")
+        proto_b = write_text(self.sb.path("protos", "b.html"), "<h1>Completely Different B</h1>")
+        sdir = self.sb.path("apps", "notes", ".auto-refine", "runs", "s_prov")
+        os.makedirs(sdir, exist_ok=True)
+        brief_path = os.path.join(sdir, "brief.json")
+
+        init_or_update_brief(
+            brief_path,
+            source_kind="prototype",
+            source_paths=[proto_a],
+            instructions=["Build Notes."],
+            destination_name="Notes",
+            project_path=proj,
+            destination_target="NotesMac",
+            destination_platform="macOS",
+            destination_version="27",
+        )
+        SourceLocker(sdir).lock_and_update_brief([proto_a], brief_path=brief_path, kind="prototype", self_reference=False)
+        locked_brief = read_json(brief_path)
+
+        # Mutate live original file AFTER locking (simulating edits made during the session that were NOT reviewed).
+        write_text(proto_a, "<h1>Version A2 unreviewed</h1>")
+
+        banked = bank_baseline(sdir, locked_brief, completed=True)
+        b_path = banked["baseline_path"]
+
+        # Next session locking A2 must detect source_changed=True because baseline banked locked A1, not live A2!
+        sdir_next = self.sb.path("apps", "notes", ".auto-refine", "runs", "s_next")
+        os.makedirs(sdir_next, exist_ok=True)
+        brief_next_path = os.path.join(sdir_next, "brief.json")
+        init_or_update_brief(
+            brief_next_path,
+            source_kind="prototype",
+            source_paths=[proto_a],
+            destination_name="Notes",
+            project_path=proj,
+            destination_target="NotesMac",
+            destination_platform="macOS",
+            destination_version="27",
+        )
+        SourceLocker(sdir_next).lock_and_update_brief([proto_a], brief_path=brief_next_path, kind="prototype", self_reference=False)
+        scope_a2 = compute_incremental_scope(b_path, read_json(brief_next_path))
+        self.assertTrue(
+            scope_a2["source_changed"],
+            "Baseline must certify locked V1 provenance so unreviewed V2 edits trigger source_changed=True",
+        )
+
+        # Switching to a different source selection (proto_b) must ALSO report source_changed=True even if proto_a is reverted!
+        write_text(proto_a, "<h1>Version A1</h1>")
+        sdir_other = self.sb.path("apps", "notes", ".auto-refine", "runs", "s_other")
+        os.makedirs(sdir_other, exist_ok=True)
+        brief_other_path = os.path.join(sdir_other, "brief.json")
+        init_or_update_brief(
+            brief_other_path,
+            source_kind="prototype",
+            source_paths=[proto_b],
+            destination_name="Notes",
+            project_path=proj,
+            destination_target="NotesMac",
+            destination_platform="macOS",
+            destination_version="27",
+        )
+        SourceLocker(sdir_other).lock_and_update_brief([proto_b], brief_path=brief_other_path, kind="prototype", self_reference=False)
+        scope_other = compute_incremental_scope(b_path, read_json(brief_other_path))
+        self.assertTrue(
+            scope_other["source_changed"],
+            "Switching source selection to a different prototype must report source_changed=True",
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -10,7 +10,7 @@ import subprocess
 import tempfile
 from typing import Any
 
-from _autorefine.primitives import load_json, locked_file, normalize_case_id, save_json, utc_now_iso
+from _autorefine.primitives import load_json, locked_file, normalize_case_id, save_json, slugify, utc_now_iso
 
 EXIT_INPUT_UNAVAILABLE = 18
 EXIT_CAPTURE_STALE = 19
@@ -184,6 +184,7 @@ class RunManifestStore:
             "run_index": run_index,
             "run_dir": self.run_dir,
             "platform": platform,
+            "device": udid,
             "udid": udid,
             "created_at_utc": utc_now_iso(),
             "cases": [],
@@ -224,54 +225,103 @@ class RunManifestStore:
             save_json(self.path, manifest)
             return normalized_entry
 
+    def _match_case_entries(self, manifest: dict[str, Any], case_id: Any) -> list[dict[str, Any]]:
+        target_cid = normalize_case_id(case_id)
+        if not target_cid:
+            return []
+        target_slug = slugify(target_cid, "")
+        exact: list[dict[str, Any]] = []
+        slug_matches: list[dict[str, Any]] = []
+        for entry in manifest.get("cases") or []:
+            if not isinstance(entry, dict):
+                continue
+            entry_cid = normalize_case_id(entry.get("case_id"))
+            entry_raw_cid = normalize_case_id(entry.get("raw_case_id"))
+            if target_cid in (entry_cid, entry_raw_cid):
+                exact.append(entry)
+            elif target_slug and target_slug in (slugify(entry_cid, ""), slugify(entry_raw_cid, "")):
+                slug_matches.append(entry)
+        if exact:
+            return exact
+        return slug_matches
+
+    def get_case_generation(self, case_id: Any) -> int | None:
+        """Return the current `capture_generation` for `case_id` when present in `run_manifest.json`."""
+        if not os.path.isfile(self.path):
+            return None
+        with locked_file(self.path):
+            manifest = self.load(strict_unique=True)
+            matches = self._match_case_entries(manifest, case_id)
+            if len(matches) > 1:
+                raise ValueError(f"Ambiguous case_id '{case_id}' matched multiple entries in {self.path}")
+            if not matches:
+                return None
+            raw_gen = matches[0].get("capture_generation")
+            return raw_gen if (isinstance(raw_gen, int) and not isinstance(raw_gen, bool)) else None
+
+    def invalidate_case_for_rerecording(self, case_id: Any) -> bool:
+        """Mark an existing case entry unverified before destructive artifact reset."""
+        target_cid = normalize_case_id(case_id)
+        if not target_cid or not os.path.isfile(self.path):
+            return False
+        with locked_file(self.path):
+            manifest = self.load(strict_unique=True)
+            matches = self._match_case_entries(manifest, target_cid)
+            if not matches:
+                return False
+            for entry in matches:
+                entry["status"] = "recording_in_progress"
+                entry["integrity_verified"] = False
+                entry["inputs_check_passed"] = False
+                entry["stale_check_passed"] = False
+                entry.pop("failure_reason", None)
+            save_json(self.path, manifest)
+            return True
+
     def record_integrity_check(
         self, case_id: Any, *, failed_reason: str | None = None, check_key: str | None = None,
         expected_generation: int | None = None,
     ) -> bool:
-        """Update integrity verification status under lock without letting a pass overwrite a failure."""
+        """Update integrity verification status under lock, enforcing unique identity and generation match."""
         target_cid = normalize_case_id(case_id)
         if not target_cid or not os.path.isfile(self.path):
             return False
 
         with locked_file(self.path):
-            try:
-                manifest = load_json(self.path)
-            except (OSError, ValueError):
+            manifest = load_json(self.path)
+            self._validate_unique_cases(manifest, self.path)
+            matches = self._match_case_entries(manifest, target_cid)
+            if len(matches) > 1:
+                raise ValueError(f"Ambiguous case_id '{target_cid}' matched multiple entries in {self.path}")
+            if not matches:
                 return False
 
-            changed = False
-            for entry in manifest.get("cases") or []:
-                if not isinstance(entry, dict):
-                    continue
-                entry_cid = normalize_case_id(entry.get("case_id"))
-                entry_raw_cid = normalize_case_id(entry.get("raw_case_id"))
-                if target_cid not in (entry_cid, entry_raw_cid):
-                    continue
-                if expected_generation is not None and entry.get("capture_generation") != expected_generation:
-                    continue
+            entry = matches[0]
+            if expected_generation is not None and entry.get("capture_generation") != expected_generation:
+                return False
 
-                if failed_reason:
-                    entry.update(status="failed", failure_reason=failed_reason, integrity_verified=False)
-                elif check_key:
-                    entry[check_key] = True
-                    already_failed = (
-                        str(entry.get("status") or "").strip().lower() == "failed"
-                        or bool(entry.get("failure_reason"))
+            if failed_reason:
+                entry.update(status="failed", failure_reason=failed_reason, integrity_verified=False)
+            elif check_key:
+                entry[check_key] = True
+                already_failed = (
+                    str(entry.get("status") or "").strip().lower() == "failed"
+                    or bool(entry.get("failure_reason"))
+                )
+                if already_failed:
+                    entry["integrity_verified"] = False
+                else:
+                    resolved_cid = normalize_case_id(entry.get("case_id")) or target_cid
+                    settle_png = os.path.join(self.run_dir, "cases", resolved_cid, "settle_check.png")
+                    stale_required = bool(entry.get("stale_check_required")) or os.path.isfile(settle_png)
+                    entry["integrity_verified"] = bool(
+                        entry.get("inputs_check_passed") and (not stale_required or entry.get("stale_check_passed"))
                     )
-                    if already_failed:
-                        entry["integrity_verified"] = False
-                    else:
-                        resolved_cid = entry_cid or target_cid
-                        settle_png = os.path.join(self.run_dir, "cases", resolved_cid, "settle_check.png")
-                        stale_required = bool(entry.get("stale_check_required")) or os.path.isfile(settle_png)
-                        entry["integrity_verified"] = bool(
-                            entry.get("inputs_check_passed") and (not stale_required or entry.get("stale_check_passed"))
-                        )
-                changed = True
+            else:
+                return False
 
-            if changed:
-                save_json(self.path, manifest)
-            return changed
+            save_json(self.path, manifest)
+            return True
 
 
 class CaptureIntegrityVerifier:
@@ -301,22 +351,38 @@ class CaptureIntegrityVerifier:
             return False
         return False
 
-    def update_manifest_case(self, *, failed_reason: str | None = None, check_key: str | None = None) -> None:
+    def _capture_current_generation(self) -> int | None:
+        if not self.update_manifest or not self.run_dir or not self.case_id:
+            return None
+        return RunManifestStore(self.run_dir).get_case_generation(self.case_id)
+
+    def update_manifest_case(
+        self, *, failed_reason: str | None = None, check_key: str | None = None,
+        expected_generation: int | None = None,
+    ) -> bool:
         """Record pass/fail integrity state on the matching case entry in `run_manifest.json`."""
         if not self.update_manifest or not self.run_dir or not self.case_id:
-            return
-        RunManifestStore(self.run_dir).record_integrity_check(
-            self.case_id, failed_reason=failed_reason, check_key=check_key
+            return True
+        store = RunManifestStore(self.run_dir)
+        if not os.path.isfile(store.path):
+            return True
+        return store.record_integrity_check(
+            self.case_id,
+            failed_reason=failed_reason,
+            check_key=check_key,
+            expected_generation=expected_generation,
         )
 
     def _stale_failure(
         self, detail: str, *, max_mean_l1: float, max_block_l1: float,
         mean_l1: float | None = None, max_tile_l1: float | None = None,
+        expected_generation: int | None = None,
     ) -> dict[str, Any]:
-        self.update_manifest_case(failed_reason="capture_stale")
+        updated = self.update_manifest_case(failed_reason="capture_stale", expected_generation=expected_generation)
+        reason = "stale_capture_generation" if (not updated and expected_generation is not None) else "capture_stale"
         result: dict[str, Any] = {
             "ok": False, "mean_l1": mean_l1, "max_tile_l1": max_tile_l1,
-            "failure_reason": "capture_stale", "detail": detail,
+            "failure_reason": reason, "detail": detail,
         }
         if mean_l1 is not None:
             result.update(max_mean_l1=max_mean_l1, max_block_l1=max_block_l1)
@@ -326,12 +392,14 @@ class CaptureIntegrityVerifier:
         self, video_path: str, reference_image_path: str, *, max_mean_l1: float = 12.0, max_block_l1: float = 28.0
     ) -> dict[str, Any]:
         """Compare the true final frame of `video_path` against `reference_image_path`."""
+        expected_generation = self._capture_current_generation()
         with tempfile.TemporaryDirectory() as tmp:
             last_png = os.path.join(tmp, "last_video_frame.png")
             if not _extract_last_video_frame(video_path, last_png):
                 return self._stale_failure(
                     f"Could not decode final frame from {video_path}.",
                     max_mean_l1=max_mean_l1, max_block_l1=max_block_l1,
+                    expected_generation=expected_generation,
                 )
 
             rgb_vid, rgb_ref = _decode_rgb_96(last_png), _decode_rgb_96(reference_image_path)
@@ -339,6 +407,7 @@ class CaptureIntegrityVerifier:
                 return self._stale_failure(
                     "Could not decode video last frame or settle screenshot for comparison.",
                     max_mean_l1=max_mean_l1, max_block_l1=max_block_l1,
+                    expected_generation=expected_generation,
                 )
 
             mean_l1 = round(sum(abs(a - b) for a, b in zip(rgb_vid, rgb_ref)) / len(rgb_vid), 3)
@@ -349,9 +418,19 @@ class CaptureIntegrityVerifier:
                     f"(mean L1 {mean_l1} vs {max_mean_l1}, max tile L1 {max_tile_l1} vs {max_block_l1}).",
                     max_mean_l1=max_mean_l1, max_block_l1=max_block_l1,
                     mean_l1=mean_l1, max_tile_l1=max_tile_l1,
+                    expected_generation=expected_generation,
                 )
 
-            self.update_manifest_case(check_key="stale_check_passed")
+            updated = self.update_manifest_case(
+                check_key="stale_check_passed", expected_generation=expected_generation
+            )
+            if not updated and expected_generation is not None:
+                return {
+                    "ok": False, "mean_l1": mean_l1, "max_mean_l1": max_mean_l1,
+                    "max_tile_l1": max_tile_l1, "max_block_l1": max_block_l1,
+                    "failure_reason": "stale_capture_generation",
+                    "detail": f"Case '{self.case_id}' capture_generation changed during stale-frame check (expected {expected_generation}).",
+                }
             return {
                 "ok": True, "mean_l1": mean_l1, "max_mean_l1": max_mean_l1,
                 "max_tile_l1": max_tile_l1, "max_block_l1": max_block_l1, "failure_reason": None,
@@ -444,12 +523,23 @@ class CaptureIntegrityVerifier:
         return violations
 
     def _input_check_result(
-        self, ok: bool, setup_events: int, test_events_count: int, violations: list[str]
+        self, ok: bool, setup_events: int, test_events_count: int, violations: list[str],
+        *, expected_generation: int | None = None,
     ) -> dict[str, Any]:
-        self.update_manifest_case(
+        updated = self.update_manifest_case(
             check_key="inputs_check_passed" if ok else None,
             failed_reason=None if ok else "hardware_input_unavailable",
+            expected_generation=expected_generation,
         )
+        if not updated and expected_generation is not None:
+            return {
+                "ok": False, "setup_events": setup_events, "test_events": test_events_count,
+                "failure_reason": "stale_capture_generation",
+                "violations": [
+                    *violations,
+                    f"Case '{self.case_id}' capture_generation changed during input check (expected {expected_generation}).",
+                ],
+            }
         return {
             "ok": ok, "setup_events": setup_events, "test_events": test_events_count,
             "failure_reason": None if ok else "hardware_input_unavailable", "violations": violations,
@@ -460,10 +550,14 @@ class CaptureIntegrityVerifier:
         tolerance_sec: float = 1.0, allow_static: bool = False,
     ) -> dict[str, Any]:
         """Fail-closed validation of `input_events.jsonl` against the Input Event Contract."""
+        expected_generation = self._capture_current_generation()
         if not os.path.isfile(input_events_path):
             if allow_static:
-                return self._input_check_result(True, 0, 0, [])
-            return self._input_check_result(False, 0, 0, [f"Missing input_events.jsonl at '{input_events_path}'."])
+                return self._input_check_result(True, 0, 0, [], expected_generation=expected_generation)
+            return self._input_check_result(
+                False, 0, 0, [f"Missing input_events.jsonl at '{input_events_path}'."],
+                expected_generation=expected_generation,
+            )
 
         violations: list[str] = []
         if probe_jsonl_path is not None and not os.path.isfile(probe_jsonl_path):
@@ -476,7 +570,9 @@ class CaptureIntegrityVerifier:
         if probe_jsonl_path and os.path.isfile(probe_jsonl_path):
             violations.extend(self._check_probe_alignment(test_events, probe_jsonl_path, tolerance_sec))
 
-        return self._input_check_result(not violations, setup_count, len(test_events), violations)
+        return self._input_check_result(
+            not violations, setup_count, len(test_events), violations, expected_generation=expected_generation
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1211,7 +1307,10 @@ class CaseSlicer:
         needed_coded = {int(e["coded_index"]) for _dir, seg in planned_segments for e in seg if "coded_index" in e}
         needed_coded.update(int(idx) for idx in settled_indices)
 
-        pool_dir = os.path.join(self.run_dir, "slices", case_id, "_coded_pool")
+        case_slices_root = os.path.join(self.run_dir, "slices", case_id)
+        if not skip_extract and os.path.isdir(case_slices_root):
+            shutil.rmtree(case_slices_root, ignore_errors=True)
+        pool_dir = os.path.join(case_slices_root, "_coded_pool")
         coded_pool: dict[int, str] | None = None
         try:
             if not skip_extract and needed_coded:

@@ -487,7 +487,7 @@ class ProbeToolchain:
         elif auto_build_probe:
             resolved_dylib = str(build_fn()["dylib_path"])
         return {
-            "run_abs": run_abs, "case_slug": case_slug, "case_dir": case_dir,
+            "run_abs": run_abs, "raw_case_id": str(case_id), "case_slug": case_slug, "case_dir": case_dir,
             "video_path": os.path.join(case_dir, "video.mp4"),
             "meta_path": os.path.join(case_dir, "recording_meta.json"),
             "probe_log_path": os.path.join(case_dir, "probe.jsonl"),
@@ -497,11 +497,21 @@ class ProbeToolchain:
 
     @classmethod
     def reset_case_artifacts(cls, ctx: dict[str, Any]) -> None:
-        """Phase 2 (destructive): create case directory and clear prior recording artifacts."""
+        """Phase 2 (destructive): invalidate manifest verification and clear all stale recording/slice artifacts."""
+        RunManifestStore(ctx["run_abs"]).invalidate_case_for_rerecording(ctx["case_slug"])
         os.makedirs(ctx["case_dir"], exist_ok=True)
-        for stale in (ctx["video_path"], ctx["meta_path"], ctx["probe_log_path"]):
+        for stale in (
+            ctx["video_path"],
+            ctx["meta_path"],
+            ctx["probe_log_path"],
+            os.path.join(ctx["case_dir"], "settle_check.png"),
+            os.path.join(ctx["case_dir"], "input_events.jsonl"),
+        ):
             if os.path.exists(stale) or os.path.islink(stale):
                 os.remove(stale)
+        stale_slices = os.path.join(ctx["run_abs"], "slices", ctx["case_slug"])
+        if os.path.isdir(stale_slices):
+            shutil.rmtree(stale_slices, ignore_errors=True)
 
     @classmethod
     def run_case_command(
@@ -536,7 +546,7 @@ class ProbeToolchain:
         })
         rel_case = os.path.join("cases", ctx["case_slug"])
         case_entry = {
-            "case_id": ctx["case_slug"], "exit_code": cmd_rc,
+            "case_id": ctx["case_slug"], "raw_case_id": ctx.get("raw_case_id", ctx["case_slug"]), "exit_code": cmd_rc,
             "video": os.path.join(rel_case, "video.mp4"),
             "recording_meta": os.path.join(rel_case, "recording_meta.json"),
             "test_log": os.path.join(rel_case, "test.log"),

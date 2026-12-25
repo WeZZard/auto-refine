@@ -328,6 +328,67 @@ class WorkQueueStatusIsolationTests(unittest.TestCase):
             (store.queue_dir / "next_seq").write_text("corrupt\n", encoding="utf-8")
             self.assertEqual(store.allocate_seq(), 6)
 
+    @unittest.skipUnless(hasattr(os, "fork"), "POSIX fork required")
+    def test_locked_file_resets_reentrant_depth_in_forked_child(self) -> None:
+        from _autorefine import primitives
+
+        tmp = make_temp_dir(self)
+        target = os.path.join(tmp, "state.json")
+        with primitives.locked_file(target):
+            r_fd, w_fd = os.pipe()
+            pid = os.fork()
+            if pid == 0:
+                os.close(r_fd)
+                depths = getattr(primitives._FILE_LOCK_THREAD_STATE, "depths", {})
+                os.write(w_fd, (f"DEPTH={len(depths)}").encode("utf-8"))
+                os.close(w_fd)
+                os._exit(0)
+            os.close(w_fd)
+            raw = os.read(r_fd, 64).decode("utf-8")
+            os.close(r_fd)
+            os.waitpid(pid, 0)
+            self.assertEqual(raw, "DEPTH=0", f"Forked child inherited non-zero lock depth: {raw}")
+
+    def test_cli_error_policies_and_explicit_ensure_queued_argv(self) -> None:
+        import io
+        import sys
+        from _autorefine import report
+
+        # Invalid _runner sequence number must return usage exit code 2 instead of uncaught ValueError.
+        with mock.patch("sys.stderr", new=io.StringIO()):
+            self.assertEqual(work_queue.cli_main(["_runner", "test", "not-a-number"]), 2)
+
+        # Missing session dir in report build CLI must return exit code 2 cleanly instead of traceback.
+        tmp = make_temp_dir(self)
+        with mock.patch("sys.stderr", new=io.StringIO()):
+            self.assertEqual(report.cli_main(["build", "--session-dir", os.path.join(tmp, "missing")]), 2)
+
+        # ensure_queued must honor explicit argv/script_path instead of reading global sys.argv.
+        captured: dict[str, object] = {}
+
+        def _fake_run(self_runner: work_queue.WorkQueueRunner, command: list[str], **kwargs: object) -> int:
+            captured["command"] = command
+            captured["label"] = kwargs.get("label")
+            return 0
+
+        with (
+            mock.patch.dict(os.environ, {}, clear=False),
+            mock.patch.object(work_queue.WorkQueueRunner, "run", autospec=True, side_effect=_fake_run),
+        ):
+            os.environ.pop(work_queue.ENV_SWITCH, None)
+            os.environ.pop(work_queue.ENV_ITEM, None)
+            with self.assertRaises(SystemExit) as cm:
+                work_queue.ensure_queued(
+                    label="explicit-slice",
+                    argv=["capture", "slice", "--run-dir", "/tmp/run-1"],
+                    script_path="/tmp/autorefine.py",
+                )
+        self.assertEqual(cm.exception.code, 0)
+        self.assertEqual(
+            captured.get("command"),
+            [sys.executable, "/tmp/autorefine.py", "capture", "slice", "--run-dir", "/tmp/run-1"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

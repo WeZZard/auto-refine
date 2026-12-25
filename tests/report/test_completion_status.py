@@ -36,3 +36,47 @@ class ReportCompletionStatusTests(unittest.TestCase):
         md_empty = read_text(rep["summary_md"])
         self.assertNotIn("`COMPLETE`", md_empty)
         self.assertIn("`IN PROGRESS`", md_empty)
+
+    def test_refinement_only_session_with_open_defects_is_never_marked_complete(self) -> None:
+        from _autorefine.ledgers import record_defect
+        from _autorefine.report import finalize_session
+        from _autorefine.session import evaluate_state
+        from tests.support.files import read_json
+
+        tmp = make_temp_dir(self)
+        sb = SessionBuilder(tmp)
+        cfg = sb.project()
+        boot = sb.bootstrap(
+            cfg,
+            "--mode", "until", "--until", "12:00",
+            "--now", "2026-12-21T10:00:00Z",
+            task="refine-only",
+        )
+        sdir = boot["session_dir"]
+        state_path = boot["state_path"]
+        mpath = boot["exploration_map_path"]
+        upsert_node(mpath, node_id="s0", screen="home")
+        upsert_edge(mpath, edge_id="e0", kind="launch", from_node="entry", to_node="s0", status="in_progress")
+        for idx in (1, 2):
+            record_defect(
+                os.path.join(sdir, "defects.json"),
+                defect_id=f"open_d{idx}",
+                title=f"Unresolved polish defect {idx}",
+                category="static",
+                severity="high",
+                status="open",
+                node_ids=["s0"],
+            )
+
+        # Past cutoff: refinement-only session with open defects MUST be incomplete (not complete).
+        ev = evaluate_state(read_json(state_path), "2026-12-21T12:05:00Z", for_wave=True, session_dir=sdir)
+        self.assertEqual(ev.get("completion_status"), "incomplete")
+
+        summary = finalize_session(
+            state_path, now="2026-12-21T12:05:00Z", serve=False, host="127.0.0.1", port=None
+        )
+        self.assertEqual(summary["completion_status"], "incomplete")
+        self.assertFalse(summary["baseline"]["completed"])
+        banked = read_json(summary["baseline"]["baseline_path"])
+        pending_ids = {item.get("defect_id") for item in banked.get("pending_items") or []}
+        self.assertEqual(pending_ids, {"open_d1", "open_d2"})

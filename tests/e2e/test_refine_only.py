@@ -69,7 +69,7 @@ class RefineOnlyWorkflowTests(unittest.TestCase):
             expect_rc=10,
         )
         self.assertEqual(chk_ref["action"], "wrap_up")
-        self.assertNotIn("completion_status", chk_ref)
+        self.assertEqual(chk_ref.get("completion_status"), "complete")
 
         rep_ref = run_cli_json("autorefine.py", "report", "build", "--session-dir", ref_sdir)
         html_ref = read_text(rep_ref["index_html"])

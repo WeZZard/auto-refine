@@ -287,3 +287,114 @@ class InputIntegrityTests(unittest.TestCase):
         self.assertEqual(case["status"], "failed")
         self.assertEqual(case["failure_reason"], "capture_stale")
         self.assertFalse(case["integrity_verified"])
+
+    def test_integrity_check_rejects_stale_generation_and_duplicate_manifest_identities(self) -> None:
+        from _autorefine.slicer import CaptureIntegrityVerifier, RunManifestStore
+
+        tmp = make_temp_dir(self)
+        run_dir = os.path.join(tmp, "run-1")
+        manifest_path = write_json(
+            os.path.join(run_dir, "run_manifest.json"),
+            {
+                "session_id": "s1",
+                "run_index": 1,
+                "cases": [
+                    {
+                        "case_id": "c1",
+                        "exit_code": 0,
+                        "capture_generation": 4,
+                    }
+                ],
+            },
+        )
+        ok_events = write_jsonl(
+            os.path.join(run_dir, "cases", "c1", "ok.jsonl"),
+            [{"t": 1.0, "phase": "test", "class": "pointer", "path": "browser", "target": "btn", "result": {"ok": True}}],
+        )
+
+        # Simulate a replacement recording advancing capture_generation 4 -> 5 while check_input_events is running.
+        real_parse = CaptureIntegrityVerifier._parse_input_events
+        bumped = {"done": False}
+
+        def _bump_generation_mid_check(path: str):
+            res = real_parse(path)
+            if not bumped["done"]:
+                bumped["done"] = True
+                RunManifestStore(run_dir).record_case({"case_id": "c1", "exit_code": 0})
+            return res
+
+        with mock.patch.object(CaptureIntegrityVerifier, "_parse_input_events", side_effect=_bump_generation_mid_check):
+            out = check_input_events(ok_events, run_dir=run_dir, case_id="c1")
+
+        self.assertTrue(bumped["done"])
+        self.assertFalse(out["ok"], f"Stale generation check must fail instead of passing: {out}")
+        self.assertEqual(out["failure_reason"], "stale_capture_generation")
+        latest_case = read_json(manifest_path)["cases"][0]
+        self.assertEqual(latest_case["capture_generation"], 5)
+        self.assertNotEqual(latest_case.get("integrity_verified"), True)
+
+        # Duplicate canonical identities (0 and "0") must be rejected instead of silently updating both.
+        dup_run = os.path.join(tmp, "run-dup")
+        write_json(
+            os.path.join(dup_run, "run_manifest.json"),
+            {
+                "session_id": "s1",
+                "run_index": 1,
+                "cases": [
+                    {"case_id": 0, "exit_code": 0, "capture_generation": 1},
+                    {"case_id": "0", "exit_code": 0, "capture_generation": 1},
+                ],
+            },
+        )
+        with self.assertRaisesRegex(ValueError, "Duplicate canonical case_id"):
+            RunManifestStore(dup_run).record_integrity_check("0", check_key="inputs_check_passed")
+
+    def test_reset_case_artifacts_invalidates_manifest_and_clears_stale_slices_and_events(self) -> None:
+        from _autorefine.capture import ProbeToolchain
+
+        tmp = make_temp_dir(self)
+        run_dir = os.path.join(tmp, "run-1")
+        case_dir = os.path.join(run_dir, "cases", "c1")
+        stale_slice = os.path.join(run_dir, "slices", "c1", "window_99", "frame_00001.png")
+        os.makedirs(os.path.dirname(stale_slice), exist_ok=True)
+        os.makedirs(case_dir, exist_ok=True)
+        with open(stale_slice, "wb") as fh:
+            fh.write(b"\x89PNG\r\n\x1a\n")
+        settle_png = os.path.join(case_dir, "settle_check.png")
+        with open(settle_png, "wb") as fh:
+            fh.write(b"\x89PNG\r\n\x1a\n")
+        input_jsonl = write_jsonl(os.path.join(case_dir, "input_events.jsonl"), [{"t": 1.0}])
+        manifest_path = write_json(
+            os.path.join(run_dir, "run_manifest.json"),
+            {
+                "session_id": "s1",
+                "run_index": 1,
+                "cases": [
+                    {
+                        "case_id": "c1",
+                        "exit_code": 0,
+                        "capture_generation": 2,
+                        "integrity_verified": True,
+                        "inputs_check_passed": True,
+                        "stale_check_passed": True,
+                    }
+                ],
+            },
+        )
+
+        ctx = {
+            "run_abs": run_dir,
+            "case_slug": "c1",
+            "case_dir": case_dir,
+            "video_path": os.path.join(case_dir, "video.mp4"),
+            "meta_path": os.path.join(case_dir, "recording_meta.json"),
+            "probe_log_path": os.path.join(case_dir, "probe.jsonl"),
+        }
+        ProbeToolchain.reset_case_artifacts(ctx)
+
+        self.assertFalse(os.path.exists(stale_slice), "Stale slices from prior recording must be cleared on reset")
+        self.assertFalse(os.path.exists(settle_png), "Stale settle_check.png must be cleared on reset")
+        self.assertFalse(os.path.exists(input_jsonl), "Stale input_events.jsonl must be cleared on reset")
+        case_entry = read_json(manifest_path)["cases"][0]
+        self.assertFalse(case_entry.get("integrity_verified"))
+        self.assertEqual(case_entry.get("status"), "recording_in_progress")

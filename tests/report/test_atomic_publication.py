@@ -152,6 +152,106 @@ class ReportAtomicPublicationTests(unittest.TestCase):
         self.assertEqual(enriched_paths[0]["defects"][0]["round_index"], 1)
         self.assertEqual(enriched_paths[0]["defects"][0]["round_label"], "Round 1")
 
+    def test_interruption_after_current_json_commit_preserves_committed_generation(self) -> None:
+        tmp = make_temp_dir(self)
+        sb = SessionBuilder(tmp)
+        sdir = sb.paired_session("session", destination_name="CommitSafe", destination_platform="macOS")
+        sb.exploration_map(os.path.join(sdir, "exploration_map.json"))
+
+        from _autorefine import report as report_mod
+
+        real_save_json = report_mod.save_json
+        interrupted = {"done": False}
+
+        def _commit_then_interrupt(path: str, payload: object) -> None:
+            real_save_json(path, payload)
+            if not interrupted["done"] and os.path.basename(path) == "current.json":
+                interrupted["done"] = True
+                raise KeyboardInterrupt("simulated interrupt right after current.json commit")
+
+        with mock.patch.object(report_mod, "save_json", side_effect=_commit_then_interrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                build_report(session_dir=sdir)
+
+        self.assertTrue(interrupted["done"])
+        report_dir = os.path.join(sdir, "report")
+        current = read_json(os.path.join(report_dir, "current.json"))
+        committed_gen_dir = os.path.join(report_dir, current["generation_dir"])
+        self.assertTrue(
+            os.path.isdir(committed_gen_dir),
+            f"Committed generation {committed_gen_dir} was deleted after current.json commit",
+        )
+        self.assertTrue(os.path.isfile(os.path.join(report_dir, current["index_html"])))
+
+    def test_finalize_session_reconciles_completion_when_defect_added_mid_build(self) -> None:
+        tmp = make_temp_dir(self)
+        sb = SessionBuilder(tmp)
+        config_path = sb.project()
+        repo_dir = os.path.dirname(os.path.dirname(config_path))
+        proto = os.path.join(repo_dir, "proto.html")
+        with open(proto, "w", encoding="utf-8") as fh:
+            fh.write("<p>Proto</p>\n")
+        boot = sb.bootstrap(
+            config_path,
+            "--mode", "rounds", "--rounds", "1",
+            "--source-path", proto, "--source-kind", "prototype",
+            "--instruction", "Build app.",
+            task="mid-finalize",
+        )
+        sdir = boot["session_dir"]
+        state_path = boot["state_path"]
+        sb.exploration_map(os.path.join(sdir, "exploration_map.json"))
+        src_png = sb.png("src_e1.png", color="green")
+        app_png = sb.png("app_e1.png", color="green")
+        sb.behavior(sdir, "b1", frames=[src_png], edge_id="e1")
+        sb.observation(sdir, "b1", frames=[app_png], then_app="Panel opens.")
+        from _autorefine.ledgers import record_behavior_verdict
+        from _autorefine.session import record_round_state
+        from tests.support.builders import controller_args
+
+        record_behavior_verdict(
+            os.path.join(sdir, "behaviors.json"),
+            behavior_id="b1",
+            status="implemented",
+            judges=[
+                {"judge": "judge_1", "verdict": "implemented"},
+                {"judge": "judge_2", "verdict": "implemented"},
+            ],
+            _internal_verified_reconcile=True,
+        )
+        record_round_state(
+            state_path,
+            controller_args("record-round", "--state", state_path, "--round-id", "r1", "--status", "pass"),
+        )
+        from _autorefine import report as report_mod
+        from _autorefine.ledgers import record_defect
+
+        real_build = report_mod.build_report
+        injected = {"done": False}
+
+        def _build_with_concurrent_defect(*args: object, **kwargs: object) -> dict[str, object]:
+            out = real_build(*args, **kwargs)
+            if not injected["done"]:
+                injected["done"] = True
+                record_defect(
+                    os.path.join(sdir, "defects.json"),
+                    defect_id="late_defect",
+                    title="Late open defect introduced during finalization",
+                    category="static",
+                    severity="high",
+                    status="open",
+                    node_ids=["s1"],
+                )
+            return out
+
+        with mock.patch.object(report_mod, "build_report", side_effect=_build_with_concurrent_defect):
+            summary = report_mod.finalize_session(state_path, now=None, serve=False, host="127.0.0.1", port=None)
+
+        self.assertTrue(injected["done"])
+        self.assertEqual(summary["completion_status"], "in_progress")
+        persisted_state = read_json(state_path)
+        self.assertEqual(persisted_state["final_completion_status"], "in_progress")
+
 
 if __name__ == "__main__":
     unittest.main()

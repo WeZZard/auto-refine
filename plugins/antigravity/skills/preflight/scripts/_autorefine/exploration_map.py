@@ -8,7 +8,7 @@ import re
 from collections import deque
 from typing import Any
 
-from _autorefine.primitives import load_json, save_json, utc_now_iso, validate_slug
+from _autorefine.primitives import load_json, locked_file, save_json, utc_now_iso, validate_slug
 from _autorefine.ledgers import load_defects, summarize_defects
 
 MAP_SCHEMA_VERSION = 2
@@ -372,15 +372,16 @@ class ExplorationMap:
 
     def init(self, *, force: bool = False) -> dict[str, Any]:
         """Initialize `<session_dir>/exploration_map.json` v2 with the permanent virtual `entry` node."""
-        now = utc_now_iso()
-        payload = self.load() if (os.path.isfile(self.path) and not force) else {"created_at": now, "nodes": [], "edges": []}
-        nodes = payload.setdefault("nodes", [])
-        if not any(isinstance(node, dict) and node.get("id") == ENTRY_NODE_ID for node in nodes):
-            nodes.insert(0, {"id": ENTRY_NODE_ID, "kind": "entry"})
-        payload.setdefault("edges", [])
-        payload.setdefault("created_at", now)
-        self.save(payload)
-        return payload
+        with locked_file(self.path):
+            now = utc_now_iso()
+            payload = self.load() if (os.path.isfile(self.path) and not force) else {"created_at": now, "nodes": [], "edges": []}
+            nodes = payload.setdefault("nodes", [])
+            if not any(isinstance(node, dict) and node.get("id") == ENTRY_NODE_ID for node in nodes):
+                nodes.insert(0, {"id": ENTRY_NODE_ID, "kind": "entry"})
+            payload.setdefault("edges", [])
+            payload.setdefault("created_at", now)
+            self.save(payload)
+            return payload
 
     def upsert_node(
         self, *, node_id: str, screen: str, title: str | None = None,
@@ -394,28 +395,29 @@ class ExplorationMap:
         if environment is not None and not isinstance(environment, dict):
             raise ValueError("environment must be a JSON object.")
 
-        data = self.load() if os.path.isfile(self.path) else self.init()
-        nodes: list[dict[str, Any]] = data.setdefault("nodes", [{"id": ENTRY_NODE_ID, "kind": "entry"}])
-        clean_ds = (str(dataset_id).strip() if dataset_id is not None else "") or None
+        with locked_file(self.path):
+            data = self.load() if os.path.isfile(self.path) else self.init()
+            nodes: list[dict[str, Any]] = data.setdefault("nodes", [{"id": ENTRY_NODE_ID, "kind": "entry"}])
+            clean_ds = (str(dataset_id).strip() if dataset_id is not None else "") or None
 
-        entry = next((node for node in nodes if isinstance(node, dict) and node.get("id") == nid), None)
-        if entry is None:
-            entry = {
-                "id": nid, "kind": "state", "screen": clean_screen,
-                "environment": dict(environment or {}), "dataset_id": clean_ds,
-            }
-            nodes.append(entry)
-        else:
-            entry["kind"] = "state"
-            entry["screen"] = clean_screen
-            entry["environment"] = dict(environment) if environment is not None else (entry.get("environment") or {})
-            if dataset_id is not None:
-                entry["dataset_id"] = clean_ds
+            entry = next((node for node in nodes if isinstance(node, dict) and node.get("id") == nid), None)
+            if entry is None:
+                entry = {
+                    "id": nid, "kind": "state", "screen": clean_screen,
+                    "environment": dict(environment or {}), "dataset_id": clean_ds,
+                }
+                nodes.append(entry)
+            else:
+                entry["kind"] = "state"
+                entry["screen"] = clean_screen
+                entry["environment"] = dict(environment) if environment is not None else (entry.get("environment") or {})
+                if dataset_id is not None:
+                    entry["dataset_id"] = clean_ds
 
-        if title and title.strip():
-            entry["title"] = title.strip()
-        self.save(data)
-        return entry
+            if title and title.strip():
+                entry["title"] = title.strip()
+            self.save(data)
+            return entry
 
     def delete_node(self, node_id: str) -> dict[str, Any]:
         """Delete an unreferenced state node (virtual `entry` cannot be deleted)."""
@@ -423,17 +425,18 @@ class ExplorationMap:
         if nid == ENTRY_NODE_ID:
             raise ValueError(f"Cannot delete permanent virtual entry node '{ENTRY_NODE_ID}'.")
 
-        data = self.load()
-        self.find_node(data, nid)
-        for edge in data.get("edges") or []:
-            if isinstance(edge, dict) and nid in (edge.get("from"), edge.get("to")):
-                raise ValueError(f"Cannot delete node '{nid}'; still referenced by edge '{edge.get('id')}'.")
+        with locked_file(self.path):
+            data = self.load()
+            self.find_node(data, nid)
+            for edge in data.get("edges") or []:
+                if isinstance(edge, dict) and nid in (edge.get("from"), edge.get("to")):
+                    raise ValueError(f"Cannot delete node '{nid}'; still referenced by edge '{edge.get('id')}'.")
 
-        data["nodes"] = [
-            node for node in (data.get("nodes") or []) if not (isinstance(node, dict) and node.get("id") == nid)
-        ]
-        self.save(data)
-        return {"deleted_node": nid, "remaining_nodes": len(data["nodes"]) - 1}
+            data["nodes"] = [
+                node for node in (data.get("nodes") or []) if not (isinstance(node, dict) and node.get("id") == nid)
+            ]
+            self.save(data)
+            return {"deleted_node": nid, "remaining_nodes": len(data["nodes"]) - 1}
 
     def upsert_edge(
         self, *, edge_id: str, kind: str, from_node: str, to_node: str, action: str | None = None,
@@ -451,53 +454,54 @@ class ExplorationMap:
         u = validate_slug(from_node, "from")
         v = validate_slug(to_node, "to")
 
-        data = self.load()
-        node_ids = {str(node.get("id")) for node in (data.get("nodes") or []) if isinstance(node, dict)}
-        for role, nid in (("from", u), ("to", v)):
-            if nid not in node_ids:
-                raise ValueError(f"Edge '{eid}' references unknown {role} node '{nid}'.")
+        with locked_file(self.path):
+            data = self.load()
+            node_ids = {str(node.get("id")) for node in (data.get("nodes") or []) if isinstance(node, dict)}
+            for role, nid in (("from", u), ("to", v)):
+                if nid not in node_ids:
+                    raise ValueError(f"Edge '{eid}' references unknown {role} node '{nid}'.")
 
-        errs = _edge_invariant_errors(eid, kind, u, v, delta, dataset_id)
-        if errs:
-            raise ValueError(errs[0])
+            errs = _edge_invariant_errors(eid, kind, u, v, delta, dataset_id)
+            if errs:
+                raise ValueError(errs[0])
 
-        edges: list[dict[str, Any]] = data.setdefault("edges", [])
-        entry = next((edge for edge in edges if isinstance(edge, dict) and edge.get("id") == eid), None)
-        if entry is None:
-            entry = {"id": eid, "behavior_ids": []}
-            edges.append(entry)
+            edges: list[dict[str, Any]] = data.setdefault("edges", [])
+            entry = next((edge for edge in edges if isinstance(edge, dict) and edge.get("id") == eid), None)
+            if entry is None:
+                entry = {"id": eid, "behavior_ids": []}
+                edges.append(entry)
 
-        entry.update({"kind": kind, "from": u, "to": v, "status": status})
+            entry.update({"kind": kind, "from": u, "to": v, "status": status})
 
-        for key, raw_value in (("action", action), ("dataset_id", dataset_id)):
-            if raw_value is None:
-                continue
-            stripped = str(raw_value).strip()
-            if stripped:
-                entry[key] = stripped
-            else:
-                entry.pop(key, None)
+            for key, raw_value in (("action", action), ("dataset_id", dataset_id)):
+                if raw_value is None:
+                    continue
+                stripped = str(raw_value).strip()
+                if stripped:
+                    entry[key] = stripped
+                else:
+                    entry.pop(key, None)
 
-        if surface is not None:
-            normalized_surface = self.normalize_surface(surface)
-            if normalized_surface is not None:
-                entry["surface"] = normalized_surface
-        if delta is not None:
-            entry["delta"] = dict(delta)
-        if behavior_ids is not None:
-            entry["behavior_ids"] = self.clean_behavior_ids(behavior_ids)
+            if surface is not None:
+                normalized_surface = self.normalize_surface(surface)
+                if normalized_surface is not None:
+                    entry["surface"] = normalized_surface
+            if delta is not None:
+                entry["delta"] = dict(delta)
+            if behavior_ids is not None:
+                entry["behavior_ids"] = self.clean_behavior_ids(behavior_ids)
 
-        captures = (
-            ("source_capture", source_capture),
-            ("initial_capture", initial_capture),
-            ("final_capture", final_capture),
-        )
-        for key, raw_capture in captures:
-            if raw_capture is not _UNSET:
-                entry[key] = CaptureRef.normalize(raw_capture)
+            captures = (
+                ("source_capture", source_capture),
+                ("initial_capture", initial_capture),
+                ("final_capture", final_capture),
+            )
+            for key, raw_capture in captures:
+                if raw_capture is not _UNSET:
+                    entry[key] = CaptureRef.normalize(raw_capture)
 
-        self.save(data)
-        return entry
+            self.save(data)
+            return entry
 
     def record_edge_capture(
         self, *, edge_id: str, slot: str, capture: str | dict[str, Any], overwrite: bool = False,
@@ -506,101 +510,105 @@ class ExplorationMap:
         if slot not in _CAPTURE_SLOTS:
             raise ValueError(f"Invalid capture slot '{slot}'; expected source_capture, initial_capture, or final_capture.")
 
-        data = self.load()
-        edge = self.find_edge(data, edge_id)
-        normalized = CaptureRef.normalize(capture)
-        if normalized is None:
-            raise ValueError("Capture reference cannot be empty.")
-        if slot == "initial_capture" and edge.get("initial_capture") and not overwrite:
-            raise ValueError(f"Edge '{edge_id}' already has initial_capture; pass --overwrite to replace it.")
+        with locked_file(self.path):
+            data = self.load()
+            edge = self.find_edge(data, edge_id)
+            normalized = CaptureRef.normalize(capture)
+            if normalized is None:
+                raise ValueError("Capture reference cannot be empty.")
+            if slot == "initial_capture" and edge.get("initial_capture") and not overwrite:
+                raise ValueError(f"Edge '{edge_id}' already has initial_capture; pass --overwrite to replace it.")
 
-        edge[slot] = normalized
-        self.save(data)
-        return edge
+            edge[slot] = normalized
+            self.save(data)
+            return edge
 
     def set_edge_status(self, edge_id: str, status: str) -> dict[str, Any]:
         """Update an edge's status after verifying preconditions against sibling behaviors and defects."""
         if status not in VALID_EDGE_STATUSES:
             raise ValueError(f"Invalid edge status '{status}'; expected one of {VALID_EDGE_STATUSES}")
 
-        candidate = json.loads(json.dumps(self.load()))
-        edge = self.find_edge(candidate, edge_id)
-        edge["status"] = status
-        if status == "passed":
-            beh_idx, defects = _load_session_ledgers(self.path)
-            diag = self.validate_data(candidate, behaviors_index=beh_idx, defects_list=defects)
-            edge_errs = [err for err in diag["errors"] if f"Edge '{edge_id}'" in err]
-            if edge_errs:
-                raise ValueError("; ".join(edge_errs))
+        with locked_file(self.path):
+            candidate = json.loads(json.dumps(self.load()))
+            edge = self.find_edge(candidate, edge_id)
+            edge["status"] = status
+            if status == "passed":
+                beh_idx, defects = _load_session_ledgers(self.path)
+                diag = self.validate_data(candidate, behaviors_index=beh_idx, defects_list=defects)
+                edge_errs = [err for err in diag["errors"] if f"Edge '{edge_id}'" in err]
+                if edge_errs:
+                    raise ValueError("; ".join(edge_errs))
 
-        self.save(candidate)
-        return edge
+            self.save(candidate)
+            return edge
 
     def delete_edge(self, edge_id: str, *, prune_orphan_nodes: bool = False) -> dict[str, Any]:
         """Delete an edge while verifying remaining state nodes stay reachable from `entry`."""
-        candidate = json.loads(json.dumps(self.load()))
-        edges = candidate.get("edges") or []
-        match_idx = next(
-            (idx for idx, edge in enumerate(edges) if isinstance(edge, dict) and edge.get("id") == edge_id),
-            None,
-        )
-        if match_idx is None:
-            raise KeyError(f"Exploration edge not found: {edge_id}")
+        with locked_file(self.path):
+            candidate = json.loads(json.dumps(self.load()))
+            edges = candidate.get("edges") or []
+            match_idx = next(
+                (idx for idx, edge in enumerate(edges) if isinstance(edge, dict) and edge.get("id") == edge_id),
+                None,
+            )
+            if match_idx is None:
+                raise KeyError(f"Exploration edge not found: {edge_id}")
 
-        del edges[match_idx]
-        if prune_orphan_nodes:
-            keep = self.reachable_from_entry(candidate)
-            candidate["nodes"] = [
-                node for node in (candidate.get("nodes") or [])
-                if isinstance(node, dict) and str(node.get("id")) in keep
-            ]
+            del edges[match_idx]
+            if prune_orphan_nodes:
+                keep = self.reachable_from_entry(candidate)
+                candidate["nodes"] = [
+                    node for node in (candidate.get("nodes") or [])
+                    if isinstance(node, dict) and str(node.get("id")) in keep
+                ]
 
-        diag = self.validate_data(candidate)
-        if not diag["valid"]:
-            raise ValueError(f"Cannot delete edge '{edge_id}': " + "; ".join(diag["errors"]))
+            diag = self.validate_data(candidate)
+            if not diag["valid"]:
+                raise ValueError(f"Cannot delete edge '{edge_id}': " + "; ".join(diag["errors"]))
 
-        self.save(candidate)
-        return {"deleted_edge": edge_id, "remaining_edges": len(edges), "remaining_nodes": len(candidate["nodes"]) - 1}
+            self.save(candidate)
+            return {"deleted_edge": edge_id, "remaining_edges": len(edges), "remaining_nodes": len(candidate["nodes"]) - 1}
 
     def sync_edge_status_from_behaviors(self, behaviors_path: str, edge_id: str) -> dict[str, Any] | None:
         """Refresh an edge's status from all behaviors linked to `edge_id` without overriding open defects."""
         if not os.path.isfile(self.path) or not os.path.isfile(behaviors_path):
             return None
 
-        data = self.load()
-        edge = next((e for e in (data.get("edges") or []) if isinstance(e, dict) and e.get("id") == edge_id), None)
-        if edge is None:
-            return None
+        with locked_file(self.path):
+            data = self.load()
+            edge = next((e for e in (data.get("edges") or []) if isinstance(e, dict) and e.get("id") == edge_id), None)
+            if edge is None:
+                return None
 
-        linked_behaviors = [
-            b for b in (load_json(behaviors_path).get("behaviors") or [])
-            if isinstance(b, dict) and str(b.get("edge_id") or "") == edge_id
-        ]
-        if not linked_behaviors:
+            linked_behaviors = [
+                b for b in (load_json(behaviors_path).get("behaviors") or [])
+                if isinstance(b, dict) and str(b.get("edge_id") or "") == edge_id
+            ]
+            if not linked_behaviors:
+                return edge
+
+            merged_ids = [
+                *(edge.get("behavior_ids") or []),
+                *(str(b["behavior_id"]) for b in linked_behaviors if b.get("behavior_id")),
+            ]
+            edge["behavior_ids"] = list(dict.fromkeys(merged_ids))
+
+            statuses = {str(b.get("status") or "pending").lower() for b in linked_behaviors}
+            _, defects = _load_session_ledgers(self.path, behaviors_path=behaviors_path)
+            has_open_defect = any(
+                str(d.get("status") or "open").lower() == "open" and edge_id in (d.get("edge_ids") or [])
+                for d in defects
+            )
+
+            if statuses == {"implemented"} and not has_open_defect:
+                edge["status"] = "passed"
+            elif statuses & {"missing", "unresolved", "under_review"}:
+                edge["status"] = "in_progress"
+            else:
+                edge["status"] = "pending"
+
+            self.save(data)
             return edge
-
-        merged_ids = [
-            *(edge.get("behavior_ids") or []),
-            *(str(b["behavior_id"]) for b in linked_behaviors if b.get("behavior_id")),
-        ]
-        edge["behavior_ids"] = list(dict.fromkeys(merged_ids))
-
-        statuses = {str(b.get("status") or "pending").lower() for b in linked_behaviors}
-        _, defects = _load_session_ledgers(self.path, behaviors_path=behaviors_path)
-        has_open_defect = any(
-            str(d.get("status") or "open").lower() == "open" and edge_id in (d.get("edge_ids") or [])
-            for d in defects
-        )
-
-        if statuses == {"implemented"} and not has_open_defect:
-            edge["status"] = "passed"
-        elif statuses & {"missing", "unresolved", "under_review"}:
-            edge["status"] = "in_progress"
-        else:
-            edge["status"] = "pending"
-
-        self.save(data)
-        return edge
 
     def validate(self, *, behaviors_path: str | None = None, defects_path: str | None = None) -> dict[str, Any]:
         """Load and validate an `exploration_map.json` v2 file alongside sibling `behaviors.json` / `defects.json`."""

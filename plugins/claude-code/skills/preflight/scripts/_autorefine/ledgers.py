@@ -178,6 +178,28 @@ class BehaviorLedger:
                 self.path, "behaviors", BEHAVIORS_SCHEMA_VERSION, force_reset=force_reset, overwrite_version=True,
             )
 
+    def _downgrade_passed_sibling_edge(self, edge_id: str) -> None:
+        """Atomically downgrade a linked `passed` edge in sibling `exploration_map.json` when a behavior reopens."""
+        clean_eid = str(edge_id or "").strip()
+        if not clean_eid:
+            return
+        map_path = os.path.join(self.anchor_dir, "exploration_map.json")
+        if not os.path.isfile(map_path):
+            return
+        with locked_file(map_path):
+            try:
+                map_data = load_json(map_path)
+            except (OSError, ValueError):
+                return
+            changed = False
+            for edge in map_data.get("edges") or []:
+                if isinstance(edge, dict) and str(edge.get("id") or "") == clean_eid and edge.get("status") == "passed":
+                    edge["status"] = "pending"
+                    changed = True
+            if changed:
+                map_data["updated_at"] = utc_now_iso()
+                save_json(map_path, map_data)
+
     def upsert(
         self, *, behavior_id: str, edge_id: str, title: str, given: str, when: str, then_source: str,
         environment: dict[str, Any] | None = None, dataset_id: str | None = None,
@@ -244,6 +266,7 @@ class BehaviorLedger:
                 if (prev_fp and prev_fp != computed_fp) or prev_content != new_content:
                     entry.update({"status": "pending", "app_observation": None, "judges": [], "annotations": [], "verdict_note": ""})
                     entry.pop("review_state", None)
+                    self._downgrade_passed_sibling_edge(eid)
 
             entry.update({
                 "edge_id": eid, "environment": env_dict, "dataset_id": ds_id, "title": clean_title,
@@ -290,6 +313,8 @@ class BehaviorLedger:
             item["updated_at"] = now
             data["updated_at"] = now
             save_json(self.path, data)
+            if observation_changed and item.get("edge_id"):
+                self._downgrade_passed_sibling_edge(str(item["edge_id"]))
             return item
 
     def record_verdict(
@@ -329,6 +354,19 @@ class BehaviorLedger:
                 item["annotations"] = [ann for ann in annotations if isinstance(ann, dict)]
             if review_state is not None:
                 item["review_state"] = review_state
+            elif not _internal_verified_reconcile:
+                prev_rs = item.get("review_state") if isinstance(item.get("review_state"), dict) else {}
+                if prev_rs.get("evidence_revision") or prev_rs.get("attempt_token"):
+                    item["review_state"] = {
+                        "state": "manually_overridden",
+                        "attempt_token": prev_rs.get("attempt_token"),
+                        "evidence_revision": prev_rs.get("evidence_revision"),
+                        "overridden_at": now,
+                    }
+                else:
+                    item.pop("review_state", None)
+                if judges is None:
+                    item["judges"] = []
 
             item["updated_at"] = now
             data["updated_at"] = now
