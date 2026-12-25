@@ -495,19 +495,25 @@ class QueueStore:
             "log": row["log_path"],
         }
 
-    def set_target_meta(self, meta: dict[str, Any]) -> None:
+    @contextlib.contextmanager
+    def _tx(self) -> Any:
+        """Run one `BEGIN IMMEDIATE` write transaction on SQLite WAL with automatic commit/rollback."""
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
-                conn.execute(
-                    "INSERT INTO queue_meta(key, value) VALUES ('target', ?) "
-                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                    (json.dumps(meta),),
-                )
+                yield conn
                 conn.execute("COMMIT")
             except BaseException:
                 conn.execute("ROLLBACK")
                 raise
+
+    def set_target_meta(self, meta: dict[str, Any]) -> None:
+        with self._tx() as conn:
+            conn.execute(
+                "INSERT INTO queue_meta(key, value) VALUES ('target', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (json.dumps(meta),),
+            )
 
     def read_target_meta(self) -> dict[str, Any] | None:
         if not self.db_path.is_file():
@@ -524,34 +530,25 @@ class QueueStore:
     ) -> dict[str, Any]:
         """Atomically allocate the next sequence number and insert a new `queued` work item."""
         now = time.time()
-        with self._connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            try:
-                placeholder_id = f"__pending__.{uuid.uuid4().hex}"
-                cur = conn.execute(
-                    """
-                    INSERT INTO items (
-                        id, queue, label, command_json, cwd, timeout_sec,
-                        state, submitted_at, submitter_pid, log_path
-                    ) VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?, '')
-                    """,
-                    (placeholder_id, self.queue_name, label, json.dumps(list(command)), cwd, float(timeout_sec), now, submitter_pid),
-                )
-                seq = int(cur.lastrowid or 0)
-                item_id = f"{self.queue_name}.{seq}"
-                log_path = self.log_path_for(seq)
-                log_path.touch()
-                conn.execute(
-                    "UPDATE items SET id=?, log_path=? WHERE seq=?",
-                    (item_id, str(log_path), seq),
-                )
-                row = conn.execute("SELECT * FROM items WHERE seq=?", (seq,)).fetchone()
-                conn.execute("COMMIT")
-                assert row is not None
-                return self._row_to_item(row)
-            except BaseException:
-                conn.execute("ROLLBACK")
-                raise
+        with self._tx() as conn:
+            placeholder_id = f"__pending__.{uuid.uuid4().hex}"
+            cur = conn.execute(
+                """
+                INSERT INTO items (
+                    id, queue, label, command_json, cwd, timeout_sec,
+                    state, submitted_at, submitter_pid, log_path
+                ) VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?, '')
+                """,
+                (placeholder_id, self.queue_name, label, json.dumps(list(command)), cwd, float(timeout_sec), now, submitter_pid),
+            )
+            seq = int(cur.lastrowid or 0)
+            item_id = f"{self.queue_name}.{seq}"
+            log_path = self.log_path_for(seq)
+            log_path.touch()
+            conn.execute("UPDATE items SET id=?, log_path=? WHERE seq=?", (item_id, str(log_path), seq))
+            row = conn.execute("SELECT * FROM items WHERE seq=?", (seq,)).fetchone()
+            assert row is not None
+            return self._row_to_item(row)
 
     def load_items(self) -> list[dict[str, Any]]:
         """Pure read-only snapshot of all items in this queue ordered by `seq`."""
@@ -579,105 +576,77 @@ class QueueStore:
     def claim_next_queued(self, worker_pid: int) -> dict[str, Any] | None:
         """Atomically claim the head `queued` item (skipping pre-cancelled items) and mark it `running`."""
         now = time.time()
-        with self._connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            try:
-                while True:
-                    row = conn.execute(
-                        "SELECT * FROM items WHERE queue=? AND state='queued' ORDER BY seq ASC LIMIT 1",
-                        (self.queue_name,),
-                    ).fetchone()
-                    if row is None:
-                        conn.execute("COMMIT")
-                        return None
-                    if row["cancel_requested"]:
-                        conn.execute(
-                            "UPDATE items SET state='cancelled', exit_code=?, finished_at=? WHERE seq=?",
-                            (EXIT_CANCELLED, now, row["seq"]),
-                        )
-                        continue
+        with self._tx() as conn:
+            while True:
+                row = conn.execute(
+                    "SELECT * FROM items WHERE queue=? AND state='queued' ORDER BY seq ASC LIMIT 1",
+                    (self.queue_name,),
+                ).fetchone()
+                if row is None:
+                    return None
+                if row["cancel_requested"]:
                     conn.execute(
-                        "UPDATE items SET state='running', started_at=?, worker_pid=? WHERE seq=?",
-                        (now, worker_pid, row["seq"]),
+                        "UPDATE items SET state='cancelled', exit_code=?, finished_at=? WHERE seq=?",
+                        (EXIT_CANCELLED, now, row["seq"]),
                     )
-                    updated = conn.execute("SELECT * FROM items WHERE seq=?", (row["seq"],)).fetchone()
-                    conn.execute("COMMIT")
-                    assert updated is not None
-                    return self._row_to_item(updated)
-            except BaseException:
-                conn.execute("ROLLBACK")
-                raise
+                    continue
+                conn.execute(
+                    "UPDATE items SET state='running', started_at=?, worker_pid=? WHERE seq=?",
+                    (now, worker_pid, row["seq"]),
+                )
+                updated = conn.execute("SELECT * FROM items WHERE seq=?", (row["seq"],)).fetchone()
+                assert updated is not None
+                return self._row_to_item(updated)
 
     def record_child_pgid(self, seq: int, pgid: int, start_id: str) -> None:
-        with self._connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            try:
-                conn.execute(
-                    "UPDATE items SET child_pgid=?, child_start_id=? WHERE queue=? AND seq=?",
-                    (pgid, start_id, self.queue_name, seq),
-                )
-                conn.execute("COMMIT")
-            except BaseException:
-                conn.execute("ROLLBACK")
-                raise
+        with self._tx() as conn:
+            conn.execute(
+                "UPDATE items SET child_pgid=?, child_start_id=? WHERE queue=? AND seq=?",
+                (pgid, start_id, self.queue_name, seq),
+            )
 
     def commit_terminal(self, seq: int, *, state: str, exit_code: int) -> dict[str, Any] | None:
         """Atomically transition an active item to a terminal state, honoring `cancel_requested`."""
         now = time.time()
-        with self._connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            try:
-                row = conn.execute(
-                    "SELECT * FROM items WHERE queue=? AND seq=?", (self.queue_name, seq)
-                ).fetchone()
-                if row is None:
-                    conn.execute("COMMIT")
-                    return None
-                if row["state"] in TERMINAL_STATES:
-                    conn.execute("COMMIT")
-                    return self._row_to_item(row)
-                eff_state = state
-                eff_code = exit_code
-                if row["cancel_requested"] and eff_state != "abandoned":
-                    eff_state = "cancelled"
-                    eff_code = EXIT_CANCELLED
-                conn.execute(
-                    "UPDATE items SET state=?, exit_code=?, finished_at=? WHERE queue=? AND seq=?",
-                    (eff_state, eff_code, now, self.queue_name, seq),
-                )
-                updated = conn.execute("SELECT * FROM items WHERE seq=?", (seq,)).fetchone()
-                conn.execute("COMMIT")
-                return self._row_to_item(updated) if updated else None
-            except BaseException:
-                conn.execute("ROLLBACK")
-                raise
+        with self._tx() as conn:
+            row = conn.execute(
+                "SELECT * FROM items WHERE queue=? AND seq=?", (self.queue_name, seq)
+            ).fetchone()
+            if row is None:
+                return None
+            if row["state"] in TERMINAL_STATES:
+                return self._row_to_item(row)
+            eff_state = state
+            eff_code = exit_code
+            if row["cancel_requested"] and eff_state != "abandoned":
+                eff_state = "cancelled"
+                eff_code = EXIT_CANCELLED
+            conn.execute(
+                "UPDATE items SET state=?, exit_code=?, finished_at=? WHERE queue=? AND seq=?",
+                (eff_state, eff_code, now, self.queue_name, seq),
+            )
+            updated = conn.execute("SELECT * FROM items WHERE seq=?", (seq,)).fetchone()
+            return self._row_to_item(updated) if updated else None
 
     def request_cancel(self, seq: int) -> dict[str, Any]:
         """Atomically cancel a `queued` item or set `cancel_requested=1` on a `running` item."""
         now = time.time()
-        with self._connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            try:
-                row = conn.execute(
-                    "SELECT * FROM items WHERE queue=? AND seq=?", (self.queue_name, seq)
-                ).fetchone()
-                if row is None:
-                    conn.execute("COMMIT")
-                    raise QueueError(f"unknown work item '{self.queue_name}.{seq}'")
-                if row["state"] == "queued":
-                    conn.execute(
-                        "UPDATE items SET state='cancelled', exit_code=?, cancel_requested=1, finished_at=? WHERE seq=?",
-                        (EXIT_CANCELLED, now, seq),
-                    )
-                elif row["state"] == "running":
-                    conn.execute("UPDATE items SET cancel_requested=1 WHERE seq=?", (seq,))
-                updated = conn.execute("SELECT * FROM items WHERE seq=?", (seq,)).fetchone()
-                conn.execute("COMMIT")
-                assert updated is not None
-                return self._row_to_item(updated)
-            except BaseException:
-                conn.execute("ROLLBACK")
-                raise
+        with self._tx() as conn:
+            row = conn.execute(
+                "SELECT * FROM items WHERE queue=? AND seq=?", (self.queue_name, seq)
+            ).fetchone()
+            if row is None:
+                raise QueueError(f"unknown work item '{self.queue_name}.{seq}'")
+            if row["state"] == "queued":
+                conn.execute(
+                    "UPDATE items SET state='cancelled', exit_code=?, cancel_requested=1, finished_at=? WHERE seq=?",
+                    (EXIT_CANCELLED, now, seq),
+                )
+            elif row["state"] == "running":
+                conn.execute("UPDATE items SET cancel_requested=1 WHERE seq=?", (seq,))
+            updated = conn.execute("SELECT * FROM items WHERE seq=?", (seq,)).fetchone()
+            assert updated is not None
+            return self._row_to_item(updated)
 
     def recover_stranded_running(self) -> list[dict[str, Any]]:
         """Reap any `running` items left behind by a crashed worker (caller MUST hold `WorkerLease`)."""
@@ -702,21 +671,15 @@ class QueueStore:
 
         now = time.time()
         recovered: list[dict[str, Any]] = []
-        with self._connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            try:
-                for item in stranded:
-                    conn.execute(
-                        "UPDATE items SET state='abandoned', exit_code=?, finished_at=? WHERE queue=? AND seq=? AND state='running'",
-                        (EXIT_ABANDONED, now, self.queue_name, item["seq"]),
-                    )
-                    row = conn.execute("SELECT * FROM items WHERE seq=?", (item["seq"],)).fetchone()
-                    if row is not None:
-                        recovered.append(self._row_to_item(row))
-                conn.execute("COMMIT")
-            except BaseException:
-                conn.execute("ROLLBACK")
-                raise
+        with self._tx() as conn:
+            for item in stranded:
+                conn.execute(
+                    "UPDATE items SET state='abandoned', exit_code=?, finished_at=? WHERE queue=? AND seq=? AND state='running'",
+                    (EXIT_ABANDONED, now, self.queue_name, item["seq"]),
+                )
+                row = conn.execute("SELECT * FROM items WHERE seq=?", (item["seq"],)).fetchone()
+                if row is not None:
+                    recovered.append(self._row_to_item(row))
         return recovered
 
     def purge_expired(self, *, retention_sec: float = RETENTION_SEC) -> int:
@@ -725,21 +688,15 @@ class QueueStore:
             return 0
         cutoff = time.time() - retention_sec
         removed_logs: list[str] = []
-        with self._connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            try:
-                rows = conn.execute(
-                    "SELECT seq, log_path FROM items WHERE queue=? AND state IN ('done','timeout','cancelled','abandoned') "
-                    "AND finished_at IS NOT NULL AND finished_at < ?",
-                    (self.queue_name, cutoff),
-                ).fetchall()
-                for row in rows:
-                    removed_logs.append(str(row["log_path"]))
-                    conn.execute("DELETE FROM items WHERE seq=?", (row["seq"],))
-                conn.execute("COMMIT")
-            except BaseException:
-                conn.execute("ROLLBACK")
-                raise
+        with self._tx() as conn:
+            rows = conn.execute(
+                "SELECT seq, log_path FROM items WHERE queue=? AND state IN ('done','timeout','cancelled','abandoned') "
+                "AND finished_at IS NOT NULL AND finished_at < ?",
+                (self.queue_name, cutoff),
+            ).fetchall()
+            for row in rows:
+                removed_logs.append(str(row["log_path"]))
+                conn.execute("DELETE FROM items WHERE seq=?", (row["seq"],))
         for lp in removed_logs:
             if lp:
                 with contextlib.suppress(OSError):

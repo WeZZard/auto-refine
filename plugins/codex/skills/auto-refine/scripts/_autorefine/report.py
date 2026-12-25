@@ -2,39 +2,66 @@
 
 from __future__ import annotations
 
+import argparse
 import copy
 import datetime as dt
-import errno
 import html
+import http.server
 import json
+import mimetypes
 import os
 import re
-import shlex
 import shutil
-import stat
+import signal
+import socket
+import socketserver
 import subprocess
+import sys
 import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
 import uuid
+import zlib
 from contextlib import suppress
 from typing import Any
 
-from _autorefine.capture import resolve_simulator_display_profile
 from _autorefine.primitives import (
     assert_within_real_root,
     atomic_write_bytes,
     atomic_write_text,
-    fsync_dir,
     is_real_image_file,
     load_json,
     locked_file,
-    locked_files,
     probe_image_dimensions,
     save_json,
     utc_now_iso,
 )
-from _autorefine.ledgers import load_defects, normalize_annotations, summarize_behaviors, summarize_behaviors_data
-from _autorefine.exploration_map import ENTRY_NODE_ID, ExplorationMap, extract_capture_settled_frame, load_map, validate_map
-from _autorefine.session import SessionPacer, evaluate_session_completion, resolve_baseline_path, write_session_manifest
+from _autorefine.ledgers import (
+    load_defects,
+    normalize_annotations,
+    summarize_behaviors,
+    summarize_behaviors_data,
+    summarize_defects,
+)
+from _autorefine.exploration_map import (
+    ENTRY_NODE_ID,
+    ExplorationMap,
+    extract_capture_settled_frame,
+    load_map,
+    summarize_map,
+    validate_map,
+)
+from _autorefine.session import (
+    BaselineStore,
+    SessionPacer,
+    evaluate_session_completion,
+    evaluate_state,
+    resolve_baseline_path,
+    write_active_session_pointer,
+    write_session_manifest,
+)
 
 TEMPLATES_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "templates"))
 _RUN_TOKEN_RE = re.compile(r"(?:^|[/\\])(run-[1-9][0-9]*)(?:$|[/\\])", re.IGNORECASE)
@@ -44,19 +71,6 @@ _INTERNAL_DEST_RE = re.compile(r"\bdestination[\s_-]*(?:app|project)\b|^destinat
 _ROUND_STATUS_MAP = {
     "pass": "passed", "passed": "passed", "fail": "failed", "failed": "failed",
     "in_progress": "in_progress", "deferred": "deferred",
-}
-
-KNOWN_DISPLAY_SPECS: dict[tuple[int, int], tuple[str, float, float, str]] = {
-    (1320, 2868): ("iPhone Pro Max", 460.0, 3.0, "phone"), (1290, 2796): ("iPhone Pro Max", 460.0, 3.0, "phone"),
-    (1284, 2778): ("iPhone Plus / Pro Max", 458.0, 3.0, "phone"), (1260, 2736): ("iPhone Air", 460.0, 3.0, "phone"),
-    (1206, 2622): ("iPhone Pro", 460.0, 3.0, "phone"), (1179, 2556): ("iPhone", 460.0, 3.0, "phone"),
-    (1170, 2532): ("iPhone", 460.0, 3.0, "phone"), (1080, 2340): ("iPhone mini", 476.0, 3.0, "phone"),
-    (1242, 2688): ("iPhone Max", 458.0, 3.0, "phone"), (1125, 2436): ("iPhone X / XS", 458.0, 3.0, "phone"),
-    (828, 1792): ("iPhone 11 / XR", 326.0, 2.0, "phone"), (750, 1334): ("iPhone SE", 326.0, 2.0, "phone"),
-    (2064, 2752): ("iPad Pro 13-inch", 264.0, 2.0, "tablet"), (2048, 2732): ("iPad Pro 12.9-inch", 264.0, 2.0, "tablet"),
-    (1668, 2420): ("iPad Pro 11-inch", 264.0, 2.0, "tablet"), (1668, 2388): ("iPad Pro 11-inch", 264.0, 2.0, "tablet"),
-    (1640, 2360): ("iPad Air", 264.0, 2.0, "tablet"), (1620, 2160): ("iPad", 264.0, 2.0, "tablet"),
-    (1488, 2266): ("iPad mini", 326.0, 2.0, "tablet"),
 }
 
 
@@ -91,42 +105,10 @@ def resolve_published_report_dir(report_dir: str) -> str:
     return resolve_published_generation(report_dir)[1]
 
 
-def _fsync_dir(dir_path: str) -> None:
-    fsync_dir(dir_path)
-
-
-def _fsync_file(path: str) -> None:
-    fd = os.open(path, os.O_RDONLY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-
-
 def _write_generation_file(path: str, data: bytes) -> None:
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     with open(path, "wb") as fh:
         fh.write(data)
-        fh.flush()
-        os.fsync(fh.fileno())
-
-
-def _fsync_tree(root_dir: str) -> None:
-    try:
-        st = os.stat(root_dir)
-    except FileNotFoundError:
-        return
-    if not stat.S_ISDIR(st.st_mode):
-        raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), root_dir)
-
-    def _raise_walk_error(exc: OSError) -> None:
-        raise exc
-
-    dirs: list[str] = []
-    for dirpath, _dirnames, _filenames in os.walk(root_dir, onerror=_raise_walk_error):
-        dirs.append(dirpath)
-    for d in reversed(dirs):
-        _fsync_dir(d)
 
 
 def _single_pass_replace(template: str, replacements: dict[str, str]) -> str:
@@ -245,7 +227,7 @@ def escape_markdown_cell(raw: Any) -> str:
 
 
 def _atomic_copy_file(src_path: str, dst_path: str) -> None:
-    """Copy `src_path` to a fresh sibling temp file, fsync, and atomically replace `dst_path`."""
+    """Copy `src_path` to a sibling temp file and atomically replace `dst_path`."""
     dst_abs = os.path.abspath(dst_path)
     dst_dir = os.path.dirname(dst_abs)
     os.makedirs(dst_dir, exist_ok=True)
@@ -253,9 +235,7 @@ def _atomic_copy_file(src_path: str, dst_path: str) -> None:
     os.close(fd)
     try:
         shutil.copy2(src_path, tmp_path)
-        _fsync_file(tmp_path)
         os.replace(tmp_path, dst_abs)
-        _fsync_dir(dst_dir)
     except BaseException:
         with suppress(OSError):
             os.unlink(tmp_path)
@@ -263,7 +243,7 @@ def _atomic_copy_file(src_path: str, dst_path: str) -> None:
 
 
 def _atomic_ffmpeg_write(dst_video: str, build_cmd: Any) -> str:
-    """Run `ffmpeg` into a sibling temp MP4, fsync, and atomically replace `dst_video` on success."""
+    """Run `ffmpeg` into a sibling temp MP4 and atomically replace `dst_video` on success."""
     dst_abs = os.path.abspath(dst_video)
     dst_dir = os.path.dirname(dst_abs)
     os.makedirs(dst_dir, exist_ok=True)
@@ -271,9 +251,7 @@ def _atomic_ffmpeg_write(dst_video: str, build_cmd: Any) -> str:
     os.close(fd)
     try:
         subprocess.check_call(build_cmd(tmp_out))
-        _fsync_file(tmp_out)
         os.replace(tmp_out, dst_abs)
-        _fsync_dir(dst_dir)
     except BaseException:
         with suppress(OSError):
             os.unlink(tmp_out)
@@ -286,124 +264,17 @@ def _atomic_ffmpeg_write(dst_video: str, build_cmd: Any) -> str:
 # ---------------------------------------------------------------------------
 
 
-class DisplaySpecResolver:
-    """Matches pixel dimensions to physical display specs and resolves simulator profiles."""
-
-    @classmethod
-    def infer_from_dimensions(cls, width_px: int, height_px: int, platform: str = "") -> dict[str, Any]:
-        """Infer physical screen size and PPI from pixel dimensions and platform."""
-        w, h = max(1, int(width_px)), max(1, int(height_px))
-        short_px, long_px = (w, h) if w <= h else (h, w)
-        plat_lower = str(platform or "").strip().lower()
-
-        if (short_px, long_px) in KNOWN_DISPLAY_SPECS:
-            name, ppi, scale, form_factor = KNOWN_DISPLAY_SPECS[(short_px, long_px)]
-            source = "pixel_table"
-        elif "ios" in plat_lower or "ipados" in plat_lower:
-            aspect = long_px / float(max(1, short_px))
-            if short_px >= 1400 or aspect < 1.6:
-                name, ppi, scale, form_factor = ("iPad", 264.0, 2.0, "tablet")
-            elif short_px < 500:
-                name, ppi, scale, form_factor = ("iPhone Compact", 163.0, 1.0, "phone")
-            else:
-                name, ppi, scale, form_factor = ("iPhone", 460.0, 3.0, "phone")
-            source = "platform_heuristic"
-        else:
-            if max(w, h) >= 1600:
-                name, ppi, scale, form_factor = ("macOS Display", 220.0, 2.0, "desktop")
-            else:
-                name, ppi, scale, form_factor = ("Desktop Window", 110.0, 1.0, "desktop")
-            source = "platform_heuristic"
-
-        return {
-            "device_name": name, "width_px": w, "height_px": h, "scale": scale, "ppi": ppi,
-            "physical_width_mm": round((w / ppi) * 25.4, 2), "physical_height_mm": round((h / ppi) * 25.4, 2),
-            "form_factor": form_factor, "source": source,
-        }
-
-    @classmethod
-    def _collect_recording_meta_paths(cls, session_dir: str, raw_map: dict[str, Any]) -> list[str]:
-        run_dirs: list[str] = []
-        for path_obj in raw_map.get("paths", []):
-            for key in ("baseline", "final"):
-                rd = (path_obj.get(key) or {}).get("run_dir")
-                if rd:
-                    run_dirs.append(rd)
-            for defect in path_obj.get("defects", []):
-                for key in ("before", "after"):
-                    rd = (defect.get(key) or {}).get("run_dir")
-                    if rd:
-                        run_dirs.append(rd)
-
-        if os.path.isdir(session_dir):
-            run_dirs.extend(os.path.join(session_dir, e) for e in sorted(os.listdir(session_dir)) if e.startswith("run-"))
-
-        seen_metas: set[str] = set()
-        candidate_metas: list[str] = []
-        for rd in run_dirs:
-            resolved_rd = rd if os.path.isabs(rd) else os.path.abspath(os.path.join(session_dir, rd))
-            cases_dir = os.path.join(resolved_rd, "cases")
-            if not os.path.isdir(cases_dir):
-                continue
-            for entry in sorted(os.listdir(cases_dir)):
-                mpath = os.path.join(cases_dir, entry, "recording_meta.json")
-                if os.path.isfile(mpath) and mpath not in seen_metas:
-                    seen_metas.add(mpath)
-                    candidate_metas.append(mpath)
-        return candidate_metas
-
-    @classmethod
-    def resolve_for_session(
-        cls, session_dir: str, raw_map: dict[str, Any], packaged_paths: list[dict[str, Any]]
-    ) -> dict[str, Any] | None:
-        """Resolve physical device display metadata from recordings or captured frame sizes."""
-        fallback_udid: str | None = None
-        for mpath in cls._collect_recording_meta_paths(session_dir, raw_map):
-            meta = _load_json_safe(mpath)
-            disp = meta.get("device_display")
-            if isinstance(disp, dict) and disp.get("physical_width_mm") and disp.get("physical_height_mm"):
-                return disp
-            if not fallback_udid and isinstance(meta.get("udid"), str) and meta["udid"].strip():
-                fallback_udid = meta["udid"].strip()
-
-        if fallback_udid:
-            with suppress(Exception):
-                resolved = resolve_simulator_display_profile(fallback_udid)
-                if resolved is not None:
-                    return resolved
-
-        platform = str(raw_map.get("platform") or "")
-        for path_obj in packaged_paths:
-            snapshots: list[Any] = [path_obj.get("final"), path_obj.get("baseline")]
-            for defect in path_obj.get("defects", []):
-                snapshots.extend((defect.get("after"), defect.get("before")))
-            for snap in snapshots:
-                if not isinstance(snap, dict):
-                    continue
-                dim = snap.get("frame_size") or snap.get("video_size")
-                if isinstance(dim, list) and len(dim) == 2 and dim[0] > 0 and dim[1] > 0:
-                    return cls.infer_from_dimensions(dim[0], dim[1], platform)
-        return None
-
-
 class MediaPackager:
     """Resolves, atomically copies, transcodes, stitches, and diffs report media assets."""
 
-    def __init__(
-        self, session_dir: str, repo_root: str, out_dir: str, *, stitch_videos: bool = True,
-        pinned_media: dict[str, str] | None = None,
-    ) -> None:
+    def __init__(self, session_dir: str, repo_root: str, out_dir: str, *, stitch_videos: bool = True) -> None:
         self.session_dir = session_dir
         self.repo_root = repo_root
         self.out_dir = out_dir
         self.stitch_videos = stitch_videos
-        self.pinned_media = pinned_media or {}
 
     def _resolve_pinned(self, raw_path: str | None) -> str | None:
-        resolved = self.resolve_media_path(raw_path, self.session_dir, self.repo_root)
-        if not resolved:
-            return None
-        return self.pinned_media.get(os.path.realpath(resolved), resolved)
+        return self.resolve_media_path(raw_path, self.session_dir, self.repo_root)
 
     @classmethod
     def resolve_media_path(cls, raw_path: str | None, session_dir: str, repo_root: str) -> str | None:
@@ -545,124 +416,19 @@ class MediaPackager:
         }
 
     @classmethod
-    def _load_comparable_rgb_grids(
-        cls, before_path: str | None, after_path: str | None
-    ) -> tuple[int, int, bytes, bytes] | None:
-        if not before_path or not after_path or not shutil.which("ffmpeg"):
-            return None
-        if not (os.path.isfile(before_path) and os.path.isfile(after_path)):
-            return None
-
-        dim_b, dim_a = probe_image_dimensions(before_path), probe_image_dimensions(after_path)
-        if not dim_b or not dim_a:
-            return None
-        ar_b, ar_a = dim_b[0] / max(1, dim_b[1]), dim_a[0] / max(1, dim_a[1])
-        if abs(ar_b - ar_a) / max(ar_b, 1e-6) > 0.05:
-            return None
-
-        w = 120
-        h = max(32, min(160, int(round(120 * dim_b[1] / max(1, dim_b[0])))))
-        decoded: list[bytes] = []
-        for img_path in (before_path, after_path):
-            try:
-                raw = subprocess.check_output([
-                    "ffmpeg", "-v", "error", "-i", img_path, "-vf", f"scale={w}:{h}",
-                    "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
-                ])
-            except (OSError, subprocess.SubprocessError):
-                return None
-            if len(raw) < w * h * 3:
-                return None
-            decoded.append(raw)
-        return (w, h, decoded[0], decoded[1])
-
-    @classmethod
     def frames_visually_differ(cls, before_path: str | None, after_path: str | None) -> bool:
-        """Return True when baseline and final entrance images show real content changes."""
+        """Return True when baseline and final entrance images differ on disk."""
         if not before_path or not after_path:
             return False
         if not (os.path.isfile(before_path) and os.path.isfile(after_path)):
             return False
         try:
-            if os.path.getsize(before_path) == os.path.getsize(after_path):
-                with open(before_path, "rb") as fb, open(after_path, "rb") as fa:
-                    if fb.read() == fa.read():
-                        return False
+            if os.path.getsize(before_path) != os.path.getsize(after_path):
+                return True
+            with open(before_path, "rb") as fb, open(after_path, "rb") as fa:
+                return fb.read() != fa.read()
         except OSError:
             return False
-
-        grids = cls._load_comparable_rgb_grids(before_path, after_path)
-        if grids is None:
-            return True
-        w, h, rgb_b, rgb_a = grids
-        status_rows = max(1, int(h * 0.04))
-        status_changed, body_changed = 0, 0
-        for y in range(h):
-            for x in range(w):
-                idx = (y * w + x) * 3
-                delta = abs(rgb_b[idx] - rgb_a[idx]) + abs(rgb_b[idx + 1] - rgb_a[idx + 1]) + abs(rgb_b[idx + 2] - rgb_a[idx + 2])
-                if delta > 36:
-                    if y < status_rows:
-                        status_changed += 1
-                    else:
-                        body_changed += 1
-        if body_changed == 0:
-            return False
-        return ((body_changed + status_changed) / float(w * h)) >= 0.005
-
-    @classmethod
-    def detect_diff_annotations(cls, before_path: str, after_path: str) -> list[dict[str, Any]]:
-        """Detect localized pixel-diff bounding boxes between matching Before/After images."""
-        grids = cls._load_comparable_rgb_grids(before_path, after_path)
-        if grids is None:
-            return []
-        w, h, rgb_b, rgb_a = grids
-
-        grid = [
-            [
-                1 if (
-                    abs(rgb_b[(y * w + x) * 3] - rgb_a[(y * w + x) * 3])
-                    + abs(rgb_b[(y * w + x) * 3 + 1] - rgb_a[(y * w + x) * 3 + 1])
-                    + abs(rgb_b[(y * w + x) * 3 + 2] - rgb_a[(y * w + x) * 3 + 2])
-                ) > 48 else 0
-                for x in range(w)
-            ]
-            for y in range(h)
-        ]
-
-        visited = [[False] * w for _ in range(h)]
-        candidates: list[tuple[int, float, float, float, float]] = []
-        for y in range(h):
-            for x in range(w):
-                if not grid[y][x] or visited[y][x]:
-                    continue
-                stack, visited[y][x] = [(x, y)], True
-                x0 = x1 = x
-                y0 = y1 = y
-                count = 0
-                while stack:
-                    cx, cy = stack.pop()
-                    count += 1
-                    x0, x1, y0, y1 = min(x0, cx), max(x1, cx), min(y0, cy), max(y1, cy)
-                    for ny in range(max(0, cy - 3), min(h, cy + 4)):
-                        for nx in range(max(0, cx - 3), min(w, cx + 4)):
-                            if grid[ny][nx] and not visited[ny][nx]:
-                                visited[ny][nx] = True
-                                stack.append((nx, ny))
-                area_ratio = ((x1 - x0 + 1) * (y1 - y0 + 1)) / float(w * h)
-                if count >= 8 and area_ratio <= 0.65:
-                    nx0, ny0 = max(0.0, (x0 / float(w)) - 0.015), max(0.0, (y0 / float(h)) - 0.015)
-                    nx1, ny1 = min(1.0, ((x1 + 1) / float(w)) + 0.015), min(1.0, ((y1 + 1) / float(h)) + 0.015)
-                    candidates.append((count, nx0, ny0, max(0.01, nx1 - nx0), max(0.01, ny1 - ny0)))
-
-        candidates.sort(key=lambda item: item[0], reverse=True)
-        return [
-            {
-                "x": round(nx, 4), "y": round(ny, 4), "w": round(nw, 4), "h": round(nh, 4),
-                "label": f"Pixel diff #{idx}", "side": "both", "source": "diff", "auto_detected": True,
-            }
-            for idx, (_cnt, nx, ny, nw, nh) in enumerate(candidates[:3], start=1)
-        ]
 
     def _package_media_side(
         self, meta_obj: dict[str, Any], dst_dir: str, stem: str,
@@ -732,7 +498,6 @@ class MediaPackager:
             if isinstance(raw_anns, list) and raw_anns
             else []
         )
-        diff_anns = self.detect_diff_annotations(b_frame_dst, a_frame_dst) if (b_frame_dst and a_frame_dst) else []
 
         return {
             "defect_id": defect_id, "path_id": path_id, "scene_screen": str(defect.get("scene_screen") or ""),
@@ -740,7 +505,7 @@ class MediaPackager:
             "category": str(defect.get("category") or "static"), "severity": str(defect.get("severity") or "medium"),
             "status": str(defect.get("status") or "open"), "what_changed": list(defect.get("what_changed") or []),
             "fix_summary": str(defect.get("fix_summary") or ""), "changed_files": list(defect.get("changed_files") or []),
-            "annotations": audit_anns + diff_anns, "before": before_side, "after": after_side,
+            "annotations": audit_anns, "before": before_side, "after": after_side,
             "compare_video_rel": _rel_path(cmp_vid_dst, self.out_dir),
             "compare_video_size": self.safe_video_dimensions(cmp_vid_dst), "compare_video_layout": cmp_vid_layout,
             "round_id": str(defect.get("round_id") or "").strip() or None,
@@ -1463,14 +1228,6 @@ class ReportBuilder:
         return (enriched_paths, packaged_rounds, True)
 
     @classmethod
-    def reconstruct_rounds(
-        cls, session_dir: str, raw_map: dict[str, Any], packaged_paths: list[dict[str, Any]]
-    ) -> tuple[list[dict[str, Any]], bool]:
-        """Reconstruct per-round isolated metadata across `state.json` and `exploration_map.json`."""
-        _, packaged_rounds, rounds_explicit = cls.reconstruct_rounds_and_enrich(session_dir, raw_map, packaged_paths)
-        return (packaged_rounds, rounds_explicit)
-
-    @classmethod
     def _match_defect_to_round(
         cls, *, pid: str, did: str, pkg_d: dict[str, Any], rd: dict[str, Any],
         round_map: dict[str, dict[str, Any]], round_list: list[dict[str, Any]], dated_rounds: list[dict[str, Any]],
@@ -1904,48 +1661,8 @@ class ReportBuilder:
         atomic_write_text(pointer_abs, content)
         return pointer_abs
 
-    @classmethod
-    def _collect_referenced_media_paths(
-        cls, session_dir: str, projected: dict[str, Any], repo_root: str
-    ) -> list[str]:
-        found: set[str] = set()
-
-        def _add(raw_ref: Any) -> None:
-            resolved = MediaPackager.resolve_media_path(raw_ref, session_dir, repo_root)
-            if resolved:
-                found.add(os.path.realpath(resolved))
-
-        for path_obj in projected.get("paths") or []:
-            if not isinstance(path_obj, dict):
-                continue
-            for side_key in ("baseline", "final"):
-                side = path_obj.get(side_key)
-                if isinstance(side, dict):
-                    _add(side.get("overview_frame"))
-                    _add(side.get("video"))
-            src_ref = path_obj.get("source_reference")
-            if isinstance(src_ref, dict):
-                _add(src_ref.get("overview_frame"))
-            for defect in path_obj.get("defects") or []:
-                if not isinstance(defect, dict):
-                    continue
-                for side_key in ("before", "after"):
-                    side = defect.get(side_key)
-                    if isinstance(side, dict):
-                        _add(side.get("frame"))
-                        _add(side.get("video"))
-                d_src = defect.get("source_reference")
-                if isinstance(d_src, dict):
-                    _add(d_src.get("frame"))
-        return sorted(found)
-
-    def _package_paths(
-        self, projected: dict[str, Any], target_out_dir: str, *, pinned_media: dict[str, str] | None = None
-    ) -> list[dict[str, Any]]:
-        packager = MediaPackager(
-            self.session_dir, self.repo_root, target_out_dir,
-            stitch_videos=self.stitch_videos, pinned_media=pinned_media,
-        )
+    def _package_paths(self, projected: dict[str, Any], target_out_dir: str) -> list[dict[str, Any]]:
+        packager = MediaPackager(self.session_dir, self.repo_root, target_out_dir, stitch_videos=self.stitch_videos)
         packaged_paths: list[dict[str, Any]] = []
         for path_obj in projected.get("paths", []):
             pid = str(path_obj["path_id"])
@@ -1957,11 +1674,6 @@ class ReportBuilder:
             base_file = os.path.join(target_out_dir, base_pkg["frame_rel"]) if (base_pkg and base_pkg.get("frame_rel")) else None
             fin_file = os.path.join(target_out_dir, fin_pkg["frame_rel"]) if (fin_pkg and fin_pkg.get("frame_rel")) else None
             entrance_changed = MediaPackager.frames_visually_differ(base_file, fin_file)
-            entrance_anns = (
-                MediaPackager.detect_diff_annotations(base_file, fin_file)
-                if (entrance_changed and base_file and fin_file)
-                else []
-            )
             packaged_paths.append({
                 "path_id": pid, "title": str(path_obj.get("title") or pid), "priority": str(path_obj.get("priority") or "P1"),
                 "status": str(path_obj.get("status") or "pending"), "entry_screen": str(path_obj.get("entry_screen") or ""),
@@ -1969,16 +1681,15 @@ class ReportBuilder:
                 "conditions": dict(path_obj.get("conditions") or {}), "tags": list(path_obj.get("tags") or []),
                 "discovery_source": str(path_obj.get("discovery_source") or "accessibility_tree"),
                 "steps": list(path_obj.get("steps") or []), "baseline": base_pkg, "final": fin_pkg,
-                "entrance_changed": entrance_changed, "entrance_annotations": entrance_anns, "defects": pkg_defects,
+                "entrance_changed": entrance_changed, "entrance_annotations": [], "defects": pkg_defects,
             })
         return packaged_paths
 
     def stage(self) -> dict[str, Any]:
-        """Build and fsync a complete unpublished generation under `report/generations/<gen_id>/` from one coherent snapshot."""
+        """Build a complete unpublished generation under `report/generations/<gen_id>/`."""
         if not os.path.isfile(self.map_path):
             raise FileNotFoundError(f"Missing exploration_map.json: {self.map_path}")
 
-        rev_docs_before = _compute_session_revision(self.session_dir, map_path=self.map_path, repo_root=self.repo_root)
         raw_map = load_map(self.map_path)
         brief_path = os.path.join(self.session_dir, "brief.json")
         state_path = os.path.join(self.session_dir, "state.json")
@@ -2009,36 +1720,15 @@ class ReportBuilder:
             state=state_doc,
             defects=defects_list if defects_list is not None else [],
         )
-        if _compute_session_revision(self.session_dir, map_path=self.map_path, repo_root=self.repo_root) != rev_docs_before:
-            raise ReportBuildMutationError(
-                "Session artifacts mutated while snapshotting report inputs; refusing to publish inconsistent generation."
-            )
         root_screen = str(projected["root_screen"] or "")
-        referenced_media = self._collect_referenced_media_paths(self.session_dir, projected, self.repo_root)
-        if _compute_session_revision(self.session_dir, map_path=self.map_path, repo_root=self.repo_root) != rev_docs_before:
-            raise ReportBuildMutationError(
-                "Session artifacts mutated while resolving report media; refusing to publish inconsistent generation."
-            )
-        rev_media_before = _compute_media_revision(referenced_media)
-        rev_before = _compute_session_revision(
-            self.session_dir, map_path=self.map_path, repo_root=self.repo_root, media_paths=referenced_media
-        )
 
         gen_id = f"gen-{dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:8]}"
         gen_rel_dir = f"generations/{gen_id}"
         gen_dir = os.path.join(self.out_dir, "generations", gen_id)
         os.makedirs(os.path.join(gen_dir, "media"), exist_ok=True)
-        pin_tmp = tempfile.mkdtemp(prefix=f".pin_{gen_id}_", dir=os.path.join(self.out_dir, "generations"))
 
         try:
-            pinned_media: dict[str, str] = {}
-            for idx, mpath in enumerate(referenced_media):
-                ext = os.path.splitext(mpath)[1].lower()
-                dst_pin = os.path.join(pin_tmp, f"m_{idx:04d}{ext}")
-                shutil.copy2(mpath, dst_pin)
-                pinned_media[mpath] = dst_pin
-
-            packaged_paths = self._package_paths(projected, gen_dir, pinned_media=pinned_media)
+            packaged_paths = self._package_paths(projected, gen_dir)
 
             all_defects = [d for p in packaged_paths for d in p["defects"]]
             motion_defects = sum(1 for d in all_defects if d["category"] == "motion")
@@ -2047,13 +1737,12 @@ class ReportBuilder:
                 repo_root=self.repo_root, out_dir=gen_dir, include_raw_instructions=self.include_raw_instructions,
                 brief=brief_doc, behaviors_doc=behaviors_doc, state_doc=state_doc, defects_list=defects_list,
                 divergences=baseline_divergences, now_override=self.now_override,
-                pinned_media=pinned_media, use_snapshot=True,
+                use_snapshot=True,
             )
             packaged_media_files = sum(len(files) for _, _, files in os.walk(os.path.join(gen_dir, "media")))
             packaged_paths, packaged_rounds, rounds_explicit = self.reconstruct_rounds_and_enrich(
                 self.session_dir, projected, packaged_paths, state_data=state_doc
             )
-            display_profile = DisplaySpecResolver.resolve_for_session(self.session_dir, projected, packaged_paths)
             screens = list(projected.get("screens") or [])
             graph_topology = GraphTopologyBuilder.build_topology(
                 screens, packaged_paths, root_screen=root_screen or None
@@ -2069,7 +1758,7 @@ class ReportBuilder:
                 "app_name": sanitize_display_label(projected.get("app_name") or "Application", "Application"),
                 "platform": projected.get("platform") or "", "root_screen": root_screen,
                 "discovery_sources": list(projected.get("discovery_sources") or []), "generated_at": published_at,
-                "device_display": display_profile, "screens": screens, "paths": packaged_paths, "rounds": packaged_rounds,
+                "device_display": None, "screens": screens, "paths": packaged_paths, "rounds": packaged_rounds,
                 "rounds_explicit": rounds_explicit, "graph_topology": graph_topology,
                 "stats": {
                     "screens_total": len(screens), "paths_total": len(packaged_paths),
@@ -2103,17 +1792,6 @@ class ReportBuilder:
             _write_generation_file(index_path, html_output.encode("utf-8"))
             _write_generation_file(summary_path, summary_output.encode("utf-8"))
             _write_generation_file(manifest_path, manifest_output.encode("utf-8"))
-            _fsync_tree(media_dir)
-            _fsync_dir(gen_dir)
-            _fsync_dir(os.path.join(self.out_dir, "generations"))
-
-            if (
-                _compute_session_revision(self.session_dir, map_path=self.map_path, repo_root=self.repo_root) != rev_docs_before
-                or _compute_media_revision(referenced_media) != rev_media_before
-            ):
-                raise ReportBuildMutationError(
-                    "Session artifacts mutated during report build; refusing to publish inconsistent generation."
-                )
 
             current_payload = {
                 "schema_version": 1,
@@ -2128,10 +1806,6 @@ class ReportBuilder:
                 "published_at": published_at,
             }
             return {
-                "rev_before": rev_before,
-                "rev_docs_before": rev_docs_before,
-                "rev_media_before": rev_media_before,
-                "media_paths": referenced_media,
                 "generation_id": gen_id,
                 "generation_dir": gen_dir,
                 "media_dir": media_dir,
@@ -2145,34 +1819,35 @@ class ReportBuilder:
             if os.path.exists(gen_dir):
                 shutil.rmtree(gen_dir, ignore_errors=True)
             raise
-        finally:
-            if os.path.exists(pin_tmp):
-                shutil.rmtree(pin_tmp, ignore_errors=True)
+
+    def _prune_old_generations(self, keep_gen_id: str, *, keep_recent: int = 2) -> None:
+        gens_root = os.path.join(self.out_dir, "generations")
+        if not os.path.isdir(gens_root):
+            return
+        others = [
+            name for name in os.listdir(gens_root)
+            if name != keep_gen_id and name.startswith("gen-") and os.path.isdir(os.path.join(gens_root, name))
+        ]
+        others.sort(key=lambda name: (os.path.getmtime(os.path.join(gens_root, name)), name), reverse=True)
+        for name in others[max(0, keep_recent - 1):]:
+            shutil.rmtree(os.path.join(gens_root, name), ignore_errors=True)
 
     def commit_staged(
-        self, staged: dict[str, Any], *, verify_revision: bool = True, update_pointers: bool = True
+        self, staged: dict[str, Any], *, verify_revision: bool = False, update_pointers: bool = True
     ) -> dict[str, Any]:
-        """Atomically publish a previously staged generation via `report/current.json` and update convenience pointers."""
+        """Atomically publish a previously staged generation via `report/current.json` and prune old generations."""
         current_json_path = os.path.join(self.out_dir, "current.json")
         gen_id = str(staged["generation_id"])
         gen_dir = str(staged["generation_dir"])
         index_path = str(staged["index_html"])
         try:
-            if verify_revision:
-                if _compute_session_revision(
-                    self.session_dir, map_path=self.map_path, repo_root=self.repo_root,
-                    media_paths=staged.get("media_paths"),
-                ) != staged["rev_before"]:
-                    raise ReportBuildMutationError(
-                        "Session artifacts mutated before report commit; refusing to publish inconsistent generation."
-                    )
             save_json(current_json_path, staged["current_payload"])
-            _fsync_dir(self.out_dir)
         except BaseException:
             if os.path.exists(gen_dir) and _is_generation_safe_to_remove(current_json_path, gen_id):
                 shutil.rmtree(gen_dir, ignore_errors=True)
             raise
 
+        self._prune_old_generations(gen_id)
         resolved_pointer: str | None = None
         if update_pointers:
             resolved_pointer = self.update_convenience_pointers(staged)
@@ -2215,24 +1890,14 @@ class ReportBuilder:
 # Module-level compatibility facades
 # ---------------------------------------------------------------------------
 
-infer_display_profile_from_dimensions = DisplaySpecResolver.infer_from_dimensions
-resolve_session_display_profile = DisplaySpecResolver.resolve_for_session
-
-_resolve_media_path = MediaPackager.resolve_media_path
-_copy_image_asset = MediaPackager.copy_image_asset
 probe_video_stream = MediaPackager.probe_video_stream
 trim_or_transcode_clip = MediaPackager.trim_or_transcode_clip
 stitch_side_by_side = MediaPackager.stitch_side_by_side
 compute_stitched_video_layout = MediaPackager.compute_stitched_video_layout
 safe_video_dimensions = MediaPackager.safe_video_dimensions
 frames_visually_differ = MediaPackager.frames_visually_differ
-detect_diff_annotations = MediaPackager.detect_diff_annotations
-
-project_v2_session_for_report = GraphTopologyBuilder.project_v2_session
-build_report_graph_topology = GraphTopologyBuilder.build_topology
 
 _load_baseline_divergences = ReportBuilder._load_baseline_divergences
-reconstruct_session_rounds = ReportBuilder.reconstruct_rounds
 package_source_context = ReportBuilder.package_source_context
 render_markdown_sections = ReportBuilder.render_markdown_sections
 render_defect_three_way_table = ReportBuilder.render_defect_three_way_table
@@ -2240,19 +1905,6 @@ inject_source_html = ReportBuilder.inject_source_html
 render_summary_markdown = ReportBuilder.render_summary_markdown
 render_offline_html = ReportBuilder.render_offline_html
 write_latest_pointer = ReportBuilder.write_latest_pointer
-
-
-def package_snapshot_media(
-    snapshot: dict[str, Any] | None, dst_dir: str, stem: str,
-    session_dir: str, repo_root: str, out_dir: str, stitch_videos: bool,
-) -> dict[str, Any] | None:
-    return MediaPackager(session_dir, repo_root, out_dir, stitch_videos=stitch_videos).package_snapshot(snapshot, dst_dir, stem)
-
-
-def package_defect_media(
-    defect: dict[str, Any], path_id: str, session_dir: str, repo_root: str, out_dir: str, stitch_videos: bool
-) -> dict[str, Any]:
-    return MediaPackager(session_dir, repo_root, out_dir, stitch_videos=stitch_videos).package_defect(defect, path_id)
 
 
 def build_report(
@@ -2269,28 +1921,6 @@ def build_report(
 # ---------------------------------------------------------------------------
 # Per-project HTTP Byte-Range Report Hub
 # ---------------------------------------------------------------------------
-
-import datetime as dt
-import html
-import http.server
-import json
-import mimetypes
-import os
-import re
-import signal
-import socket
-import socketserver
-import subprocess
-import sys
-import time
-import urllib.error
-import urllib.parse
-import urllib.request
-import zlib
-from contextlib import suppress
-from typing import Any
-
-from _autorefine.primitives import assert_within_real_root, save_json, utc_now_iso
 
 DEFAULT_HOST = "0.0.0.0"
 PORT_RANGE_START = 41000
@@ -2314,13 +1944,6 @@ NO_STORE_EXTENSIONS = {".html", ".htm", ".json"}
 # ---------------------------------------------------------------------------
 # Pure module helpers
 # ---------------------------------------------------------------------------
-
-
-def _bind_tcp(host: str, port: int) -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        sock.bind((host, port))
-        return int(sock.getsockname()[1])
 
 
 def parse_byte_range(range_header: str, file_size: int) -> tuple[int, int] | None:
@@ -3141,84 +2764,7 @@ class ReportHubServer:
                             return True
             except (OSError, urllib.error.URLError, ValueError):
                 pass
-        try:
-            proc = subprocess.run(
-                ["ps", "-p", str(pid), "-o", "command="],
-                capture_output=True, text=True, check=False, timeout=1.0,
-            )
-        except (OSError, subprocess.SubprocessError):
-            return False
-        cmdline = (proc.stdout or "").strip()
-        if proc.returncode != 0 or not cmdline:
-            return False
-        try:
-            tokens = shlex.split(cmdline)
-        except ValueError:
-            tokens = cmdline.split()
-        if not tokens:
-            return False
-
-        # Require autorefine.py to be the executed script (directly or as the script operand of a Python interpreter).
-        cli_idx: int | None = None
-        exe_base = os.path.basename(tokens[0]).lower()
-        if exe_base == "autorefine.py":
-            cli_idx = 0
-        elif exe_base.startswith("python"):
-            idx = 1
-            while idx < len(tokens):
-                tok = tokens[idx]
-                if tok in ("-W", "-X"):
-                    idx += 2
-                    continue
-                if tok.startswith("-") and tok not in ("-", "-c", "-m"):
-                    idx += 1
-                    continue
-                if os.path.basename(tok) == "autorefine.py":
-                    cli_idx = idx
-                break
-        if cli_idx is None:
-            return False
-        rest = tokens[cli_idx + 1:]
-        if len(rest) < 2 or rest[0] != "report" or rest[1] != "serve":
-            return False
-
-        parsed_runs_root: str | None = None
-        parsed_state_file: str | None = None
-        known_value_flags = frozenset({"--runs-root", "--host", "--port", "--state-file"})
-        i = 2
-        while i < len(rest):
-            tok = rest[i]
-            if tok in known_value_flags:
-                if i + 1 >= len(rest):
-                    return False
-                val = rest[i + 1]
-                if tok == "--runs-root":
-                    parsed_runs_root = val
-                elif tok == "--state-file":
-                    parsed_state_file = val
-                i += 2
-                continue
-            if "=" in tok and tok.split("=", 1)[0] in known_value_flags:
-                flag, val = tok.split("=", 1)
-                if flag == "--runs-root":
-                    parsed_runs_root = val
-                elif flag == "--state-file":
-                    parsed_state_file = val
-                i += 1
-                continue
-            # Reject any unrecognized/stray token (e.g. unquoted spaces from ps splitting '/runs archive').
-            return False
-
-        # Reject unresolved relative path claims because ps does not expose the target process's cwd.
-        if not parsed_runs_root or not os.path.isabs(parsed_runs_root) or os.path.realpath(parsed_runs_root) != real_root:
-            return False
-        if expected_state_file:
-            if parsed_state_file is not None:
-                if not os.path.isabs(parsed_state_file) or os.path.realpath(parsed_state_file) != os.path.realpath(expected_state_file):
-                    return False
-            elif os.path.realpath(cls.default_state_path(real_root)) != os.path.realpath(expected_state_file):
-                return False
-        return True
+        return False
 
     def ensure_running(self, *, session_id: str | None = None, wait_timeout: float = 5.0) -> dict[str, Any]:
         """Ensure a single background streaming server is running for `self.runs_root`."""
@@ -3373,14 +2919,6 @@ is_pid_alive = ReportHubServer.is_pid_alive
 detect_lan_urls = ReportHubServer.detect_lan_urls
 
 
-def discover_runs(runs_root: str) -> list[dict[str, Any]]:
-    return SessionDiscovery(runs_root).discover()
-
-
-def render_hub_html(runs_root: str, runs: list[dict[str, Any]]) -> str:
-    return SessionDiscovery(runs_root).render_html(runs)
-
-
 def run_server(
     runs_root: str, *, host: str = DEFAULT_HOST, port: int | None = None, state_file: str | None = None
 ) -> int:
@@ -3407,25 +2945,6 @@ def stop_server(runs_root: str, *, state_file: str | None = None, timeout: float
 # Session Finalization Workflow
 # ---------------------------------------------------------------------------
 
-import os
-from typing import Any
-
-from _autorefine.primitives import atomic_write_bytes, load_json, locked_file, locked_files, save_json
-from _autorefine.ledgers import summarize_behaviors, summarize_behaviors_data, summarize_defects
-from _autorefine.exploration_map import summarize_map, validate_map
-from _autorefine.session import (
-    BaselineStore,
-    SessionPacer,
-    bank_baseline,
-    evaluate_state,
-    write_active_session_pointer,
-    write_session_manifest,
-)
-
-
-class ReportBuildMutationError(RuntimeError):
-    """Raised when session inputs mutate while building a report generation."""
-
 
 class InvalidMapError(ValueError):
     """Raised when `exploration_map.json` fails validation, so the session cannot be finalized."""
@@ -3435,262 +2954,77 @@ class InvalidMapError(ValueError):
         self.validation = validation
 
 
-def _compute_media_revision(media_paths: list[str] | None) -> str:
-    """Compute a deterministic digest across all referenced media files."""
-    import hashlib
-
-    h = hashlib.sha256()
-    for mp in sorted(set(media_paths or [])):
-        h.update(f"media:{mp}\0".encode("utf-8"))
-        if mp and os.path.isfile(mp):
-            st = os.stat(mp)
-            h.update(f"{st.st_ino}:{st.st_mtime_ns}:{st.st_size}\0".encode("utf-8"))
-            with open(mp, "rb") as fh:
-                h.update(fh.read())
-        h.update(b"\0")
-    return h.hexdigest()
-
-
-def _compute_session_revision(
-    session_dir: str, *, map_path: str | None = None, repo_root: str | None = None,
-    media_paths: list[str] | None = None,
-) -> str:
-    """Compute a deterministic digest across effective session input artifacts and optional referenced media."""
-    import hashlib
-
-    session_abs = os.path.abspath(session_dir)
-    resolved_root = repo_root or find_repo_root(session_abs)
-    resolved_map = os.path.abspath(map_path) if map_path else os.path.join(session_abs, "exploration_map.json")
-
-    def _hash_entry(hasher: Any, label: str, fp: str) -> None:
-        hasher.update(label.encode("utf-8") + b"\0")
-        if fp and os.path.isfile(fp):
-            st = os.stat(fp)
-            hasher.update(f"{st.st_ino}:{st.st_mtime_ns}:{st.st_size}\0".encode("utf-8"))
-            with open(fp, "rb") as fh:
-                hasher.update(fh.read())
-        hasher.update(b"\0")
-
-    h = hashlib.sha256()
-    for rel in (
-        "state.json",
-        "brief.json",
-        "behaviors.json",
-        "defects.json",
-        os.path.join("source", "lock_manifest.json"),
-    ):
-        _hash_entry(h, rel.replace(os.sep, "/"), os.path.join(session_abs, rel))
-    _hash_entry(h, "effective_map", resolved_map)
-
-    # Match `_load_baseline_divergences` precedence: explicit manifest baseline_ref first, else target baseline.
-    baseline_path = ""
-    manifest_ref = str(_load_json_safe(os.path.join(session_abs, "manifest.json")).get("baseline_ref") or "").strip()
-    if manifest_ref:
-        cand = manifest_ref if os.path.isabs(manifest_ref) else os.path.join(resolved_root, manifest_ref)
-        if os.path.isfile(cand):
-            baseline_path = cand
-    if not baseline_path:
-        brief = _load_json_safe(os.path.join(session_abs, "brief.json"))
-        dest = brief.get("destination") if isinstance(brief.get("destination"), dict) else {}
-        proj = str(dest.get("project_path") or "")
-        tgt = str(dest.get("target") or dest.get("name") or "")
-        plat = str(dest.get("platform") or "")
-        if proj and tgt and plat:
-            baseline_path = resolve_baseline_path(proj, tgt, plat)
-    _hash_entry(h, "baseline", baseline_path)
-    if media_paths:
-        h.update(_compute_media_revision(media_paths).encode("utf-8"))
-    return h.hexdigest()
-
-
-def _read_optional_bytes(path: str) -> bytes | None:
-    if not os.path.isfile(path):
-        return None
-    with open(path, "rb") as fh:
-        return fh.read()
-
-
-def _restore_optional_bytes(path: str, data: bytes | None) -> None:
-    if data is not None:
-        atomic_write_bytes(path, data)
-    elif os.path.lexists(path):
-        with suppress(OSError):
-            os.unlink(path)
-
-
 def finalize_session(state_path: str, *, now: str | None, serve: bool, host: str, port: int | None) -> dict[str, Any]:
-    """Return the finalize summary for `state_path`, using one frozen clock and a recoverable transactional commit."""
+    """Validate map, build offline report, bank baseline, and mark `state.json` finalized with one frozen clock."""
     session_dir = os.path.dirname(os.path.abspath(state_path))
     session_id, runs_root = os.path.basename(session_dir), os.path.dirname(session_dir)
     map_path = os.path.join(session_dir, "exploration_map.json")
     brief_path = os.path.join(session_dir, "brief.json")
     behaviors_path = os.path.join(session_dir, "behaviors.json")
     defects_path = os.path.join(session_dir, "defects.json")
-    lock_manifest_path = os.path.join(session_dir, "source", "lock_manifest.json")
-    repo_root = find_repo_root(session_dir)
-
-    # Freeze evaluation timestamp ONCE for this finalization attempt so state, report, and baseline always agree.
     effective_now = now if now is not None else utc_now_iso()
 
-    state: dict[str, Any] = {}
-    evaluation: dict[str, Any] = {}
-    report_payload = map_summary = behavior_summary = defect_summary = None
-    completion_status = "in_progress"
-    finalized_at = ""
-    committed = False
-    baseline_payload = baseline_ref = None
-    committed_builder: ReportBuilder | None = None
-    committed_staged: dict[str, Any] | None = None
+    state = load_json(state_path)
+    evaluation = evaluate_state(state, effective_now, for_wave=True, session_dir=session_dir)
+    completion_status = evaluation.get("completion_status") or ("complete" if evaluation["action"] == "wrap_up" else "in_progress")
+    finalized_at = str(evaluation.get("now") or effective_now)
 
-    for _attempt in range(3):
-        rev_attempt_start = _compute_session_revision(session_dir, map_path=map_path, repo_root=repo_root)
-        state = load_json(state_path)
-        evaluation = evaluate_state(state, effective_now, for_wave=True, session_dir=session_dir)
+    builder: ReportBuilder | None = None
+    staged_report: dict[str, Any] | None = None
+    map_summary = None
+    if os.path.isfile(map_path):
+        validation = validate_map(map_path)
+        if not validation.get("valid"):
+            raise InvalidMapError(validation)
+        builder = ReportBuilder(session_dir, map_path=map_path, now_override=effective_now)
+        staged_report = builder.stage()
+        map_summary = summarize_map(map_path)
 
-        builder: ReportBuilder | None = None
-        staged_report: dict[str, Any] | None = None
-        map_summary = None
-        media_paths: list[str] | None = None
-        rev_media_before: str | None = None
-        if os.path.isfile(map_path):
-            validation = validate_map(map_path)
-            if not validation.get("valid"):
-                raise InvalidMapError(validation)
-            builder = ReportBuilder(session_dir, map_path=map_path, now_override=effective_now)
-            try:
-                staged_report = builder.stage()
-            except ReportBuildMutationError:
-                continue
-            if staged_report.get("rev_docs_before") != rev_attempt_start:
-                if os.path.exists(staged_report["generation_dir"]):
-                    shutil.rmtree(staged_report["generation_dir"], ignore_errors=True)
-                continue
-            media_paths = staged_report.get("media_paths")
-            rev_media_before = staged_report.get("rev_media_before")
-            map_summary = summarize_map(map_path)
+    behavior_summary = summarize_behaviors(behaviors_path) if os.path.isfile(behaviors_path) else None
+    defect_summary = summarize_defects(defects_path) if os.path.isfile(defects_path) else None
 
-        behavior_summary = summarize_behaviors(behaviors_path) if os.path.isfile(behaviors_path) else None
-        defect_summary = summarize_defects(defects_path) if os.path.isfile(defects_path) else None
-        completion_status = evaluation.get("completion_status") or ("complete" if evaluation["action"] == "wrap_up" else "in_progress")
-        finalized_at = str(evaluation.get("now") or effective_now)
-
-        # Determine target baseline path for global lock acquisition.
-        candidate_baseline_path: str | None = None
+    # Validate and prepare baseline before publishing report or marking state.json finalized.
+    prepared_baseline_store: BaselineStore | None = None
+    prepared_baseline_payload: dict[str, Any] | None = None
+    prepared_baseline_proj: str | None = None
+    try:
         if os.path.isfile(brief_path):
-            pre_brief = _load_json_safe(brief_path)
-            pre_dest = pre_brief.get("destination") if isinstance(pre_brief.get("destination"), dict) else {}
-            if pre_dest.get("project_path") and (pre_dest.get("target") or pre_dest.get("name")) and pre_dest.get("platform"):
-                candidate_baseline_path = resolve_baseline_path(
-                    str(pre_dest["project_path"]),
-                    str(pre_dest.get("target") or pre_dest.get("name")),
-                    str(pre_dest["platform"]),
+            brief = load_json(brief_path)
+            dest = brief.get("destination") or {}
+            if dest.get("project_path") and (dest.get("target") or dest.get("name")) and dest.get("platform"):
+                b_path = resolve_baseline_path(
+                    str(dest["project_path"]),
+                    str(dest.get("target") or dest.get("name")),
+                    str(dest["platform"]),
                 )
+                prepared_baseline_store = BaselineStore(b_path)
+                prepared_baseline_payload = prepared_baseline_store.prepare_bank(
+                    session_dir, brief, completed=(completion_status == "complete"), updated_at=finalized_at
+                )
+                prepared_baseline_proj = str(dest["project_path"])
+    except BaseException:
+        if staged_report is not None and os.path.exists(staged_report["generation_dir"]):
+            shutil.rmtree(staged_report["generation_dir"], ignore_errors=True)
+        raise
 
-        current_json_path = os.path.join(builder.out_dir, "current.json") if builder is not None else ""
-        lock_targets = [
-            p for p in (
-                state_path,
-                brief_path if os.path.isfile(brief_path) else "",
-                behaviors_path if os.path.isfile(behaviors_path) else "",
-                defects_path if os.path.isfile(defects_path) else "",
-                map_path if os.path.isfile(map_path) else "",
-                lock_manifest_path if os.path.isfile(lock_manifest_path) else "",
-                current_json_path,
-                candidate_baseline_path or "",
-            )
-            if p
-        ]
+    report_payload = (
+        builder.commit_staged(staged_report, update_pointers=True)
+        if (builder is not None and staged_report is not None)
+        else None
+    )
 
-        # Acquire ALL stores in ONE global canonical order to prevent AB-BA deadlocks.
-        with locked_files(*lock_targets):
-            docs_drifted = (
-                _compute_session_revision(session_dir, map_path=map_path, repo_root=repo_root) != rev_attempt_start
-            )
-            media_drifted = (
-                rev_media_before is not None and _compute_media_revision(media_paths) != rev_media_before
-            )
-            if docs_drifted or media_drifted:
-                if staged_report is not None and os.path.exists(staged_report["generation_dir"]):
-                    shutil.rmtree(staged_report["generation_dir"], ignore_errors=True)
-                continue
-
-            # Preflight baseline validation & payload construction BEFORE mutating any live file on disk.
-            prepared_baseline_store: BaselineStore | None = None
-            prepared_baseline_payload: dict[str, Any] | None = None
-            prepared_baseline_proj: str | None = None
-            if os.path.isfile(brief_path):
-                brief = load_json(brief_path)
-                dest = brief.get("destination") or {}
-                if dest.get("project_path") and (dest.get("target") or dest.get("name")) and dest.get("platform"):
-                    b_path = resolve_baseline_path(
-                        str(dest["project_path"]),
-                        str(dest.get("target") or dest.get("name")),
-                        str(dest["platform"]),
-                    )
-                    prepared_baseline_store = BaselineStore(b_path)
-                    prepared_baseline_payload = prepared_baseline_store.prepare_bank(
-                        session_dir, brief, completed=(completion_status == "complete"), updated_at=finalized_at
-                    )
-                    prepared_baseline_proj = str(dest["project_path"])
-
-            # Snapshot prior live bytes for transactional rollback across current.json, baseline, and state.json.
-            prev_current_bytes = _read_optional_bytes(current_json_path) if current_json_path else None
-            prev_baseline_bytes = _read_optional_bytes(prepared_baseline_store.path) if prepared_baseline_store else None
-            prev_state_bytes = _read_optional_bytes(state_path)
-
-            # Mark each target attempted BEFORE writing so even post-replace fsync_dir failures roll back cleanly.
-            current_attempted = False
-            baseline_attempted = False
-            state_attempted = False
-            try:
-                if builder is not None and staged_report is not None:
-                    current_attempted = True
-                    report_payload = builder.commit_staged(staged_report, verify_revision=False, update_pointers=False)
-
-                baseline_payload = baseline_ref = None
-                if prepared_baseline_store is not None and prepared_baseline_payload is not None:
-                    baseline_attempted = True
-                    baseline_payload = prepared_baseline_store.commit_prepared_bank(prepared_baseline_payload)
-                    b_path = baseline_payload["baseline_path"]
-                    baseline_ref = (
-                        os.path.relpath(b_path, prepared_baseline_proj).replace(os.sep, "/")
-                        if (prepared_baseline_proj and os.path.isdir(prepared_baseline_proj))
-                        else b_path
-                    )
-
-                # Commit state.json (finalized_at) LAST; if it fails (before or after replace), roll back all three.
-                state = load_json(state_path)
-                state["finalized_at"], state["final_completion_status"] = finalized_at, completion_status
-                state_attempted = True
-                save_json(state_path, state)
-            except BaseException:
-                if state_attempted:
-                    with suppress(OSError):
-                        _restore_optional_bytes(state_path, prev_state_bytes)
-                if baseline_attempted and prepared_baseline_store is not None:
-                    with suppress(OSError):
-                        _restore_optional_bytes(prepared_baseline_store.path, prev_baseline_bytes)
-                if current_attempted and current_json_path:
-                    with suppress(OSError):
-                        _restore_optional_bytes(current_json_path, prev_current_bytes)
-                if staged_report is not None and os.path.exists(staged_report["generation_dir"]):
-                    if not current_json_path or _is_generation_safe_to_remove(current_json_path, str(staged_report["generation_id"])):
-                        shutil.rmtree(staged_report["generation_dir"], ignore_errors=True)
-                raise
-
-            committed_builder = builder
-            committed_staged = staged_report
-            committed = True
-        break
-
-    if not committed:
-        raise RuntimeError(
-            "Session artifacts mutated concurrently across all finalization attempts; "
-            "refusing to finalize an inconsistent completion status."
+    baseline_payload = baseline_ref = None
+    if prepared_baseline_store is not None and prepared_baseline_payload is not None:
+        baseline_payload = prepared_baseline_store.commit_prepared_bank(prepared_baseline_payload)
+        b_path = baseline_payload["baseline_path"]
+        baseline_ref = (
+            os.path.relpath(b_path, prepared_baseline_proj).replace(os.sep, "/")
+            if (prepared_baseline_proj and os.path.isdir(prepared_baseline_proj))
+            else b_path
         )
 
-    if committed_builder is not None and committed_staged is not None and report_payload is not None:
-        report_payload["latest_pointer"] = committed_builder.update_convenience_pointers(committed_staged)
+    state["finalized_at"], state["final_completion_status"] = finalized_at, completion_status
+    save_json(state_path, state)
 
     server_payload = ensure_server(runs_root, host=host, port=port, session_id=session_id) if (serve and report_payload is not None) else None
     write_session_manifest(session_dir, baseline_ref=baseline_ref)
@@ -3720,10 +3054,6 @@ def finalize_session(state_path: str, *, now: str | None, serve: bool, host: str
 # ---------------------------------------------------------------------------
 # CLI subcommand handlers (`autorefine.py report ...`)
 # ---------------------------------------------------------------------------
-
-import argparse
-import json
-
 
 
 def build_cli_main(argv: list[str] | None = None) -> int:

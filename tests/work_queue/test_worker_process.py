@@ -260,6 +260,9 @@ class WorkQueueProcessBoundaryTests(unittest.TestCase):
 
             # Next item runs cleanly with zero stall.
             self.assertEqual(wait(it_ok["id"], timeout=5.0, stream_log=False), 0)
+            drain_deadline = time.monotonic() + 2.0
+            while time.monotonic() < drain_deadline and work_queue.WorkerLease.is_held(store.lock_path):
+                time.sleep(0.02)
 
     def test_unified_cli_capture_slice_passes_explicit_argv_to_ensure_queued(self) -> None:
         tmp = make_temp_dir(self)

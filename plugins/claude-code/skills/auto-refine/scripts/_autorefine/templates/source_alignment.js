@@ -24,20 +24,15 @@
         CTX.behaviors.map(b => `<tr><td><strong>${esc(b.title || b.behavior_id)}</strong><div style="opacity:.75;font-size:11.5px;">Given ${esc(b.given)} &middot; When ${esc(b.when)}</div></td><td>${esc(b.then_source)}</td><td>${esc((b.app_observation && b.app_observation.then_app) || '—')}</td><td><code>${esc(b.status)}</code></td></tr>`).join('') +
         `</tbody></table>`
       : '';
-    const unmatchedList = (CTX.pair_coverage && Array.isArray(CTX.pair_coverage.unmatched_interactions))
-      ? CTX.pair_coverage.unmatched_interactions
-      : [];
-    const unmatchedHtml = unmatchedList.length
-      ? `<div style="margin-top:10px;font-size:12.5px;"><strong>Unmatched ${esc(CTX.source_label)} Interactions (${unmatchedList.length}):</strong><ul style="margin:4px 0 0 18px;">` +
-        unmatchedList.map(u => `<li><code>${esc(u.pair_id)}</code> (<code>${esc(u.scenario_id)}</code>): ${esc(u.description)} &mdash; <em>${esc(u.reason)}</em></li>`).join('') +
-        `</ul></div>`
-      : '';
     const divHtml = (CTX.divergences && CTX.divergences.length)
       ? `<div style="margin-top:10px;font-size:12.5px;"><strong>App-Only Fixes (${esc(CTX.source_label)} Back-Port List):</strong><ul style="margin:4px 0 0 18px;">` +
-        CTX.divergences.map(d => `<li><code>${esc(d.scenario_id)}</code>: ${esc(d.summary)} &mdash; <em>Back-port:</em> ${esc(d.backport_suggestion)}</li>`).join('') +
+        CTX.divergences.map(d => {
+          const ref = d.edge_id || d.divergence_id || d.scenario_id || '';
+          return `<li><code>${esc(ref)}</code>: ${esc(d.summary)} &mdash; <em>Back-port:</em> ${esc(d.backport_suggestion)}</li>`;
+        }).join('') +
         `</ul></div>`
       : '';
-    return `<details class="ar-src-banner" ${!isComplete ? 'open' : ''}><summary style="cursor:pointer;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;"><span><strong>${esc(CTX.source_label)} Alignment &amp; Behavior Checklist</strong>${statsLine ? ` <span style="opacity:.75;font-size:12.5px;">&middot; ${esc(statsLine)}</span>` : ''}</span><span class="ar-src-pill ${esc(st)}">${esc(statusText)}</span></summary>${instHtml}${rowsHtml}${unmatchedHtml}${divHtml}</details>`;
+    return `<details class="ar-src-banner" ${!isComplete ? 'open' : ''}><summary style="cursor:pointer;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;"><span><strong>${esc(CTX.source_label)} Alignment &amp; Behavior Checklist</strong>${statsLine ? ` <span style="opacity:.75;font-size:12.5px;">&middot; ${esc(statsLine)}</span>` : ''}</span><span class="ar-src-pill ${esc(st)}">${esc(statusText)}</span></summary>${instHtml}${rowsHtml}${divHtml}</details>`;
   }
 
   function resolveActivePath() {

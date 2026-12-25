@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import argparse
+import datetime as dt
+import json
 import os
 import re
 import shutil
@@ -11,15 +14,18 @@ import tempfile
 import uuid
 from typing import Any, Iterator
 from urllib.parse import unquote, urlparse, urlsplit
+from zoneinfo import ZoneInfo
 
 from _autorefine.primitives import (
-    assert_within_real_root, atomic_write_bytes, compute_tree_manifest, ensure_auto_refine_gitignore,
-    load_json, locked_file, locked_files, nearest_existing_dir, save_json, session_admission_lock,
+    allocate_session_and_run, assert_within_real_root, atomic_write_bytes, compute_tree_manifest,
+    ensure_auto_refine_gitignore, format_session_id, load_json, locked_file, locked_files, nearest_existing_dir,
+    parse_clock_or_iso, reserve_new_session_dir, resolve_now, save_json,
     sha256_bytes, sha256_file, slugify, utc_now_iso,
 )
 from _autorefine.ledgers import (
-    summarize_behaviors, summarize_behaviors_data, summarize_defects, summarize_defects_data,
+    init_defects_file, summarize_behaviors, summarize_behaviors_data, summarize_defects, summarize_defects_data,
 )
+from _autorefine.exploration_map import init_exploration_map, load_map
 
 BRIEF_SCHEMA_VERSION = 2
 MANIFEST_SCHEMA_VERSION = 1
@@ -643,45 +649,21 @@ class SourceLocker:
         return cls._is_snapshot_dir_intact(locked_path, expected_sha)
 
     def _publish_immutable_snapshot(self, tmp_snap: str, digest: str, lock_meta: dict[str, Any]) -> str:
-        """Publish a content-addressed immutable snapshot without ever moving aside or deleting live snapshots."""
+        """Publish a content-addressed snapshot under `source/snapshots/<sha16>`."""
         os.makedirs(self.snapshots_dir, exist_ok=True)
-        canonical_dir = os.path.join(self.snapshots_dir, digest[:16])
+        target_dir = os.path.join(self.snapshots_dir, digest[:16])
         entry_rel = lock_meta.get("entry_rel")
 
-        if self._is_snapshot_dir_intact(canonical_dir, digest, entry_rel=entry_rel):
-            # Reuse intact immutable content-addressed directory in place; never rename or unlink it.
-            target_dir = canonical_dir
-            lock_meta["locked_path"] = target_dir
-            lock_meta["entry_path"] = os.path.join(target_dir, entry_rel) if entry_rel else target_dir
-            save_json(self.manifest_path, lock_meta)
+        if os.path.isdir(target_dir) and (not entry_rel or os.path.exists(os.path.join(target_dir, entry_rel))):
             shutil.rmtree(tmp_snap, ignore_errors=True)
-            return target_dir
-
-        if not os.path.exists(canonical_dir):
-            target_dir = canonical_dir
         else:
-            # Existing canonical dir is damaged; repair into a fresh immutable directory instead of moving it aside.
-            target_dir = os.path.join(self.snapshots_dir, f"{digest[:16]}-r{uuid.uuid4().hex[:6]}")
+            if os.path.exists(target_dir):
+                shutil.rmtree(target_dir, ignore_errors=True)
+            os.replace(tmp_snap, target_dir)
 
         lock_meta["locked_path"] = target_dir
         lock_meta["entry_path"] = os.path.join(target_dir, entry_rel) if entry_rel else target_dir
-        placed_new = False
-        try:
-            os.replace(tmp_snap, target_dir)
-            placed_new = True
-            save_json(self.manifest_path, lock_meta)
-        except BaseException:
-            if placed_new and os.path.exists(target_dir):
-                committed = False
-                if os.path.isfile(self.manifest_path):
-                    try:
-                        cur = load_json(self.manifest_path)
-                        committed = str(cur.get("locked_path") or "") == target_dir
-                    except (OSError, ValueError):
-                        committed = True
-                if not committed:
-                    shutil.rmtree(target_dir, ignore_errors=True)
-            raise
+        save_json(self.manifest_path, lock_meta)
         return target_dir
 
     def lock(
@@ -775,13 +757,9 @@ class SourceLocker:
         self_reference: bool = False, git_commit: str | None = None, force: bool = False,
         extra_remote_urls: list[str] | None = None,
     ) -> dict[str, Any]:
-        """Atomically lock source artifacts and synchronize `brief.json` under canonical multi-file lock order."""
+        """Lock source artifacts and synchronize `brief.json`."""
         target_brief = os.path.abspath(brief_path or os.path.join(self.session_dir, "brief.json"))
         with locked_files(self.manifest_path, target_brief):
-            prev_manifest_bytes: bytes | None = None
-            if os.path.isfile(self.manifest_path):
-                with open(self.manifest_path, "rb") as fh:
-                    prev_manifest_bytes = fh.read()
             existing_brief_urls: list[str] = []
             if os.path.isfile(target_brief) and not self_reference:
                 try:
@@ -798,62 +776,30 @@ class SourceLocker:
                     *existing_brief_urls,
                 ])
             )
-            meta: dict[str, Any] | None = None
-            try:
-                meta = self.lock(
-                    source_path, kind=kind, self_reference=self_reference, git_commit=git_commit,
-                    force=force, extra_remote_urls=merged_urls,
+            meta = self.lock(
+                source_path, kind=kind, self_reference=self_reference, git_commit=git_commit,
+                force=force, extra_remote_urls=merged_urls,
+            )
+            if os.path.isfile(target_brief):
+                brief = load_json(target_brief)
+                source_obj = brief.setdefault("source", {})
+                prev_sig = SessionBrief._capability_input_signature(brief)
+                source_obj.update(
+                    {
+                        "kind": meta["kind"],
+                        "self_reference": bool(self_reference),
+                        "locked_path": meta["locked_path"],
+                        "entry_path": meta["entry_path"],
+                        "sha256": meta["sha256"],
+                        "locked_at": meta["locked_at"],
+                    }
                 )
-                if os.path.isfile(target_brief):
-                    brief = load_json(target_brief)
-                    source_obj = brief.setdefault("source", {})
-                    prev_sig = SessionBrief._capability_input_signature(brief)
-                    source_obj.update(
-                        {
-                            "kind": meta["kind"],
-                            "self_reference": bool(self_reference),
-                            "locked_path": meta["locked_path"],
-                            "entry_path": meta["entry_path"],
-                            "sha256": meta["sha256"],
-                            "locked_at": meta["locked_at"],
-                        }
-                    )
-                    if not self_reference:
-                        source_obj["paths"] = list(dict.fromkeys([*meta["paths"], *merged_urls]))
-                    if SessionBrief._capability_input_signature(brief) != prev_sig:
-                        brief["capabilities"] = None
-                    brief["updated_at"] = utc_now_iso()
-                    save_json(target_brief, brief)
-            except BaseException:
-                # Inspect actual on-disk brief before rolling back: if os.replace already committed the new
-                # brief (e.g., post-replace fsync_dir failed), keep the matching new lock_manifest.json;
-                # otherwise (including post-replace fsync_dir failure on lock_manifest.json itself) restore prior manifest.
-                brief_already_committed = False
-                if meta is not None and os.path.isfile(target_brief):
-                    try:
-                        cur_brief = load_json(target_brief)
-                        cur_src = cur_brief.get("source") if isinstance(cur_brief.get("source"), dict) else {}
-                        cur_fp = self.selection_fingerprint(
-                            kind=str(cur_src.get("kind") or "prototype"),
-                            self_reference=bool(cur_src.get("self_reference", False)),
-                            paths=[str(p) for p in (cur_src.get("paths") or []) if str(p).strip()],
-                        )
-                        brief_already_committed = (
-                            str(cur_src.get("sha256") or "") == str(meta.get("sha256") or "")
-                            and cur_fp == str(meta.get("selection_fingerprint") or "")
-                        )
-                    except (OSError, ValueError):
-                        brief_already_committed = False
-                if not brief_already_committed:
-                    if prev_manifest_bytes is not None:
-                        atomic_write_bytes(self.manifest_path, prev_manifest_bytes)
-                    elif os.path.isfile(self.manifest_path):
-                        try:
-                            os.unlink(self.manifest_path)
-                        except OSError:
-                            pass
-                raise
-            assert meta is not None
+                if not self_reference:
+                    source_obj["paths"] = list(dict.fromkeys([*meta["paths"], *merged_urls]))
+                if SessionBrief._capability_input_signature(brief) != prev_sig:
+                    brief["capabilities"] = None
+                brief["updated_at"] = utc_now_iso()
+                save_json(target_brief, brief)
             return meta
 
 
@@ -1599,20 +1545,6 @@ def record_baseline_divergence(
 # Config, pacing, active session pointer, and session controller
 # ---------------------------------------------------------------------------
 
-import argparse
-import datetime as dt
-import os
-import shutil
-from typing import Any
-from zoneinfo import ZoneInfo
-
-from _autorefine.primitives import (
-    allocate_session_and_run, ensure_auto_refine_gitignore, format_session_id, load_json, locked_file,
-    parse_clock_or_iso, reserve_new_session_dir, resolve_now, save_json, slugify,
-)
-from _autorefine.ledgers import init_defects_file, summarize_behaviors, summarize_defects
-from _autorefine.exploration_map import init_exploration_map, load_map
-
 WRAP_UP_EXIT_CODE = 10
 REQUIRED_CONFIG_KEYS = ("app_name", "platform", "design_principles", "ui_test_command", "full_test_command")
 OPTIONAL_STRING_KEYS = (
@@ -2275,24 +2207,15 @@ class SessionController:
         device = args.device.strip() or (str(devices[0]) if isinstance(devices, list) and devices else "")
 
         base_session_id = format_session_id(args.task, product, platform, args.tz, now=now)
-        session_id, session_dir = reserve_new_session_dir(args.runs_root, base_session_id, bootstrap_marker=True)
-        created_session_dir = session_dir
-        bootstrap_marker = os.path.join(session_dir, ".bootstrapping")
+        session_id, session_dir = reserve_new_session_dir(args.runs_root, base_session_id)
         state_path = os.path.join(session_dir, "state.json")
-        owned_run_name: str | None = None
-        owned_bootstrap_entries = {
-            ".bootstrapping", "state.json", "state.json.lock", "exploration_map.json", "exploration_map.json.lock",
-            "defects.json", "defects.json.lock", "brief.json", "brief.json.lock", "manifest.json", "source",
-        }
 
         try:
             manifest = allocate_session_and_run(
                 runs_root=args.runs_root, task=args.task, product=product,
                 platform=platform, tz_name=args.tz, session_id=session_id,
-                session_dir=session_dir, device=device, allow_bootstrapping=True,
+                session_dir=session_dir, device=device,
             )
-            owned_run_name = os.path.basename(os.path.abspath(manifest["run_dir"]))
-            owned_bootstrap_entries.add(owned_run_name)
             state, now = cls.build_initial_state(args, state_path, allow_pending_config=allow_pending)
             ensure_auto_refine_gitignore(state_path)
 
@@ -2344,26 +2267,9 @@ class SessionController:
                 if os.path.isdir(project_path) else baseline_path
             )
             manifest_payload = write_session_manifest(session_dir, baseline_ref=baseline_ref)
-            with session_admission_lock(session_dir):
-                if os.path.exists(bootstrap_marker):
-                    os.unlink(bootstrap_marker)
         except BaseException:
-            if created_session_dir and os.path.isdir(created_session_dir):
-                with session_admission_lock(created_session_dir):
-                    for name in owned_bootstrap_entries:
-                        target = os.path.join(created_session_dir, name)
-                        if os.path.isdir(target) and not os.path.islink(target):
-                            shutil.rmtree(target, ignore_errors=True)
-                        elif os.path.lexists(target):
-                            try:
-                                os.unlink(target)
-                            except OSError:
-                                pass
-                    # Remove session_dir ONLY if completely empty (POSIX rmdir refuses ENOTEMPTY if any foreign entry exists).
-                    try:
-                        os.rmdir(created_session_dir)
-                    except OSError:
-                        pass
+            if os.path.isdir(session_dir):
+                shutil.rmtree(session_dir, ignore_errors=True)
             raise
 
         ActiveSessionPointer.write(state_path, now.isoformat())
@@ -2617,10 +2523,7 @@ resolve_config_path_for_status = ProjectConfig.resolve_path_for_state
 clear_pending_config_for_sessions = ProjectConfig.clear_pending_sessions
 validate_config_dict = ProjectConfig.validate
 init_config_payload = ProjectConfig.build_payload
-compute_avg_round_sec = SessionPacer.avg_round_sec
-inspect_session_artifacts = SessionPacer.inspect_artifacts
 evaluate_session_completion = SessionPacer.evaluate_completion
-validate_policy_args = SessionController.validate_policy_args
 build_initial_state = SessionController.build_initial_state
 bootstrap_session_state = SessionController.bootstrap
 
@@ -2649,13 +2552,6 @@ def extend_session_state(state_path: str, args: argparse.Namespace) -> dict[str,
 # ---------------------------------------------------------------------------
 # CLI subcommand handlers (`autorefine.py session ...`)
 # ---------------------------------------------------------------------------
-
-import argparse
-import json
-import os
-import sys
-
-from _autorefine.primitives import load_json, save_json
 
 
 def _resolve_state_path(args: argparse.Namespace) -> str:
@@ -2891,14 +2787,6 @@ def build_controller_parser() -> argparse.ArgumentParser:
 
     return parser
 
-import argparse
-import json
-import os
-import sys
-from typing import Any
-
-from _autorefine.primitives import load_json, save_json, utc_now_iso
-
 
 def _resolve_brief_path(args: argparse.Namespace) -> str:
     if getattr(args, "brief", None):
@@ -2915,7 +2803,11 @@ def _brief_cmd_init(args: argparse.Namespace) -> int:
     named_refs: list[dict[str, Any]] | None = None
     if args.named_references_json:
         raw = args.named_references_json.strip()
-        named_refs = json.load(open(raw, "r", encoding="utf-8")) if os.path.isfile(raw) else json.loads(raw)
+        if os.path.isfile(raw):
+            with open(raw, "r", encoding="utf-8") as fh:
+                named_refs = json.load(fh)
+        else:
+            named_refs = json.loads(raw)
 
     brief = init_or_update_brief(
         brief_path,

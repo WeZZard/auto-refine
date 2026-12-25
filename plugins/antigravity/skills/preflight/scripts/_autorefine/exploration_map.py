@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import re
+import sys
 from collections import deque
 from typing import Any
 
@@ -530,7 +532,7 @@ class ExplorationMap:
             raise ValueError(f"Invalid edge status '{status}'; expected one of {VALID_EDGE_STATUSES}")
 
         with locked_file(self.path):
-            candidate = json.loads(json.dumps(self.load()))
+            candidate = self.load()
             edge = self.find_edge(candidate, edge_id)
             edge["status"] = status
             if status == "passed":
@@ -546,7 +548,7 @@ class ExplorationMap:
     def delete_edge(self, edge_id: str, *, prune_orphan_nodes: bool = False) -> dict[str, Any]:
         """Delete an edge while verifying remaining state nodes stay reachable from `entry`."""
         with locked_file(self.path):
-            candidate = json.loads(json.dumps(self.load()))
+            candidate = self.load()
             edges = candidate.get("edges") or []
             match_idx = next(
                 (idx for idx, edge in enumerate(edges) if isinstance(edge, dict) and edge.get("id") == edge_id),
@@ -656,16 +658,8 @@ class ExplorationMap:
 # Module-level compatibility facades
 # ---------------------------------------------------------------------------
 
-normalize_capture_ref = CaptureRef.normalize
 extract_capture_frames = CaptureRef.extract_frames
 extract_capture_settled_frame = CaptureRef.extract_settled_frame
-validate_screen_id = ExplorationMap.validate_screen_id
-find_node = ExplorationMap.find_node
-find_edge = ExplorationMap.find_edge
-normalize_surface = ExplorationMap.normalize_surface
-clean_behavior_id_list = ExplorationMap.clean_behavior_ids
-reachable_from_entry = ExplorationMap.reachable_from_entry
-validate_map_data = ExplorationMap.validate_data
 
 
 def load_map(path: str) -> dict[str, Any]:
@@ -739,13 +733,6 @@ def summarize_map(map_path: str) -> dict[str, Any]:
 # CLI subcommand handler (`autorefine.py exploration-map ...`)
 # ---------------------------------------------------------------------------
 
-import argparse
-import json
-import os
-import sys
-from typing import Any
-
-
 
 def _parse_json_object(raw: str | None, flag_name: str) -> dict[str, Any] | None:
     if raw is None:
@@ -753,7 +740,11 @@ def _parse_json_object(raw: str | None, flag_name: str) -> dict[str, Any] | None
     stripped = raw.strip()
     if not stripped:
         return {}
-    parsed = json.load(open(stripped, "r", encoding="utf-8")) if os.path.isfile(stripped) else json.loads(stripped)
+    if os.path.isfile(stripped):
+        with open(stripped, "r", encoding="utf-8") as fh:
+            parsed = json.load(fh)
+    else:
+        parsed = json.loads(stripped)
     if not isinstance(parsed, dict):
         raise ValueError(f"{flag_name} must decode to a JSON object.")
     return parsed

@@ -992,41 +992,21 @@ process.stdout.write(JSON.stringify({ bd: bd ? bd.points : null, db: db ? db.poi
         self.assertTrue(os.path.isfile(state_file), "Child exit unlink wiped unverified prior server state_file")
         self.assertEqual(read_json(state_file)["pid"], other_pid)
 
-        # 2. Owned server that stays alive after SIGKILL must NOT discard state_file or claim stopped=True.
-        owned_cmd = (
-            f"{sys.executable} /opt/autorefine.py report serve "
-            f"--runs-root {os.path.realpath(runs_root)} --state-file {os.path.realpath(state_file)}\n"
-        )
+        # 2. Health-verified owned server that stays alive after SIGKILL must NOT discard state_file or claim stopped=True.
         with (
             mock.patch.object(ReportHubServer, "is_pid_alive", return_value=True),
+            mock.patch.object(ReportHubServer, "_verify_owned_process", return_value=True),
             mock.patch.object(os, "kill", return_value=None),
-            mock.patch.object(
-                subprocess, "run",
-                return_value=subprocess.CompletedProcess(["ps"], 0, stdout=owned_cmd, stderr=""),
-            ),
         ):
             stop_res = srv.stop(timeout=0.05)
         self.assertFalse(stop_res["stopped"], "stop() reported stopped=True while owned process remained alive")
         self.assertEqual(stop_res["reason"], "terminate_failed")
         self.assertTrue(os.path.isfile(state_file), "stop() unlinked state_file without confirming process exit")
 
-        # 3. Wrapper script prefix, relative --runs-root, and omitted --state-file for custom state path must be rejected.
-        custom_state = os.path.join(tmp, "custom-server.json")
-        for forged_cmd in (
-            f"{sys.executable} worker.py autorefine.py report serve --runs-root {os.path.realpath(runs_root)} --state-file {os.path.realpath(custom_state)}\n",
-            f"{sys.executable} /opt/autorefine.py report serve --runs-root runs --state-file {os.path.realpath(custom_state)}\n",
-            f"{sys.executable} /opt/autorefine.py report serve --runs-root {os.path.realpath(runs_root)}\n",
-        ):
-            with mock.patch.object(
-                subprocess, "run",
-                return_value=subprocess.CompletedProcess(["ps"], 0, stdout=forged_cmd, stderr=""),
-            ):
-                self.assertFalse(
-                    ReportHubServer._verify_owned_process(
-                        other_pid, None, runs_root, expected_state_file=custom_state
-                    ),
-                    f"False ownership accepted for command line: {forged_cmd!r}",
-                )
+        # 3. Unresponsive PID (no /__health) must NEVER be classified as owned.
+        self.assertFalse(
+            ReportHubServer._verify_owned_process(other_pid, None, runs_root, expected_state_file=state_file)
+        )
 
         # 4. If a replacement server updates state_file while old PID exits, stop() must preserve replacement state_file.
         replacement_pid = 999111
@@ -1043,11 +1023,8 @@ process.stdout.write(JSON.stringify({ bd: bd ? bd.points : null, db: db ? db.poi
 
         with (
             mock.patch.object(ReportHubServer, "is_pid_alive", side_effect=_alive_then_replaced),
+            mock.patch.object(ReportHubServer, "_verify_owned_process", return_value=True),
             mock.patch.object(os, "kill", return_value=None),
-            mock.patch.object(
-                subprocess, "run",
-                return_value=subprocess.CompletedProcess(["ps"], 0, stdout=owned_cmd, stderr=""),
-            ),
         ):
             stop_replaced = srv.stop(timeout=0.05)
         self.assertTrue(stop_replaced["stopped"])

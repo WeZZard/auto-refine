@@ -390,61 +390,22 @@
     selectedIssueKey: null,
     compareModes: {},
     annStates: {},
-    pipSize: { width: null, height: null },
     theme: null,
     drawerOpen: false,
     stepsDrawerOpen: false,
     stepsOverlay: false,
     stepsDockPref: 'auto',
-    displayCal: null,
     mapSelectedScreenId: null,
     mapFocusedScreenId: null,
     mapFitScale: 1,
     mapTransform: { scale: 1, tx: 24, ty: 24 }
   };
   let mapAnimRaf = 0;
-  let mapInertiaRaf = 0;
-  let clearPendingMapTap = () => {};
   let lightboxAnnScope = null;
   window.__annRegistry = {};
 
-  const DEFAULT_DESKTOP_PX_PER_IN = 110.0;
-  function calStorageKey() {
-    const sw = (typeof screen !== 'undefined' && screen.width) ? screen.width : 1440;
-    const sh = (typeof screen !== 'undefined' && screen.height) ? screen.height : 900;
-    const dpr = (typeof window !== 'undefined' && window.devicePixelRatio) ? window.devicePixelRatio : 1;
-    return `autorefine.displayCalibration.v1::${sw}x${sh}@${dpr}`;
-  }
-  function loadDisplayCalibration() {
-    const fallback = { mode: 'physical', pxPerIn: DEFAULT_DESKTOP_PX_PER_IN, calibrated: false };
-    try {
-      const raw = localStorage.getItem(calStorageKey());
-      if (!raw) return fallback;
-      const parsed = JSON.parse(raw);
-      if (!parsed || typeof parsed !== 'object') return fallback;
-      const px = Number(parsed.pxPerIn);
-      return {
-        mode: parsed.mode === 'fit' ? 'fit' : 'physical',
-        pxPerIn: (px >= 50 && px <= 220) ? px : DEFAULT_DESKTOP_PX_PER_IN,
-        calibrated: Boolean(parsed.calibrated),
-      };
-    } catch (_err) {
-      return fallback;
-    }
-  }
-  function saveDisplayCalibration(nextCal) {
-    state.displayCal = nextCal;
-    try {
-      localStorage.setItem(calStorageKey(), JSON.stringify(nextCal));
-    } catch (_err) {}
-  }
-  state.displayCal = loadDisplayCalibration();
-
   function stepsIconSvg() {
     return '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><circle cx="4" cy="6" r="1" fill="currentColor"/><circle cx="4" cy="12" r="1" fill="currentColor"/><circle cx="4" cy="18" r="1" fill="currentColor"/></svg>';
-  }
-  function rulerIconSvg() {
-    return '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="7" width="18" height="10" rx="2"/><line x1="7" y1="7" x2="7" y2="11"/><line x1="11" y1="7" x2="11" y2="10"/><line x1="15" y1="7" x2="15" y2="11"/><line x1="19" y1="7" x2="19" y2="10"/></svg>';
   }
 
   function issueKeyOf(d) {
@@ -570,10 +531,6 @@
         lightboxAnnAuditBtn.classList.toggle('active', st.audit);
         lightboxAnnAuditBtn.setAttribute('aria-pressed', st.audit ? 'true' : 'false');
       }
-      if (lightboxAnnDiffBtn) {
-        lightboxAnnDiffBtn.classList.toggle('active', st.diff);
-        lightboxAnnDiffBtn.setAttribute('aria-pressed', st.diff ? 'true' : 'false');
-      }
     }
   }
 
@@ -583,43 +540,6 @@
     if (source === 'diff') st.diff = !st.diff;
     else st.audit = !st.audit;
     syncAnnotationScope(key);
-  }
-
-  function clampPipSize(width, height) {
-    const minW = 280;
-    const minH = 180;
-    const maxW = Math.max(minW, Math.floor(window.innerWidth * 0.5));
-    const maxH = Math.max(minH, Math.min(Math.floor(window.innerHeight * 0.78), window.innerHeight - 48));
-    return {
-      width: Math.max(minW, Math.min(maxW, Math.round(width))),
-      height: Math.max(minH, Math.min(maxH, Math.round(height)))
-    };
-  }
-
-  function applyPipSize() {
-    const mapView = document.getElementById('map-view');
-    const appShell = document.querySelector('.app-shell');
-    if (!mapView || !appShell) return;
-    if (state.mapMode !== 'pip' || !isDesktop()) {
-      mapView.style.width = '';
-      mapView.style.height = '';
-      mapView.classList.remove('pip-wide');
-      appShell.style.removeProperty('--pip-clearance');
-      return;
-    }
-    if (state.pipSize.width && state.pipSize.height) {
-      const clamped = clampPipSize(state.pipSize.width, state.pipSize.height);
-      state.pipSize = clamped;
-      mapView.style.width = clamped.width + 'px';
-      mapView.style.height = clamped.height + 'px';
-      mapView.classList.toggle('pip-wide', clamped.width >= 460);
-      appShell.style.setProperty('--pip-clearance', (clamped.height + 48) + 'px');
-    } else {
-      mapView.style.width = '';
-      mapView.style.height = '';
-      mapView.classList.remove('pip-wide');
-      appShell.style.removeProperty('--pip-clearance');
-    }
   }
 
   function syncThemeIcons() {
@@ -638,25 +558,8 @@
     syncThemeIcons();
   }
 
-  function pushOverlayHistory() {
-    if (typeof history !== 'undefined' && history.pushState) {
-      const cur = history.state;
-      if (!cur || !cur.autoRefineOverlay) {
-        try { history.pushState({ autoRefineOverlay: true }, ''); } catch (_err) {}
-      }
-    }
-  }
-  function popOverlayHistoryIfNeeded() {
-    if (typeof history !== 'undefined' && history.replaceState) {
-      const cur = history.state;
-      if (cur && cur.autoRefineOverlay) {
-        try { history.replaceState(null, ''); } catch (_err) {}
-      }
-    }
-  }
-
   const infoModal = document.getElementById('info-modal');
-  function openInfoModal(opts = {}) {
+  function openInfoModal() {
     const s = MODEL.stats;
     const pct = s.paths_total > 0 ? Math.round((s.paths_passed / s.paths_total) * 100) : 0;
     const sources = (MODEL.discovery_sources || []).join(', ');
@@ -698,14 +601,12 @@
     if (infoModal.classList.contains('hidden')) {
       infoModal.classList.remove('hidden');
       syncOverlayScrollLock();
-      if (!opts.fromPopstate && !isDesktop()) pushOverlayHistory();
     }
   }
-  function closeInfoModal(opts = {}) {
+  function closeInfoModal() {
     if (!infoModal.classList.contains('hidden')) {
       infoModal.classList.add('hidden');
       syncOverlayScrollLock();
-      if (!opts.fromPopstate && !isDesktop()) popOverlayHistoryIfNeeded();
     }
   }
   document.getElementById('info-close-btn').addEventListener('click', () => closeInfoModal());
@@ -724,21 +625,12 @@
   const lightboxClose = document.getElementById('lightbox-close');
   const lightboxFooterClose = document.getElementById('lightbox-footer-close');
   const lightboxAnnAuditBtn = document.getElementById('lightbox-ann-audit-btn');
-  const lightboxAnnDiffBtn = document.getElementById('lightbox-ann-diff-btn');
   const lightboxZoomIn = document.getElementById('lightbox-zoom-in');
   const lightboxZoomOut = document.getElementById('lightbox-zoom-out');
   const lightboxZoomReset = document.getElementById('lightbox-zoom-reset');
 
   const lightboxState = { scale: 1, tx: 0, ty: 0, baseW: 0, baseH: 0 };
-  const lightboxContext = { sourceEl: null, pair: null, annotations: [], side: 'both', scopeKey: null, hintW: 0, hintH: 0, animTimer: null };
-  const prefersReducedMotion = () => Boolean(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
-  function clearLightboxAnimTransition() {
-    if (lightboxContext.animTimer) {
-      clearTimeout(lightboxContext.animTimer);
-      lightboxContext.animTimer = null;
-    }
-    if (lightboxTransform) lightboxTransform.style.transition = '';
-  }
+  const lightboxContext = { pair: null, annotations: [], side: 'both', scopeKey: null };
 
   function clampLightboxTransform() {
     if (!lightboxViewport) return;
@@ -751,16 +643,12 @@
     if (scaledW <= vw) {
       lightboxState.tx = (vw - scaledW) / 2;
     } else {
-      const minX = vw - scaledW - 24;
-      const maxX = 24;
-      lightboxState.tx = Math.max(minX, Math.min(maxX, lightboxState.tx));
+      lightboxState.tx = Math.max(vw - scaledW - 24, Math.min(24, lightboxState.tx));
     }
     if (scaledH <= vh) {
       lightboxState.ty = (vh - scaledH) / 2;
     } else {
-      const minY = vh - scaledH - 24;
-      const maxY = 24;
-      lightboxState.ty = Math.max(minY, Math.min(maxY, lightboxState.ty));
+      lightboxState.ty = Math.max(vh - scaledH - 24, Math.min(24, lightboxState.ty));
     }
   }
 
@@ -774,16 +662,14 @@
     }
   }
 
-  function fitLightboxImage(hintW = 0, hintH = 0) {
+  function fitLightboxImage() {
     if (!lightboxViewport || !lightboxStage || !lightboxImg) return;
     const vw = lightboxViewport.clientWidth || window.innerWidth;
     const vh = lightboxViewport.clientHeight || window.innerHeight;
     const pad = isDesktop() ? 32 : 16;
-    const natW = lightboxImg.naturalWidth || hintW || lightboxContext.hintW || 800;
-    const natH = lightboxImg.naturalHeight || hintH || lightboxContext.hintH || 600;
-    const availW = Math.max(120, vw - pad * 2);
-    const availH = Math.max(120, vh - pad * 2);
-    const fitRatio = Math.min(availW / natW, availH / natH);
+    const natW = lightboxImg.naturalWidth || 800;
+    const natH = lightboxImg.naturalHeight || 600;
+    const fitRatio = Math.min(Math.max(120, vw - pad * 2) / natW, Math.max(120, vh - pad * 2) / natH);
     const baseW = Math.max(60, Math.round(natW * fitRatio));
     const baseH = Math.max(60, Math.round(natH * fitRatio));
     lightboxStage.style.width = baseW + 'px';
@@ -798,7 +684,6 @@
 
   function zoomLightboxBy(factor, anchorX, anchorY) {
     if (!lightboxViewport) return;
-    clearLightboxAnimTransition();
     const vw = lightboxViewport.clientWidth || window.innerWidth;
     const vh = lightboxViewport.clientHeight || window.innerHeight;
     const cx = typeof anchorX === 'number' ? anchorX : vw / 2;
@@ -814,148 +699,58 @@
 
   function wireLightboxViewport() {
     if (!lightbox || !lightboxViewport) return;
-    const lbPointers = new Map();
-    const g = { mode: 'none', startX: 0, startY: 0, origTx: 0, origTy: 0, startDist: 1, startScale: 1, startMidX: 0, startMidY: 0, movedDist: 0 };
-    let lastTapTime = 0;
-    let lastTapX = 0;
-    let lastTapY = 0;
-
-    const getTwo = () => Array.from(lbPointers.values()).slice(0, 2);
-    const beginPinch = () => {
-      const [p1, p2] = getTwo();
-      const rect = lightboxViewport.getBoundingClientRect();
-      g.mode = 'pinch';
-      g.startDist = Math.max(10, Math.hypot(p2.x - p1.x, p2.y - p1.y));
-      g.startScale = lightboxState.scale;
-      g.origTx = lightboxState.tx;
-      g.origTy = lightboxState.ty;
-      g.startMidX = (p1.x + p2.x) / 2 - rect.left;
-      g.startMidY = (p1.y + p2.y) / 2 - rect.top;
-      g.movedDist = 12;
-    };
-    const beginPan = (pt) => {
-      g.mode = 'pan';
-      g.startX = pt.x;
-      g.startY = pt.y;
-      g.origTx = lightboxState.tx;
-      g.origTy = lightboxState.ty;
-    };
+    let dragging = false;
+    let moved = false;
+    let startX = 0;
+    let startY = 0;
+    let origTx = 0;
+    let origTy = 0;
 
     lightboxViewport.addEventListener('pointerdown', (e) => {
       if (e.button !== 0 && e.pointerType === 'mouse') return;
-      clearLightboxAnimTransition();
-      lbPointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      dragging = true;
+      moved = false;
+      startX = e.clientX;
+      startY = e.clientY;
+      origTx = lightboxState.tx;
+      origTy = lightboxState.ty;
       try { lightboxViewport.setPointerCapture(e.pointerId); } catch (_err) {}
       lightboxViewport.classList.add('dragging');
-      if (lbPointers.size === 1) {
-        g.movedDist = 0;
-        beginPan({ x: e.clientX, y: e.clientY });
-      } else if (lbPointers.size >= 2) {
-        beginPinch();
-      }
     });
-
     lightboxViewport.addEventListener('pointermove', (e) => {
-      if (!lbPointers.has(e.pointerId)) return;
-      lbPointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
-      if (lbPointers.size >= 2) {
-        if (g.mode !== 'pinch') beginPinch();
-        const [p1, p2] = getTwo();
-        const rect = lightboxViewport.getBoundingClientRect();
-        const curDist = Math.max(10, Math.hypot(p2.x - p1.x, p2.y - p1.y));
-        const curMidX = (p1.x + p2.x) / 2 - rect.left;
-        const curMidY = (p1.y + p2.y) / 2 - rect.top;
-        const nextScale = Math.max(1.0, Math.min(6.0, g.startScale * (curDist / g.startDist)));
-        const ratio = nextScale / g.startScale;
-        lightboxState.scale = nextScale;
-        lightboxState.tx = curMidX - (g.startMidX - g.origTx) * ratio;
-        lightboxState.ty = curMidY - (g.startMidY - g.origTy) * ratio;
-        g.movedDist = Math.max(g.movedDist, 12);
+      if (!dragging) return;
+      const dx = e.clientX - startX;
+      const dy = e.clientY - startY;
+      if (Math.hypot(dx, dy) >= 6) moved = true;
+      if (lightboxState.scale > 1.01) {
+        lightboxState.tx = origTx + dx;
+        lightboxState.ty = origTy + dy;
         applyLightboxTransform();
-      } else if (lbPointers.size === 1 && g.mode === 'pan') {
-        const dx = e.clientX - g.startX;
-        const dy = e.clientY - g.startY;
-        g.movedDist = Math.max(g.movedDist, Math.hypot(dx, dy));
-        if (lightboxState.scale > 1.01) {
-          lightboxState.tx = g.origTx + dx;
-          lightboxState.ty = g.origTy + dy;
-          applyLightboxTransform();
-        }
       }
     });
-
-    const endLbPtr = (e) => {
-      if (!lbPointers.has(e.pointerId)) return;
-      lbPointers.delete(e.pointerId);
+    const endDrag = (e) => {
+      if (!dragging) return;
+      dragging = false;
+      lightboxViewport.classList.remove('dragging');
       try { lightboxViewport.releasePointerCapture(e.pointerId); } catch (_err) {}
-      if (lbPointers.size >= 2) {
-        beginPinch();
-      } else if (lbPointers.size === 1) {
-        beginPan(Array.from(lbPointers.values())[0]);
-      } else {
-        const wasTap = g.mode === 'pan' && g.movedDist < 8;
-        g.mode = 'none';
-        lightboxViewport.classList.remove('dragging');
-        if (wasTap) {
-          const now = Date.now();
-          const rect = lightboxViewport.getBoundingClientRect();
-          const tapX = e.clientX - rect.left;
-          const tapY = e.clientY - rect.top;
-          if (now - lastTapTime < 300 && Math.hypot(tapX - lastTapX, tapY - lastTapY) < 32) {
-            lastTapTime = 0;
-            if (lightboxState.scale > 1.05) fitLightboxImage();
-            else zoomLightboxBy(2.5, tapX, tapY);
-          } else {
-            lastTapTime = now;
-            lastTapX = tapX;
-            lastTapY = tapY;
-            if (e.target === lightboxViewport && lightboxState.scale <= 1.02) {
-              closeZoom();
-            }
-          }
-        }
+      if (!moved && e.target === lightboxViewport && lightboxState.scale <= 1.02) {
+        closeZoom();
       }
     };
-    lightboxViewport.addEventListener('pointerup', endLbPtr);
-    lightboxViewport.addEventListener('pointercancel', endLbPtr);
-    lightboxViewport.addEventListener('touchmove', (e) => {
-      if (!lightbox.classList.contains('hidden')) e.preventDefault();
-    }, { passive: false });
-    ['gesturestart', 'gesturechange', 'gestureend'].forEach(evtName => {
-      lightbox.addEventListener(evtName, (e) => e.preventDefault(), { passive: false });
-    });
+    lightboxViewport.addEventListener('pointerup', endDrag);
+    lightboxViewport.addEventListener('pointercancel', endDrag);
     lightboxViewport.addEventListener('wheel', (e) => {
       e.preventDefault();
       const rect = lightboxViewport.getBoundingClientRect();
-      const factor = e.deltaY < 0 ? 1.15 : 0.87;
-      zoomLightboxBy(factor, e.clientX - rect.left, e.clientY - rect.top);
+      zoomLightboxBy(e.deltaY < 0 ? 1.15 : 0.87, e.clientX - rect.left, e.clientY - rect.top);
     }, { passive: false });
   }
 
-  function closeZoom(opts = {}) {
+  function closeZoom() {
     if (!lightbox.classList.contains('hidden')) {
-      clearLightboxAnimTransition();
-      const srcEl = lightboxContext.sourceEl;
-      if (srcEl && srcEl.isConnected && lightboxTransform && lightboxViewport && lightboxState.baseW > 0 && !prefersReducedMotion()) {
-        const srcRect = srcEl.getBoundingClientRect();
-        const vpRect = lightboxViewport.getBoundingClientRect();
-        if (srcRect.width >= 16 && srcRect.height >= 16 && srcRect.bottom > 0 && srcRect.top < window.innerHeight) {
-          const endScale = Math.max(0.08, Math.min(srcRect.width / lightboxState.baseW, srcRect.height / lightboxState.baseH));
-          const endTx = (srcRect.left - vpRect.left) + (srcRect.width - lightboxState.baseW * endScale) / 2;
-          const endTy = (srcRect.top - vpRect.top) + (srcRect.height - lightboxState.baseH * endScale) / 2;
-          lightboxTransform.style.transition = 'transform 200ms cubic-bezier(0.32, 0, 0.67, 0)';
-          lightboxTransform.style.transform = `translate(${endTx}px, ${endTy}px) scale(${endScale})`;
-        }
-      }
       lightbox.classList.add('hidden');
       document.body.classList.remove('lightbox-open');
-      lightboxContext.animTimer = setTimeout(() => {
-        clearLightboxAnimTransition();
-        if (lightbox.classList.contains('hidden') && lightboxAnnLayer) {
-          lightboxAnnLayer.innerHTML = '';
-        }
-      }, 220);
-      if (!opts.fromPopstate && !isDesktop()) popOverlayHistoryIfNeeded();
+      if (lightboxAnnLayer) lightboxAnnLayer.innerHTML = '';
     }
   }
   function syncLightboxSideSwitch() {
@@ -969,128 +764,64 @@
     if (!pair || !pair.beforeSrc || !pair.afterSrc) return;
     const nextSide = targetSide === 'before' ? 'before' : 'after';
     if (nextSide === lightboxContext.side) return;
-    const nextSrc = nextSide === 'before' ? pair.beforeSrc : pair.afterSrc;
-    const nextCap = nextSide === 'before' ? (pair.beforeLabel || 'Before') : (pair.afterLabel || 'After');
     lightboxContext.side = nextSide;
-    if (lightboxCaption) lightboxCaption.textContent = nextCap;
+    if (lightboxCaption) {
+      lightboxCaption.textContent = nextSide === 'before' ? (pair.beforeLabel || 'Before') : (pair.afterLabel || 'After');
+    }
     if (lightboxAnnLayer) {
       lightboxAnnLayer.innerHTML = renderAnnotationBoxesHtml(lightboxContext.annotations, nextSide, { isAfterVariant: nextSide === 'after' });
     }
     syncLightboxSideSwitch();
-    if (lightboxImg) lightboxImg.src = nextSrc;
+    if (lightboxImg) lightboxImg.src = nextSide === 'before' ? pair.beforeSrc : pair.afterSrc;
   }
   if (lightboxSideBeforeBtn) lightboxSideBeforeBtn.addEventListener('click', (e) => { e.stopPropagation(); switchLightboxSide('before'); });
   if (lightboxSideAfterBtn) lightboxSideAfterBtn.addEventListener('click', (e) => { e.stopPropagation(); switchLightboxSide('after'); });
-  if (lightboxClose) {
-    lightboxClose.addEventListener('click', (e) => {
-      e.stopPropagation();
-      closeZoom();
-    });
-  }
-  if (lightboxFooterClose) {
-    lightboxFooterClose.addEventListener('click', (e) => {
-      e.stopPropagation();
-      closeZoom();
-    });
-  }
+  if (lightboxClose) lightboxClose.addEventListener('click', (e) => { e.stopPropagation(); closeZoom(); });
+  if (lightboxFooterClose) lightboxFooterClose.addEventListener('click', (e) => { e.stopPropagation(); closeZoom(); });
   if (lightboxZoomIn) lightboxZoomIn.addEventListener('click', () => zoomLightboxBy(1.35));
   if (lightboxZoomOut) lightboxZoomOut.addEventListener('click', () => zoomLightboxBy(1 / 1.35));
-  if (lightboxZoomReset) lightboxZoomReset.addEventListener('click', () => {
-    clearLightboxAnimTransition();
-    fitLightboxImage();
-  });
+  if (lightboxZoomReset) lightboxZoomReset.addEventListener('click', () => fitLightboxImage());
   if (lightboxAnnAuditBtn) {
     lightboxAnnAuditBtn.addEventListener('click', (e) => {
       e.stopPropagation();
       toggleAnnotationSource(lightboxAnnScope || '__lightbox__', 'audit');
     });
   }
-  if (lightboxAnnDiffBtn) {
-    lightboxAnnDiffBtn.addEventListener('click', (e) => {
-      e.stopPropagation();
-      toggleAnnotationSource(lightboxAnnScope || '__lightbox__', 'diff');
-    });
-  }
   if (lightboxImg) {
     lightboxImg.addEventListener('load', () => {
-      if (!lightbox.classList.contains('hidden')) {
-        if (lightboxState.scale <= 1.01) fitLightboxImage();
-      }
+      if (!lightbox.classList.contains('hidden') && lightboxState.scale <= 1.01) fitLightboxImage();
     });
   }
   function openZoom(src, annotations, side, caption, scopeKey, opts = {}) {
     if (!src) return;
-    clearLightboxAnimTransition();
     const list = Array.isArray(annotations) ? annotations : [];
     const targetSide = side || 'both';
     const hasAudit = list.some(a => (a.source || 'audit') === 'audit');
-    const hasDiff = list.some(a => a.source === 'diff');
-    const sourceEl = opts && opts.sourceEl ? opts.sourceEl : null;
     const pair = (opts && opts.pair && opts.pair.beforeSrc && opts.pair.afterSrc) ? opts.pair : null;
-    let hintW = 0;
-    let hintH = 0;
-    if (sourceEl) {
-      const refImg = sourceEl.tagName === 'IMG'
-        ? sourceEl
-        : (sourceEl.querySelector(`img[src="${src}"]`) || sourceEl.querySelector('img'));
-      if (refImg && refImg.naturalWidth > 0) {
-        hintW = refImg.naturalWidth;
-        hintH = refImg.naturalHeight;
-      }
-    }
     lightboxAnnScope = scopeKey || '__lightbox__';
-    lightboxContext.sourceEl = sourceEl;
     lightboxContext.pair = pair;
     lightboxContext.annotations = list;
     lightboxContext.side = targetSide;
     lightboxContext.scopeKey = lightboxAnnScope;
-    lightboxContext.hintW = hintW;
-    lightboxContext.hintH = hintH;
-    getAnnState(lightboxAnnScope, hasAudit, hasDiff);
+    getAnnState(lightboxAnnScope, hasAudit, false);
     if (lightboxCaption) lightboxCaption.textContent = caption || 'Image Preview';
     if (lightboxAnnLayer) {
       lightboxAnnLayer.innerHTML = renderAnnotationBoxesHtml(list, targetSide, { isAfterVariant: targetSide === 'after' });
     }
-    if (lightboxAnnAuditBtn) {
-      lightboxAnnAuditBtn.classList.toggle('hidden', !hasAudit);
-    }
-    if (lightboxAnnDiffBtn) {
-      lightboxAnnDiffBtn.classList.toggle('hidden', !hasDiff);
-    }
+    if (lightboxAnnAuditBtn) lightboxAnnAuditBtn.classList.toggle('hidden', !hasAudit);
     syncLightboxSideSwitch();
     syncAnnotationScope(lightboxAnnScope);
     lightboxImg.src = src;
-    if (lightbox.classList.contains('hidden')) {
-      lightbox.classList.remove('hidden');
-      document.body.classList.add('lightbox-open');
-      if (!isDesktop()) pushOverlayHistory();
-    }
-    fitLightboxImage(hintW, hintH);
-    const srcRect = (sourceEl && sourceEl.getBoundingClientRect) ? sourceEl.getBoundingClientRect() : null;
-    if (srcRect && srcRect.width >= 16 && srcRect.height >= 16 && lightboxViewport && lightboxTransform && !prefersReducedMotion()) {
-      const vpRect = lightboxViewport.getBoundingClientRect();
-      const startScale = Math.max(0.08, Math.min(srcRect.width / lightboxState.baseW, srcRect.height / lightboxState.baseH));
-      const startTx = (srcRect.left - vpRect.left) + (srcRect.width - lightboxState.baseW * startScale) / 2;
-      const startTy = (srcRect.top - vpRect.top) + (srcRect.height - lightboxState.baseH * startScale) / 2;
-      lightboxTransform.style.transition = 'none';
-      lightboxTransform.style.transform = `translate(${startTx}px, ${startTy}px) scale(${startScale})`;
-      void lightboxTransform.offsetWidth;
-      lightboxTransform.style.transition = 'transform 280ms cubic-bezier(0.2, 0.9, 0.2, 1)';
-      applyLightboxTransform();
-      lightboxContext.animTimer = setTimeout(() => {
-        clearLightboxAnimTransition();
-      }, 300);
-    } else {
-      requestAnimationFrame(() => fitLightboxImage(hintW, hintH));
-    }
+    lightbox.classList.remove('hidden');
+    document.body.classList.add('lightbox-open');
+    requestAnimationFrame(() => fitLightboxImage());
   }
 
   let lockedScrollY = 0;
   function syncOverlayScrollLock() {
-    const calVisible = Boolean(typeof calModal !== 'undefined' && calModal && !calModal.classList.contains('hidden'));
     const infoVisible = Boolean(infoModal && !infoModal.classList.contains('hidden'));
-    const mobileSheetOpen = isMobileLayout() && (state.drawerOpen || state.stepsDrawerOpen || calVisible || infoVisible);
-    const desktopOverlayOpen = !isMobileLayout() && ((state.stepsOverlay && state.stepsDrawerOpen) || calVisible || infoVisible);
+    const mobileSheetOpen = isMobileLayout() && (state.drawerOpen || state.stepsDrawerOpen || infoVisible);
+    const desktopOverlayOpen = !isMobileLayout() && ((state.stepsOverlay && state.stepsDrawerOpen) || infoVisible);
     const appShell = document.querySelector('.app-shell');
     if (appShell) appShell.classList.toggle('overlay-pane-lock', desktopOverlayOpen);
     const wasLocked = document.body.classList.contains('drawer-scroll-lock');
@@ -1157,38 +888,34 @@
     document.getElementById('drawer-backdrop').classList.toggle('hidden', !anyOpen);
     syncOverlayScrollLock();
   }
-  function openDrawer(opts = {}) {
-    if (state.stepsDrawerOpen) closeStepsDrawer({ fromPopstate: true });
+  function openDrawer() {
+    if (state.stepsDrawerOpen) closeStepsDrawer();
     if (!state.drawerOpen) {
       state.drawerOpen = true;
       document.getElementById('nav-drawer').classList.add('open');
       syncBackdrop();
-      if (!opts.fromPopstate && !isDesktop()) pushOverlayHistory();
     }
   }
-  function closeDrawer(opts = {}) {
+  function closeDrawer() {
     if (state.drawerOpen) {
       state.drawerOpen = false;
       document.getElementById('nav-drawer').classList.remove('open');
       syncBackdrop();
-      if (!opts.fromPopstate && !isDesktop()) popOverlayHistoryIfNeeded();
     }
   }
-  function openStepsDrawer(opts = {}) {
-    if (state.drawerOpen) closeDrawer({ fromPopstate: true });
+  function openStepsDrawer() {
+    if (state.drawerOpen) closeDrawer();
     if (!state.stepsDrawerOpen) {
       state.stepsDrawerOpen = true;
       document.getElementById('steps-drawer').classList.add('open');
       syncBackdrop();
-      if (!opts.fromPopstate && !isDesktop()) pushOverlayHistory();
     }
   }
-  function closeStepsDrawer(opts = {}) {
+  function closeStepsDrawer() {
     if (state.stepsDrawerOpen) {
       state.stepsDrawerOpen = false;
       document.getElementById('steps-drawer').classList.remove('open');
       syncBackdrop();
-      if (!opts.fromPopstate && !isDesktop()) popOverlayHistoryIfNeeded();
     }
   }
   function updateStepsControlsUi() {
@@ -1215,14 +942,10 @@
       syncBackdrop();
       return;
     }
-    const dd = MODEL.device_display || {};
-    const ff = String(dd.form_factor || '').toLowerCase();
-    const wideMedia = (ff === 'tablet' || ff === 'desktop');
-    const autoThresh = wideMedia ? 1440 : 1280;
     let shouldOverlay = false;
     if (state.stepsDockPref === 'collapsed') shouldOverlay = true;
     else if (state.stepsDockPref === 'docked') shouldOverlay = window.innerWidth < 1020;
-    else shouldOverlay = window.innerWidth < autoThresh;
+    else shouldOverlay = window.innerWidth < 1280;
 
     state.stepsOverlay = shouldOverlay;
     appShell.classList.toggle('steps-overlay-mode', shouldOverlay);
@@ -1234,15 +957,11 @@
     syncBackdrop();
   }
   function toggleDesktopSteps() {
-    const dd = MODEL.device_display || {};
-    const ff = String(dd.form_factor || '').toLowerCase();
-    const autoThresh = (ff === 'tablet' || ff === 'desktop') ? 1440 : 1280;
     if (state.stepsOverlay) {
-      if (!isMobileLayout() && window.innerWidth >= autoThresh && state.stepsDockPref === 'collapsed') {
+      if (!isMobileLayout() && window.innerWidth >= 1280 && state.stepsDockPref === 'collapsed') {
         state.stepsDockPref = 'auto';
-        closeStepsDrawer({ fromPopstate: true });
+        closeStepsDrawer();
         syncResponsiveStepsLayout();
-        applyPhysicalMediaBounds();
         return;
       }
       if (state.stepsDrawerOpen) closeStepsDrawer();
@@ -1251,7 +970,6 @@
     }
     state.stepsDockPref = 'collapsed';
     syncResponsiveStepsLayout();
-    applyPhysicalMediaBounds();
   }
   document.getElementById('drawer-backdrop').addEventListener('click', () => {
     closeDrawer();
@@ -1264,98 +982,12 @@
     } else {
       state.stepsDockPref = 'collapsed';
       syncResponsiveStepsLayout();
-      applyPhysicalMediaBounds();
     }
-  });
-
-  const calModal = document.getElementById('calibration-modal');
-  function syncCalibrationModalUi() {
-    const cal = state.displayCal || loadDisplayCalibration();
-    const dd = MODEL.device_display || {};
-    const sumEl = document.getElementById('cal-device-summary');
-    if (sumEl) {
-      if (dd.physical_width_mm && dd.physical_height_mm) {
-        sumEl.textContent = `Target: ${dd.device_name || 'Captured Device'} (${dd.physical_width_mm} × ${dd.physical_height_mm} mm @ ${dd.ppi || 0} PPI). Bounded automatically to remaining stage space.`;
-      } else {
-        sumEl.textContent = 'Calibrate your viewer monitor density so screenshots match physical dimensions when stage space allows.';
-      }
-    }
-    document.querySelectorAll('[data-cal-mode]').forEach(btn => {
-      btn.classList.toggle('active', btn.getAttribute('data-cal-mode') === cal.mode);
-    });
-    const slider = document.getElementById('cal-pxpin-slider');
-    if (slider) slider.value = String(cal.pxPerIn);
-    const readout = document.getElementById('cal-pxpin-readout');
-    if (readout) readout.textContent = `${Number(cal.pxPerIn).toFixed(1)} px/in${cal.calibrated ? ' (saved)' : ' (default)'}`;
-    const cardPx = Math.round((85.6 / 25.4) * Number(cal.pxPerIn));
-    const cardRuler = document.getElementById('cal-card-ruler');
-    const cardPxEl = document.getElementById('cal-card-px');
-    if (cardRuler) cardRuler.style.width = `${cardPx}px`;
-    if (cardPxEl) cardPxEl.textContent = `${cardPx} px`;
-    document.querySelectorAll('#cal-presets [data-cal-pxpin]').forEach(btn => {
-      const v = parseFloat(btn.getAttribute('data-cal-pxpin') || '0');
-      btn.classList.toggle('active', Math.abs(v - Number(cal.pxPerIn)) < 0.6);
-    });
-  }
-  function openCalibrationModal(opts = {}) {
-    syncCalibrationModalUi();
-    if (calModal.classList.contains('hidden')) {
-      calModal.classList.remove('hidden');
-      syncOverlayScrollLock();
-      if (!opts.fromPopstate && !isDesktop()) pushOverlayHistory();
-    }
-  }
-  function closeCalibrationModal(opts = {}) {
-    if (!calModal.classList.contains('hidden')) {
-      calModal.classList.add('hidden');
-      syncOverlayScrollLock();
-      if (!opts.fromPopstate && !isDesktop()) popOverlayHistoryIfNeeded();
-    }
-  }
-  document.getElementById('cal-close-btn').addEventListener('click', () => closeCalibrationModal());
-  document.getElementById('cal-done-btn').addEventListener('click', () => closeCalibrationModal());
-  calModal.addEventListener('click', (e) => { if (e.target === calModal) closeCalibrationModal(); });
-  document.querySelectorAll('[data-cal-mode]').forEach(btn => {
-    btn.addEventListener('click', () => {
-      const cal = state.displayCal || loadDisplayCalibration();
-      saveDisplayCalibration({ ...cal, mode: btn.getAttribute('data-cal-mode') === 'fit' ? 'fit' : 'physical' });
-      syncCalibrationModalUi();
-      applyPhysicalMediaBounds();
-    });
-  });
-  document.querySelectorAll('#cal-presets [data-cal-pxpin]').forEach(btn => {
-    btn.addEventListener('click', () => {
-      const px = parseFloat(btn.getAttribute('data-cal-pxpin') || '110');
-      saveDisplayCalibration({ mode: 'physical', pxPerIn: px, calibrated: true });
-      syncCalibrationModalUi();
-      applyPhysicalMediaBounds();
-    });
-  });
-  document.getElementById('cal-pxpin-slider').addEventListener('input', (e) => {
-    const px = parseFloat(e.target.value || '110');
-    saveDisplayCalibration({ mode: 'physical', pxPerIn: px, calibrated: true });
-    syncCalibrationModalUi();
-    applyPhysicalMediaBounds();
-  });
-  document.getElementById('cal-reset-btn').addEventListener('click', () => {
-    saveDisplayCalibration({ mode: 'physical', pxPerIn: DEFAULT_DESKTOP_PX_PER_IN, calibrated: false });
-    syncCalibrationModalUi();
-    applyPhysicalMediaBounds();
-  });
-
-  window.addEventListener('popstate', () => {
-    if (!lightbox.classList.contains('hidden')) closeZoom({ fromPopstate: true });
-    else if (!calModal.classList.contains('hidden')) closeCalibrationModal({ fromPopstate: true });
-    else if (!infoModal.classList.contains('hidden')) closeInfoModal({ fromPopstate: true });
-    else if (state.stepsDrawerOpen) closeStepsDrawer({ fromPopstate: true });
-    else if (state.drawerOpen) closeDrawer({ fromPopstate: true });
-    else if (!isDesktop() && state.mapMode === 'fullscreen') setMapMode('hidden', { fromPopstate: true });
   });
 
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
       if (!lightbox.classList.contains('hidden')) closeZoom();
-      else if (!calModal.classList.contains('hidden')) closeCalibrationModal();
       else if (!infoModal.classList.contains('hidden')) closeInfoModal();
       else if (state.stepsDrawerOpen) closeStepsDrawer();
       else if (state.drawerOpen) closeDrawer();
@@ -1367,7 +999,6 @@
       const tgt = e.target;
       if (tgt && tgt.closest && tgt.closest('input, textarea, select, video, [contenteditable="true"]')) return;
       if (!lightbox.classList.contains('hidden')) return;
-      if (!calModal.classList.contains('hidden')) return;
       if (!infoModal.classList.contains('hidden')) return;
       if (!isDesktop() && state.mapMode === 'fullscreen') return;
       e.preventDefault();
@@ -1389,20 +1020,15 @@
   }
   window.addEventListener('resize', () => {
     syncResponsiveStepsLayout();
-    applyPhysicalMediaBounds();
     syncAllWipeStages();
-    if (isDesktop() && state.drawerOpen) closeDrawer({ fromPopstate: true });
-    if (!isDesktop() && state.mapMode === 'pip') setMapMode('hidden', { fromPopstate: true });
-    else {
-      applyPipSize();
-      if (state.mapMode !== 'hidden') fitMapToViewport();
-    }
+    if (isDesktop() && state.drawerOpen) closeDrawer();
+    if (!isDesktop() && state.mapMode === 'pip') setMapMode('hidden');
+    else if (state.mapMode !== 'hidden') fitMapToViewport();
     document.body.classList.toggle('map-fullscreen-open', !isDesktop() && state.mapMode === 'fullscreen');
     if (!lightbox.classList.contains('hidden')) fitLightboxImage();
   });
   window.addEventListener('orientationchange', () => {
     syncResponsiveStepsLayout();
-    applyPhysicalMediaBounds();
     syncAllWipeStages();
     if (state.mapMode !== 'hidden') setTimeout(fitMapToViewport, 120);
     if (!lightbox.classList.contains('hidden')) setTimeout(fitLightboxImage, 120);
@@ -1449,7 +1075,6 @@
           <h1>${esc(MODEL.app_name || 'Comparison Report')}</h1>
         </div>
         <div style="display:flex; gap:6px;">
-          <button id="display-cal-btn" class="btn icon-btn" type="button" aria-label="Physical size calibration" title="Physical size calibration">${rulerIconSvg()}</button>
           <button id="info-btn" class="btn icon-btn" type="button" aria-label="Session info" title="Session info">${infoIconSvg()}</button>
           <button id="theme-toggle" class="btn icon-btn" type="button" aria-label="Toggle theme" title="Toggle theme">${themeIconSvg(effectiveTheme())}</button>
         </div>
@@ -1473,7 +1098,6 @@
       </div>
     `;
 
-    document.getElementById('display-cal-btn').addEventListener('click', openCalibrationModal);
     document.getElementById('info-btn').addEventListener('click', openInfoModal);
     document.getElementById('mobile-info-btn').addEventListener('click', openInfoModal);
     document.getElementById('theme-toggle').addEventListener('click', toggleTheme);
@@ -1520,10 +1144,6 @@
     if (mapAnimRaf) {
       cancelAnimationFrame(mapAnimRaf);
       mapAnimRaf = 0;
-    }
-    if (mapInertiaRaf) {
-      cancelAnimationFrame(mapInertiaRaf);
-      mapInertiaRaf = 0;
     }
   }
 
@@ -1911,7 +1531,7 @@
     svg.innerHTML = inner;
     svg.querySelectorAll('.map-node').forEach(node => {
       node.addEventListener('click', () => {
-        if (window.__mapJustDragged || window.__mapHandledByPointerTap) return;
+        if (window.__mapJustDragged) return;
         const sid = node.getAttribute('data-screen');
         if (!isDesktop()) {
           selectMobileMapNode(sid, true);
@@ -1937,409 +1557,67 @@
   function wireMapViewport() {
     const vp = document.getElementById('map-viewport');
     if (!vp) return;
-    const activePointers = new Map();
-    const capturedPointers = new Set();
-    const DRAG_THRESHOLD_PX = 6;
-    const DBL_TAP_MS = 240;
-    const DBL_TAP_PX = 32;
-    let gesture = {
-      mode: 'none',
-      pointerType: 'mouse',
-      startX: 0,
-      startY: 0,
-      origTx: 0,
-      origTy: 0,
-      startDist: 1,
-      startScale: 1,
-      startMidX: 0,
-      startMidY: 0,
-      movedDist: 0,
-      downScreenId: null,
-      downWasSecondTap: false,
-      zoomAnchorX: 0,
-      zoomAnchorY: 0
-    };
-    let pendingTap = null;
-    let velocitySamples = [];
+    let dragging = false;
+    let movedDist = 0;
+    let startX = 0;
+    let startY = 0;
+    let origTx = 0;
+    let origTy = 0;
     window.__mapJustDragged = false;
-    window.__mapHandledByPointerTap = false;
-
-    const clearPressingNode = () => {
-      vp.querySelectorAll('.map-node.map-node-pressing').forEach(el => el.classList.remove('map-node-pressing'));
-    };
-    const clearPendingTap = () => {
-      if (pendingTap && pendingTap.timerId) {
-        clearTimeout(pendingTap.timerId);
-      }
-      pendingTap = null;
-    };
-    clearPendingMapTap = clearPendingTap;
-
-    const commitSingleTap = (tap) => {
-      if (!tap || state.mapMode === 'hidden') return;
-      if (tap.isMobile) {
-        if (tap.screenId) {
-          selectMobileMapNode(tap.screenId, true);
-        } else {
-          const legendPop = document.getElementById('map-mobile-legend-popover');
-          if (legendPop) legendPop.classList.add('hidden');
-          if (state.mapSelectedScreenId) {
-            state.mapSelectedScreenId = null;
-            renderExplorationMap();
-          }
-        }
-      } else if (tap.screenId) {
-        activateDesktopMapNode(tap.screenId);
-      }
-    };
-
-    const capturePointer = (pointerId) => {
-      if (capturedPointers.has(pointerId)) return;
-      try {
-        if (!vp.hasPointerCapture || !vp.hasPointerCapture(pointerId)) {
-          vp.setPointerCapture(pointerId);
-        }
-        capturedPointers.add(pointerId);
-      } catch (_err) {}
-    };
-    const releasePointer = (pointerId) => {
-      if (!capturedPointers.has(pointerId)) return;
-      capturedPointers.delete(pointerId);
-      try {
-        if (!vp.hasPointerCapture || vp.hasPointerCapture(pointerId)) {
-          vp.releasePointerCapture(pointerId);
-        }
-      } catch (_err) {}
-    };
-    const getTwoPointers = () => Array.from(activePointers.values()).slice(0, 2);
-    const beginPinch = () => {
-      clearPendingTap();
-      clearPressingNode();
-      const [p1, p2] = getTwoPointers();
-      const rect = vp.getBoundingClientRect();
-      gesture.mode = 'pinch';
-      gesture.downWasSecondTap = false;
-      gesture.startDist = Math.max(10, Math.hypot(p2.x - p1.x, p2.y - p1.y));
-      gesture.startScale = state.mapTransform.scale;
-      gesture.origTx = state.mapTransform.tx;
-      gesture.origTy = state.mapTransform.ty;
-      gesture.startMidX = (p1.x + p2.x) / 2 - rect.left;
-      gesture.startMidY = (p1.y + p2.y) / 2 - rect.top;
-      gesture.movedDist = DRAG_THRESHOLD_PX;
-      state.mapFocusedScreenId = null;
-      vp.classList.add('dragging');
-      for (const pid of activePointers.keys()) capturePointer(pid);
-    };
-    const beginPan = (pt) => {
-      gesture.mode = 'pan';
-      gesture.startX = pt.x;
-      gesture.startY = pt.y;
-      gesture.origTx = state.mapTransform.tx;
-      gesture.origTy = state.mapTransform.ty;
-      gesture.startScale = state.mapTransform.scale;
-    };
-
-    const startMapInertia = (vx, vy) => {
-      const speed = Math.hypot(vx, vy);
-      if (speed < 0.14) return;
-      let curVx = Math.max(-2.4, Math.min(2.4, vx));
-      let curVy = Math.max(-2.4, Math.min(2.4, vy));
-      let lastT = performance.now();
-      const tick = (now) => {
-        const dt = Math.min(32, Math.max(4, now - lastT));
-        lastT = now;
-        const decay = Math.pow(0.92, dt / 16);
-        curVx *= decay;
-        curVy *= decay;
-        const next = clampMapTransform(
-          state.mapTransform.scale,
-          state.mapTransform.tx + curVx * dt,
-          state.mapTransform.ty + curVy * dt
-        );
-        if (Math.abs(next.tx - state.mapTransform.tx) < 0.04) curVx = 0;
-        if (Math.abs(next.ty - state.mapTransform.ty) < 0.04) curVy = 0;
-        state.mapTransform = next;
-        applyMapTransform();
-        if (Math.hypot(curVx, curVy) > 0.03) {
-          mapInertiaRaf = requestAnimationFrame(tick);
-        } else {
-          mapInertiaRaf = 0;
-        }
-      };
-      mapInertiaRaf = requestAnimationFrame(tick);
-    };
 
     vp.addEventListener('pointerdown', (e) => {
       if (e.target && e.target.closest && e.target.closest('#map-node-sheet, #map-mobile-legend-popover, button')) return;
       if (e.button !== 0 && e.pointerType === 'mouse') return;
       stopMapAnimations();
-      activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
-      if (activePointers.size === 1) {
-        const now = performance.now();
-        const rect = vp.getBoundingClientRect();
-        const lx = e.clientX - rect.left;
-        const ly = e.clientY - rect.top;
-        const nodeEl = (e.target && e.target.closest) ? e.target.closest('.map-node') : null;
-        gesture.pointerType = e.pointerType || 'mouse';
-        gesture.downScreenId = nodeEl ? nodeEl.getAttribute('data-screen') : null;
-        gesture.movedDist = 0;
-        velocitySamples = [{ t: now, x: e.clientX, y: e.clientY }];
-        const useDeferredTap = !isDesktop() || gesture.pointerType === 'touch';
-        if (pendingTap) {
-          const dtTap = now - pendingTap.time;
-          const distTap = Math.hypot(lx - pendingTap.x, ly - pendingTap.y);
-          const sameTarget = pendingTap.screenId === gesture.downScreenId;
-          if (useDeferredTap && dtTap <= DBL_TAP_MS && distTap <= DBL_TAP_PX && sameTarget) {
-            clearPendingTap();
-            gesture.downWasSecondTap = true;
-            gesture.zoomAnchorX = lx;
-            gesture.zoomAnchorY = ly;
-          } else {
-            const prev = pendingTap;
-            clearPendingTap();
-            commitSingleTap(prev);
-            gesture.downWasSecondTap = false;
-          }
-        } else {
-          gesture.downWasSecondTap = false;
-        }
-        clearPressingNode();
-        if (useDeferredTap && gesture.downScreenId) {
-          const activeNode = vp.querySelector(`.map-node[data-screen="${gesture.downScreenId}"]`);
-          if (activeNode) activeNode.classList.add('map-node-pressing');
-        }
-        beginPan({ x: e.clientX, y: e.clientY });
-      } else if (activePointers.size >= 2) {
-        beginPinch();
-      }
+      dragging = true;
+      movedDist = 0;
+      startX = e.clientX;
+      startY = e.clientY;
+      origTx = state.mapTransform.tx;
+      origTy = state.mapTransform.ty;
     });
-
     window.addEventListener('pointermove', (e) => {
-      if (!activePointers.has(e.pointerId)) return;
-      activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
-      if (activePointers.size >= 2) {
-        if (gesture.mode !== 'pinch') beginPinch();
-        else {
-          vp.classList.add('dragging');
-          for (const pid of activePointers.keys()) capturePointer(pid);
-        }
-        const [p1, p2] = getTwoPointers();
-        const rect = vp.getBoundingClientRect();
-        const curDist = Math.max(10, Math.hypot(p2.x - p1.x, p2.y - p1.y));
-        const curMidX = (p1.x + p2.x) / 2 - rect.left;
-        const curMidY = (p1.y + p2.y) / 2 - rect.top;
-        const nextScale = gesture.startScale * (curDist / gesture.startDist);
-        const ratio = nextScale / gesture.startScale;
-        state.mapTransform = clampMapTransform(
-          nextScale,
-          curMidX - (gesture.startMidX - gesture.origTx) * ratio,
-          curMidY - (gesture.startMidY - gesture.origTy) * ratio
-        );
-        gesture.movedDist = Math.max(gesture.movedDist, DRAG_THRESHOLD_PX);
+      if (!dragging) return;
+      const dx = e.clientX - startX;
+      const dy = e.clientY - startY;
+      movedDist = Math.max(movedDist, Math.hypot(dx, dy));
+      if (movedDist >= 6) {
+        vp.classList.add('dragging');
+        state.mapFocusedScreenId = null;
+        state.mapTransform = clampMapTransform(state.mapTransform.scale, origTx + dx, origTy + dy);
         applyMapTransform();
-      } else if (activePointers.size === 1 && (gesture.mode === 'pan' || gesture.mode === 'one_thumb_zoom')) {
-        const dx = e.clientX - gesture.startX;
-        const dy = e.clientY - gesture.startY;
-        gesture.movedDist = Math.max(gesture.movedDist, Math.hypot(dx, dy));
-        if (gesture.movedDist >= DRAG_THRESHOLD_PX) {
-          clearPressingNode();
-          capturePointer(e.pointerId);
-          vp.classList.add('dragging');
-          state.mapFocusedScreenId = null;
-          if (gesture.downWasSecondTap && (!isDesktop() || gesture.pointerType === 'touch')) {
-            gesture.mode = 'one_thumb_zoom';
-            const factor = Math.exp(dy * 0.0085);
-            const nextScale = gesture.startScale * factor;
-            const ratio = nextScale / gesture.startScale;
-            state.mapTransform = clampMapTransform(
-              nextScale,
-              gesture.zoomAnchorX - (gesture.zoomAnchorX - gesture.origTx) * ratio,
-              gesture.zoomAnchorY - (gesture.zoomAnchorY - gesture.origTy) * ratio
-            );
-            applyMapTransform();
-          } else {
-            const now = performance.now();
-            velocitySamples.push({ t: now, x: e.clientX, y: e.clientY });
-            while (velocitySamples.length > 2 && now - velocitySamples[0].t > 85) {
-              velocitySamples.shift();
-            }
-            state.mapTransform = clampMapTransform(
-              state.mapTransform.scale,
-              gesture.origTx + dx,
-              gesture.origTy + dy
-            );
-            applyMapTransform();
-          }
-        }
       }
     });
-
-    const endPointer = (e, isCancel) => {
-      if (!activePointers.has(e.pointerId)) return;
-      activePointers.delete(e.pointerId);
-      releasePointer(e.pointerId);
-      if (isCancel) {
-        clearPendingTap();
-        clearPressingNode();
-        if (activePointers.size === 0) {
-          gesture.mode = 'none';
-          gesture.downWasSecondTap = false;
-          vp.classList.remove('dragging');
-        }
-        return;
-      }
-      if (activePointers.size >= 2) {
-        beginPinch();
-      } else if (activePointers.size === 1) {
-        const remaining = Array.from(activePointers.values())[0];
-        gesture.downWasSecondTap = false;
-        beginPan(remaining);
-      } else {
-        const endedMode = gesture.mode;
-        const moved = gesture.movedDist;
-        const sid = gesture.downScreenId;
-        const wasSecondTap = gesture.downWasSecondTap;
-        const pType = gesture.pointerType;
-        gesture.mode = 'none';
-        gesture.downWasSecondTap = false;
-        vp.classList.remove('dragging');
-        clearPressingNode();
-        if (moved >= DRAG_THRESHOLD_PX) {
-          window.__mapJustDragged = true;
-          setTimeout(() => { window.__mapJustDragged = false; }, 80);
-          clearPendingTap();
-          if (endedMode === 'pan' && velocitySamples.length >= 2) {
-            const first = velocitySamples[0];
-            const last = velocitySamples[velocitySamples.length - 1];
-            const dt = Math.max(8, last.t - first.t);
-            startMapInertia((last.x - first.x) / dt, (last.y - first.y) / dt);
-          }
-        } else if (!isDesktop() || pType === 'touch') {
-          window.__mapHandledByPointerTap = true;
-          setTimeout(() => { window.__mapHandledByPointerTap = false; }, 40);
-          const rect = vp.getBoundingClientRect();
-          const lx = e.clientX - rect.left;
-          const ly = e.clientY - rect.top;
-          if (wasSecondTap) {
-            clearPendingTap();
-            if (sid) focusMapNode(sid);
-            else doubleTapMapCanvas(lx, ly);
-          } else {
-            clearPendingTap();
-            const tapRecord = {
-              timerId: 0,
-              time: performance.now(),
-              x: lx,
-              y: ly,
-              screenId: sid,
-              isMobile: !isDesktop()
-            };
-            tapRecord.timerId = setTimeout(() => {
-              if (pendingTap === tapRecord) {
-                pendingTap = null;
-                commitSingleTap(tapRecord);
-              }
-            }, DBL_TAP_MS);
-            pendingTap = tapRecord;
-          }
-        }
+    const endDrag = () => {
+      if (!dragging) return;
+      dragging = false;
+      vp.classList.remove('dragging');
+      if (movedDist >= 6) {
+        window.__mapJustDragged = true;
+        setTimeout(() => { window.__mapJustDragged = false; }, 80);
       }
     };
-    window.addEventListener('pointerup', (e) => endPointer(e, false));
-    window.addEventListener('pointercancel', (e) => endPointer(e, true));
+    window.addEventListener('pointerup', endDrag);
+    window.addEventListener('pointercancel', endDrag);
     vp.addEventListener('dblclick', (e) => {
       e.preventDefault();
-      if (!isDesktop()) return;
       if (e.target && e.target.closest && e.target.closest('.map-node, button, #map-node-sheet, #map-mobile-legend-popover')) return;
       const rect = vp.getBoundingClientRect();
       doubleTapMapCanvas(e.clientX - rect.left, e.clientY - rect.top);
     });
-    [document.getElementById('map-view'), document.getElementById('mobile-dock')].forEach(root => {
-      if (!root) return;
-      root.addEventListener('touchmove', (e) => {
-        if (state.mapMode === 'fullscreen' && !isDesktop()) e.preventDefault();
-      }, { passive: false });
-      root.addEventListener('touchend', (e) => {
-        if (e.target && e.target.closest && e.target.closest('button, select, a, input, label, summary')) return;
-        e.preventDefault();
-      }, { passive: false });
-      root.addEventListener('dblclick', (e) => {
-        e.preventDefault();
-      }, { passive: false });
-      ['gesturestart', 'gesturechange', 'gestureend'].forEach(evtName => {
-        root.addEventListener(evtName, (e) => e.preventDefault(), { passive: false });
-      });
-    });
     vp.addEventListener('wheel', (e) => {
       e.preventDefault();
       const rect = vp.getBoundingClientRect();
-      const factor = e.deltaY < 0 ? 1.12 : 0.89;
-      zoomMapBy(factor, e.clientX - rect.left, e.clientY - rect.top);
+      zoomMapBy(e.deltaY < 0 ? 1.12 : 0.89, e.clientX - rect.left, e.clientY - rect.top);
     }, { passive: false });
   }
 
-  function wirePipResize() {
-    const mapView = document.getElementById('map-view');
-    if (!mapView) return;
-    mapView.querySelectorAll('[data-pip-resize]').forEach(handle => {
-      const edge = handle.getAttribute('data-pip-resize');
-      let resizing = false;
-      let startX = 0;
-      let startY = 0;
-      let startW = 400;
-      let startH = 256;
-
-      handle.addEventListener('pointerdown', (e) => {
-        if (state.mapMode !== 'pip' || !isDesktop()) return;
-        if (e.button !== 0 && e.pointerType === 'mouse') return;
-        e.preventDefault();
-        e.stopPropagation();
-        const rect = mapView.getBoundingClientRect();
-        resizing = true;
-        startX = e.clientX;
-        startY = e.clientY;
-        startW = rect.width;
-        startH = rect.height;
-        try { handle.setPointerCapture(e.pointerId); } catch (_err) {}
-      });
-
-      handle.addEventListener('pointermove', (e) => {
-        if (!resizing) return;
-        let nextW = startW;
-        let nextH = startH;
-        if (edge === 'nw' || edge === 'w') nextW = startW + (startX - e.clientX);
-        if (edge === 'nw' || edge === 'n') nextH = startH + (startY - e.clientY);
-        state.pipSize = clampPipSize(nextW, nextH);
-        applyPipSize();
-        fitMapToViewport();
-      });
-
-      const endResize = (e) => {
-        if (!resizing) return;
-        resizing = false;
-        try { handle.releasePointerCapture(e.pointerId); } catch (_err) {}
-        fitMapToViewport();
-      };
-      handle.addEventListener('pointerup', endResize);
-      handle.addEventListener('pointercancel', endResize);
-    });
-  }
-
-  function setMapMode(nextMode, opts = {}) {
-    const prevMode = state.mapMode;
+  function setMapMode(nextMode) {
     let resolved = nextMode;
     if (!isDesktop() && resolved === 'pip') resolved = 'hidden';
     state.mapMode = resolved;
 
-    if (!isDesktop()) {
-      if (prevMode !== 'fullscreen' && resolved === 'fullscreen' && !opts.fromPopstate) {
-        pushOverlayHistory();
-      } else if (prevMode === 'fullscreen' && resolved !== 'fullscreen' && !opts.fromPopstate) {
-        popOverlayHistoryIfNeeded();
-      }
-    }
-
-    if (resolved === 'fullscreen') closeDrawer({ fromPopstate: true });
+    if (resolved === 'fullscreen') closeDrawer();
 
     const appShell = document.querySelector('.app-shell');
     const reviewView = document.getElementById('review-view');
@@ -2354,7 +1632,6 @@
 
     if (resolved === 'hidden') {
       stopMapAnimations();
-      clearPendingMapTap();
       state.mapSelectedScreenId = null;
       state.mapFocusedScreenId = null;
       const legendPop = document.getElementById('map-mobile-legend-popover');
@@ -2373,7 +1650,6 @@
       navMapCount.textContent = 'PiP';
       dockReview.classList.remove('hidden');
       dockMap.classList.add('hidden');
-      applyPipSize();
       renderExplorationMap();
       fitMapToViewport();
       requestAnimationFrame(fitMapToViewport);
@@ -2385,12 +1661,10 @@
       navMapCount.textContent = 'Full';
       dockReview.classList.add('hidden');
       dockMap.classList.remove('hidden');
-      applyPipSize();
       renderExplorationMap();
       fitMapToViewport();
       requestAnimationFrame(fitMapToViewport);
     }
-    if (resolved === 'hidden') applyPipSize();
     document.body.classList.toggle('map-fullscreen-open', !isDesktop() && resolved === 'fullscreen');
     updateTopMapButtonLabel();
   }
@@ -2454,120 +1728,10 @@
     return `<div class="ann-legend ann-legend-audit-only" aria-label="Annotated Regions">${chipsHtml}</div>`;
   }
 
-  function resolveMediaPhysicalCssSize(wPx, hPx) {
-    const cal = state.displayCal || loadDisplayCalibration();
-    const pxPerIn = Number(cal.pxPerIn) || DEFAULT_DESKTOP_PX_PER_IN;
-    const dd = MODEL.device_display;
-    const iw = Number(wPx) || (dd ? Number(dd.width_px) : 0) || 1206;
-    const ih = Number(hPx) || (dd ? Number(dd.height_px) : 0) || 2622;
-    let wIn = 0;
-    let hIn = 0;
-    if (dd && dd.physical_width_mm && dd.physical_height_mm) {
-      const baseWIn = Number(dd.physical_width_mm) / 25.4;
-      const baseHIn = Number(dd.physical_height_mm) / 25.4;
-      const mediaLandscape = iw > ih;
-      const devLandscape = baseWIn > baseHIn;
-      const physWIn = (mediaLandscape !== devLandscape) ? baseHIn : baseWIn;
-      const physHIn = (mediaLandscape !== devLandscape) ? baseWIn : baseHIn;
-      wIn = physWIn;
-      hIn = physWIn * (ih / Math.max(1, iw));
-      if (Math.abs((iw / Math.max(1, ih)) - (physWIn / Math.max(0.1, physHIn))) < 0.08) {
-        hIn = physHIn;
-      }
-    } else if (dd && dd.ppi) {
-      wIn = iw / Number(dd.ppi);
-      hIn = ih / Number(dd.ppi);
-    } else {
-      const fallbackPpi = String(MODEL.platform || '').toLowerCase().includes('ios') ? 460.0 : 220.0;
-      wIn = iw / fallbackPpi;
-      hIn = ih / fallbackPpi;
-    }
-    return {
-      wCss: Math.max(120, wIn * pxPerIn),
-      hCss: Math.max(120, hIn * pxPerIn),
-      aspect: iw / Math.max(1, ih)
-    };
-  }
-
-  function applyPhysicalMediaBounds() {
-    const stagePane = document.getElementById('stage-pane');
-    const contentEl = document.getElementById('stage-review-content');
-    if (!contentEl) return;
-    const cal = state.displayCal || loadDisplayCalibration();
-    const boxes = contentEl.querySelectorAll('[data-media-box]');
-    if (isMobileLayout() || cal.mode === 'fit') {
-      boxes.forEach(box => {
-        const kind = box.getAttribute('data-media-kind');
-        if (kind === 'side') {
-          box.classList.remove('phys-bounded');
-          box.style.removeProperty('--side-col-max');
-        } else {
-          box.style.maxWidth = '';
-          box.style.width = '';
-        }
-        const wrap = box.closest('.compare-section');
-        if (wrap) {
-          wrap.querySelectorAll('.wipe-range, .wipe-captions, .video-controls').forEach(el => {
-            el.style.maxWidth = '';
-          });
-        }
-      });
-      syncAllWipeStages();
-      return;
-    }
-
-    const availW = Math.max(260, contentEl.clientWidth - 4);
-    const paneH = stagePane ? stagePane.clientHeight : window.innerHeight;
-    const availH = Math.max(260, paneH - 180);
-
-    boxes.forEach(box => {
-      const kind = box.getAttribute('data-media-kind');
-      const wPx = Number(box.getAttribute('data-media-w') || 0);
-      const hPx = Number(box.getAttribute('data-media-h') || 0);
-      const phys = resolveMediaPhysicalCssSize(wPx, hPx);
-
-      if (kind === 'side') {
-        const colAvailW = Math.max(160, (availW - 14) / 2);
-        const s = Math.min(1.0, colAvailW / phys.wCss, availH / phys.hCss);
-        const targetColW = Math.max(150, Math.round(phys.wCss * s));
-        box.classList.add('phys-bounded');
-        box.style.setProperty('--side-col-max', `${targetColW}px`);
-      } else if (kind === 'stitched') {
-        const bw = Math.max(0.2, Math.min(0.8, Number(box.getAttribute('data-before-w') || 0.496)));
-        const oneWPx = wPx > 0 ? Math.round(wPx * bw) : 0;
-        const onePhys = resolveMediaPhysicalCssSize(oneWPx, hPx);
-        const totalPhysW = onePhys.wCss / bw;
-        const totalPhysH = (wPx > 0 && hPx > 0) ? (totalPhysW * (hPx / wPx)) : onePhys.hCss;
-        const oneScale = Math.min(1.0, availW / totalPhysW, availH / totalPhysH);
-        const targetTotalW = Math.max(220, Math.round(totalPhysW * oneScale));
-        box.style.maxWidth = `${targetTotalW}px`;
-        const wrap = box.closest('.compare-section');
-        if (wrap) {
-          wrap.querySelectorAll('.video-controls').forEach(el => {
-            el.style.maxWidth = `${targetTotalW}px`;
-          });
-        }
-      } else {
-        const s = Math.min(1.0, availW / phys.wCss, availH / phys.hCss);
-        const targetW = Math.max(160, Math.round(phys.wCss * s));
-        box.style.maxWidth = `${targetW}px`;
-        const wrap = box.closest('.compare-section, .entrance-single-wrap');
-        if (wrap) {
-          wrap.querySelectorAll('.wipe-range, .wipe-captions, .video-controls').forEach(el => {
-            el.style.maxWidth = `${targetW}px`;
-          });
-        }
-      }
-    });
-    syncAllWipeStages();
-  }
-
-  function renderSingleEntranceHtml(key, imgRel, imgSize) {
-    const iw = (Array.isArray(imgSize) && imgSize[0]) ? imgSize[0] : '';
-    const ih = (Array.isArray(imgSize) && imgSize[1]) ? imgSize[1] : '';
+  function renderSingleEntranceHtml(key, imgRel) {
     return `
       <div class="entrance-single-wrap">
-        <div class="media-img-wrap" data-media-box="1" data-media-kind="single" data-media-w="${esc(iw)}" data-media-h="${esc(ih)}">
+        <div class="media-img-wrap">
           <img class="entrance-single-frame" src="${esc(imgRel)}" alt="Entrance overview preview" draggable="false" data-zoom-src="${esc(imgRel)}" data-ann-key="${esc(key)}" data-ann-side="after" />
         </div>
         <div class="muted" style="text-align:center;">Unchanged across campaign &mdash; showing representative entrance frame.</div>
@@ -2732,21 +1896,6 @@
         )
       : '';
 
-    const cleanLegacyVisualText = (raw) => {
-      let s = String(raw || '').trim();
-      if (!s) return '';
-      s = s.replace(/^Verified\s+PASS(?:\s+in\s+run-\d+)?(?:\s+frame_\d+(?:\.png)?)?\s*:\s*/i, '');
-      const dtMap = {
-        XXXL: 'Extra Extra Extra Large',
-        XXL: 'Extra Extra Large',
-        XL: 'Extra Large',
-        L: 'Large',
-        M: 'Medium'
-      };
-      s = s.replace(/\b(?:UICTContentSizeCategory)?Accessibility(XXXL|XXL|XL|L|M)\b/g, (_m, code) => `Accessibility ${dtMap[code] || code}`);
-      return s.trim();
-    };
-
     const rawWhatChanged = Array.isArray(d.what_changed)
       ? d.what_changed.map(item => String(item || '').trim()).filter(Boolean)
       : [];
@@ -2759,20 +1908,16 @@
         </div>
       `;
     } else if (d.status === 'fixed') {
-      const fallbackBullets = [];
-      const cleanedAfter = cleanLegacyVisualText(d.after && d.after.note);
-      const cleanedBefore = cleanLegacyVisualText(d.before && d.before.note);
-      if (cleanedAfter) fallbackBullets.push(cleanedAfter);
-      else if (cleanedBefore) fallbackBullets.push(cleanedBefore);
-      else fallbackBullets.push('Visual issue resolved and verified in the updated capture.');
+      const fallbackText = String((d.after && d.after.note) || (d.before && d.before.note) || '').trim()
+        || 'Visual issue resolved and verified in the updated capture.';
       narrativeHtml = `
         <div class="what-changed-block">
           <div class="micro-label">What Changed</div>
-          <ul class="what-changed-list">${fallbackBullets.map(item => `<li>${esc(item)}</li>`).join('')}</ul>
+          <ul class="what-changed-list"><li>${esc(fallbackText)}</li></ul>
         </div>
       `;
     } else {
-      const observed = cleanLegacyVisualText(d.before && d.before.note) || 'Visual issue observed prior to fix.';
+      const observed = String((d.before && d.before.note) || '').trim() || 'Visual issue observed prior to fix.';
       narrativeHtml = `
         <div class="what-changed-block">
           <div class="micro-label">Observed Issue</div>
@@ -2791,7 +1936,7 @@
       <article class="defect-entry" id="card-${esc(d.path_id)}-${esc(d.defect_id)}">
         <div class="defect-header">
           <div class="defect-header-main">
-            <h3>${esc(cleanLegacyVisualText(d.title))}</h3>
+            <h3>${esc(String(d.title || '').trim())}</h3>
             <div class="meta-row" style="margin-top:4px;">
               <span class="status-pill"><span class="status-dot ${esc(d.status)}"></span>${esc(statusLabel(d.status))}</span>
               <span class="meta-sep">&middot;</span>
@@ -3455,7 +2600,6 @@
       `;
       wireInteractiveControls(contentEl);
       renderStepsPanel();
-      applyPhysicalMediaBounds();
     } else if (state.mode === 'exploration_path') {
       const paths = MODEL.paths || [];
       const curIdx = paths.findIndex(p => p.path_id === state.selectedPathId);
@@ -3521,7 +2665,6 @@
       `;
       wireInteractiveControls(contentEl);
       renderStepsPanel();
-      applyPhysicalMediaBounds();
     } else {
       const issues = filteredDefects();
       if (issues.length === 0) {
@@ -3559,7 +2702,6 @@
       contentEl.innerHTML = `<div class="detail-panel">${renderDefectCardHtml(d, true)}</div>`;
       wireInteractiveControls(contentEl);
       renderStepsPanel();
-      applyPhysicalMediaBounds();
     }
   }
 
@@ -3727,27 +2869,19 @@
     }
   } catch (_e) {}
   wireMapViewport();
-  wirePipResize();
   wireLightboxViewport();
   wireOverlayScrollContainment();
   renderChromeHeaders();
-  syncCalibrationModalUi();
   syncResponsiveStepsLayout();
   if (typeof ResizeObserver === 'function') {
     const stagePaneEl = document.querySelector('.stage-pane');
     if (stagePaneEl) {
       const ro = new ResizeObserver(() => {
         syncResponsiveStepsLayout();
-        applyPhysicalMediaBounds();
       });
       ro.observe(stagePaneEl);
     }
   }
-  window.addEventListener('resize', () => {
-    syncResponsiveStepsLayout();
-    applyPhysicalMediaBounds();
-  });
-  setMapMode(state.mapMode, { fromPopstate: true });
+  setMapMode(state.mapMode);
   renderApp();
   syncResponsiveStepsLayout();
-  applyPhysicalMediaBounds();

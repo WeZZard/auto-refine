@@ -2,16 +2,21 @@
 
 from __future__ import annotations
 
+import argparse
 import contextlib
 import getpass
 import json
 import os
 import plistlib
+import posixpath
 import re
 import shutil
 import signal
 import socket
+import stat
 import subprocess
+import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -21,9 +26,10 @@ import uuid
 from typing import Any, Callable
 
 from _autorefine.slicer import RunManifestStore
-from _autorefine.work_queue import host_machine_id
+from _autorefine.work_queue import ensure_queued, host_machine_id
 from _autorefine.primitives import (
-    allocate_session_and_run, load_json, save_json, sha256_bytes, sha256_file, sha256_text, slugify, utc_now_iso,
+    allocate_session_and_run, assert_within_real_root, load_json, save_json, sha256_bytes, sha256_file,
+    sha256_text, slugify, utc_now_iso,
 )
 
 SCRIPTS_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -434,22 +440,6 @@ class ProbeToolchain:
         return {}
 
     @classmethod
-    def load_or_init_manifest(cls, run_dir: str, platform: str = "ios", udid: str = "") -> dict[str, Any]:
-        """Load `run_manifest.json` from `run_dir` or construct an initial manifest object."""
-        manifest_path = os.path.join(run_dir, "run_manifest.json")
-        if os.path.isfile(manifest_path):
-            return load_json(manifest_path)
-
-        run_abs = os.path.abspath(run_dir)
-        match = re.match(r"^run-([1-9][0-9]*)$", os.path.basename(run_abs))
-        session_dir = os.path.dirname(run_abs)
-        return {
-            "session_id": os.path.basename(session_dir), "session_dir": session_dir,
-            "run_index": int(match.group(1)) if match else 1, "run_dir": run_abs,
-            "platform": platform, "device": udid, "created_at_utc": utc_now_iso(), "cases": [],
-        }
-
-    @classmethod
     def has_valid_probe_init(cls, probe_log_path: str) -> bool:
         """Return True when `probe_log_path` exists and contains at least one valid `probe_init` event."""
         if not os.path.isfile(probe_log_path):
@@ -842,7 +832,6 @@ class IosProbeRunner:
         """Record an iOS Simulator test command with strict `CLOCK_UPTIME_RAW` startup handshake."""
         if not command:
             raise ValueError("A target command is required after `--`.")
-        resolve_probe_mode(probe_mode, command, bool(probe_dylib or auto_build_probe))
         ctx = ProbeToolchain.preflight_case_workspace(
             self.run_dir, case_id, command, probe_dylib, auto_build_probe, build_ios_probe
         )
@@ -1894,20 +1883,9 @@ class MacosProbeRunner:
 # ---------------------------------------------------------------------------
 
 _run_cmd = ProbeToolchain.run_cmd
-_find_source_file = ProbeToolchain.find_source_file
-_read_app_plist = ProbeToolchain.read_app_plist
-_parse_semver = ProbeToolchain.parse_semver
-_designated_req_error = ProbeToolchain.designated_requirement_error
-_parse_entitlements_output = ProbeToolchain.parse_entitlements_output
-_compile_cached_probe = ProbeToolchain.compile_cached_probe
-_preflight_case_workspace = ProbeToolchain.preflight_case_workspace
-_reset_case_artifacts = ProbeToolchain.reset_case_artifacts
-_run_case_command = ProbeToolchain.run_case_command
-_finalize_case_recording = ProbeToolchain.finalize_case_recording
 
 init_session_and_run = ProbeToolchain.init_session_and_run
 load_project_config_defaults = ProbeToolchain.load_project_config_defaults
-load_or_init_manifest = ProbeToolchain.load_or_init_manifest
 has_valid_probe_init = ProbeToolchain.has_valid_probe_init
 find_ios_probe_source = ProbeToolchain.find_ios_probe_source
 find_macos_probe_source = ProbeToolchain.find_macos_probe_source
@@ -1979,16 +1957,6 @@ def record_macos_case(
 # ---------------------------------------------------------------------------
 # Symlink-safe workspace staging (`pack` / `unpack`)
 # ---------------------------------------------------------------------------
-
-import contextlib
-import os
-import posixpath
-import shutil
-import stat
-import tarfile
-from typing import Any
-
-from _autorefine.primitives import assert_within_real_root
 
 EXCLUDED_DIRS = frozenset({".git", ".auto-refine", ".auto-refine-runtime", "DerivedData", ".build", "__pycache__"})
 EXCLUDED_FILES = frozenset({".DS_Store"})
@@ -2180,10 +2148,6 @@ unpack_workspace = CaptureStager.unpack_workspace
 # CLI subcommand handlers (`autorefine.py capture ...`)
 # ---------------------------------------------------------------------------
 
-import argparse
-import json
-
-
 
 def build_ios_probe_cli_main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="autorefine.py capture build-ios-probe", description="Build iOS interaction and animation interval probe dylib.")
@@ -2205,10 +2169,6 @@ def build_ios_probe_cli_main(argv: list[str] | None = None) -> int:
     )
     print(json.dumps(result, indent=2))
     return 0
-
-import argparse
-import json
-
 
 
 def build_macos_probe_cli_main(argv: list[str] | None = None) -> int:
@@ -2288,12 +2248,6 @@ def build_macos_probe_cli_main(argv: list[str] | None = None) -> int:
         )
     print(json.dumps(result, indent=2))
     return 0
-
-import argparse
-import json
-import os
-
-from _autorefine.work_queue import ensure_queued
 
 
 def ios_cli_main(argv: list[str] | None = None) -> int:
@@ -2412,12 +2366,6 @@ def ios_cli_main(argv: list[str] | None = None) -> int:
         return 0 if res["case"]["exit_code"] == 0 else 1
 
     return 1
-
-import argparse
-import json
-import os
-
-from _autorefine.work_queue import ensure_queued
 
 
 def build_macos_cli_parser() -> argparse.ArgumentParser:
@@ -2659,12 +2607,6 @@ def macos_cli_main(argv: list[str] | None = None) -> int:
         print(json.dumps(res, indent=2))
         return 0 if res["case"]["exit_code"] == 0 else 1
     return 1
-
-import argparse
-import json
-import sys
-import tarfile
-
 
 
 def stage_cli_main(argv: list[str] | None = None) -> int:

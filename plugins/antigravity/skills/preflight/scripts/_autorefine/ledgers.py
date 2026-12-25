@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import re
+import sys
 from contextlib import contextmanager
 from typing import Any, Iterator
 
@@ -736,7 +738,6 @@ class DefectLedger:
 
 validate_plain_behavior_text = PlainTextValidator.validate
 normalize_annotations = DefectLedger.normalize_annotations
-validate_defect_status_transition = DefectLedger.validate_status_transition
 
 
 def init_behaviors_file(behaviors_path: str, *, force_reset: bool = False) -> dict[str, Any]:
@@ -827,13 +828,6 @@ def summarize_defects(defects_path: str) -> dict[str, Any]:
 # CLI subcommand handlers (`autorefine.py behaviors ...` & `defects ...`)
 # ---------------------------------------------------------------------------
 
-import argparse
-import json
-import os
-import sys
-from typing import Any
-
-
 
 def _resolve_behaviors_path(args: argparse.Namespace) -> str:
     if getattr(args, "behaviors", None):
@@ -845,7 +839,11 @@ def _beh_parse_json_object(raw: str | None, flag_name: str) -> dict[str, Any] | 
     if raw is None or not raw.strip():
         return None
     stripped = raw.strip()
-    parsed = json.load(open(stripped, "r", encoding="utf-8")) if os.path.isfile(stripped) else json.loads(stripped)
+    if os.path.isfile(stripped):
+        with open(stripped, "r", encoding="utf-8") as fh:
+            parsed = json.load(fh)
+    else:
+        parsed = json.loads(stripped)
     if not isinstance(parsed, dict):
         raise ValueError(f"{flag_name} must decode to a JSON object.")
     return parsed
@@ -978,14 +976,6 @@ def behaviors_cli_main(argv: list[str] | None = None) -> int:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
 
-import argparse
-import json
-import os
-import sys
-from typing import Any
-
-
-
 def _resolve_defects_path(args: argparse.Namespace) -> str:
     if getattr(args, "defects", None):
         return os.path.abspath(args.defects)
@@ -998,7 +988,11 @@ def _def_parse_json_list(raw: str | None, flag_name: str) -> list[Any] | None:
     stripped = raw.strip()
     if not stripped:
         return []
-    parsed = json.load(open(stripped, "r", encoding="utf-8")) if os.path.isfile(stripped) else json.loads(stripped)
+    if os.path.isfile(stripped):
+        with open(stripped, "r", encoding="utf-8") as fh:
+            parsed = json.load(fh)
+    else:
+        parsed = json.loads(stripped)
     if not isinstance(parsed, list):
         raise ValueError(f"{flag_name} must decode to a JSON array.")
     return parsed

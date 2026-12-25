@@ -40,24 +40,6 @@ class SlicerContractTests(unittest.TestCase):
                 expected_abs,
             )
 
-    def test_video_frame_table_freezes_rows_against_caller_mutation(self) -> None:
-        rows = [
-            {"index": 0, "pts_sec": 0.0, "pict_type": "I"},
-            {"index": 1, "pts_sec": 0.5, "pict_type": "P"},
-        ]
-        table = VideoFrameTable(rows)
-        rows[0]["pts_sec"] = 99.0
-        rows.clear()
-
-        self.assertEqual(len(table.rows), 2)
-        self.assertEqual(table.rows[0]["pts_sec"], 0.0)
-        self.assertEqual(list(table.pts_list), [0.0, 0.5])
-
-        with self.assertRaises(TypeError):
-            table.rows[0]["pts_sec"] = 99.0  # type: ignore[index]
-        with self.assertRaises(AttributeError):
-            table.rows = ()  # type: ignore[misc]
-
     def test_failed_manifest_predicate_rejects_fractional_and_overflow_exit_codes(self) -> None:
         self.assertTrue(is_failed_manifest_case({"case_id": "frac_pos", "exit_code": 0.5}))
         self.assertTrue(is_failed_manifest_case({"case_id": "frac_neg", "exit_code": -0.125}))

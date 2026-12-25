@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import errno
 import glob
 import hashlib
@@ -10,14 +11,13 @@ import os
 import re
 import shutil
 import stat
+import sys
 import tempfile
 from typing import Any
 
-from _autorefine.slicer import RunManifestStore
-from _autorefine.slicer import is_failed_manifest_case
+from _autorefine.slicer import RunManifestStore, is_failed_manifest_case
 from _autorefine.primitives import (
     assert_within_real_root,
-    link_or_copy_file,
     load_json,
     locked_file,
     locked_files,
@@ -331,38 +331,16 @@ class AuditPromptBuilder:
             raise ValueError(f"Cached guideline '{title}' must not be a symlink: {saved_path}")
         if not saved_path.lower().endswith(".md"):
             raise ValueError(f"Cached guideline '{title}' must be a Markdown (.md) file: {saved_path}")
+        if not os.path.isfile(saved_path):
+            raise ValueError(f"Cached guideline file is missing for '{title}': {saved_path}")
         if not _SHA256_HEX_RE.match(expected_sha):
             raise ValueError(f"Cached guideline '{title}' is missing a valid 64-char SHA-256 digest in brief.json.")
 
-        open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-        try:
-            fd = os.open(saved_path, open_flags)
-        except OSError as exc:
-            if exc.errno == errno.ELOOP:
-                raise ValueError(f"Cached guideline '{title}' must not be a symlink: {saved_path}") from exc
-            if exc.errno == errno.ENOENT:
-                raise ValueError(f"Cached guideline file is missing for '{title}': {saved_path}") from exc
-            raise ValueError(f"Failed to open cached guideline '{title}' ({saved_path}): {exc}") from exc
-
-        try:
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
-                raise ValueError(f"Cached guideline '{title}' must be a regular file: {saved_path}")
-            chunks: list[bytes] = []
-            total, limit = 0, MAX_INLINE_GUIDELINE_BYTES + 1
-            while total < limit:
-                chunk = os.read(fd, min(65536, limit - total))
-                if not chunk:
-                    break
-                chunks.append(chunk)
-                total += len(chunk)
-            raw_bytes = b"".join(chunks)
-        finally:
-            os.close(fd)
-
+        with open(saved_path, "rb") as fh:
+            raw_bytes = fh.read(MAX_INLINE_GUIDELINE_BYTES + 1)
         if len(raw_bytes) > MAX_INLINE_GUIDELINE_BYTES:
             raise ValueError(
-                f"Cached guideline '{title}' exceeds maximum inline byte limit ({MAX_INLINE_GUIDELINE_BYTES} bytes); "
-                "store a concise excerpt via autorefine.py session save-guideline."
+                f"Cached guideline '{title}' exceeds maximum inline byte limit ({MAX_INLINE_GUIDELINE_BYTES} bytes)."
             )
         actual_sha = sha256_bytes(raw_bytes)
         if actual_sha != expected_sha:
@@ -376,7 +354,7 @@ class AuditPromptBuilder:
         if len(content) > MAX_INLINE_GUIDELINE_CHARS:
             raise ValueError(
                 f"Cached guideline '{title}' is {len(content)} chars, exceeding inline judge limit of "
-                f"{MAX_INLINE_GUIDELINE_CHARS} chars; store a concise excerpt via autorefine.py session save-guideline."
+                f"{MAX_INLINE_GUIDELINE_CHARS} chars."
             )
         return content
 
@@ -1036,14 +1014,6 @@ class PairedAuditCoordinator:
             "attempt_token": str(attempt_token),
         }
         return sha256_bytes(json.dumps(payload, sort_keys=True).encode("utf-8"))
-
-    @classmethod
-    def _validate_judge_note(cls, note: str, judge_label: str) -> str:
-        return VerdictEvaluator.validate_judge_note(note, judge_label)
-
-    @classmethod
-    def _normalize_verdict(cls, verdict: str, *, allow_inconclusive: bool = False) -> str:
-        return VerdictEvaluator.normalize_verdict(verdict, allow_inconclusive=allow_inconclusive)
 
     @classmethod
     def _record_and_sync(
@@ -1734,11 +1704,8 @@ class VerdictEvaluator:
 # ---------------------------------------------------------------------------
 
 collect_native_run_frames = FrameStager.collect_native_run_frames
-collect_capture_dir_frames = FrameStager.collect_capture_dir_frames
-resolve_default_read_tool = AuditPromptBuilder.resolve_default_read_tool
 fence_untrusted_evidence = AuditPromptBuilder.fence_untrusted_evidence
 format_guidelines_block = AuditPromptBuilder.format_guidelines_block
-parse_structured_judge_input = PairedAuditCoordinator.parse_structured_judge_input
 
 
 def prepare_pair_jobs(
@@ -1769,12 +1736,6 @@ def reconcile_two_judges(
 # ---------------------------------------------------------------------------
 # CLI subcommand handler (`autorefine.py audit ...`)
 # ---------------------------------------------------------------------------
-
-import argparse
-import json
-import os
-import sys
-
 
 
 def cmd_prepare(args: argparse.Namespace) -> int:

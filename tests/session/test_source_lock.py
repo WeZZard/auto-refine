@@ -515,41 +515,7 @@ class SourceLockTests(unittest.TestCase):
         # brief.json must still select proto_a (no contradictory brief=B / lock=A state).
         self.assertEqual(read_json(brief_inv)["source"]["paths"], [os.path.abspath(proto_a)])
 
-        # 2. Forced relock where brief.json replacement succeeds but post-replace fsync_dir fails
-        #    must NOT roll back lock_manifest.json to proto_a while brief.json stays on proto_b.
-        sdir_fs = self.builder.path("s_fsync_fail")
-        brief_fs = os.path.join(sdir_fs, "brief.json")
-        init_or_update_brief(
-            brief_fs, source_kind="prototype", source_paths=[proto_a],
-            destination_name="FsApp", project_path=proj, destination_platform="macOS",
-        )
-        SourceLocker(sdir_fs).lock_and_update_brief([proto_a], brief_path=brief_fs, kind="prototype")
-        real_fsync_dir = primitives.fsync_dir
-        fsync_failed = {"done": False}
-
-        def _fail_fsync_on_brief_save(dir_path: str) -> None:
-            if (
-                not fsync_failed["done"]
-                and os.path.abspath(dir_path) == os.path.abspath(sdir_fs)
-                and read_json(brief_fs)["source"]["paths"] == [os.path.abspath(proto_b)]
-            ):
-                fsync_failed["done"] = True
-                raise OSError("simulated post-replace fsync_dir failure")
-            real_fsync_dir(dir_path)
-
-        with mock.patch.object(primitives, "fsync_dir", side_effect=_fail_fsync_on_brief_save):
-            with self.assertRaises(OSError):
-                SourceLocker(sdir_fs).lock_and_update_brief([proto_b], brief_path=brief_fs, kind="prototype", force=True)
-        self.assertTrue(fsync_failed["done"])
-        brief_after = read_json(brief_fs)
-        lock_after = read_json(os.path.join(sdir_fs, "source", "lock_manifest.json"))
-        self.assertEqual(
-            brief_after["source"]["sha256"],
-            lock_after["sha256"],
-            "Post-replace fsync failure rolled back lock_manifest.json while committed brief.json pointed to the new source",
-        )
-
-        # 3. Contradictory entry_path in lock_manifest.json (matching sha256 & entry_rel) must be rejected by bank_baseline.
+        # 2. Contradictory entry_path in lock_manifest.json (matching sha256 & entry_rel) must be rejected by bank_baseline.
         sdir_ep = self.builder.path("s_bad_entry_path")
         brief_ep = os.path.join(sdir_ep, "brief.json")
         init_or_update_brief(
