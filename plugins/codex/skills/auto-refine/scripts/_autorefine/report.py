@@ -64,8 +64,6 @@ from _autorefine.session import (
 )
 
 TEMPLATES_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "templates"))
-_RUN_TOKEN_RE = re.compile(r"(?:^|[/\\])(run-[1-9][0-9]*)(?:$|[/\\])", re.IGNORECASE)
-_RUN_INLINE_RE = re.compile(r"\b(run-[1-9][0-9]*)\b", re.IGNORECASE)
 _INTERNAL_SOURCE_RE = re.compile(r"\bsource[\s_-]*(?:artifact|entry)\b|^source$", re.IGNORECASE)
 _INTERNAL_DEST_RE = re.compile(r"\bdestination[\s_-]*(?:app|project)\b|^destination$", re.IGNORECASE)
 _ROUND_STATUS_MAP = {
@@ -156,43 +154,6 @@ def _rel_path(path: str | None, out_dir: str) -> str | None:
     if not path:
         return None
     return os.path.relpath(path, out_dir).replace(os.sep, "/")
-
-
-def _parse_iso_utc(raw: Any) -> dt.datetime | None:
-    """Parse an ISO-8601 timestamp into an aware UTC datetime."""
-    if not isinstance(raw, str):
-        return None
-    text = raw.strip()
-    if not text:
-        return None
-    if text.endswith("Z"):
-        text = text[:-1] + "+00:00"
-    elif re.search(r"[+-]\d{4}$", text):
-        text = text[:-2] + ":" + text[-2:]
-    try:
-        parsed = dt.datetime.fromisoformat(text)
-    except ValueError:
-        return None
-    if parsed.tzinfo is None:
-        return parsed.replace(tzinfo=dt.timezone.utc)
-    return parsed.astimezone(dt.timezone.utc)
-
-
-def _extract_run_tokens(*values: Any) -> list[str]:
-    """Extract ordered normalized `run-<N>` tokens from frame/video/run_dir strings."""
-    found: list[str] = []
-    for raw in values:
-        if not raw:
-            continue
-        text = str(raw).strip()
-        if not text:
-            continue
-        for regex in (_RUN_TOKEN_RE, _RUN_INLINE_RE):
-            for match in regex.finditer(text):
-                token = match.group(1).lower()
-                if token not in found:
-                    found.append(token)
-    return found
 
 
 def find_repo_root(session_dir: str) -> str:
@@ -499,7 +460,16 @@ class MediaPackager:
             else []
         )
 
-        return {
+        src_ref_pkg: dict[str, str] | None = None
+        raw_src_frame = str(defect.get("source_frame") or "").strip()
+        if raw_src_frame:
+            src_abs = self._resolve_pinned(raw_src_frame)
+            copied_src = self.copy_image_asset(src_abs, dst_dir, "source_reference", require_real=True)
+            src_rel = _rel_path(copied_src, self.out_dir)
+            if src_rel:
+                src_ref_pkg = {"frame_rel": src_rel, "note": str(defect.get("source_note") or "")}
+
+        out: dict[str, Any] = {
             "defect_id": defect_id, "path_id": path_id, "scene_screen": str(defect.get("scene_screen") or ""),
             "step_index": defect.get("step_index"), "title": str(defect.get("title") or defect_id),
             "category": str(defect.get("category") or "static"), "severity": str(defect.get("severity") or "medium"),
@@ -511,179 +481,17 @@ class MediaPackager:
             "round_id": str(defect.get("round_id") or "").strip() or None,
             "wave": defect.get("wave") if isinstance(defect.get("wave"), int) else None,
         }
+        if src_ref_pkg is not None:
+            out["source_reference"] = src_ref_pkg
+        return out
 
 
 class GraphTopologyBuilder:
-    """Projects exploration map v2 artifacts and builds screen-level graph topology for client-side Dagre layout."""
+    """Builds single-root screen-level graph topology for client-side Dagre layout."""
 
     NODE_W = 196
     NODE_H = 58
     VIRTUAL_ROOT_SCREEN_ID = "__ar_virtual_entry__"
-
-    @classmethod
-    def _capture_to_snapshot(cls, capture: Any) -> dict[str, Any] | None:
-        if isinstance(capture, str) and capture.strip():
-            return {"overview_frame": capture.strip(), "video": None, "note": "", "case_id": "", "run_dir": ""}
-        if isinstance(capture, dict):
-            frame = extract_capture_settled_frame(capture)
-            video = str(capture.get("video") or "").strip() or None
-            if frame or video:
-                return {
-                    "overview_frame": frame, "video": video, "note": str(capture.get("note") or ""),
-                    "case_id": str(capture.get("case_id") or ""), "run_dir": str(capture.get("run_dir") or ""),
-                }
-        return None
-
-    @classmethod
-    def _normalize_defect_for_report(cls, defect: dict[str, Any], primary_screen: str) -> dict[str, Any]:
-        before_obj, after_obj = dict(defect.get("before") or {}), dict(defect.get("after") or {})
-        merged_anns: list[dict[str, Any]] = []
-        for raw_anns, side in (
-            (defect.get("annotations"), "both"),
-            (before_obj.get("annotations"), "before"),
-            (after_obj.get("annotations"), "after"),
-        ):
-            if isinstance(raw_anns, list):
-                merged_anns.extend(normalize_annotations(raw_anns, default_side=side))
-
-        out: dict[str, Any] = {
-            "defect_id": str(defect.get("defect_id") or ""),
-            "title": str(defect.get("title") or defect.get("defect_id") or ""),
-            "category": str(defect.get("category") or "static"), "severity": str(defect.get("severity") or "medium"),
-            "status": str(defect.get("status") or "open"), "scene_screen": primary_screen, "step_index": 1,
-            "node_ids": list(defect.get("node_ids") or []), "edge_ids": list(defect.get("edge_ids") or []),
-            "behavior_ids": list(defect.get("behavior_ids") or []), "before": before_obj, "after": after_obj,
-            "annotations": merged_anns, "what_changed": list(defect.get("what_changed") or []),
-            "fix_summary": str(defect.get("fix_summary") or ""), "changed_files": list(defect.get("changed_files") or []),
-            "round_id": defect.get("round_id"), "wave": defect.get("wave"),
-        }
-        if defect.get("source_frame"):
-            out["source_reference"] = {"frame": str(defect["source_frame"]), "note": str(defect.get("source_note") or "")}
-        return out
-
-    @classmethod
-    def _edge_display_title(cls, edge: dict[str, Any], to_screen: str) -> str:
-        if edge.get("action"):
-            return str(edge["action"])
-        kind = str(edge.get("kind") or "ui_action")
-        if kind == "launch":
-            return f"Launch {to_screen.replace('_', ' ').title()}"
-        if kind == "environment_change":
-            delta = edge.get("delta") if isinstance(edge.get("delta"), dict) else {}
-            summary = ", ".join(f"{k}={v}" for k, v in sorted(delta.items()))
-            return f"Environment: {summary}" if summary else f"Environment change on {to_screen}"
-        if kind == "dataset_change":
-            return f"Dataset: {edge.get('dataset_id') or to_screen}"
-        return str(edge.get("id") or to_screen)
-
-    @classmethod
-    def project_v2_session(
-        cls, session_dir: str, raw_map: dict[str, Any],
-        *, brief: dict[str, Any] | None = None, state: dict[str, Any] | None = None,
-        defects: list[dict[str, Any]] | None = None,
-    ) -> dict[str, Any]:
-        """Project `exploration_map.json` v2 + `defects.json` + `brief.json` into screen-collapsed report inputs."""
-        session_abs = os.path.abspath(session_dir)
-        brief_doc = brief if brief is not None else _load_optional_json(os.path.join(session_abs, "brief.json"))
-        state_doc = state if state is not None else _load_optional_json(os.path.join(session_abs, "state.json"))
-        if defects is not None:
-            defects_list = list(defects)
-        else:
-            defects_path = os.path.join(session_abs, "defects.json")
-            defects_list = load_defects(defects_path) if os.path.isfile(defects_path) else []
-
-        dest = brief_doc.get("destination") or {}
-        brief, state, defects = brief_doc, state_doc, defects_list
-        nodes_by_id: dict[str, dict[str, Any]] = {}
-        virtual_root = cls.VIRTUAL_ROOT_SCREEN_ID
-        screens_by_id: dict[str, dict[str, Any]] = {
-            virtual_root: {
-                "screen_id": virtual_root, "title": "Entry",
-                "description": "Permanent virtual launch entry point.", "accessibility_summary": "", "sample_frame": None,
-            }
-        }
-        for node in raw_map.get("nodes") or []:
-            if not isinstance(node, dict) or not node.get("id"):
-                continue
-            nid = str(node["id"])
-            nodes_by_id[nid] = node
-            if nid != ENTRY_NODE_ID:
-                screen = str(node.get("screen") or nid)
-                default_title = screen.replace("_", " ").replace("-", " ").title()
-                screens_by_id.setdefault(screen, {
-                    "screen_id": screen, "title": str(node.get("title") or default_title),
-                    "description": "", "accessibility_summary": "", "sample_frame": None,
-                })
-
-        edges = [e for e in (raw_map.get("edges") or []) if isinstance(e, dict) and e.get("id")]
-        edge_by_id = {str(e["id"]): e for e in edges}
-        incoming_edge_by_node: dict[str, str] = {}
-        for edge in edges:
-            to_nid = str(edge.get("to") or "")
-            if to_nid:
-                incoming_edge_by_node.setdefault(to_nid, str(edge["id"]))
-
-        defects_by_edge: dict[str, list[dict[str, Any]]] = {}
-        fallback_eid = str(edges[0]["id"]) if edges else ""
-        for defect in defects:
-            d_edges = [str(eid) for eid in (defect.get("edge_ids") or []) if str(eid) in edge_by_id]
-            d_nodes = [str(nid) for nid in (defect.get("node_ids") or []) if str(nid) in nodes_by_id]
-            if d_edges:
-                target_eid = d_edges[0]
-            else:
-                target_eid = next((incoming_edge_by_node[n] for n in d_nodes if n in incoming_edge_by_node), fallback_eid)
-
-            if d_nodes:
-                screen_nid = d_nodes[0]
-            elif target_eid in edge_by_id:
-                screen_nid = str(edge_by_id[target_eid].get("to") or "")
-            else:
-                screen_nid = ""
-            primary_screen = str((nodes_by_id.get(screen_nid) or {}).get("screen") or "")
-            if target_eid:
-                defects_by_edge.setdefault(target_eid, []).append(
-                    cls._normalize_defect_for_report(defect, primary_screen)
-                )
-
-        def _screen_of(nid: str) -> str:
-            return virtual_root if nid == ENTRY_NODE_ID else str((nodes_by_id.get(nid) or {}).get("screen") or nid)
-
-        projected_paths: list[dict[str, Any]] = []
-        for edge in edges:
-            eid = str(edge["id"])
-            from_screen = _screen_of(str(edge.get("from") or ENTRY_NODE_ID))
-            to_screen = _screen_of(str(edge.get("to") or ENTRY_NODE_ID))
-            to_node = nodes_by_id.get(str(edge.get("to") or ENTRY_NODE_ID)) or {}
-            title = cls._edge_display_title(edge, to_screen)
-            conditions = dict(to_node.get("environment") or {})
-            if to_node.get("dataset_id"):
-                conditions["dataset_id"] = to_node["dataset_id"]
-            surface = edge.get("surface") if isinstance(edge.get("surface"), dict) else {}
-            projected_paths.append({
-                "path_id": eid, "title": title, "priority": "P0" if edge.get("kind") == "launch" else "P1",
-                "status": str(edge.get("status") or "pending"), "entry_screen": from_screen, "focus_screen": to_screen,
-                "direct_entry": False, "discovery_source": str(surface.get("kind") or edge.get("kind") or "accessibility"),
-                "conditions": conditions, "tags": [str(edge.get("kind") or "ui_action")],
-                "steps": [{
-                    "step_index": 1, "from_screen": from_screen, "to_screen": to_screen, "action": title,
-                    "accessibility_target": str(surface.get("target") or ""), "expected_outcome": "",
-                }],
-                "baseline": cls._capture_to_snapshot(edge.get("initial_capture")),
-                "final": cls._capture_to_snapshot(edge.get("final_capture")),
-                "source_reference": cls._capture_to_snapshot(edge.get("source_capture")),
-                "defects": defects_by_edge.get(eid, []),
-            })
-
-        return {
-            "session_id": os.path.basename(session_abs),
-            "app_name": str(dest.get("name") or dest.get("target") or state.get("app_name") or "Application"),
-            "platform": str(dest.get("platform") or state.get("platform") or ""),
-            "root_screen": virtual_root,
-            "discovery_sources": ["accessibility_tree", "responder_chain", "environment"],
-            "screens": list(screens_by_id.values()),
-            "paths": projected_paths,
-            "rounds": list(state.get("rounds") or []),
-        }
 
     @classmethod
     def _collect_topology(cls, screens: list[dict[str, Any]], paths: list[dict[str, Any]]) -> dict[str, Any]:
@@ -706,24 +514,28 @@ class GraphTopologyBuilder:
         topo_map: dict[tuple[str, str], dict[str, Any]] = {}
         topo_order: list[tuple[str, str]] = []
         self_loop_map: dict[str, dict[str, Any]] = {}
-        direct_entry_paths: dict[str, list[str]] = {}
-        direct_entry_order: list[str] = []
 
         for path_obj in paths:
             pid = str(path_obj.get("path_id") or "")
             entry = str(path_obj.get("entry_screen") or "")
             focus = str(path_obj.get("focus_screen") or "")
             ensure_screen(entry)
-            if path_obj.get("direct_entry") and entry:
-                if entry not in direct_entry_paths:
-                    direct_entry_paths[entry] = []
-                    direct_entry_order.append(entry)
-                if pid and pid not in direct_entry_paths[entry]:
-                    direct_entry_paths[entry].append(pid)
+            ensure_screen(focus)
 
-            for step in path_obj.get("steps") or []:
-                u, v = str(step.get("from_screen") or ""), str(step.get("to_screen") or "")
-                act = str(step.get("action") or step.get("accessibility_target") or "navigate")
+            steps = path_obj.get("steps") or []
+            transitions = (
+                [
+                    (
+                        str(step.get("from_screen") or ""),
+                        str(step.get("to_screen") or ""),
+                        str(step.get("action") or step.get("accessibility_target") or "navigate"),
+                    )
+                    for step in steps
+                ]
+                if steps
+                else ([(entry, focus, str(path_obj.get("title") or "navigate"))] if (entry and focus) else [])
+            )
+            for u, v, act in transitions:
                 ensure_screen(u)
                 ensure_screen(v)
                 if not u or not v:
@@ -755,117 +567,7 @@ class GraphTopologyBuilder:
         return {
             "screen_meta": screen_meta, "appearance_order": appearance_order, "defect_counts": defect_counts,
             "topo_map": topo_map, "topo_order": topo_order, "self_loop_map": self_loop_map,
-            "direct_entry_paths": direct_entry_paths, "direct_entry_order": direct_entry_order,
         }
-
-    @classmethod
-    def _attach_direct_entry_edges(
-        cls, *, effective_root: str, appearance_order: list[str],
-        topo_map: dict[tuple[str, str], dict[str, Any]], topo_order: list[tuple[str, str]],
-        direct_entry_paths: dict[str, list[str]], direct_entry_order: list[str],
-    ) -> list[tuple[str, str]]:
-        solid_adj: dict[str, list[str]] = {sid: [] for sid in appearance_order}
-        for u, v in topo_order:
-            solid_adj[u].append(v)
-
-        def _mark_reachable(start: str, visited: set[str]) -> None:
-            queue = [start]
-            visited.add(start)
-            while queue:
-                cur = queue.pop(0)
-                for nxt in solid_adj.get(cur, ()):
-                    if nxt not in visited:
-                        visited.add(nxt)
-                        queue.append(nxt)
-
-        reachable: set[str] = set()
-        _mark_reachable(effective_root, reachable)
-        unreachable = [sid for sid in appearance_order if sid not in reachable]
-        if not unreachable:
-            return []
-
-        # Compute strongly connected components (iterative Tarjan) on the unreachable subgraph so only
-        # in-degree-0 source components receive direct_entry bridges without recursion-depth limits.
-        unreach_set = set(unreachable)
-        index_counter = 0
-        indices: dict[str, int] = {}
-        lowlink: dict[str, int] = {}
-        tarjan_stack: list[str] = []
-        on_stack: set[str] = set()
-        sccs: list[list[str]] = []
-
-        for start_sid in unreachable:
-            if start_sid in indices:
-                continue
-            call_stack: list[tuple[str, list[str], int]] = []
-            indices[start_sid] = lowlink[start_sid] = index_counter
-            index_counter += 1
-            tarjan_stack.append(start_sid)
-            on_stack.add(start_sid)
-            call_stack.append((start_sid, [n for n in solid_adj.get(start_sid, ()) if n in unreach_set], 0))
-
-            while call_stack:
-                node, nbrs, n_idx = call_stack[-1]
-                if n_idx < len(nbrs):
-                    nxt = nbrs[n_idx]
-                    call_stack[-1] = (node, nbrs, n_idx + 1)
-                    if nxt not in indices:
-                        indices[nxt] = lowlink[nxt] = index_counter
-                        index_counter += 1
-                        tarjan_stack.append(nxt)
-                        on_stack.add(nxt)
-                        call_stack.append((nxt, [m for m in solid_adj.get(nxt, ()) if m in unreach_set], 0))
-                    elif nxt in on_stack:
-                        lowlink[node] = min(lowlink[node], indices[nxt])
-                else:
-                    call_stack.pop()
-                    if call_stack:
-                        parent = call_stack[-1][0]
-                        lowlink[parent] = min(lowlink[parent], lowlink[node])
-                    if lowlink[node] == indices[node]:
-                        comp: list[str] = []
-                        while True:
-                            w = tarjan_stack.pop()
-                            on_stack.remove(w)
-                            comp.append(w)
-                            if w == node:
-                                break
-                        sccs.append(comp)
-
-        comp_of = {sid: cid for cid, comp in enumerate(sccs) for sid in comp}
-        in_degree = [0] * len(sccs)
-        for u in unreachable:
-            cu = comp_of[u]
-            for v in solid_adj.get(u, ()):
-                if v in unreach_set:
-                    cv = comp_of[v]
-                    if cu != cv:
-                        in_degree[cv] += 1
-
-        direct_rank = {sid: idx for idx, sid in enumerate(direct_entry_order)}
-        appear_rank = {sid: idx for idx, sid in enumerate(appearance_order)}
-        source_reps: list[tuple[tuple[int, int], str]] = []
-        for cid, comp in enumerate(sccs):
-            if in_degree[cid] != 0:
-                continue
-            rep = min(comp, key=lambda s: (0 if s in direct_rank else 1, direct_rank.get(s, appear_rank[s])))
-            source_reps.append(((0 if rep in direct_rank else 1, direct_rank.get(rep, appear_rank[rep])), rep))
-        source_reps.sort(key=lambda item: item[0])
-
-        direct_order: list[tuple[str, str]] = []
-        for _, target_sid in source_reps:
-            if target_sid in reachable:
-                continue
-            pair = (effective_root, target_sid)
-            if pair not in topo_map:
-                topo_map[pair] = {
-                    "from": effective_root, "to": target_sid, "edge_kind": "direct_entry",
-                    "path_ids": list(direct_entry_paths.get(target_sid) or []),
-                    "actions": ["Direct entry (skipped launch flow)"],
-                }
-                direct_order.append(pair)
-            _mark_reachable(target_sid, reachable)
-        return direct_order
 
     @classmethod
     def _ranked_path_ids(cls, screen_id: str, paths: list[dict[str, Any]]) -> list[str]:
@@ -912,12 +614,6 @@ class GraphTopologyBuilder:
             effective_root = appearance_order[0]
 
         topo_map, topo_order = topo["topo_map"], topo["topo_order"]
-        direct_order = cls._attach_direct_entry_edges(
-            effective_root=effective_root, appearance_order=appearance_order, topo_map=topo_map,
-            topo_order=topo_order, direct_entry_paths=topo["direct_entry_paths"],
-            direct_entry_order=topo["direct_entry_order"],
-        )
-
         defect_counts = topo["defect_counts"]
         nodes_out = [
             {
@@ -933,7 +629,7 @@ class GraphTopologyBuilder:
         ]
 
         edges_out: list[dict[str, Any]] = []
-        for pair in topo_order + direct_order:
+        for pair in topo_order:
             info = topo_map[pair]
             edges_out.append({
                 "from": str(info["from"]),
@@ -982,6 +678,59 @@ class ReportBuilder:
         self.repo_root = find_repo_root(self.session_dir)
 
     @classmethod
+    def _capture_to_snapshot(cls, capture: Any) -> dict[str, Any] | None:
+        if isinstance(capture, str) and capture.strip():
+            return {"overview_frame": capture.strip(), "video": None, "note": "", "case_id": "", "run_dir": ""}
+        if isinstance(capture, dict):
+            frame = extract_capture_settled_frame(capture)
+            video = str(capture.get("video") or "").strip() or None
+            if frame or video:
+                return {
+                    "overview_frame": frame, "video": video, "note": str(capture.get("note") or ""),
+                    "case_id": str(capture.get("case_id") or ""), "run_dir": str(capture.get("run_dir") or ""),
+                }
+        return None
+
+    @classmethod
+    def _normalize_defect_for_report(cls, defect: dict[str, Any], primary_screen: str) -> dict[str, Any]:
+        before_obj, after_obj = dict(defect.get("before") or {}), dict(defect.get("after") or {})
+        merged_anns: list[dict[str, Any]] = []
+        for raw_anns, side in (
+            (defect.get("annotations"), "both"),
+            (before_obj.get("annotations"), "before"),
+            (after_obj.get("annotations"), "after"),
+        ):
+            if isinstance(raw_anns, list):
+                merged_anns.extend(normalize_annotations(raw_anns, default_side=side))
+
+        return {
+            "defect_id": str(defect.get("defect_id") or ""),
+            "title": str(defect.get("title") or defect.get("defect_id") or ""),
+            "category": str(defect.get("category") or "static"), "severity": str(defect.get("severity") or "medium"),
+            "status": str(defect.get("status") or "open"), "scene_screen": primary_screen, "step_index": 1,
+            "before": before_obj, "after": after_obj, "annotations": merged_anns,
+            "source_frame": defect.get("source_frame"), "source_note": defect.get("source_note"),
+            "what_changed": list(defect.get("what_changed") or []),
+            "fix_summary": str(defect.get("fix_summary") or ""), "changed_files": list(defect.get("changed_files") or []),
+            "round_id": defect.get("round_id"), "wave": defect.get("wave"),
+        }
+
+    @classmethod
+    def _edge_display_title(cls, edge: dict[str, Any], to_screen: str) -> str:
+        if edge.get("action"):
+            return str(edge["action"])
+        kind = str(edge.get("kind") or "ui_action")
+        if kind == "launch":
+            return f"Launch {to_screen.replace('_', ' ').title()}"
+        if kind == "environment_change":
+            delta = edge.get("delta") if isinstance(edge.get("delta"), dict) else {}
+            summary = ", ".join(f"{k}={v}" for k, v in sorted(delta.items()))
+            return f"Environment: {summary}" if summary else f"Environment change on {to_screen}"
+        if kind == "dataset_change":
+            return f"Dataset: {edge.get('dataset_id') or to_screen}"
+        return str(edge.get("id") or to_screen)
+
+    @classmethod
     def _make_round_entry(
         cls, rid: str, r_idx: int, label: str, *, wave: int | None = None, commit: str = "",
         status: str = "passed", duration_sec: float | None = None, recorded_at: str = "", notes: str = "",
@@ -998,51 +747,9 @@ class ReportBuilder:
         }
 
     @classmethod
-    def _merge_round_record(
-        cls, rec: dict[str, Any], src: dict[str, Any], known_pids: set[str], *, from_map: bool
-    ) -> None:
-        if from_map and isinstance(src.get("round_index"), int) and src["round_index"] > 0:
-            rec["round_index"] = src["round_index"]
-        if isinstance(src.get("wave"), int) and src["wave"] > 0:
-            rec["wave"] = src["wave"]
-        if not from_map or src.get("status"):
-            rec["status"] = _ROUND_STATUS_MAP.get(str(src.get("status") or "").strip().lower(), "passed")
-
-        if from_map:
-            dur = src.get("duration_sec")
-        elif src.get("total_duration_sec") is not None:
-            dur = src.get("total_duration_sec")
-        else:
-            dur = src.get("duration_sec")
-        if dur is not None and (not from_map or rec["duration_sec"] is None):
-            with suppress(TypeError, ValueError):
-                rec["duration_sec"] = round(float(dur), 2)
-
-        for field in ("recorded_at", "notes"):
-            if src.get(field) and (not from_map or not rec[field]):
-                rec[field] = str(src[field]).strip()
-
-        raw_path_refs = [src.get("path_id"), *(src.get("path_ids") or [])] if from_map else [src.get("path_id")]
-        for raw_pid in raw_path_refs:
-            pid = str(raw_pid or "").strip()
-            if pid and pid in known_pids and pid not in rec["path_ids"]:
-                rec["path_ids"].append(pid)
-
-        for raw_did in src.get("defect_ids") or []:
-            did = str(raw_did or "").strip()
-            if did and did not in rec["defect_ids"]:
-                rec["defect_ids"].append(did)
-
-        tok_inputs = (src.get("run_dir"),) if from_map else (*(src.get("audited_frames") or []), src.get("run_dir"))
-        for tok in _extract_run_tokens(*tok_inputs):
-            if tok not in rec["run_tokens"]:
-                rec["run_tokens"].append(tok)
-
-    @classmethod
     def _build_synthetic_rounds_from_paths(
-        cls, packaged_paths: list[dict[str, Any]]
-    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool]:
-        enriched_paths = copy.deepcopy(packaged_paths)
+        cls, enriched_paths: list[dict[str, Any]]
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         out_rounds: list[dict[str, Any]] = []
         for idx, pkg_p in enumerate(enriched_paths, start=1):
             rid, label = f"round_{idx:02d}", f"Round {idx}"
@@ -1061,19 +768,18 @@ class ReportBuilder:
                     primary_path_id=pkg_p["path_id"], defect_keys=d_keys, defects_fixed=fixed_cnt,
                 )
             )
-        return (enriched_paths, out_rounds, len(out_rounds) > 1)
+        return (enriched_paths, out_rounds)
 
     @classmethod
-    def reconstruct_rounds_and_enrich(
-        cls, session_dir: str, raw_map: dict[str, Any], packaged_paths: list[dict[str, Any]],
-        *, state_data: dict[str, Any] | None = None,
-    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool]:
-        """Reconstruct per-round metadata and return `(enriched_paths, rounds, rounds_explicit)` without mutating inputs."""
+    def build_rounds_and_enrich(
+        cls, packaged_paths: list[dict[str, Any]], *, state_data: dict[str, Any] | None = None,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """Build per-round summaries from `state.json` and defect metadata without mutating `packaged_paths`."""
         enriched_paths = copy.deepcopy(packaged_paths)
-        state_data = state_data if state_data is not None else _load_optional_json(os.path.join(session_dir, "state.json"))
+        state = state_data or {}
         wave_commits: dict[int, str] = {}
         round_to_wave: dict[str, int] = {}
-        for w_entry in state_data.get("waves") or []:
+        for w_entry in state.get("waves") or []:
             if not isinstance(w_entry, dict):
                 continue
             w_num = w_entry.get("wave")
@@ -1086,98 +792,85 @@ class ReportBuilder:
                     round_to_wave.setdefault(r_clean, w_num)
 
         known_pids = {p["path_id"] for p in enriched_paths}
+        pkg_path_by_id = {p["path_id"]: p for p in enriched_paths}
         round_map: dict[str, dict[str, Any]] = {}
 
         def _ensure(rid: str) -> dict[str, Any]:
             return round_map.setdefault(rid, {
                 "round_id": rid, "round_index": None, "wave": round_to_wave.get(rid), "status": "passed",
-                "duration_sec": None, "recorded_at": "", "notes": "", "path_ids": [], "defect_ids": [], "run_tokens": [],
+                "duration_sec": None, "recorded_at": "", "notes": "", "path_ids": [], "defect_ids": [], "run_dirs": [],
             })
 
-        for source, from_map in ((state_data.get("rounds"), False), (raw_map.get("rounds"), True)):
-            for entry in source or []:
-                if isinstance(entry, dict):
-                    rid = str(entry.get("round_id") or "").strip()
-                    if rid:
-                        cls._merge_round_record(_ensure(rid), entry, known_pids, from_map=from_map)
-
-        raw_paths = raw_map.get("paths") or []
-        for rp in raw_paths:
-            if not isinstance(rp, dict):
+        for entry in state.get("rounds") or []:
+            if not isinstance(entry, dict):
                 continue
-            rpid = str(rp.get("path_id") or "").strip()
-            for snap_key in ("baseline", "final"):
-                snap = rp.get(snap_key)
-                if isinstance(snap, dict):
-                    rid = str(snap.get("round_id") or "").strip()
-                    if rid and rpid in known_pids:
-                        rec = _ensure(rid)
-                        if rpid not in rec["path_ids"]:
-                            rec["path_ids"].append(rpid)
-            for rd in rp.get("defects") or []:
-                if not isinstance(rd, dict):
-                    continue
-                rid = str(rd.get("round_id") or "").strip()
+            rid = str(entry.get("round_id") or "").strip()
+            if not rid:
+                continue
+            rec = _ensure(rid)
+            if isinstance(entry.get("wave"), int) and entry["wave"] > 0:
+                rec["wave"] = entry["wave"]
+            rec["status"] = _ROUND_STATUS_MAP.get(str(entry.get("status") or "").strip().lower(), "passed")
+
+            dur = entry.get("total_duration_sec") if entry.get("total_duration_sec") is not None else entry.get("duration_sec")
+            if dur is not None:
+                with suppress(TypeError, ValueError):
+                    rec["duration_sec"] = round(float(dur), 2)
+
+            for field in ("recorded_at", "notes"):
+                if entry.get(field):
+                    rec[field] = str(entry[field]).strip()
+
+            for raw_pid in (entry.get("edge_id"), entry.get("path_id"), *(entry.get("path_ids") or [])):
+                pid = str(raw_pid or "").strip()
+                if pid and pid in known_pids and pid not in rec["path_ids"]:
+                    rec["path_ids"].append(pid)
+
+            for raw_did in entry.get("defect_ids") or []:
+                did = str(raw_did or "").strip()
+                if did and did not in rec["defect_ids"]:
+                    rec["defect_ids"].append(did)
+
+            run_dir_val = str(entry.get("run_dir") or "").strip()
+            if run_dir_val and run_dir_val not in rec["run_dirs"]:
+                rec["run_dirs"].append(run_dir_val)
+
+        for pkg_p in enriched_paths:
+            pid = pkg_p["path_id"]
+            for pkg_d in pkg_p.get("defects") or []:
+                rid = str(pkg_d.get("round_id") or "").strip()
                 if not rid:
                     continue
                 rec = _ensure(rid)
-                if isinstance(rd.get("wave"), int) and rd["wave"] > 0 and not rec["wave"]:
-                    rec["wave"] = rd["wave"]
-                if rpid in known_pids and rpid not in rec["path_ids"]:
-                    rec["path_ids"].append(rpid)
-
-        raw_path_by_id = {
-            str(rp.get("path_id") or ""): rp for rp in raw_paths if isinstance(rp, dict) and rp.get("path_id")
-        }
-        pkg_path_by_id = {p["path_id"]: p for p in enriched_paths}
+                if isinstance(pkg_d.get("wave"), int) and pkg_d["wave"] > 0 and not rec["wave"]:
+                    rec["wave"] = pkg_d["wave"]
+                if pid in known_pids and pid not in rec["path_ids"]:
+                    rec["path_ids"].append(pid)
 
         if not round_map:
-            distinct_runs: set[int] = set()
-            for rp in raw_paths:
-                if not isinstance(rp, dict):
-                    continue
-                for rd in rp.get("defects") or []:
-                    if not isinstance(rd, dict):
-                        continue
-                    fields = [
-                        (rd.get(sk) or {}).get(f)
-                        for sk in ("after", "before") if isinstance(rd.get(sk), dict)
-                        for f in ("frame", "video", "run_dir")
-                    ]
-                    tokens = _extract_run_tokens(*fields)
-                    if tokens:
-                        match = re.match(r"^run-([1-9][0-9]*)$", tokens[0])
-                        if match:
-                            distinct_runs.add(int(match.group(1)))
-            if len(distinct_runs) >= 2:
-                for idx, rnum in enumerate(sorted(distinct_runs), start=1):
-                    rec = _ensure(f"round_{idx:02d}")
-                    rec["round_index"] = idx
-                    rec["run_tokens"].append(f"run-{rnum}")
-            else:
-                return cls._build_synthetic_rounds_from_paths(enriched_paths)
+            return cls._build_synthetic_rounds_from_paths(enriched_paths)
 
         round_list = list(round_map.values())
         for pos, rec in enumerate(round_list, start=1):
             if not rec["round_index"]:
                 num_match = re.search(r"0*([1-9][0-9]*)$", rec["round_id"])
                 rec["round_index"] = int(num_match.group(1)) if num_match else pos
-            rec["_recorded_dt"] = _parse_iso_utc(rec.get("recorded_at"))
             rec["defect_keys"] = []
 
-        dated_rounds = sorted([r for r in round_list if r["_recorded_dt"] is not None], key=lambda r: r["_recorded_dt"])
         for pkg_p in enriched_paths:
             pid = pkg_p["path_id"]
-            raw_defects = {
-                str(rd.get("defect_id") or ""): rd
-                for rd in ((raw_path_by_id.get(pid) or {}).get("defects") or [])
-                if isinstance(rd, dict) and rd.get("defect_id")
-            }
             for pkg_d in pkg_p.get("defects") or []:
                 did = pkg_d["defect_id"]
-                chosen = cls._match_defect_to_round(
-                    pid=pid, did=did, pkg_d=pkg_d, rd=raw_defects.get(did) or {},
-                    round_map=round_map, round_list=round_list, dated_rounds=dated_rounds,
+                erid = str(pkg_d.get("round_id") or "").strip()
+                chosen = (
+                    round_map[erid]
+                    if (erid and erid in round_map)
+                    else (
+                        next((c for c in round_list if did in c["defect_ids"] and (not c["path_ids"] or pid in c["path_ids"])), None)
+                        or next((c for c in round_list if did in c["defect_ids"]), None)
+                        or next((c for c in round_list if pid in c["path_ids"]), None)
+                        or (round_list[-1] if round_list else None)
+                    )
                 )
                 if chosen is not None:
                     d_key = f"{pid}::{did}"
@@ -1187,7 +880,9 @@ class ReportBuilder:
                         chosen["path_ids"].append(pid)
                     pkg_d["round_id"] = chosen["round_id"]
 
-        cls._backfill_round_paths(round_list, raw_path_by_id, enriched_paths)
+        for rec in round_list:
+            if not rec["path_ids"] and len(enriched_paths) == 1:
+                rec["path_ids"].append(enriched_paths[0]["path_id"])
 
         defect_lookup = {f"{p['path_id']}::{d['defect_id']}": d for p in enriched_paths for d in (p.get("defects") or [])}
         used_indices: set[int] = set()
@@ -1209,12 +904,7 @@ class ReportBuilder:
                 if d_obj.get("status") == "fixed":
                     fixed_cnt += 1
 
-            if rec["path_ids"]:
-                primary_pid = rec["path_ids"][0]
-            elif enriched_paths:
-                primary_pid = enriched_paths[0]["path_id"]
-            else:
-                primary_pid = ""
+            primary_pid = rec["path_ids"][0] if rec["path_ids"] else (enriched_paths[0]["path_id"] if enriched_paths else "")
             packaged_rounds.append(
                 cls._make_round_entry(
                     rec["round_id"], r_idx, label, wave=w_num,
@@ -1222,85 +912,10 @@ class ReportBuilder:
                     status=rec["status"], duration_sec=rec["duration_sec"], recorded_at=rec["recorded_at"],
                     notes=rec["notes"], path_ids=rec["path_ids"],
                     primary_path_id=primary_pid if primary_pid in pkg_path_by_id else "",
-                    defect_keys=rec["defect_keys"], defects_fixed=fixed_cnt, run_dirs=rec["run_tokens"],
+                    defect_keys=rec["defect_keys"], defects_fixed=fixed_cnt, run_dirs=rec["run_dirs"],
                 )
             )
-        return (enriched_paths, packaged_rounds, True)
-
-    @classmethod
-    def _match_defect_to_round(
-        cls, *, pid: str, did: str, pkg_d: dict[str, Any], rd: dict[str, Any],
-        round_map: dict[str, dict[str, Any]], round_list: list[dict[str, Any]], dated_rounds: list[dict[str, Any]],
-    ) -> dict[str, Any] | None:
-        erid = str(rd.get("round_id") or pkg_d.get("round_id") or "").strip()
-        if erid and erid in round_map:
-            return round_map[erid]
-
-        by_id_and_path = next(
-            (c for c in round_list if did in c["defect_ids"] and (not c["path_ids"] or pid in c["path_ids"])), None
-        )
-        if by_id_and_path is not None:
-            return by_id_and_path
-
-        by_id = next((c for c in round_list if did in c["defect_ids"]), None)
-        if by_id is not None:
-            return by_id
-
-        for side_key in ("after", "before"):
-            sobj = rd.get(side_key) or {}
-            tok_set = set(_extract_run_tokens(sobj.get("frame"), sobj.get("video"), sobj.get("run_dir")))
-            if not tok_set:
-                continue
-            matches = [c for c in round_list if tok_set & set(c["run_tokens"])]
-            if matches:
-                return next((c for c in matches if pid in c["path_ids"]), matches[0])
-
-        if dated_rounds:
-            d_dt = _parse_iso_utc(rd.get("updated_at") or rd.get("created_at"))
-            if d_dt is not None:
-                tol = dt.timedelta(seconds=15)
-                return next((c for c in dated_rounds if d_dt <= c["_recorded_dt"] + tol), dated_rounds[-1])
-
-        return next((c for c in round_list if pid in c["path_ids"]), round_list[-1] if round_list else None)
-
-    @classmethod
-    def _backfill_round_paths(
-        cls, round_list: list[dict[str, Any]], raw_path_by_id: dict[str, dict[str, Any]],
-        packaged_paths: list[dict[str, Any]],
-    ) -> None:
-        for idx, rec in enumerate(round_list):
-            if not rec["path_ids"] and rec["run_tokens"]:
-                r_toks = set(rec["run_tokens"])
-                for pid, rp in raw_path_by_id.items():
-                    if pid in rec["path_ids"]:
-                        continue
-                    snap_values = [
-                        (rp.get(sk) or {}).get(field) for sk in ("baseline", "final") for field in ("run_dir", "overview_frame")
-                    ]
-                    if r_toks & set(_extract_run_tokens(*snap_values)):
-                        rec["path_ids"].append(pid)
-
-            if not rec["path_ids"] and rec["notes"]:
-                notes_low = rec["notes"].lower()
-                for pkg_p in packaged_paths:
-                    pid = pkg_p["path_id"]
-                    if pid.lower() in notes_low and pid not in rec["path_ids"]:
-                        rec["path_ids"].append(pid)
-
-            if not rec["path_ids"] and rec["_recorded_dt"] is not None:
-                prev_dt = round_list[idx - 1]["_recorded_dt"] if idx > 0 else None
-                upper_dt = rec["_recorded_dt"] + dt.timedelta(seconds=15)
-                for pid, rp in raw_path_by_id.items():
-                    if pid in rec["path_ids"]:
-                        continue
-                    for sk in ("baseline", "final"):
-                        sdt = _parse_iso_utc((rp.get(sk) or {}).get("recorded_at"))
-                        if sdt is not None and sdt <= upper_dt and (prev_dt is None or sdt > prev_dt):
-                            rec["path_ids"].append(pid)
-                            break
-
-            if not rec["path_ids"] and len(packaged_paths) == 1:
-                rec["path_ids"].append(packaged_paths[0]["path_id"])
+        return (enriched_paths, packaged_rounds)
 
     @classmethod
     def _load_baseline_divergences(
@@ -1327,14 +942,14 @@ class ReportBuilder:
 
     @classmethod
     def package_source_context(
-        cls, *, session_dir: str, raw_map: dict[str, Any], packaged_paths: list[dict[str, Any]],
-        repo_root: str, out_dir: str, include_raw_instructions: bool = False,
+        cls, *, session_dir: str, packaged_paths: list[dict[str, Any]],
+        repo_root: str, app_name: str = "App", include_raw_instructions: bool = False,
         brief: dict[str, Any] | None = None, behaviors_doc: dict[str, Any] | None = None,
         state_doc: dict[str, Any] | None = None, defects_list: list[dict[str, Any]] | None = None,
         divergences: list[dict[str, Any]] | None = None, now_override: str | None = None,
-        pinned_media: dict[str, str] | None = None, use_snapshot: bool = False,
+        use_snapshot: bool = False,
     ) -> dict[str, Any] | None:
-        """Package source reference frames, observed behaviors, and committed baseline divergences."""
+        """Package observed behaviors, instructions, guidelines, and committed baseline divergences."""
         brief_path, behaviors_path = os.path.join(session_dir, "brief.json"), os.path.join(session_dir, "behaviors.json")
         if brief is None and not use_snapshot:
             brief = load_json(brief_path) if os.path.isfile(brief_path) else None
@@ -1351,35 +966,10 @@ class ReportBuilder:
         if divergences is None:
             divergences = cls._load_baseline_divergences(session_dir, brief, repo_root)
 
-        raw_paths_by_id = {
-            str(p.get("path_id")): p for p in (raw_map.get("paths") or []) if isinstance(p, dict) and p.get("path_id")
-        }
-        any_source_media = False
-        pinned = pinned_media or {}
-
-        def _attach(target: dict[str, Any], snap: Any, key: str, dst_dir: str) -> None:
-            nonlocal any_source_media
-            if not isinstance(snap, dict) or not snap.get(key):
-                return
-            src_abs = MediaPackager.resolve_media_path(str(snap[key]), session_dir, repo_root)
-            if src_abs:
-                src_abs = pinned.get(os.path.realpath(src_abs), src_abs)
-            copied = MediaPackager.copy_image_asset(src_abs, dst_dir, "source_reference", require_real=True)
-            rel = _rel_path(copied, out_dir)
-            if rel:
-                target["source_reference"] = {"frame_rel": rel, "note": str(snap.get("note") or "")}
-                any_source_media = True
-
-        for pkg_p in packaged_paths:
-            pid = pkg_p["path_id"]
-            raw_p = raw_paths_by_id.get(pid) or {}
-            _attach(pkg_p, raw_p.get("source_reference"), "overview_frame", os.path.join(out_dir, "media", pid))
-            raw_defs = {
-                str(d.get("defect_id")): d for d in (raw_p.get("defects") or []) if isinstance(d, dict) and d.get("defect_id")
-            }
-            for pkg_d in pkg_p.get("defects") or []:
-                raw_def = raw_defs.get(pkg_d["defect_id"]) or {}
-                _attach(pkg_d, raw_def.get("source_reference"), "frame", os.path.join(out_dir, "media", pid, pkg_d["defect_id"]))
+        any_source_media = any(
+            bool(p.get("source_reference")) or any(bool(d.get("source_reference")) for d in (p.get("defects") or []))
+            for p in packaged_paths
+        )
 
         source, destination = (brief or {}).get("source") or {}, (brief or {}).get("destination") or {}
         is_paired_proto = bool(brief and not source.get("self_reference", False) and source.get("kind") == "prototype")
@@ -1388,7 +978,7 @@ class ReportBuilder:
             return None
 
         source_label = sanitize_display_label("Prototype" if source.get("kind") == "prototype" else "Source Product", "Prototype")
-        app_label = sanitize_display_label(destination.get("name") or destination.get("target") or raw_map.get("app_name") or "App", "App")
+        app_label = sanitize_display_label(destination.get("name") or destination.get("target") or app_name or "App", "App")
         if isinstance(beh_summary, dict):
             beh_summary = {**beh_summary, "source_label": source_label, "app_label": app_label}
 
@@ -1623,7 +1213,7 @@ class ReportBuilder:
     @classmethod
     def render_offline_html(cls, model: dict[str, Any]) -> str:
         """Render 100% offline self-contained interactive HTML comparison report from static templates."""
-        if "graph_topology" not in model and "graph_layout" not in model:
+        if "graph_topology" not in model:
             topology = GraphTopologyBuilder.build_topology(
                 list(model.get("screens") or []), list(model.get("paths") or []),
                 root_screen=str(model.get("root_screen") or "") or None,
@@ -1661,29 +1251,111 @@ class ReportBuilder:
         atomic_write_text(pointer_abs, content)
         return pointer_abs
 
-    def _package_paths(self, projected: dict[str, Any], target_out_dir: str) -> list[dict[str, Any]]:
+    def _package_v2_session(
+        self, raw_map: dict[str, Any], defects_list: list[dict[str, Any]], target_out_dir: str
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """Package `exploration_map.json` v2 nodes, edges, captures, and `defects.json` directly into report items."""
+        virtual_root = GraphTopologyBuilder.VIRTUAL_ROOT_SCREEN_ID
+        nodes_by_id: dict[str, dict[str, Any]] = {}
+        screens_by_id: dict[str, dict[str, Any]] = {
+            virtual_root: {
+                "screen_id": virtual_root, "title": "Entry",
+                "description": "Permanent virtual launch entry point.",
+            }
+        }
+        for node in raw_map.get("nodes") or []:
+            if not isinstance(node, dict) or not node.get("id"):
+                continue
+            nid = str(node["id"])
+            nodes_by_id[nid] = node
+            if nid != ENTRY_NODE_ID:
+                screen = str(node.get("screen") or nid)
+                default_title = screen.replace("_", " ").replace("-", " ").title()
+                screens_by_id.setdefault(screen, {
+                    "screen_id": screen, "title": str(node.get("title") or default_title), "description": "",
+                })
+
+        edges = [e for e in (raw_map.get("edges") or []) if isinstance(e, dict) and e.get("id")]
+        edge_by_id = {str(e["id"]): e for e in edges}
+        incoming_edge_by_node: dict[str, str] = {}
+        for edge in edges:
+            to_nid = str(edge.get("to") or "")
+            if to_nid:
+                incoming_edge_by_node.setdefault(to_nid, str(edge["id"]))
+
+        defects_by_edge: dict[str, list[dict[str, Any]]] = {}
+        fallback_eid = str(edges[0]["id"]) if edges else ""
+        for defect in defects_list:
+            d_edges = [str(eid) for eid in (defect.get("edge_ids") or []) if str(eid) in edge_by_id]
+            d_nodes = [str(nid) for nid in (defect.get("node_ids") or []) if str(nid) in nodes_by_id]
+            target_eid = (
+                d_edges[0]
+                if d_edges
+                else next((incoming_edge_by_node[n] for n in d_nodes if n in incoming_edge_by_node), fallback_eid)
+            )
+            if d_nodes:
+                screen_nid = d_nodes[0]
+            elif target_eid in edge_by_id:
+                screen_nid = str(edge_by_id[target_eid].get("to") or "")
+            else:
+                screen_nid = ""
+            primary_screen = str((nodes_by_id.get(screen_nid) or {}).get("screen") or "")
+            if target_eid:
+                defects_by_edge.setdefault(target_eid, []).append(
+                    self._normalize_defect_for_report(defect, primary_screen)
+                )
+
+        def _screen_of(nid: str) -> str:
+            return virtual_root if nid == ENTRY_NODE_ID else str((nodes_by_id.get(nid) or {}).get("screen") or nid)
+
         packager = MediaPackager(self.session_dir, self.repo_root, target_out_dir, stitch_videos=self.stitch_videos)
         packaged_paths: list[dict[str, Any]] = []
-        for path_obj in projected.get("paths", []):
-            pid = str(path_obj["path_id"])
-            path_media_dir = os.path.join(target_out_dir, "media", pid)
-            base_pkg = packager.package_snapshot(path_obj.get("baseline"), path_media_dir, "baseline")
-            fin_pkg = packager.package_snapshot(path_obj.get("final"), path_media_dir, "final")
-            pkg_defects = [packager.package_defect(d, pid) for d in path_obj.get("defects", [])]
+        for edge in edges:
+            eid = str(edge["id"])
+            from_screen = _screen_of(str(edge.get("from") or ENTRY_NODE_ID))
+            to_screen = _screen_of(str(edge.get("to") or ENTRY_NODE_ID))
+            to_node = nodes_by_id.get(str(edge.get("to") or ENTRY_NODE_ID)) or {}
+            title = self._edge_display_title(edge, to_screen)
+            conditions = dict(to_node.get("environment") or {})
+            if to_node.get("dataset_id"):
+                conditions["dataset_id"] = to_node["dataset_id"]
+            surface = edge.get("surface") if isinstance(edge.get("surface"), dict) else {}
+
+            path_media_dir = os.path.join(target_out_dir, "media", eid)
+            base_pkg = packager.package_snapshot(self._capture_to_snapshot(edge.get("initial_capture")), path_media_dir, "baseline")
+            fin_pkg = packager.package_snapshot(self._capture_to_snapshot(edge.get("final_capture")), path_media_dir, "final")
+            pkg_defects = [packager.package_defect(d, eid) for d in defects_by_edge.get(eid, [])]
+
+            src_ref_pkg: dict[str, str] | None = None
+            src_snap = self._capture_to_snapshot(edge.get("source_capture"))
+            if src_snap and src_snap.get("overview_frame"):
+                src_abs = packager._resolve_pinned(str(src_snap["overview_frame"]))
+                copied_src = MediaPackager.copy_image_asset(src_abs, path_media_dir, "source_reference", require_real=True)
+                src_rel = _rel_path(copied_src, target_out_dir)
+                if src_rel:
+                    src_ref_pkg = {"frame_rel": src_rel, "note": str(src_snap.get("note") or "")}
 
             base_file = os.path.join(target_out_dir, base_pkg["frame_rel"]) if (base_pkg and base_pkg.get("frame_rel")) else None
             fin_file = os.path.join(target_out_dir, fin_pkg["frame_rel"]) if (fin_pkg and fin_pkg.get("frame_rel")) else None
             entrance_changed = MediaPackager.frames_visually_differ(base_file, fin_file)
-            packaged_paths.append({
-                "path_id": pid, "title": str(path_obj.get("title") or pid), "priority": str(path_obj.get("priority") or "P1"),
-                "status": str(path_obj.get("status") or "pending"), "entry_screen": str(path_obj.get("entry_screen") or ""),
-                "focus_screen": str(path_obj.get("focus_screen") or ""), "direct_entry": bool(path_obj.get("direct_entry", False)),
-                "conditions": dict(path_obj.get("conditions") or {}), "tags": list(path_obj.get("tags") or []),
-                "discovery_source": str(path_obj.get("discovery_source") or "accessibility_tree"),
-                "steps": list(path_obj.get("steps") or []), "baseline": base_pkg, "final": fin_pkg,
+
+            path_entry: dict[str, Any] = {
+                "path_id": eid, "title": title, "priority": "P0" if edge.get("kind") == "launch" else "P1",
+                "status": str(edge.get("status") or "pending"), "entry_screen": from_screen, "focus_screen": to_screen,
+                "conditions": conditions, "tags": [str(edge.get("kind") or "ui_action")],
+                "discovery_source": str(surface.get("kind") or edge.get("kind") or "accessibility"),
+                "steps": [{
+                    "step_index": 1, "from_screen": from_screen, "to_screen": to_screen, "action": title,
+                    "accessibility_target": str(surface.get("target") or ""), "expected_outcome": "",
+                }],
+                "baseline": base_pkg, "final": fin_pkg,
                 "entrance_changed": entrance_changed, "entrance_annotations": [], "defects": pkg_defects,
-            })
-        return packaged_paths
+            }
+            if src_ref_pkg is not None:
+                path_entry["source_reference"] = src_ref_pkg
+            packaged_paths.append(path_entry)
+
+        return (list(screens_by_id.values()), packaged_paths)
 
     def stage(self) -> dict[str, Any]:
         """Build a complete unpublished generation under `report/generations/<gen_id>/`."""
@@ -1713,14 +1385,10 @@ class ReportBuilder:
         if not diag["valid"]:
             raise ValueError("Invalid exploration_map.json (single-root validation failed): " + "; ".join(diag["errors"]))
 
-        projected = GraphTopologyBuilder.project_v2_session(
-            self.session_dir,
-            raw_map,
-            brief=brief_doc if brief_doc is not None else {},
-            state=state_doc,
-            defects=defects_list if defects_list is not None else [],
-        )
-        root_screen = str(projected["root_screen"] or "")
+        dest = (brief_doc or {}).get("destination") or {}
+        app_name = str(dest.get("name") or dest.get("target") or state_doc.get("app_name") or "Application")
+        platform = str(dest.get("platform") or state_doc.get("platform") or "")
+        root_screen = GraphTopologyBuilder.VIRTUAL_ROOT_SCREEN_ID
 
         gen_id = f"gen-{dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:8]}"
         gen_rel_dir = f"generations/{gen_id}"
@@ -1728,24 +1396,21 @@ class ReportBuilder:
         os.makedirs(os.path.join(gen_dir, "media"), exist_ok=True)
 
         try:
-            packaged_paths = self._package_paths(projected, gen_dir)
+            screens, packaged_paths = self._package_v2_session(raw_map, defects_list or [], gen_dir)
 
             all_defects = [d for p in packaged_paths for d in p["defects"]]
             motion_defects = sum(1 for d in all_defects if d["category"] == "motion")
             source_context = self.package_source_context(
-                session_dir=self.session_dir, raw_map=projected, packaged_paths=packaged_paths,
-                repo_root=self.repo_root, out_dir=gen_dir, include_raw_instructions=self.include_raw_instructions,
+                session_dir=self.session_dir, packaged_paths=packaged_paths,
+                repo_root=self.repo_root, app_name=app_name, include_raw_instructions=self.include_raw_instructions,
                 brief=brief_doc, behaviors_doc=behaviors_doc, state_doc=state_doc, defects_list=defects_list,
                 divergences=baseline_divergences, now_override=self.now_override,
                 use_snapshot=True,
             )
             packaged_media_files = sum(len(files) for _, _, files in os.walk(os.path.join(gen_dir, "media")))
-            packaged_paths, packaged_rounds, rounds_explicit = self.reconstruct_rounds_and_enrich(
-                self.session_dir, projected, packaged_paths, state_data=state_doc
-            )
-            screens = list(projected.get("screens") or [])
+            packaged_paths, packaged_rounds = self.build_rounds_and_enrich(packaged_paths, state_data=state_doc)
             graph_topology = GraphTopologyBuilder.build_topology(
-                screens, packaged_paths, root_screen=root_screen or None
+                screens, packaged_paths, root_screen=root_screen
             )
             if len(graph_topology["nodes"]) != len(screens):
                 raise AssertionError(
@@ -1754,12 +1419,13 @@ class ReportBuilder:
 
             published_at = utc_now_iso()
             model: dict[str, Any] = {
-                "session_id": projected.get("session_id") or os.path.basename(self.session_dir),
-                "app_name": sanitize_display_label(projected.get("app_name") or "Application", "Application"),
-                "platform": projected.get("platform") or "", "root_screen": root_screen,
-                "discovery_sources": list(projected.get("discovery_sources") or []), "generated_at": published_at,
-                "device_display": None, "screens": screens, "paths": packaged_paths, "rounds": packaged_rounds,
-                "rounds_explicit": rounds_explicit, "graph_topology": graph_topology,
+                "session_id": os.path.basename(self.session_dir),
+                "app_name": sanitize_display_label(app_name, "Application"),
+                "platform": platform, "root_screen": root_screen,
+                "discovery_sources": ["accessibility_tree", "responder_chain", "environment"],
+                "generated_at": published_at,
+                "screens": screens, "paths": packaged_paths, "rounds": packaged_rounds,
+                "graph_topology": graph_topology,
                 "stats": {
                     "screens_total": len(screens), "paths_total": len(packaged_paths),
                     "paths_passed": sum(1 for p in packaged_paths if p["status"] == "passed"),
@@ -1833,7 +1499,7 @@ class ReportBuilder:
             shutil.rmtree(os.path.join(gens_root, name), ignore_errors=True)
 
     def commit_staged(
-        self, staged: dict[str, Any], *, verify_revision: bool = False, update_pointers: bool = True
+        self, staged: dict[str, Any], *, update_pointers: bool = True
     ) -> dict[str, Any]:
         """Atomically publish a previously staged generation via `report/current.json` and prune old generations."""
         current_json_path = os.path.join(self.out_dir, "current.json")
@@ -1883,7 +1549,7 @@ class ReportBuilder:
         current_json_path = os.path.join(self.out_dir, "current.json")
         with locked_file(current_json_path):
             staged = self.stage()
-            return self.commit_staged(staged, verify_revision=True)
+            return self.commit_staged(staged)
 
 
 # ---------------------------------------------------------------------------
@@ -1974,74 +1640,30 @@ def parse_byte_range(range_header: str, file_size: int) -> tuple[int, int] | Non
 
 
 class SessionDiscovery:
-    """Discovers session reports under `runs_root`, infers legacy round stats, and renders the Hub UI."""
+    """Discovers session reports under `runs_root`, summarizes round stats, and renders the Hub UI."""
 
     def __init__(self, runs_root: str) -> None:
         self.runs_root = os.path.abspath(runs_root)
 
     @classmethod
-    def _infer_legacy_round_stats(
-        cls, emap: dict[str, Any], state: dict[str, Any], defects: list[dict[str, Any]]
-    ) -> tuple[int, int]:
-        round_order: list[str] = []
-        round_runs: dict[str, set[str]] = {}
-        round_dts: list[tuple[str, dt.datetime]] = []
+    def _count_state_rounds(cls, state: dict[str, Any], defects: list[dict[str, Any]]) -> tuple[int, int]:
+        round_ids: set[str] = set()
         refined_ids: set[str] = set()
-
-        for source in (state.get("rounds"), emap.get("rounds")):
-            for entry in (source if isinstance(source, list) else ()):
-                if not isinstance(entry, dict):
-                    continue
-                rid = str(entry.get("round_id") or "").strip()
-                if not rid:
-                    continue
-                if rid not in round_order:
-                    round_order.append(rid)
-                frames = entry.get("audited_frames") if isinstance(entry.get("audited_frames"), list) else []
-                round_runs.setdefault(rid, set()).update(_extract_run_tokens(entry.get("run_dir"), *frames))
-                rdt = _parse_iso_utc(entry.get("recorded_at"))
-                if rdt is not None and not any(existing == rid for existing, _ in round_dts):
-                    round_dts.append((rid, rdt))
-                if isinstance(entry.get("defect_ids"), list) and entry["defect_ids"]:
-                    refined_ids.add(rid)
-
-        round_dts.sort(key=lambda item: item[1])
-        unmatched = 0
+        for entry in (state.get("rounds") if isinstance(state.get("rounds"), list) else ()):
+            if not isinstance(entry, dict):
+                continue
+            rid = str(entry.get("round_id") or "").strip()
+            if not rid:
+                continue
+            round_ids.add(rid)
+            if isinstance(entry.get("defect_ids"), list) and entry["defect_ids"]:
+                refined_ids.add(rid)
         for defect in defects:
             drid = str(defect.get("round_id") or "").strip()
             if drid:
-                if drid not in round_order:
-                    round_order.append(drid)
+                round_ids.add(drid)
                 refined_ids.add(drid)
-                continue
-
-            evidence_fields = [
-                (defect.get(sk) or {}).get(f)
-                for sk in ("after", "before") if isinstance(defect.get(sk), dict)
-                for f in ("frame", "video", "run_dir")
-            ]
-            ev_toks = set(_extract_run_tokens(*evidence_fields))
-            matched = next((rid for rid in round_order if ev_toks & round_runs.get(rid, set())), None)
-            if not matched and round_dts:
-                ddt = _parse_iso_utc(defect.get("updated_at") or defect.get("created_at"))
-                if ddt is not None:
-                    tol = dt.timedelta(seconds=15)
-                    matched = next((rid for rid, rdt in round_dts if ddt <= rdt + tol), round_dts[-1][0])
-            if matched:
-                refined_ids.add(matched)
-            else:
-                unmatched += 1
-
-        total = len(round_order)
-        if not total:
-            return (0, 0)
-        if refined_ids:
-            refined = len(refined_ids)
-        elif unmatched > 0:
-            refined = min(total, unmatched)
-        else:
-            refined = 0
-        return (total, min(total, refined))
+        return (len(round_ids), len(refined_ids))
 
     @classmethod
     def _format_run_timestamp(cls, iso_str: str) -> str:
@@ -2179,7 +1801,7 @@ class SessionDiscovery:
             if "rounds_total" in stats:
                 r_tot, r_ref = int(stats.get("rounds_total") or 0), int(stats.get("rounds_refined") or 0)
             else:
-                r_tot, r_ref = self._infer_legacy_round_stats(emap, state, defects)
+                r_tot, r_ref = self._count_state_rounds(state, defects)
 
             dest = brief.get("destination") if isinstance(brief.get("destination"), dict) else {}
             q_folder = urllib.parse.quote(folder_id, safe="+-_.")

@@ -448,7 +448,7 @@ class ReportAndHubContractTests(unittest.TestCase):
             {"screen_id": "__entry__", "title": "Entry"},
             {"screen_id": "home", "title": "Home"},
             {"screen_id": "detail", "title": "Detail"},
-            {"screen_id": "orphan", "title": "Orphan"},
+            {"screen_id": "settings", "title": "Settings"},
         ]
         paths = [
             {
@@ -470,8 +470,9 @@ class ReportAndHubContractTests(unittest.TestCase):
                 "defects": [],
             },
             {
-                "path_id": "e4", "title": "Direct Orphan", "entry_screen": "orphan", "focus_screen": "orphan",
-                "direct_entry": True, "steps": [], "defects": [],
+                "path_id": "e4", "title": "Launch Settings", "entry_screen": "__entry__", "focus_screen": "settings",
+                "steps": [{"from_screen": "__entry__", "to_screen": "settings", "action": "Launch Settings"}],
+                "defects": [],
             },
         ]
         topology = GraphTopologyBuilder.build_topology(screens, paths, root_screen="__entry__")
@@ -702,30 +703,12 @@ class ReportAndHubContractTests(unittest.TestCase):
         finally:
             report_builder_mod.stop_server(runs_root, state_file=state_file)
 
-    def test_dagre_layout_avoids_node_intersections_fixes_disconnected_scc_virtual_entry_and_embeds_license(self) -> None:
+    def test_dagre_layout_avoids_node_intersections_preserves_entry_screen_and_embeds_license(self) -> None:
         import json
         import re
         from _autorefine.report import GraphTopologyBuilder, render_offline_html
 
-        # 1. Disconnected component c -> b ordered [entry, b, c] must produce only ONE direct_entry (entry -> c).
-        topo_disc = GraphTopologyBuilder.build_topology(
-            screens=[
-                {"screen_id": "entry", "title": "Entry"},
-                {"screen_id": "b", "title": "B"},
-                {"screen_id": "c", "title": "C"},
-            ],
-            paths=[
-                {
-                    "path_id": "p_cb", "title": "C to B", "entry_screen": "c", "focus_screen": "b",
-                    "steps": [{"from_screen": "c", "to_screen": "b", "action": "Go B"}], "defects": [],
-                }
-            ],
-            root_screen="entry",
-        )
-        direct_edges = [(e["from"], e["to"]) for e in topo_disc["edges"] if e["edge_kind"] == "direct_entry"]
-        self.assertEqual(direct_edges, [("entry", "c")], f"Expected single SCC source direct_entry, got {direct_edges}")
-
-        # 2. A real screen named 'entry' must NOT collapse into the permanent virtual entry root.
+        # 1. A real screen named 'entry' must NOT collapse into the permanent virtual entry root.
         tmp = make_temp_dir(self)
         sb = SessionBuilder(tmp)
         sdir = sb.paired_session("entry_collision")
@@ -740,15 +723,18 @@ class ReportAndHubContractTests(unittest.TestCase):
                 {"id": "e0", "kind": "launch", "from": "entry", "to": "s_entry", "status": "passed"},
             ],
         }
-        projected = GraphTopologyBuilder.project_v2_session(sdir, raw_map)
-        self.assertEqual(len(projected["screens"]), 2, f"Real screen 'entry' collapsed into virtual root: {projected['screens']}")
-        self.assertNotEqual(
-            projected["paths"][0]["entry_screen"],
-            projected["paths"][0]["focus_screen"],
-            "Launch edge collapsed into self-loop on screen named 'entry'",
-        )
+        write_json(os.path.join(sdir, "exploration_map.json"), raw_map)
+        rep = build_report(session_dir=sdir)
+        model_match = re.search(r"const MODEL = (\{.*?\});\n", read_text(rep["index_html"]))
+        self.assertIsNotNone(model_match)
+        assert model_match is not None
+        built_model = json.loads(model_match.group(1).replace("<\\/", "</"))
+        self.assertEqual(len(built_model["screens"]), 2, f"Real screen 'entry' collapsed into virtual root: {built_model['screens']}")
+        self.assertEqual(built_model["paths"][0]["entry_screen"], GraphTopologyBuilder.VIRTUAL_ROOT_SCREEN_ID)
+        self.assertEqual(built_model["paths"][0]["focus_screen"], "entry")
+        self.assertEqual(built_model["graph_topology"]["edges"][0]["edge_kind"], "transition")
 
-        # 3. Skip-layer graph c -> g must NOT pass through unrelated node f, and HTML must include MIT license notice.
+        # 2. Skip-layer graph c -> g must NOT pass through unrelated node f, and HTML must include MIT license notice.
         screens = [{"screen_id": s, "title": s.upper()} for s in ("entry", "a", "b", "c", "d", "e", "f", "g")]
         raw_links = [
             ("entry", "a"), ("a", "b"), ("b", "c"), ("c", "d"), ("d", "e"),
@@ -859,21 +845,27 @@ process.stdout.write(JSON.stringify({ hits }));
             f"ensure_running signaled unverified unrelated PID(s): {signaled_pids}",
         )
 
-        # 2. NEW-05: 1,100-node disconnected chain must succeed without RecursionError.
+        # 2. Large 1,100-node connected chain must build iteratively without recursion or direct_entry bridges.
         chain_screens = [{"screen_id": "entry", "title": "Entry"}] + [
             {"screen_id": f"n_{i}", "title": f"N {i}"} for i in range(1100)
         ]
         chain_paths = [
             {
-                "path_id": f"p_{i}", "title": f"{i}", "entry_screen": f"n_{i}", "focus_screen": f"n_{i + 1}",
-                "steps": [{"from_screen": f"n_{i}", "to_screen": f"n_{i + 1}", "action": "next"}], "defects": [],
-            }
-            for i in range(1099)
+                "path_id": "p_launch", "title": "launch", "entry_screen": "entry", "focus_screen": "n_0",
+                "steps": [{"from_screen": "entry", "to_screen": "n_0", "action": "launch"}], "defects": [],
+            },
+            *[
+                {
+                    "path_id": f"p_{i}", "title": f"{i}", "entry_screen": f"n_{i}", "focus_screen": f"n_{i + 1}",
+                    "steps": [{"from_screen": f"n_{i}", "to_screen": f"n_{i + 1}", "action": "next"}], "defects": [],
+                }
+                for i in range(1099)
+            ],
         ]
         chain_topo = GraphTopologyBuilder.build_topology(chain_screens, chain_paths, root_screen="entry")
-        direct_chain = [e for e in chain_topo["edges"] if e["edge_kind"] == "direct_entry"]
-        self.assertEqual(len(direct_chain), 1)
-        self.assertEqual(direct_chain[0]["to"], "n_0")
+        self.assertEqual(len(chain_topo["nodes"]), 1101)
+        self.assertEqual(len(chain_topo["edges"]), 1100)
+        self.assertFalse([e for e in chain_topo["edges"] if e["edge_kind"] == "direct_entry"])
 
         # 3. NEW-04: reciprocal transitions b -> d and d -> b must NOT collapse onto reversed-identical points.
         rec_screens = [{"screen_id": s, "title": s.upper()} for s in ("root", "a", "b", "c", "d", "e", "f")]

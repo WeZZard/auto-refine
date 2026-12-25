@@ -1412,9 +1412,6 @@
   .map-legend-swatch.solid {
     background: var(--ink-secondary);
   }
-  .map-legend-swatch.direct {
-    background: repeating-linear-gradient(90deg, var(--ink-secondary) 0 5px, transparent 5px 8px);
-  }
   .map-legend-swatch.ret {
     background: repeating-linear-gradient(90deg, var(--return-edge) 0 2.5px, transparent 2.5px 5px);
   }

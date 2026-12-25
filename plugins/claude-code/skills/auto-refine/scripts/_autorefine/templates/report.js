@@ -1356,10 +1356,7 @@
     if (titleEl) titleEl.textContent = String(np.title || np.screen_id);
     if (metaEl) {
       const dotCls = dCnt > 0 ? 'passed' : '';
-      const directMeta = (activePath && activePath.direct_entry)
-        ? '<span class="meta-sep">&middot;</span><span>Direct Entry</span>'
-        : '';
-      metaEl.innerHTML = `<span class="status-pill"><span class="status-dot ${dotCls}"></span>${esc(dLabel)}</span><span class="meta-sep">&middot;</span><span>${esc(pLabel)}</span>${directMeta}`;
+      metaEl.innerHTML = `<span class="status-pill"><span class="status-dot ${dotCls}"></span>${esc(dLabel)}</span><span class="meta-sep">&middot;</span><span>${esc(pLabel)}</span>`;
     }
     if (pathEl) {
       pathEl.textContent = activePath ? (activePath.title || activePath.path_id) : (activePid || 'No associated path');
@@ -1431,10 +1428,6 @@
         if (st.from_screen) activeScreens.add(st.from_screen);
         if (st.to_screen) activeScreens.add(st.to_screen);
       });
-      const hasVisibleBridge = (layout.edges || []).some(e =>
-        e.edge_kind === 'direct_entry' && (e.path_ids || []).includes(selPath.path_id)
-      );
-      if (hasVisibleBridge && MODEL.root_screen) activeScreens.add(MODEL.root_screen);
     }
 
     let inner = `
@@ -1444,12 +1437,6 @@
         </marker>
         <marker id="map-arrow-active" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
           <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--route)" />
-        </marker>
-        <marker id="map-arrow-direct" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-          <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="var(--surface)" stroke="var(--ink-tertiary)" stroke-width="1.3" />
-        </marker>
-        <marker id="map-arrow-direct-active" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
-          <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="var(--surface)" stroke="var(--route)" stroke-width="1.5" />
         </marker>
         <marker id="map-arrow-return" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse">
           <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--return-edge)" />
@@ -1479,12 +1466,8 @@
         stroke = isAct ? 'var(--route)' : 'var(--return-edge)';
         dash = ' stroke-dasharray="2.5 3.5"';
         marker = isAct ? 'url(#map-arrow-return-active)' : 'url(#map-arrow-return)';
-      } else if (kind === 'direct_entry') {
-        stroke = isAct ? 'var(--route)' : 'var(--ink-tertiary)';
-        dash = ' stroke-dasharray="7 4"';
-        marker = isAct ? 'url(#map-arrow-direct-active)' : 'url(#map-arrow-direct)';
       }
-      const sw = isAct ? '2' : (kind === 'direct_entry' ? '1.35' : '1.2');
+      const sw = isAct ? '2' : '1.2';
       const titleTag = e.action ? `<title>${esc(e.action)}</title>` : '';
       return `<path class="map-edge map-edge-${esc(kind)}" data-edge-kind="${esc(kind)}" d="${d}" fill="none" stroke="${stroke}" stroke-width="${sw}"${dash} marker-end="${marker}">${titleTag}</path>`;
     };
@@ -2435,8 +2418,7 @@
       if (!p) subEl.textContent = 'No active path';
       else if (ctx.fromIssuesMode) subEl.textContent = `Path: ${p.title}`;
       else {
-        const prefix = p.direct_entry ? 'Direct Entry · ' : '';
-        subEl.textContent = `${prefix}${(p.steps || []).length} steps · Entry: ${p.entry_screen || MODEL.root_screen || 'root'}`;
+        subEl.textContent = `${(p.steps || []).length} steps · Entry: ${p.entry_screen || MODEL.root_screen || 'root'}`;
       }
     }
     if (!p || !(p.steps || []).length) {
@@ -2586,7 +2568,6 @@
               ${durTxt ? `<span class="meta-sep">&middot;</span><span>${esc(durTxt)}</span>` : ''}
               ${p ? `<span class="meta-sep">&middot;</span><span>${esc(p.priority)}</span><span class="meta-sep">&middot;</span><span class="mono">${esc(p.path_id)}</span><span class="meta-sep">&middot;</span><span>Entry: <span class="mono">${esc(p.entry_screen || MODEL.root_screen || 'root')}</span></span>` : ''}
               ${(p && p.focus_screen && p.focus_screen !== p.entry_screen) ? `<span class="meta-sep">&middot;</span><span>Scene: <span class="mono">${esc(p.focus_screen)}</span></span>` : ''}
-              ${(p && p.direct_entry) ? `<span class="meta-sep">&middot;</span><span class="status-pill">Direct Entry</span>` : ''}
             </div>
           </div>
 
@@ -2651,7 +2632,6 @@
               <span class="meta-sep">&middot;</span>
               <span>Entry: <span class="mono">${esc(p.entry_screen || MODEL.root_screen || 'root')}</span></span>
               ${p.focus_screen && p.focus_screen !== p.entry_screen ? `<span class="meta-sep">&middot;</span><span>Scene: <span class="mono">${esc(p.focus_screen)}</span></span>` : ''}
-              ${p.direct_entry ? `<span class="meta-sep">&middot;</span><span class="status-pill">Direct Entry</span>` : ''}
             </div>
           </div>
 

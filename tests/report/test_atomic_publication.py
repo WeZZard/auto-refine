@@ -114,10 +114,6 @@ class ReportAtomicPublicationTests(unittest.TestCase):
         self.assertFalse([f for f in os.listdir(report_dir) if f.endswith(".tmp")])
 
     def test_reconstruct_rounds_does_not_mutate_caller_packaged_paths_in_place(self) -> None:
-        tmp = make_temp_dir(self)
-        sb = SessionBuilder(tmp)
-        sdir = sb.paired_session("session", destination_name="RoundDemo", destination_platform="macOS")
-
         packaged_paths = [
             {
                 "path_id": "e0",
@@ -132,22 +128,23 @@ class ReportAtomicPublicationTests(unittest.TestCase):
                         "round_id": "round_01",
                     }
                 ],
-            }
+            },
+            {
+                "path_id": "e1",
+                "title": "Open Settings",
+                "status": "passed",
+                "defects": [],
+            },
         ]
         snapshot_before = copy.deepcopy(packaged_paths)
-        raw_map = {
-            "rounds": [{"round_id": "round_01", "wave": 1, "status": "pass", "path_ids": ["e0"]}],
-            "paths": [
-                {
-                    "path_id": "e0",
-                    "defects": [{"defect_id": "d1", "round_id": "round_01"}],
-                }
-            ],
+        state_data = {
+            "rounds": [{"round_id": "round_01", "wave": 1, "edge_id": "e0", "status": "pass"}],
         }
 
-        enriched_paths, rounds, explicit = ReportBuilder.reconstruct_rounds_and_enrich(sdir, raw_map, packaged_paths)
-        self.assertTrue(explicit)
+        enriched_paths, rounds = ReportBuilder.build_rounds_and_enrich(packaged_paths, state_data=state_data)
         self.assertEqual(len(rounds), 1)
+        self.assertEqual(rounds[0]["path_ids"], ["e0"])
+        self.assertEqual(rounds[0]["primary_path_id"], "e0")
         self.assertEqual(packaged_paths, snapshot_before)
         self.assertEqual(enriched_paths[0]["defects"][0]["round_index"], 1)
         self.assertEqual(enriched_paths[0]["defects"][0]["round_label"], "Round 1")
