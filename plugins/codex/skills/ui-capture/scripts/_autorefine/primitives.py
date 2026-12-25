@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import errno
 import fcntl
 import hashlib
 import json
@@ -13,7 +14,7 @@ import struct
 import subprocess
 import tempfile
 import threading
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from typing import Any, Iterator
 from zoneinfo import ZoneInfo
 
@@ -39,8 +40,36 @@ def load_json(path: str) -> dict[str, Any]:
     return data
 
 
+_UNSUPPORTED_FSYNC_ERRNOS = frozenset(
+    code for code in (
+        getattr(errno, "EINVAL", None),
+        getattr(errno, "ENOTSUP", None),
+        getattr(errno, "EOPNOTSUPP", None),
+        getattr(errno, "ENOSYS", None),
+    )
+    if isinstance(code, int)
+)
+
+
+def fsync_dir(dir_path: str) -> None:
+    """Flush directory metadata to stable storage, ignoring only unsupported-fsync filesystem errnos."""
+    try:
+        fd = os.open(dir_path, os.O_RDONLY)
+    except OSError as exc:
+        if exc.errno in (getattr(errno, "EINVAL", 22), getattr(errno, "EISDIR", 21)):
+            return
+        raise
+    try:
+        os.fsync(fd)
+    except OSError as exc:
+        if exc.errno not in _UNSUPPORTED_FSYNC_ERRNOS:
+            raise
+    finally:
+        os.close(fd)
+
+
 def atomic_write_bytes(path: str, data: bytes) -> str:
-    """Atomically write raw bytes using a unique sibling temporary file and `os.replace`."""
+    """Durably and atomically write raw bytes using a unique sibling temporary file, `fsync`, and `os.replace`."""
     abs_path = _ensure_parent_dir(path)
     parent = os.path.dirname(abs_path)
     base = os.path.basename(abs_path)
@@ -51,7 +80,10 @@ def atomic_write_bytes(path: str, data: bytes) -> str:
         ) as fh:
             tmp_path = fh.name
             fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
         os.replace(tmp_path, abs_path)
+        fsync_dir(parent)
         return abs_path
     except BaseException:
         if tmp_path and os.path.lexists(tmp_path):
@@ -76,22 +108,43 @@ def save_json(path: str, payload: dict[str, Any]) -> None:
 _FILE_LOCK_REGISTRY_GUARD = threading.Lock()
 _FILE_LOCK_REGISTRY: dict[str, threading.RLock] = {}
 _FILE_LOCK_THREAD_STATE = threading.local()
+_ACTIVE_LOCK_FDS: set[int] = set()
+
+
+def _acquire_file_lock_fork_guard() -> None:
+    _FILE_LOCK_REGISTRY_GUARD.acquire()
+
+
+def _release_file_lock_fork_guard() -> None:
+    _FILE_LOCK_REGISTRY_GUARD.release()
 
 
 def _reset_file_lock_state_after_fork() -> None:
-    global _FILE_LOCK_REGISTRY_GUARD, _FILE_LOCK_REGISTRY, _FILE_LOCK_THREAD_STATE
+    global _FILE_LOCK_REGISTRY_GUARD, _FILE_LOCK_REGISTRY, _FILE_LOCK_THREAD_STATE, _ACTIVE_LOCK_FDS
+    inherited_fds = list(_ACTIVE_LOCK_FDS)
+    _ACTIVE_LOCK_FDS = set()
+    # Close inherited lock descriptors in the child WITHOUT calling LOCK_UN so the parent's flock stays held.
+    for fd in inherited_fds:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
     _FILE_LOCK_REGISTRY_GUARD = threading.Lock()
     _FILE_LOCK_REGISTRY = {}
     _FILE_LOCK_THREAD_STATE = threading.local()
 
 
 if hasattr(os, "register_at_fork"):
-    os.register_at_fork(after_in_child=_reset_file_lock_state_after_fork)
+    os.register_at_fork(
+        before=_acquire_file_lock_fork_guard,
+        after_in_parent=_release_file_lock_fork_guard,
+        after_in_child=_reset_file_lock_state_after_fork,
+    )
 
 
 @contextmanager
 def locked_file(target_path: str) -> Iterator[None]:
-    """Serialize concurrent read-modify-write operations on `target_path` across threads and processes (re-entrant per thread)."""
+    """Serialize concurrent read-modify-write operations on `target_path` across threads and processes (re-entrant per thread, fork-safe)."""
     lock_path = f"{_ensure_parent_dir(target_path)}.lock"
     lock_key = os.path.realpath(lock_path)
     with _FILE_LOCK_REGISTRY_GUARD:
@@ -105,24 +158,75 @@ def locked_file(target_path: str) -> Iterator[None]:
         depths = {}
         _FILE_LOCK_THREAD_STATE.depths = depths
 
-    with thread_lock:
+    owner_pid = os.getpid()
+    thread_lock.acquire()
+    try:
         depth = depths.get(lock_key, 0)
         if depth > 0:
             depths[lock_key] = depth + 1
             try:
                 yield
             finally:
-                depths[lock_key] = depth
+                if os.getpid() == owner_pid:
+                    depths[lock_key] = depth
             return
 
-        with open(lock_path, "a+", encoding="utf-8") as lfh:
-            fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
+        fd = -1
+        locked = False
+        try:
+            with _FILE_LOCK_REGISTRY_GUARD:
+                fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o666)
+                _ACTIVE_LOCK_FDS.add(fd)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            locked = True
             depths[lock_key] = 1
-            try:
-                yield
-            finally:
-                depths.pop(lock_key, None)
-                fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
+            yield
+        finally:
+            if os.getpid() == owner_pid:
+                if locked:
+                    depths.pop(lock_key, None)
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                    except OSError:
+                        pass
+                if fd >= 0:
+                    fd_to_close = fd
+                    fd = -1
+                    with _FILE_LOCK_REGISTRY_GUARD:
+                        _ACTIVE_LOCK_FDS.discard(fd_to_close)
+                        os.close(fd_to_close)
+    finally:
+        if os.getpid() == owner_pid:
+            thread_lock.release()
+
+
+@contextmanager
+def locked_files(*target_paths: str) -> Iterator[None]:
+    """Acquire multiple `locked_file` locks in one deterministic global canonical order to prevent AB-BA deadlocks."""
+    by_key: dict[str, str] = {}
+    for raw in target_paths:
+        if not raw:
+            continue
+        lock_key = os.path.realpath(f"{_ensure_parent_dir(raw)}.lock")
+        by_key.setdefault(lock_key, raw)
+    with ExitStack() as stack:
+        for key in sorted(by_key):
+            stack.enter_context(locked_file(by_key[key]))
+        yield
+
+
+@contextmanager
+def session_admission_lock(session_dir: str) -> Iterator[None]:
+    """Serialize session directory reservation, bootstrap marker admission, and rollback without polluting `runs_root`."""
+    abs_dir = os.path.abspath(session_dir)
+    parent = os.path.dirname(abs_dir)
+    canonical_parent = os.path.realpath(parent) if os.path.exists(parent) else parent
+    canonical_target = os.path.join(canonical_parent, os.path.basename(abs_dir))
+    lock_root = os.path.join(tempfile.gettempdir(), "autorefine-session-locks")
+    os.makedirs(lock_root, exist_ok=True)
+    lock_target = os.path.join(lock_root, sha256_text(canonical_target)[:32])
+    with locked_file(lock_target):
+        yield
 
 
 def assert_within_real_root(real_root: str, candidate_path: str) -> str:
@@ -313,8 +417,11 @@ def slug_variants(raw: Any) -> list[str]:
     return list(dict.fromkeys(x for x in (val, hyph, hyph.replace("-", "_")) if x))
 
 
-def format_session_id(task: str, product: str, platform: str, tz_name: str = "UTC") -> str:
-    base_dt, tz_clean = dt.datetime.now(dt.timezone.utc), tz_name.strip()
+def format_session_id(
+    task: str, product: str, platform: str, tz_name: str = "UTC", *, now: dt.datetime | None = None
+) -> str:
+    base_dt = now.astimezone(dt.timezone.utc) if now is not None else dt.datetime.now(dt.timezone.utc)
+    tz_clean = tz_name.strip()
     stamp = (
         base_dt.strftime("%Y%m%dT%H%M%SZ")
         if tz_clean.upper() in ("UTC", "Z", "ETC/UTC")
@@ -326,7 +433,9 @@ def format_session_id(task: str, product: str, platform: str, tz_name: str = "UT
 _format_session_id = format_session_id
 
 
-def reserve_new_session_dir(runs_root: str, base_session_id: str) -> tuple[str, str]:
+def reserve_new_session_dir(
+    runs_root: str, base_session_id: str, *, bootstrap_marker: bool = False
+) -> tuple[str, str]:
     """Atomically reserve a brand-new exclusive session directory under `runs_root`."""
     root_abs = os.path.abspath(runs_root)
     os.makedirs(root_abs, exist_ok=True)
@@ -334,11 +443,17 @@ def reserve_new_session_dir(runs_root: str, base_session_id: str) -> tuple[str, 
     while True:
         cand_id = base_session_id if suffix == 0 else f"{base_session_id}-{suffix + 1}"
         cand_dir = os.path.abspath(os.path.join(root_abs, cand_id))
-        try:
-            os.makedirs(cand_dir, exist_ok=False)
+        with session_admission_lock(cand_dir):
+            try:
+                os.makedirs(cand_dir, exist_ok=False)
+            except FileExistsError:
+                suffix += 1
+                continue
+            if bootstrap_marker:
+                marker_path = os.path.join(cand_dir, BOOTSTRAP_MARKER_NAME)
+                with open(marker_path, "w", encoding="utf-8") as fh:
+                    fh.write(f"pid={os.getpid()}\n")
             return (cand_id, cand_dir)
-        except FileExistsError:
-            suffix += 1
 
 
 def _allocate_next_run_dir(session_dir: str) -> tuple[int, str]:
@@ -382,21 +497,38 @@ def ensure_auto_refine_gitignore(path: str) -> str | None:
     return gitignore_path
 
 
+BOOTSTRAP_MARKER_NAME = ".bootstrapping"
+
+
 def allocate_session_and_run(
     runs_root: str, task: str = "playtest", product: str = "app", platform: str = "ios",
     tz_name: str = "UTC", session_id: str | None = None, session_dir: str | None = None, device: str = "",
+    *, allow_bootstrapping: bool = False,
 ) -> dict[str, Any]:
-    """Initialize a session directory (if needed) and allocate its next `run-N` directory."""
-    resolved_session = os.path.abspath(session_dir) if session_dir else os.path.abspath(
-        os.path.join(runs_root, session_id or _format_session_id(task, product, platform, tz_name))
-    )
-    resolved_id = os.path.basename(resolved_session) if session_dir else (session_id or os.path.basename(resolved_session))
-    ensure_auto_refine_gitignore(resolved_session)
-    run_index, run_dir = _allocate_next_run_dir(resolved_session)
-    manifest: dict[str, Any] = {
-        "session_id": resolved_id, "session_dir": resolved_session, "run_index": run_index, "run_dir": run_dir,
-        "task": task, "product": product, "platform": platform, "device": device, "udid": device,
-        "created_at_utc": utc_now_iso(), "cases": [],
-    }
-    save_json(os.path.join(run_dir, "run_manifest.json"), manifest)
-    return manifest
+    """Allocate the next `run-N` directory, reserving an exclusive new session directory unless explicitly joining one."""
+    explicit_join = bool(session_dir or session_id)
+    if session_dir:
+        resolved_session = os.path.abspath(session_dir)
+        resolved_id = os.path.basename(resolved_session)
+    elif session_id:
+        resolved_id = session_id
+        resolved_session = os.path.abspath(os.path.join(runs_root, session_id))
+    else:
+        resolved_id, resolved_session = reserve_new_session_dir(
+            runs_root, _format_session_id(task, product, platform, tz_name)
+        )
+    with session_admission_lock(resolved_session):
+        if explicit_join and not allow_bootstrapping and os.path.exists(os.path.join(resolved_session, BOOTSTRAP_MARKER_NAME)):
+            raise RuntimeError(
+                f"Session directory '{resolved_session}' is still bootstrapping; "
+                "wait for bootstrap to commit before joining it."
+            )
+        ensure_auto_refine_gitignore(resolved_session)
+        run_index, run_dir = _allocate_next_run_dir(resolved_session)
+        manifest: dict[str, Any] = {
+            "session_id": resolved_id, "session_dir": resolved_session, "run_index": run_index, "run_dir": run_dir,
+            "task": task, "product": product, "platform": platform, "device": device, "udid": device,
+            "created_at_utc": utc_now_iso(), "cases": [],
+        }
+        save_json(os.path.join(run_dir, "run_manifest.json"), manifest)
+        return manifest

@@ -303,6 +303,310 @@ class SourceLockTests(unittest.TestCase):
             "Capability check clobbered concurrent source lock update in brief.json",
         )
 
+    def test_brief_source_change_clears_lock_metadata_and_cli_lock_handles_mixed_urls_and_capability_signatures(self) -> None:
+        import argparse
+        from _autorefine.session import SourceLocker, _brief_cmd_lock_source, init_or_update_brief
+
+        sdir = self.builder.path("session_src_sync")
+        brief_path = os.path.join(sdir, "brief.json")
+        proto_a = write_text(self.builder.path("proto_sync", "a.html"), "<p>A</p>")
+        proto_c = write_text(self.builder.path("proto_sync", "c.html"), "<p>C</p>")
+
+        # 1. H-09: changing source_paths from A to C must clear stale locked_path/entry_path/sha256 in brief.json.
+        init_or_update_brief(
+            brief_path,
+            source_kind="prototype",
+            source_paths=[proto_a],
+            destination_name="Demo",
+            project_path=self.tmp,
+            destination_platform="macOS",
+        )
+        SourceLocker(sdir).lock_and_update_brief([proto_a], brief_path=brief_path, kind="prototype", self_reference=False)
+        self.assertIsNotNone(read_json(brief_path)["source"].get("sha256"))
+
+        init_or_update_brief(brief_path, source_paths=[proto_c])
+        brief_after_switch = read_json(brief_path)
+        self.assertIsNone(
+            brief_after_switch["source"].get("sha256"),
+            "Changing source_paths kept stale sha256 from previous source",
+        )
+        self.assertIsNone(brief_after_switch["source"].get("locked_path"))
+
+        # 2. M-09: `session lock-source` CLI with mixed local + remote URL in brief.json must succeed and keep URL.
+        sdir_mix = self.builder.path("session_cli_mix")
+        brief_mix = os.path.join(sdir_mix, "brief.json")
+        remote_url = "https://example.com/live-proto"
+        init_or_update_brief(
+            brief_mix,
+            source_kind="prototype",
+            source_paths=[proto_a, remote_url],
+            destination_name="Demo",
+            project_path=self.tmp,
+            destination_platform="macOS",
+        )
+        rc = _brief_cmd_lock_source(
+            argparse.Namespace(
+                session_dir=sdir_mix, source_path=[], kind=None,
+                self_reference=False, git_commit=None, force=False,
+            )
+        )
+        self.assertEqual(rc, 0)
+        mixed_after = read_json(brief_mix)
+        self.assertIn(remote_url, mixed_after["source"].get("paths") or [])
+        self.assertIsNotNone(mixed_after["source"].get("sha256"))
+
+        # 3. M-10: updating only instructions on a locked prototype must NOT clear capabilities,
+        #    while changing destination.project_path MUST clear capabilities.
+        mixed_after["capabilities"] = {"ready": True, "verified": True}
+        session_intake.save_json(brief_mix, mixed_after)
+        init_or_update_brief(brief_mix, instructions=["Add another polish instruction."])
+        self.assertIsNotNone(
+            read_json(brief_mix).get("capabilities"),
+            "Instruction-only update unexpectedly invalidated capabilities on locked prototype",
+        )
+        other_proj = self.builder.path("other_project_root")
+        os.makedirs(other_proj, exist_ok=True)
+        init_or_update_brief(brief_mix, project_path=other_proj)
+        self.assertIsNone(
+            read_json(brief_mix).get("capabilities"),
+            "Changing destination.project_path failed to invalidate capabilities",
+        )
+
+    def test_source_lock_deduplicates_paths_keeps_explicit_urls_uses_staged_membership_and_guards_probe_authority(self) -> None:
+        import argparse
+        from _autorefine.session import (
+            BaselineStore,
+            SourceLocker,
+            _brief_cmd_check_capabilities,
+            _brief_cmd_lock_source,
+            bank_baseline,
+            init_or_update_brief,
+        )
+
+        # 1. NEW-03: duplicate path variants in lock_and_update_brief must deduplicate identically in manifest & brief so bank succeeds.
+        proj = self.builder.path("dedup_proj")
+        os.makedirs(proj, exist_ok=True)
+        sdir_dup = self.builder.path("dedup_proj", ".auto-refine", "runs", "s_dup")
+        os.makedirs(sdir_dup, exist_ok=True)
+        brief_dup = os.path.join(sdir_dup, "brief.json")
+        proto_idx = write_text(self.builder.path("dedup_proto", "index.html"), "<p>Idx</p>")
+        proto_dup_variant = os.path.join(os.path.dirname(proto_idx), ".", "index.html")
+        init_or_update_brief(
+            brief_dup, source_kind="prototype", source_paths=[proto_idx],
+            destination_name="Dedup", project_path=proj, destination_target="DedupMac", destination_platform="macOS",
+        )
+        SourceLocker(sdir_dup).lock_and_update_brief(
+            [proto_idx, proto_dup_variant], brief_path=brief_dup, kind="prototype", self_reference=False
+        )
+        banked = bank_baseline(sdir_dup, read_json(brief_dup), completed=True)
+        self.assertTrue(banked["completed"])
+
+        # 2. M-09: explicit new remote URL passed to `session lock-source` on local-only brief must be preserved.
+        new_url = "https://example.org/new-explicit-ref"
+        rc_url = _brief_cmd_lock_source(
+            argparse.Namespace(
+                session_dir=sdir_dup, source_path=[proto_idx, new_url], kind=None,
+                self_reference=False, git_commit=None, force=True,
+            )
+        )
+        self.assertEqual(rc_url, 0)
+        self.assertIn(new_url, read_json(brief_dup)["source"].get("paths") or [])
+
+        # 3. H-09: switching source_paths clears/invalidates lock_manifest.json, and corrupt/mismatched manifest fails banking.
+        proto_other = write_text(self.builder.path("dedup_proto", "other.html"), "<p>Other</p>")
+        init_or_update_brief(brief_dup, source_paths=[proto_other])
+        lock_manifest_path = os.path.join(sdir_dup, "source", "lock_manifest.json")
+        self.assertFalse(
+            os.path.isfile(lock_manifest_path) and not read_json(lock_manifest_path).get("invalidated"),
+            "Switching source_paths left stale active lock_manifest.json on disk",
+        )
+        write_text(lock_manifest_path, "{corrupt json")
+        with self.assertRaises(ValueError):
+            bank_baseline(sdir_dup, read_json(brief_dup), completed=True)
+
+        # 4. M-11: provenance enumeration must come from staged tree, not live directory mutated after staging.
+        sdir_stage = self.builder.path("session_stage_mem")
+        live_dir = self.builder.path("live_proto_dir")
+        file_a = write_text(os.path.join(live_dir, "a.html"), "<p>A</p>")
+        real_stage = SourceLocker._stage_paths_into
+        mutated_live = {"done": False}
+
+        def _swap_live_dir_after_stage(self_locker: SourceLocker, abs_paths: list[str], tmp_snap: str):
+            res = real_stage(self_locker, abs_paths, tmp_snap)
+            if not mutated_live["done"]:
+                mutated_live["done"] = True
+                os.unlink(file_a)
+                write_text(os.path.join(live_dir, "b.html"), "<p>B</p>")
+            return res
+
+        with mock.patch.object(SourceLocker, "_stage_paths_into", autospec=True, side_effect=_swap_live_dir_after_stage):
+            meta = SourceLocker(sdir_stage).lock(live_dir, kind="prototype")
+        recorded_names = [os.path.basename(e["path"]) for e in (meta.get("vcs_standalone_files") or [])]
+        self.assertEqual(recorded_names, ["a.html"], f"Provenance enumerated live dir instead of staged snapshot: {recorded_names}")
+
+        # 5. Late preliminary capability probe must NOT overwrite an authoritative live doctor failure
+        #    (realistic failed live doctor has ready=False, verified=False, preliminary=False).
+        sdir_cap = self.builder.path("session_cap_auth")
+        brief_cap = os.path.join(sdir_cap, "brief.json")
+        init_or_update_brief(
+            brief_cap, source_kind="prototype", source_paths=[proto_idx],
+            destination_name="CapAuth", project_path=proj, destination_platform="macOS",
+        )
+
+        def _slow_prelim(*_a: object, **_kw: object) -> dict[str, object]:
+            # Meanwhile a real failed live doctor finishes with ready=False, verified=False, preliminary=False.
+            cur = read_json(brief_cap)
+            cur["capabilities"] = {
+                "ready": False, "verified": False, "preliminary": False,
+                "checked_at": "2099-01-01T00:00:00Z", "reasons": ["live doctor failed"],
+            }
+            session_intake.save_json(brief_cap, cur)
+            return {"ready": True, "verified": False, "preliminary": True, "checked_at": "2026-01-01T00:00:00Z"}
+
+        with mock.patch.object(session_intake, "check_session_capabilities", side_effect=_slow_prelim):
+            rc_cap = _brief_cmd_check_capabilities(
+                argparse.Namespace(
+                    session_dir=sdir_cap, brief=brief_cap, workspace_dir=proj,
+                    skip_live_doctor=True, source_driver="web", destination_driver="macos",
+                )
+            )
+        self.assertEqual(rc_cap, 2)
+        self.assertFalse(
+            read_json(brief_cap)["capabilities"]["ready"],
+            "Late preliminary capability check overwrote realistic failed live doctor (ready=False, verified=False, preliminary=False)",
+        )
+
+    def test_source_selection_faults_entry_path_validation_no_brief_urls_and_staged_provenance(self) -> None:
+        import argparse
+        from unittest import mock
+        from _autorefine import primitives, session as session_mod
+        from _autorefine.session import (
+            BaselineStore,
+            SourceLocker,
+            _brief_cmd_lock_source,
+            bank_baseline,
+            init_or_update_brief,
+        )
+
+        proj = self.builder.path("proj_h9_m9_m11")
+        os.makedirs(proj, exist_ok=True)
+        proto_a = write_text(self.builder.path("protos_h9", "a.html"), "<h1>A</h1>")
+        proto_b = write_text(self.builder.path("protos_h9", "b.html"), "<h1>B</h1>")
+
+        # 1. Failing lock_manifest.json invalidation during init_or_update_brief must NOT leave brief=B and manifest=A.
+        sdir_inv = self.builder.path("s_inv_fail")
+        brief_inv = os.path.join(sdir_inv, "brief.json")
+        init_or_update_brief(
+            brief_inv, source_kind="prototype", source_paths=[proto_a],
+            destination_name="InvApp", project_path=proj, destination_platform="macOS",
+        )
+        SourceLocker(sdir_inv).lock_and_update_brief([proto_a], brief_path=brief_inv, kind="prototype")
+        lock_inv = os.path.join(sdir_inv, "source", "lock_manifest.json")
+        real_save_json = session_mod.save_json
+
+        def _fail_lock_invalidation(path: str, payload: object) -> None:
+            if os.path.abspath(path) == os.path.abspath(lock_inv):
+                raise OSError("simulated invalidation I/O failure")
+            real_save_json(path, payload)
+
+        with mock.patch.object(session_mod, "save_json", side_effect=_fail_lock_invalidation):
+            with self.assertRaises(OSError):
+                init_or_update_brief(brief_inv, source_paths=[proto_b])
+        # brief.json must still select proto_a (no contradictory brief=B / lock=A state).
+        self.assertEqual(read_json(brief_inv)["source"]["paths"], [os.path.abspath(proto_a)])
+
+        # 2. Forced relock where brief.json replacement succeeds but post-replace fsync_dir fails
+        #    must NOT roll back lock_manifest.json to proto_a while brief.json stays on proto_b.
+        sdir_fs = self.builder.path("s_fsync_fail")
+        brief_fs = os.path.join(sdir_fs, "brief.json")
+        init_or_update_brief(
+            brief_fs, source_kind="prototype", source_paths=[proto_a],
+            destination_name="FsApp", project_path=proj, destination_platform="macOS",
+        )
+        SourceLocker(sdir_fs).lock_and_update_brief([proto_a], brief_path=brief_fs, kind="prototype")
+        real_fsync_dir = primitives.fsync_dir
+        fsync_failed = {"done": False}
+
+        def _fail_fsync_on_brief_save(dir_path: str) -> None:
+            if (
+                not fsync_failed["done"]
+                and os.path.abspath(dir_path) == os.path.abspath(sdir_fs)
+                and read_json(brief_fs)["source"]["paths"] == [os.path.abspath(proto_b)]
+            ):
+                fsync_failed["done"] = True
+                raise OSError("simulated post-replace fsync_dir failure")
+            real_fsync_dir(dir_path)
+
+        with mock.patch.object(primitives, "fsync_dir", side_effect=_fail_fsync_on_brief_save):
+            with self.assertRaises(OSError):
+                SourceLocker(sdir_fs).lock_and_update_brief([proto_b], brief_path=brief_fs, kind="prototype", force=True)
+        self.assertTrue(fsync_failed["done"])
+        brief_after = read_json(brief_fs)
+        lock_after = read_json(os.path.join(sdir_fs, "source", "lock_manifest.json"))
+        self.assertEqual(
+            brief_after["source"]["sha256"],
+            lock_after["sha256"],
+            "Post-replace fsync failure rolled back lock_manifest.json while committed brief.json pointed to the new source",
+        )
+
+        # 3. Contradictory entry_path in lock_manifest.json (matching sha256 & entry_rel) must be rejected by bank_baseline.
+        sdir_ep = self.builder.path("s_bad_entry_path")
+        brief_ep = os.path.join(sdir_ep, "brief.json")
+        init_or_update_brief(
+            brief_ep, source_kind="prototype", source_paths=[proto_a],
+            destination_name="EpApp", project_path=proj, destination_platform="macOS",
+        )
+        SourceLocker(sdir_ep).lock_and_update_brief([proto_a], brief_path=brief_ep, kind="prototype")
+        lm_ep = os.path.join(sdir_ep, "source", "lock_manifest.json")
+        lm_data = read_json(lm_ep)
+        lm_data["entry_path"] = proto_b
+        session_mod.save_json(lm_ep, lm_data)
+        with self.assertRaises(ValueError):
+            bank_baseline(sdir_ep, read_json(brief_ep), completed=True)
+
+        # 4. lock-source CLI without an existing brief.json must preserve explicit remote URLs in both manifests.
+        sdir_url = self.builder.path("s_no_brief_url")
+        os.makedirs(sdir_url, exist_ok=True)
+        rc_url = _brief_cmd_lock_source(
+            argparse.Namespace(
+                session_dir=sdir_url,
+                source_path=[proto_a, "https://example.org/ref"],
+                kind="prototype",
+                self_reference=False,
+                git_commit=None,
+                force=False,
+            )
+        )
+        self.assertEqual(rc_url, 0)
+        lm_url = read_json(os.path.join(sdir_url, "source", "lock_manifest.json"))
+        man_url = read_json(os.path.join(sdir_url, "manifest.json"))
+        self.assertIn("https://example.org/ref", lm_url.get("remote_urls") or [])
+        self.assertIn("https://example.org/ref", man_url.get("source_urls") or [])
+
+        # 5. Staged provenance must survive live file deletion AND include auto-staged HTML dependencies (style.css).
+        html_dir = self.builder.path("html_with_css")
+        css_file = write_text(os.path.join(html_dir, "style.css"), "body { color: red; }\n")
+        idx_file = write_text(os.path.join(html_dir, "index.html"), '<link rel="stylesheet" href="style.css"><p>Hi</p>')
+        sdir_css = self.builder.path("s_html_css")
+        meta_css = SourceLocker(sdir_css).lock(idx_file, kind="prototype")
+        prov_names = sorted(os.path.basename(e["path"]) for e in (meta_css.get("vcs_standalone_files") or []))
+        self.assertEqual(prov_names, ["index.html", "style.css"], f"Auto-staged HTML CSS dependency omitted from provenance: {prov_names}")
+
+        ephemeral_src = write_text(self.builder.path("ephemeral_src", "gone.html"), "<p>Gone</p>")
+        sdir_gone = self.builder.path("s_live_deleted")
+        real_stage = SourceLocker._stage_paths_into
+
+        def _delete_live_after_stage(self_locker: SourceLocker, abs_paths: list[str], tmp_snap: str):
+            res = real_stage(self_locker, abs_paths, tmp_snap)
+            if os.path.exists(ephemeral_src):
+                os.unlink(ephemeral_src)
+            return res
+
+        with mock.patch.object(SourceLocker, "_stage_paths_into", autospec=True, side_effect=_delete_live_after_stage):
+            meta_gone = SourceLocker(sdir_gone).lock(ephemeral_src, kind="prototype")
+        gone_names = [os.path.basename(e["path"]) for e in (meta_gone.get("vcs_standalone_files") or [])]
+        self.assertEqual(gone_names, ["gone.html"], f"Deleted live source dropped staged provenance: {gone_names}")
+
 
 if __name__ == "__main__":
     unittest.main()

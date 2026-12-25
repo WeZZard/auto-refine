@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import copy
 import datetime as dt
+import errno
 import html
 import json
 import os
 import re
+import shlex
 import shutil
+import stat
 import subprocess
 import tempfile
 import uuid
@@ -18,17 +21,20 @@ from typing import Any
 from _autorefine.capture import resolve_simulator_display_profile
 from _autorefine.primitives import (
     assert_within_real_root,
+    atomic_write_bytes,
     atomic_write_text,
+    fsync_dir,
     is_real_image_file,
     load_json,
     locked_file,
+    locked_files,
     probe_image_dimensions,
     save_json,
     utc_now_iso,
 )
-from _autorefine.ledgers import load_defects, normalize_annotations, summarize_behaviors
+from _autorefine.ledgers import load_defects, normalize_annotations, summarize_behaviors, summarize_behaviors_data
 from _autorefine.exploration_map import ENTRY_NODE_ID, ExplorationMap, extract_capture_settled_frame, load_map, validate_map
-from _autorefine.session import evaluate_session_completion, resolve_baseline_path, write_session_manifest
+from _autorefine.session import SessionPacer, evaluate_session_completion, resolve_baseline_path, write_session_manifest
 
 TEMPLATES_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "templates"))
 _RUN_TOKEN_RE = re.compile(r"(?:^|[/\\])(run-[1-9][0-9]*)(?:$|[/\\])", re.IGNORECASE)
@@ -86,12 +92,15 @@ def resolve_published_report_dir(report_dir: str) -> str:
 
 
 def _fsync_dir(dir_path: str) -> None:
-    with suppress(OSError):
-        fd = os.open(dir_path, os.O_RDONLY)
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
+    fsync_dir(dir_path)
+
+
+def _fsync_file(path: str) -> None:
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 def _write_generation_file(path: str, data: bytes) -> None:
@@ -99,8 +108,32 @@ def _write_generation_file(path: str, data: bytes) -> None:
     with open(path, "wb") as fh:
         fh.write(data)
         fh.flush()
-        with suppress(OSError):
-            os.fsync(fh.fileno())
+        os.fsync(fh.fileno())
+
+
+def _fsync_tree(root_dir: str) -> None:
+    try:
+        st = os.stat(root_dir)
+    except FileNotFoundError:
+        return
+    if not stat.S_ISDIR(st.st_mode):
+        raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), root_dir)
+
+    def _raise_walk_error(exc: OSError) -> None:
+        raise exc
+
+    dirs: list[str] = []
+    for dirpath, _dirnames, _filenames in os.walk(root_dir, onerror=_raise_walk_error):
+        dirs.append(dirpath)
+    for d in reversed(dirs):
+        _fsync_dir(d)
+
+
+def _single_pass_replace(template: str, replacements: dict[str, str]) -> str:
+    if not replacements:
+        return template
+    pattern = re.compile("|".join(re.escape(token) for token in replacements))
+    return pattern.sub(lambda match: replacements[match.group(0)], template)
 
 
 def _is_generation_safe_to_remove(current_json_path: str, gen_id: str) -> bool:
@@ -212,7 +245,7 @@ def escape_markdown_cell(raw: Any) -> str:
 
 
 def _atomic_copy_file(src_path: str, dst_path: str) -> None:
-    """Copy `src_path` to a fresh sibling temp file and atomically replace `dst_path`."""
+    """Copy `src_path` to a fresh sibling temp file, fsync, and atomically replace `dst_path`."""
     dst_abs = os.path.abspath(dst_path)
     dst_dir = os.path.dirname(dst_abs)
     os.makedirs(dst_dir, exist_ok=True)
@@ -220,7 +253,9 @@ def _atomic_copy_file(src_path: str, dst_path: str) -> None:
     os.close(fd)
     try:
         shutil.copy2(src_path, tmp_path)
+        _fsync_file(tmp_path)
         os.replace(tmp_path, dst_abs)
+        _fsync_dir(dst_dir)
     except BaseException:
         with suppress(OSError):
             os.unlink(tmp_path)
@@ -228,7 +263,7 @@ def _atomic_copy_file(src_path: str, dst_path: str) -> None:
 
 
 def _atomic_ffmpeg_write(dst_video: str, build_cmd: Any) -> str:
-    """Run `ffmpeg` into a sibling temp MP4 and atomically replace `dst_video` on success."""
+    """Run `ffmpeg` into a sibling temp MP4, fsync, and atomically replace `dst_video` on success."""
     dst_abs = os.path.abspath(dst_video)
     dst_dir = os.path.dirname(dst_abs)
     os.makedirs(dst_dir, exist_ok=True)
@@ -236,7 +271,9 @@ def _atomic_ffmpeg_write(dst_video: str, build_cmd: Any) -> str:
     os.close(fd)
     try:
         subprocess.check_call(build_cmd(tmp_out))
+        _fsync_file(tmp_out)
         os.replace(tmp_out, dst_abs)
+        _fsync_dir(dst_dir)
     except BaseException:
         with suppress(OSError):
             os.unlink(tmp_out)
@@ -352,11 +389,21 @@ class DisplaySpecResolver:
 class MediaPackager:
     """Resolves, atomically copies, transcodes, stitches, and diffs report media assets."""
 
-    def __init__(self, session_dir: str, repo_root: str, out_dir: str, *, stitch_videos: bool = True) -> None:
+    def __init__(
+        self, session_dir: str, repo_root: str, out_dir: str, *, stitch_videos: bool = True,
+        pinned_media: dict[str, str] | None = None,
+    ) -> None:
         self.session_dir = session_dir
         self.repo_root = repo_root
         self.out_dir = out_dir
         self.stitch_videos = stitch_videos
+        self.pinned_media = pinned_media or {}
+
+    def _resolve_pinned(self, raw_path: str | None) -> str | None:
+        resolved = self.resolve_media_path(raw_path, self.session_dir, self.repo_root)
+        if not resolved:
+            return None
+        return self.pinned_media.get(os.path.realpath(resolved), resolved)
 
     @classmethod
     def resolve_media_path(cls, raw_path: str | None, session_dir: str, repo_root: str) -> str | None:
@@ -621,10 +668,10 @@ class MediaPackager:
         self, meta_obj: dict[str, Any], dst_dir: str, stem: str,
         *, frame_key: str, transcode: bool, include_case_id: bool = False,
     ) -> tuple[dict[str, Any], str | None, str | None]:
-        src_frame = self.resolve_media_path(meta_obj.get(frame_key), self.session_dir, self.repo_root)
+        src_frame = self._resolve_pinned(meta_obj.get(frame_key))
         frame_dst = self.copy_image_asset(src_frame, dst_dir, stem)
 
-        vid_src = self.resolve_media_path(meta_obj.get("video"), self.session_dir, self.repo_root)
+        vid_src = self._resolve_pinned(meta_obj.get("video"))
         vid_dst: str | None = None
         if vid_src:
             dst_mp4 = os.path.join(dst_dir, f"{stem}.mp4")
@@ -706,6 +753,7 @@ class GraphTopologyBuilder:
 
     NODE_W = 196
     NODE_H = 58
+    VIRTUAL_ROOT_SCREEN_ID = "__ar_virtual_entry__"
 
     @classmethod
     def _capture_to_snapshot(cls, capture: Any) -> dict[str, Any] | None:
@@ -764,19 +812,28 @@ class GraphTopologyBuilder:
         return str(edge.get("id") or to_screen)
 
     @classmethod
-    def project_v2_session(cls, session_dir: str, raw_map: dict[str, Any]) -> dict[str, Any]:
+    def project_v2_session(
+        cls, session_dir: str, raw_map: dict[str, Any],
+        *, brief: dict[str, Any] | None = None, state: dict[str, Any] | None = None,
+        defects: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
         """Project `exploration_map.json` v2 + `defects.json` + `brief.json` into screen-collapsed report inputs."""
         session_abs = os.path.abspath(session_dir)
-        brief = _load_optional_json(os.path.join(session_abs, "brief.json"))
-        state = _load_optional_json(os.path.join(session_abs, "state.json"))
-        defects_path = os.path.join(session_abs, "defects.json")
-        defects = load_defects(defects_path) if os.path.isfile(defects_path) else []
+        brief_doc = brief if brief is not None else _load_optional_json(os.path.join(session_abs, "brief.json"))
+        state_doc = state if state is not None else _load_optional_json(os.path.join(session_abs, "state.json"))
+        if defects is not None:
+            defects_list = list(defects)
+        else:
+            defects_path = os.path.join(session_abs, "defects.json")
+            defects_list = load_defects(defects_path) if os.path.isfile(defects_path) else []
 
-        dest = brief.get("destination") or {}
+        dest = brief_doc.get("destination") or {}
+        brief, state, defects = brief_doc, state_doc, defects_list
         nodes_by_id: dict[str, dict[str, Any]] = {}
+        virtual_root = cls.VIRTUAL_ROOT_SCREEN_ID
         screens_by_id: dict[str, dict[str, Any]] = {
-            ENTRY_NODE_ID: {
-                "screen_id": ENTRY_NODE_ID, "title": "Entry",
+            virtual_root: {
+                "screen_id": virtual_root, "title": "Entry",
                 "description": "Permanent virtual launch entry point.", "accessibility_summary": "", "sample_frame": None,
             }
         }
@@ -824,7 +881,7 @@ class GraphTopologyBuilder:
                 )
 
         def _screen_of(nid: str) -> str:
-            return ENTRY_NODE_ID if nid == ENTRY_NODE_ID else str((nodes_by_id.get(nid) or {}).get("screen") or nid)
+            return virtual_root if nid == ENTRY_NODE_ID else str((nodes_by_id.get(nid) or {}).get("screen") or nid)
 
         projected_paths: list[dict[str, Any]] = []
         for edge in edges:
@@ -856,7 +913,7 @@ class GraphTopologyBuilder:
             "session_id": os.path.basename(session_abs),
             "app_name": str(dest.get("name") or dest.get("target") or state.get("app_name") or "Application"),
             "platform": str(dest.get("platform") or state.get("platform") or ""),
-            "root_screen": ENTRY_NODE_ID,
+            "root_screen": virtual_root,
             "discovery_sources": ["accessibility_tree", "responder_chain", "environment"],
             "screens": list(screens_by_id.values()),
             "paths": projected_paths,
@@ -958,9 +1015,80 @@ class GraphTopologyBuilder:
 
         reachable: set[str] = set()
         _mark_reachable(effective_root, reachable)
+        unreachable = [sid for sid in appearance_order if sid not in reachable]
+        if not unreachable:
+            return []
+
+        # Compute strongly connected components (iterative Tarjan) on the unreachable subgraph so only
+        # in-degree-0 source components receive direct_entry bridges without recursion-depth limits.
+        unreach_set = set(unreachable)
+        index_counter = 0
+        indices: dict[str, int] = {}
+        lowlink: dict[str, int] = {}
+        tarjan_stack: list[str] = []
+        on_stack: set[str] = set()
+        sccs: list[list[str]] = []
+
+        for start_sid in unreachable:
+            if start_sid in indices:
+                continue
+            call_stack: list[tuple[str, list[str], int]] = []
+            indices[start_sid] = lowlink[start_sid] = index_counter
+            index_counter += 1
+            tarjan_stack.append(start_sid)
+            on_stack.add(start_sid)
+            call_stack.append((start_sid, [n for n in solid_adj.get(start_sid, ()) if n in unreach_set], 0))
+
+            while call_stack:
+                node, nbrs, n_idx = call_stack[-1]
+                if n_idx < len(nbrs):
+                    nxt = nbrs[n_idx]
+                    call_stack[-1] = (node, nbrs, n_idx + 1)
+                    if nxt not in indices:
+                        indices[nxt] = lowlink[nxt] = index_counter
+                        index_counter += 1
+                        tarjan_stack.append(nxt)
+                        on_stack.add(nxt)
+                        call_stack.append((nxt, [m for m in solid_adj.get(nxt, ()) if m in unreach_set], 0))
+                    elif nxt in on_stack:
+                        lowlink[node] = min(lowlink[node], indices[nxt])
+                else:
+                    call_stack.pop()
+                    if call_stack:
+                        parent = call_stack[-1][0]
+                        lowlink[parent] = min(lowlink[parent], lowlink[node])
+                    if lowlink[node] == indices[node]:
+                        comp: list[str] = []
+                        while True:
+                            w = tarjan_stack.pop()
+                            on_stack.remove(w)
+                            comp.append(w)
+                            if w == node:
+                                break
+                        sccs.append(comp)
+
+        comp_of = {sid: cid for cid, comp in enumerate(sccs) for sid in comp}
+        in_degree = [0] * len(sccs)
+        for u in unreachable:
+            cu = comp_of[u]
+            for v in solid_adj.get(u, ()):
+                if v in unreach_set:
+                    cv = comp_of[v]
+                    if cu != cv:
+                        in_degree[cv] += 1
+
+        direct_rank = {sid: idx for idx, sid in enumerate(direct_entry_order)}
+        appear_rank = {sid: idx for idx, sid in enumerate(appearance_order)}
+        source_reps: list[tuple[tuple[int, int], str]] = []
+        for cid, comp in enumerate(sccs):
+            if in_degree[cid] != 0:
+                continue
+            rep = min(comp, key=lambda s: (0 if s in direct_rank else 1, direct_rank.get(s, appear_rank[s])))
+            source_reps.append(((0 if rep in direct_rank else 1, direct_rank.get(rep, appear_rank[rep])), rep))
+        source_reps.sort(key=lambda item: item[0])
+
         direct_order: list[tuple[str, str]] = []
-        candidates = [*direct_entry_order, *appearance_order]
-        for target_sid in candidates:
+        for _, target_sid in source_reps:
             if target_sid in reachable:
                 continue
             pair = (effective_root, target_sid)
@@ -1077,6 +1205,7 @@ class ReportBuilder:
     def __init__(
         self, session_dir: str, *, map_path: str | None = None, out_dir: str | None = None,
         latest_pointer: str | None = None, stitch_videos: bool = True, include_raw_instructions: bool = False,
+        now_override: str | None = None,
     ) -> None:
         self.session_dir = os.path.abspath(session_dir)
         self.map_path = os.path.abspath(map_path) if map_path else os.path.join(self.session_dir, "exploration_map.json")
@@ -1084,6 +1213,7 @@ class ReportBuilder:
         self.latest_pointer = latest_pointer
         self.stitch_videos = stitch_videos
         self.include_raw_instructions = include_raw_instructions
+        self.now_override = now_override
         self.repo_root = find_repo_root(self.session_dir)
 
     @classmethod
@@ -1170,11 +1300,12 @@ class ReportBuilder:
 
     @classmethod
     def reconstruct_rounds_and_enrich(
-        cls, session_dir: str, raw_map: dict[str, Any], packaged_paths: list[dict[str, Any]]
+        cls, session_dir: str, raw_map: dict[str, Any], packaged_paths: list[dict[str, Any]],
+        *, state_data: dict[str, Any] | None = None,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool]:
         """Reconstruct per-round metadata and return `(enriched_paths, rounds, rounds_explicit)` without mutating inputs."""
         enriched_paths = copy.deepcopy(packaged_paths)
-        state_data = _load_optional_json(os.path.join(session_dir, "state.json"))
+        state_data = state_data if state_data is not None else _load_optional_json(os.path.join(session_dir, "state.json"))
         wave_commits: dict[int, str] = {}
         round_to_wave: dict[str, int] = {}
         for w_entry in state_data.get("waves") or []:
@@ -1441,24 +1572,41 @@ class ReportBuilder:
     def package_source_context(
         cls, *, session_dir: str, raw_map: dict[str, Any], packaged_paths: list[dict[str, Any]],
         repo_root: str, out_dir: str, include_raw_instructions: bool = False,
+        brief: dict[str, Any] | None = None, behaviors_doc: dict[str, Any] | None = None,
+        state_doc: dict[str, Any] | None = None, defects_list: list[dict[str, Any]] | None = None,
+        divergences: list[dict[str, Any]] | None = None, now_override: str | None = None,
+        pinned_media: dict[str, str] | None = None, use_snapshot: bool = False,
     ) -> dict[str, Any] | None:
         """Package source reference frames, observed behaviors, and committed baseline divergences."""
         brief_path, behaviors_path = os.path.join(session_dir, "brief.json"), os.path.join(session_dir, "behaviors.json")
-        brief = load_json(brief_path) if os.path.isfile(brief_path) else None
-        beh_summary = summarize_behaviors(behaviors_path)
-        beh_items = list(_load_optional_json(behaviors_path).get("behaviors") or [])
-        divergences = cls._load_baseline_divergences(session_dir, brief, repo_root)
+        if brief is None and not use_snapshot:
+            brief = load_json(brief_path) if os.path.isfile(brief_path) else None
+        if use_snapshot:
+            beh_summary = summarize_behaviors_data(behaviors_doc) if behaviors_doc is not None else None
+            beh_items = list(behaviors_doc.get("behaviors") or []) if behaviors_doc is not None else []
+        else:
+            beh_summary = summarize_behaviors(behaviors_path)
+            beh_items = (
+                list(behaviors_doc.get("behaviors") or [])
+                if behaviors_doc is not None
+                else list(_load_optional_json(behaviors_path).get("behaviors") or [])
+            )
+        if divergences is None:
+            divergences = cls._load_baseline_divergences(session_dir, brief, repo_root)
 
         raw_paths_by_id = {
             str(p.get("path_id")): p for p in (raw_map.get("paths") or []) if isinstance(p, dict) and p.get("path_id")
         }
         any_source_media = False
+        pinned = pinned_media or {}
 
         def _attach(target: dict[str, Any], snap: Any, key: str, dst_dir: str) -> None:
             nonlocal any_source_media
             if not isinstance(snap, dict) or not snap.get(key):
                 return
             src_abs = MediaPackager.resolve_media_path(str(snap[key]), session_dir, repo_root)
+            if src_abs:
+                src_abs = pinned.get(os.path.realpath(src_abs), src_abs)
             copied = MediaPackager.copy_image_asset(src_abs, dst_dir, "source_reference", require_real=True)
             rel = _rel_path(copied, out_dir)
             if rel:
@@ -1496,11 +1644,18 @@ class ReportBuilder:
             {k: str(g.get(k) or "") for k in ("title", "url", "platform", "version", "retrieved_at")}
             for g in ((brief or {}).get("guidelines") or []) if isinstance(g, dict)
         ]
+        if use_snapshot:
+            comp_res = SessionPacer.evaluate_completion(
+                session_dir, now_override=now_override, state_doc=state_doc, brief_doc=brief,
+                behaviors_doc=behaviors_doc, defects_list=defects_list, use_snapshot=True,
+            )
+        else:
+            comp_res = evaluate_session_completion(session_dir, now_override=now_override)
         return {
             "source_label": source_label, "app_label": app_label, "source_sha256": source.get("sha256"),
             "instruction_count": len(raw_instructions), "instructions": raw_instructions if publish_quotes else [],
             "guidelines": guidelines,
-            "completion_status": str(evaluate_session_completion(session_dir).get("completion_status") or "in_progress"),
+            "completion_status": str(comp_res.get("completion_status") or "in_progress"),
             "behavior_summary": beh_summary, "behaviors": beh_items, "divergences": divergences,
         }
 
@@ -1719,14 +1874,17 @@ class ReportBuilder:
             model = {**model, "graph_topology": topology}
         app_title = sanitize_display_label(model.get("app_name") or "Auto Refine", "Auto Refine")
         payload_json = json.dumps(model, ensure_ascii=False).replace("</", "<\\/")
-        dagre_js = _read_template("dagre.min.js").replace("</", "<\\/")
-        return (
-            _read_template("report.html")
-            .replace("{{TITLE_ESCAPED}}", html.escape(f"{app_title} — Before / After Comparison Report"), 1)
-            .replace("/*__REPORT_CSS__*/", _read_template("report.css"), 1)
-            .replace("/*__DAGRE_JS__*/", dagre_js, 1)
-            .replace("/*__REPORT_JS__*/", _read_template("report.js"), 1)
-            .replace("{{PAYLOAD_JSON}}", payload_json, 1)
+        dagre_license = _read_template("dagre.LICENSE").strip().replace("*/", "*\\/")
+        dagre_js = f"/*\n{dagre_license}\n*/\n" + _read_template("dagre.min.js").replace("</", "<\\/")
+        return _single_pass_replace(
+            _read_template("report.html"),
+            {
+                "{{TITLE_ESCAPED}}": html.escape(f"{app_title} — Before / After Comparison Report"),
+                "/*__REPORT_CSS__*/": _read_template("report.css"),
+                "/*__DAGRE_JS__*/": dagre_js,
+                "/*__REPORT_JS__*/": _read_template("report.js"),
+                "{{PAYLOAD_JSON}}": payload_json,
+            },
         )
 
     @classmethod
@@ -1746,8 +1904,48 @@ class ReportBuilder:
         atomic_write_text(pointer_abs, content)
         return pointer_abs
 
-    def _package_paths(self, projected: dict[str, Any], target_out_dir: str) -> list[dict[str, Any]]:
-        packager = MediaPackager(self.session_dir, self.repo_root, target_out_dir, stitch_videos=self.stitch_videos)
+    @classmethod
+    def _collect_referenced_media_paths(
+        cls, session_dir: str, projected: dict[str, Any], repo_root: str
+    ) -> list[str]:
+        found: set[str] = set()
+
+        def _add(raw_ref: Any) -> None:
+            resolved = MediaPackager.resolve_media_path(raw_ref, session_dir, repo_root)
+            if resolved:
+                found.add(os.path.realpath(resolved))
+
+        for path_obj in projected.get("paths") or []:
+            if not isinstance(path_obj, dict):
+                continue
+            for side_key in ("baseline", "final"):
+                side = path_obj.get(side_key)
+                if isinstance(side, dict):
+                    _add(side.get("overview_frame"))
+                    _add(side.get("video"))
+            src_ref = path_obj.get("source_reference")
+            if isinstance(src_ref, dict):
+                _add(src_ref.get("overview_frame"))
+            for defect in path_obj.get("defects") or []:
+                if not isinstance(defect, dict):
+                    continue
+                for side_key in ("before", "after"):
+                    side = defect.get(side_key)
+                    if isinstance(side, dict):
+                        _add(side.get("frame"))
+                        _add(side.get("video"))
+                d_src = defect.get("source_reference")
+                if isinstance(d_src, dict):
+                    _add(d_src.get("frame"))
+        return sorted(found)
+
+    def _package_paths(
+        self, projected: dict[str, Any], target_out_dir: str, *, pinned_media: dict[str, str] | None = None
+    ) -> list[dict[str, Any]]:
+        packager = MediaPackager(
+            self.session_dir, self.repo_root, target_out_dir,
+            stitch_videos=self.stitch_videos, pinned_media=pinned_media,
+        )
         packaged_paths: list[dict[str, Any]] = []
         for path_obj in projected.get("paths", []):
             pid = str(path_obj["path_id"])
@@ -1775,148 +1973,242 @@ class ReportBuilder:
             })
         return packaged_paths
 
-    def build(self) -> dict[str, Any]:
-        """Build an immutable report generation under `report/generations/<gen_id>/` and atomically publish `report/current.json`."""
+    def stage(self) -> dict[str, Any]:
+        """Build and fsync a complete unpublished generation under `report/generations/<gen_id>/` from one coherent snapshot."""
         if not os.path.isfile(self.map_path):
             raise FileNotFoundError(f"Missing exploration_map.json: {self.map_path}")
 
-        current_json_path = os.path.join(self.out_dir, "current.json")
-        with locked_file(current_json_path):
-            raw_map = load_map(self.map_path)
-            behaviors_path = os.path.join(self.session_dir, "behaviors.json")
-            defects_path = os.path.join(self.session_dir, "defects.json")
-            beh_index: dict[str, dict[str, Any]] | None = None
-            if os.path.isfile(behaviors_path):
-                raw_beh = load_json(behaviors_path)
-                beh_index = {
-                    str(b.get("behavior_id") or ""): b
-                    for b in (raw_beh.get("behaviors") or [])
-                    if isinstance(b, dict) and b.get("behavior_id")
-                }
-            defects_list = load_defects(defects_path) if os.path.isfile(defects_path) else None
-            diag = ExplorationMap.validate_data(raw_map, behaviors_index=beh_index, defects_list=defects_list)
-            if not diag["valid"]:
-                raise ValueError("Invalid exploration_map.json (single-root validation failed): " + "; ".join(diag["errors"]))
+        rev_docs_before = _compute_session_revision(self.session_dir, map_path=self.map_path, repo_root=self.repo_root)
+        raw_map = load_map(self.map_path)
+        brief_path = os.path.join(self.session_dir, "brief.json")
+        state_path = os.path.join(self.session_dir, "state.json")
+        behaviors_path = os.path.join(self.session_dir, "behaviors.json")
+        defects_path = os.path.join(self.session_dir, "defects.json")
 
-            projected = GraphTopologyBuilder.project_v2_session(self.session_dir, raw_map)
-            root_screen = str(projected["root_screen"] or "")
+        brief_doc = load_json(brief_path) if os.path.isfile(brief_path) else None
+        state_doc = _load_optional_json(state_path)
+        behaviors_doc = load_json(behaviors_path) if os.path.isfile(behaviors_path) else None
+        beh_index: dict[str, dict[str, Any]] | None = None
+        if behaviors_doc is not None:
+            beh_index = {
+                str(b.get("behavior_id") or ""): b
+                for b in (behaviors_doc.get("behaviors") or [])
+                if isinstance(b, dict) and b.get("behavior_id")
+            }
+        defects_list = load_defects(defects_path) if os.path.isfile(defects_path) else None
+        baseline_divergences = self._load_baseline_divergences(self.session_dir, brief_doc, self.repo_root)
 
-            gen_id = f"gen-{dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:8]}"
-            gen_rel_dir = f"generations/{gen_id}"
-            gen_dir = os.path.join(self.out_dir, "generations", gen_id)
-            os.makedirs(os.path.join(gen_dir, "media"), exist_ok=True)
+        diag = ExplorationMap.validate_data(raw_map, behaviors_index=beh_index, defects_list=defects_list)
+        if not diag["valid"]:
+            raise ValueError("Invalid exploration_map.json (single-root validation failed): " + "; ".join(diag["errors"]))
 
-            try:
-                packaged_paths = self._package_paths(projected, gen_dir)
+        projected = GraphTopologyBuilder.project_v2_session(
+            self.session_dir,
+            raw_map,
+            brief=brief_doc if brief_doc is not None else {},
+            state=state_doc,
+            defects=defects_list if defects_list is not None else [],
+        )
+        if _compute_session_revision(self.session_dir, map_path=self.map_path, repo_root=self.repo_root) != rev_docs_before:
+            raise ReportBuildMutationError(
+                "Session artifacts mutated while snapshotting report inputs; refusing to publish inconsistent generation."
+            )
+        root_screen = str(projected["root_screen"] or "")
+        referenced_media = self._collect_referenced_media_paths(self.session_dir, projected, self.repo_root)
+        if _compute_session_revision(self.session_dir, map_path=self.map_path, repo_root=self.repo_root) != rev_docs_before:
+            raise ReportBuildMutationError(
+                "Session artifacts mutated while resolving report media; refusing to publish inconsistent generation."
+            )
+        rev_media_before = _compute_media_revision(referenced_media)
+        rev_before = _compute_session_revision(
+            self.session_dir, map_path=self.map_path, repo_root=self.repo_root, media_paths=referenced_media
+        )
 
-                all_defects = [d for p in packaged_paths for d in p["defects"]]
-                motion_defects = sum(1 for d in all_defects if d["category"] == "motion")
-                source_context = self.package_source_context(
-                    session_dir=self.session_dir, raw_map=projected, packaged_paths=packaged_paths,
-                    repo_root=self.repo_root, out_dir=gen_dir, include_raw_instructions=self.include_raw_instructions,
+        gen_id = f"gen-{dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:8]}"
+        gen_rel_dir = f"generations/{gen_id}"
+        gen_dir = os.path.join(self.out_dir, "generations", gen_id)
+        os.makedirs(os.path.join(gen_dir, "media"), exist_ok=True)
+        pin_tmp = tempfile.mkdtemp(prefix=f".pin_{gen_id}_", dir=os.path.join(self.out_dir, "generations"))
+
+        try:
+            pinned_media: dict[str, str] = {}
+            for idx, mpath in enumerate(referenced_media):
+                ext = os.path.splitext(mpath)[1].lower()
+                dst_pin = os.path.join(pin_tmp, f"m_{idx:04d}{ext}")
+                shutil.copy2(mpath, dst_pin)
+                pinned_media[mpath] = dst_pin
+
+            packaged_paths = self._package_paths(projected, gen_dir, pinned_media=pinned_media)
+
+            all_defects = [d for p in packaged_paths for d in p["defects"]]
+            motion_defects = sum(1 for d in all_defects if d["category"] == "motion")
+            source_context = self.package_source_context(
+                session_dir=self.session_dir, raw_map=projected, packaged_paths=packaged_paths,
+                repo_root=self.repo_root, out_dir=gen_dir, include_raw_instructions=self.include_raw_instructions,
+                brief=brief_doc, behaviors_doc=behaviors_doc, state_doc=state_doc, defects_list=defects_list,
+                divergences=baseline_divergences, now_override=self.now_override,
+                pinned_media=pinned_media, use_snapshot=True,
+            )
+            packaged_media_files = sum(len(files) for _, _, files in os.walk(os.path.join(gen_dir, "media")))
+            packaged_paths, packaged_rounds, rounds_explicit = self.reconstruct_rounds_and_enrich(
+                self.session_dir, projected, packaged_paths, state_data=state_doc
+            )
+            display_profile = DisplaySpecResolver.resolve_for_session(self.session_dir, projected, packaged_paths)
+            screens = list(projected.get("screens") or [])
+            graph_topology = GraphTopologyBuilder.build_topology(
+                screens, packaged_paths, root_screen=root_screen or None
+            )
+            if len(graph_topology["nodes"]) != len(screens):
+                raise AssertionError(
+                    f"Graph topology node count ({len(graph_topology['nodes'])}) != screens_total ({len(screens)})."
                 )
-                packaged_media_files = sum(len(files) for _, _, files in os.walk(os.path.join(gen_dir, "media")))
-                packaged_paths, packaged_rounds, rounds_explicit = self.reconstruct_rounds_and_enrich(
-                    self.session_dir, projected, packaged_paths
+
+            published_at = utc_now_iso()
+            model: dict[str, Any] = {
+                "session_id": projected.get("session_id") or os.path.basename(self.session_dir),
+                "app_name": sanitize_display_label(projected.get("app_name") or "Application", "Application"),
+                "platform": projected.get("platform") or "", "root_screen": root_screen,
+                "discovery_sources": list(projected.get("discovery_sources") or []), "generated_at": published_at,
+                "device_display": display_profile, "screens": screens, "paths": packaged_paths, "rounds": packaged_rounds,
+                "rounds_explicit": rounds_explicit, "graph_topology": graph_topology,
+                "stats": {
+                    "screens_total": len(screens), "paths_total": len(packaged_paths),
+                    "paths_passed": sum(1 for p in packaged_paths if p["status"] == "passed"),
+                    "defects_total": len(all_defects), "defects_fixed": sum(1 for d in all_defects if d["status"] == "fixed"),
+                    "defects_static": len(all_defects) - motion_defects, "defects_motion": motion_defects,
+                    "rounds_total": len(packaged_rounds), "rounds_refined": sum(1 for r in packaged_rounds if r.get("refined")),
+                    "packaged_media_files": packaged_media_files,
+                },
+            }
+            if source_context is not None:
+                model["source_context"] = source_context
+
+            index_path = os.path.join(gen_dir, "index.html")
+            summary_path = os.path.join(gen_dir, "summary.md")
+            manifest_path = os.path.join(gen_dir, "manifest.json")
+            media_dir = os.path.join(gen_dir, "media")
+
+            html_output = self.inject_source_html(self.render_offline_html(model), model)
+            summary_output = self.render_summary_markdown(model)
+            manifest_payload = {
+                "session_id": model["session_id"],
+                "generation_id": gen_id,
+                "report_dir": gen_dir,
+                "index_html": index_path,
+                "summary_md": summary_path,
+                "stats": model["stats"],
+            }
+            manifest_output = json.dumps(manifest_payload, indent=2) + "\n"
+
+            _write_generation_file(index_path, html_output.encode("utf-8"))
+            _write_generation_file(summary_path, summary_output.encode("utf-8"))
+            _write_generation_file(manifest_path, manifest_output.encode("utf-8"))
+            _fsync_tree(media_dir)
+            _fsync_dir(gen_dir)
+            _fsync_dir(os.path.join(self.out_dir, "generations"))
+
+            if (
+                _compute_session_revision(self.session_dir, map_path=self.map_path, repo_root=self.repo_root) != rev_docs_before
+                or _compute_media_revision(referenced_media) != rev_media_before
+            ):
+                raise ReportBuildMutationError(
+                    "Session artifacts mutated during report build; refusing to publish inconsistent generation."
                 )
-                display_profile = DisplaySpecResolver.resolve_for_session(self.session_dir, projected, packaged_paths)
-                screens = list(projected.get("screens") or [])
-                graph_topology = GraphTopologyBuilder.build_topology(
-                    screens, packaged_paths, root_screen=root_screen or None
-                )
-                if len(graph_topology["nodes"]) != len(screens):
-                    raise AssertionError(
-                        f"Graph topology node count ({len(graph_topology['nodes'])}) != screens_total ({len(screens)})."
-                    )
 
-                published_at = utc_now_iso()
-                model: dict[str, Any] = {
-                    "session_id": projected.get("session_id") or os.path.basename(self.session_dir),
-                    "app_name": sanitize_display_label(projected.get("app_name") or "Application", "Application"),
-                    "platform": projected.get("platform") or "", "root_screen": root_screen,
-                    "discovery_sources": list(projected.get("discovery_sources") or []), "generated_at": published_at,
-                    "device_display": display_profile, "screens": screens, "paths": packaged_paths, "rounds": packaged_rounds,
-                    "rounds_explicit": rounds_explicit, "graph_topology": graph_topology,
-                    "stats": {
-                        "screens_total": len(screens), "paths_total": len(packaged_paths),
-                        "paths_passed": sum(1 for p in packaged_paths if p["status"] == "passed"),
-                        "defects_total": len(all_defects), "defects_fixed": sum(1 for d in all_defects if d["status"] == "fixed"),
-                        "defects_static": len(all_defects) - motion_defects, "defects_motion": motion_defects,
-                        "rounds_total": len(packaged_rounds), "rounds_refined": sum(1 for r in packaged_rounds if r.get("refined")),
-                        "packaged_media_files": packaged_media_files,
-                    },
-                }
-                if source_context is not None:
-                    model["source_context"] = source_context
-
-                index_path = os.path.join(gen_dir, "index.html")
-                summary_path = os.path.join(gen_dir, "summary.md")
-                manifest_path = os.path.join(gen_dir, "manifest.json")
-                media_dir = os.path.join(gen_dir, "media")
-
-                # Phase 1: render all report artifacts in memory before writing into the unpublished generation directory.
-                html_output = self.inject_source_html(self.render_offline_html(model), model)
-                summary_output = self.render_summary_markdown(model)
-                manifest_payload = {
-                    "session_id": model["session_id"],
-                    "generation_id": gen_id,
-                    "report_dir": gen_dir,
-                    "index_html": index_path,
-                    "summary_md": summary_path,
-                    "stats": model["stats"],
-                }
-                manifest_output = json.dumps(manifest_payload, indent=2) + "\n"
-
-                # Phase 2: write and fsync complete immutable generation bundle into private `generations/<gen_id>/`.
-                _write_generation_file(index_path, html_output.encode("utf-8"))
-                _write_generation_file(summary_path, summary_output.encode("utf-8"))
-                _write_generation_file(manifest_path, manifest_output.encode("utf-8"))
-                _fsync_dir(media_dir)
-                _fsync_dir(gen_dir)
-
-                # Phase 3: single atomic JSON pointer commit via `report/current.json` (zero symlinks).
-                current_payload = {
-                    "schema_version": 1,
-                    "session_id": model["session_id"],
-                    "generation_id": gen_id,
-                    "generation_dir": gen_rel_dir,
-                    "index_html": f"{gen_rel_dir}/index.html",
-                    "summary_md": f"{gen_rel_dir}/summary.md",
-                    "manifest_json": f"{gen_rel_dir}/manifest.json",
-                    "media_dir": f"{gen_rel_dir}/media",
-                    "stats": model["stats"],
-                    "published_at": published_at,
-                }
-                save_json(current_json_path, current_payload)
-                _fsync_dir(self.out_dir)
-            except BaseException:
-                if os.path.exists(gen_dir) and _is_generation_safe_to_remove(current_json_path, gen_id):
-                    shutil.rmtree(gen_dir, ignore_errors=True)
-                raise
-
-            # Offline convenience redirect at `report/index.html` and optional `.auto-refine/latest-report.html`.
-            self.write_latest_pointer(os.path.join(self.out_dir, "index.html"), index_path)
-            write_session_manifest(self.session_dir)
-
-            if self.latest_pointer:
-                ptr_target: str | None = self.latest_pointer
-            elif os.path.basename(os.path.dirname(self.session_dir)) == "runs":
-                ptr_target = os.path.abspath(os.path.join(self.session_dir, "..", "..", "latest-report.html"))
-            else:
-                ptr_target = None
-
-            resolved_pointer = self.write_latest_pointer(ptr_target, index_path) if ptr_target else None
+            current_payload = {
+                "schema_version": 1,
+                "session_id": model["session_id"],
+                "generation_id": gen_id,
+                "generation_dir": gen_rel_dir,
+                "index_html": f"{gen_rel_dir}/index.html",
+                "summary_md": f"{gen_rel_dir}/summary.md",
+                "manifest_json": f"{gen_rel_dir}/manifest.json",
+                "media_dir": f"{gen_rel_dir}/media",
+                "stats": model["stats"],
+                "published_at": published_at,
+            }
             return {
+                "rev_before": rev_before,
+                "rev_docs_before": rev_docs_before,
+                "rev_media_before": rev_media_before,
+                "media_paths": referenced_media,
                 "generation_id": gen_id,
                 "generation_dir": gen_dir,
-                "current_json": current_json_path,
                 "media_dir": media_dir,
                 "index_html": index_path,
                 "summary_md": summary_path,
                 "manifest_json": manifest_path,
-                "latest_pointer": resolved_pointer,
+                "current_payload": current_payload,
                 "stats": model["stats"],
             }
+        except BaseException:
+            if os.path.exists(gen_dir):
+                shutil.rmtree(gen_dir, ignore_errors=True)
+            raise
+        finally:
+            if os.path.exists(pin_tmp):
+                shutil.rmtree(pin_tmp, ignore_errors=True)
+
+    def commit_staged(
+        self, staged: dict[str, Any], *, verify_revision: bool = True, update_pointers: bool = True
+    ) -> dict[str, Any]:
+        """Atomically publish a previously staged generation via `report/current.json` and update convenience pointers."""
+        current_json_path = os.path.join(self.out_dir, "current.json")
+        gen_id = str(staged["generation_id"])
+        gen_dir = str(staged["generation_dir"])
+        index_path = str(staged["index_html"])
+        try:
+            if verify_revision:
+                if _compute_session_revision(
+                    self.session_dir, map_path=self.map_path, repo_root=self.repo_root,
+                    media_paths=staged.get("media_paths"),
+                ) != staged["rev_before"]:
+                    raise ReportBuildMutationError(
+                        "Session artifacts mutated before report commit; refusing to publish inconsistent generation."
+                    )
+            save_json(current_json_path, staged["current_payload"])
+            _fsync_dir(self.out_dir)
+        except BaseException:
+            if os.path.exists(gen_dir) and _is_generation_safe_to_remove(current_json_path, gen_id):
+                shutil.rmtree(gen_dir, ignore_errors=True)
+            raise
+
+        resolved_pointer: str | None = None
+        if update_pointers:
+            resolved_pointer = self.update_convenience_pointers(staged)
+        return {
+            "generation_id": gen_id,
+            "generation_dir": gen_dir,
+            "current_json": current_json_path,
+            "media_dir": staged["media_dir"],
+            "index_html": index_path,
+            "summary_md": staged["summary_md"],
+            "manifest_json": staged["manifest_json"],
+            "latest_pointer": resolved_pointer,
+            "stats": staged["stats"],
+        }
+
+    def update_convenience_pointers(self, staged: dict[str, Any]) -> str | None:
+        """Refresh `report/index.html`, `manifest.json`, and `latest-report.html` after atomic commits succeed."""
+        index_path = str(staged["index_html"])
+        self.write_latest_pointer(os.path.join(self.out_dir, "index.html"), index_path)
+        write_session_manifest(self.session_dir)
+
+        if self.latest_pointer:
+            ptr_target: str | None = self.latest_pointer
+        elif os.path.basename(os.path.dirname(self.session_dir)) == "runs":
+            ptr_target = os.path.abspath(os.path.join(self.session_dir, "..", "..", "latest-report.html"))
+        else:
+            ptr_target = None
+
+        return self.write_latest_pointer(ptr_target, index_path) if ptr_target else None
+
+    def build(self) -> dict[str, Any]:
+        """Build an immutable report generation under `report/generations/<gen_id>/` and atomically publish `report/current.json`."""
+        current_json_path = os.path.join(self.out_dir, "current.json")
+        with locked_file(current_json_path):
+            staged = self.stage()
+            return self.commit_staged(staged, verify_revision=True)
 
 
 # ---------------------------------------------------------------------------
@@ -1966,10 +2258,12 @@ def package_defect_media(
 def build_report(
     session_dir: str, map_path: str | None = None, out_dir: str | None = None,
     latest_pointer: str | None = None, stitch_videos: bool = True, include_raw_instructions: bool = False,
+    now_override: str | None = None,
 ) -> dict[str, Any]:
     return ReportBuilder(
         session_dir, map_path=map_path, out_dir=out_dir, latest_pointer=latest_pointer,
         stitch_videos=stitch_videos, include_raw_instructions=include_raw_instructions,
+        now_override=now_override,
     ).build()
 
 # ---------------------------------------------------------------------------
@@ -2333,19 +2627,19 @@ class SessionDiscovery:
         else:
             search_bar = ""
 
-        replacements = (
-            ("/*__HUB_CSS__*/", _read_template("hub.css")),
-            ("/*__HUB_JS__*/", _read_template("hub.js")),
-            ("{{HERO_META_HTML}}", "".join(hero_parts)),
-            ("{{LATEST_CTA}}", '<a class="btn" href="/latest">Latest Session &rarr;</a>' if run_list else ""),
-            ("{{SEARCH_BAR_MARKUP}}", search_bar),
-            ("{{ROWS_MARKUP}}", rows_markup),
-            ("{{RUNS_ROOT_ESCAPED}}", html.escape(self.runs_root)),
+        return _single_pass_replace(
+            _read_template("hub.html"),
+            {
+                "/*__HUB_CSS__*/": _read_template("hub.css"),
+                "/*__HUB_JS__*/": _read_template("hub.js"),
+                "{{HERO_META_HTML}}": "".join(hero_parts),
+                "{{LATEST_CTA}}": '<a class="btn" href="/latest">Latest Session &rarr;</a>' if run_list else "",
+                "{{SEARCH_BAR_MARKUP}}": search_bar,
+                "{{ROWS_MARKUP}}": rows_markup,
+                "{{RUNS_ROOT_ESCAPED}}": html.escape(self.runs_root),
+                "{{HEADING_TITLE_ESCAPED}}": html.escape(heading_title),
+            },
         )
-        tpl = _read_template("hub.html")
-        for token, value in replacements:
-            tpl = tpl.replace(token, value, 1)
-        return tpl.replace("{{HEADING_TITLE_ESCAPED}}", html.escape(heading_title))
 
 
 class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
@@ -2523,7 +2817,9 @@ class RangeHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
     def _handle_request(self, *, head_only: bool = False) -> None:
         runs_root = self.server.runs_root  # type: ignore[attr-defined]
         discovery = SessionDiscovery(runs_root)
-        raw_path = urllib.parse.unquote(urllib.parse.urlsplit(self.path).path or "/")
+        split_url = urllib.parse.urlsplit(self.path)
+        raw_path = urllib.parse.unquote(split_url.path or "/")
+        query_suffix = f"?{split_url.query}" if split_url.query else ""
 
         if raw_path == "/favicon.ico":
             self._send_bytes(204, "text/plain", b"", head_only=True, no_store=False)
@@ -2535,7 +2831,9 @@ class RangeHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
                 {
                     "ok": True, "pid": os.getpid(), "port": self.server.server_port,  # type: ignore[attr-defined]
                     "protocol_version": HUB_PROTOCOL_VERSION,
-                    "runs_root": runs_root, "run_count": len(discovery.discover()),
+                    "runs_root": runs_root,
+                    "state_file": getattr(self.server, "state_file", None),
+                    "run_count": len(discovery.discover()),
                 },
                 head_only=head_only,
             )
@@ -2559,7 +2857,7 @@ class RangeHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
             if not runs:
                 self._send_bytes(404, "text/plain; charset=utf-8", b"No auto-refine runs found", head_only=head_only)
                 return
-            loc = runs[0]["url_path"]
+            loc = f"{runs[0]['url_path']}{query_suffix}"
             self._send_bytes(
                 302, "text/plain; charset=utf-8", f"Redirecting to {loc}\n".encode("utf-8"),
                 head_only=head_only, extra_headers={"Location": loc},
@@ -2579,7 +2877,7 @@ class RangeHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
             if not tail or tail in (".", "..") or not SESSION_ID_RE.match(tail):
                 self._send_bytes(403, "text/plain; charset=utf-8", b"Forbidden", head_only=head_only)
             else:
-                loc = f"{prefix}{urllib.parse.quote(tail, safe='+-_.')}/"
+                loc = f"{prefix}{urllib.parse.quote(tail, safe='+-_.')}/{query_suffix}"
                 self._send_bytes(
                     301, "text/plain; charset=utf-8", f"Moved to {loc}\n".encode("utf-8"),
                     head_only=head_only, extra_headers={"Location": loc},
@@ -2595,7 +2893,7 @@ class RangeHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
                 if not gen_id or gen_id in (".", "..") or not GEN_ID_RE.match(gen_id):
                     self._send_bytes(403, "text/plain; charset=utf-8", b"Forbidden", head_only=head_only)
                     return
-                loc = f"{prefix}{urllib.parse.quote(session_id, safe='+-_.')}/g/{urllib.parse.quote(gen_id, safe='._-')}/index.html"
+                loc = f"{prefix}{urllib.parse.quote(session_id, safe='+-_.')}/g/{urllib.parse.quote(gen_id, safe='._-')}/index.html{query_suffix}"
                 self._send_bytes(
                     302, "text/plain; charset=utf-8", f"Redirecting to {loc}\n".encode("utf-8"),
                     head_only=head_only, extra_headers={"Location": loc},
@@ -2621,7 +2919,7 @@ class RangeHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
             if active_gen_id:
                 loc = (
                     f"{prefix}{urllib.parse.quote(session_id, safe='+-_.')}"
-                    f"/g/{urllib.parse.quote(active_gen_id, safe='._-')}/index.html"
+                    f"/g/{urllib.parse.quote(active_gen_id, safe='._-')}/index.html{query_suffix}"
                 )
                 self._send_bytes(
                     302, "text/plain; charset=utf-8", f"Redirecting to {loc}\n".encode("utf-8"),
@@ -2763,7 +3061,7 @@ class ReportHubServer:
             return None
         if os.path.realpath(str(existing.get("runs_root") or "")) != self.runs_root:
             return None
-        if match_requested_port and self.port is not None and self.port != old_port:
+        if match_requested_port and self.port is not None and self.port != 0 and self.port != old_port:
             return None
         health = self.probe_health("127.0.0.1", old_port, self.runs_root)
         if health is None or health.get("pid") != old_pid or health.get("port") != old_port:
@@ -2818,6 +3116,110 @@ class ReportHubServer:
         with suppress(subprocess.TimeoutExpired, OSError):
             proc.wait(timeout=1.0)
 
+    @classmethod
+    def _verify_owned_process(
+        cls, pid: int, port: int | None, runs_root: str, *, expected_state_file: str | None = None
+    ) -> bool:
+        """Verify that live `pid` is actually an auto-refine report hub server bound to exact `runs_root`."""
+        real_root = os.path.realpath(runs_root)
+        if isinstance(port, int) and port > 0:
+            req = urllib.request.Request(f"http://127.0.0.1:{port}/__health", method="GET")
+            try:
+                with urllib.request.urlopen(req, timeout=0.35) as resp:
+                    if resp.status == 200:
+                        payload = json.loads(resp.read().decode("utf-8"))
+                        state_ok = True
+                        if expected_state_file and payload.get("state_file"):
+                            state_ok = os.path.realpath(str(payload["state_file"])) == os.path.realpath(expected_state_file)
+                        if (
+                            isinstance(payload, dict)
+                            and payload.get("ok") is True
+                            and payload.get("pid") == pid
+                            and os.path.realpath(str(payload.get("runs_root") or "")) == real_root
+                            and state_ok
+                        ):
+                            return True
+            except (OSError, urllib.error.URLError, ValueError):
+                pass
+        try:
+            proc = subprocess.run(
+                ["ps", "-p", str(pid), "-o", "command="],
+                capture_output=True, text=True, check=False, timeout=1.0,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return False
+        cmdline = (proc.stdout or "").strip()
+        if proc.returncode != 0 or not cmdline:
+            return False
+        try:
+            tokens = shlex.split(cmdline)
+        except ValueError:
+            tokens = cmdline.split()
+        if not tokens:
+            return False
+
+        # Require autorefine.py to be the executed script (directly or as the script operand of a Python interpreter).
+        cli_idx: int | None = None
+        exe_base = os.path.basename(tokens[0]).lower()
+        if exe_base == "autorefine.py":
+            cli_idx = 0
+        elif exe_base.startswith("python"):
+            idx = 1
+            while idx < len(tokens):
+                tok = tokens[idx]
+                if tok in ("-W", "-X"):
+                    idx += 2
+                    continue
+                if tok.startswith("-") and tok not in ("-", "-c", "-m"):
+                    idx += 1
+                    continue
+                if os.path.basename(tok) == "autorefine.py":
+                    cli_idx = idx
+                break
+        if cli_idx is None:
+            return False
+        rest = tokens[cli_idx + 1:]
+        if len(rest) < 2 or rest[0] != "report" or rest[1] != "serve":
+            return False
+
+        parsed_runs_root: str | None = None
+        parsed_state_file: str | None = None
+        known_value_flags = frozenset({"--runs-root", "--host", "--port", "--state-file"})
+        i = 2
+        while i < len(rest):
+            tok = rest[i]
+            if tok in known_value_flags:
+                if i + 1 >= len(rest):
+                    return False
+                val = rest[i + 1]
+                if tok == "--runs-root":
+                    parsed_runs_root = val
+                elif tok == "--state-file":
+                    parsed_state_file = val
+                i += 2
+                continue
+            if "=" in tok and tok.split("=", 1)[0] in known_value_flags:
+                flag, val = tok.split("=", 1)
+                if flag == "--runs-root":
+                    parsed_runs_root = val
+                elif flag == "--state-file":
+                    parsed_state_file = val
+                i += 1
+                continue
+            # Reject any unrecognized/stray token (e.g. unquoted spaces from ps splitting '/runs archive').
+            return False
+
+        # Reject unresolved relative path claims because ps does not expose the target process's cwd.
+        if not parsed_runs_root or not os.path.isabs(parsed_runs_root) or os.path.realpath(parsed_runs_root) != real_root:
+            return False
+        if expected_state_file:
+            if parsed_state_file is not None:
+                if not os.path.isabs(parsed_state_file) or os.path.realpath(parsed_state_file) != os.path.realpath(expected_state_file):
+                    return False
+            elif os.path.realpath(cls.default_state_path(real_root)) != os.path.realpath(expected_state_file):
+                return False
+        return True
+
     def ensure_running(self, *, session_id: str | None = None, wait_timeout: float = 5.0) -> dict[str, Any]:
         """Ensure a single background streaming server is running for `self.runs_root`."""
         os.makedirs(self.runs_root, exist_ok=True)
@@ -2827,19 +3229,46 @@ class ReportHubServer:
             if live is not None:
                 return live
 
-            probe_port = self.port if self.port is not None else self.default_port_for(self.runs_root)
-            health = self.probe_health("127.0.0.1", probe_port, self.runs_root)
-            if health is not None and isinstance(health.get("pid"), int):
-                live_pid = int(health["pid"])
-                save_json(self.state_file, {
-                    "pid": live_pid, "host": self.host, "port": probe_port,
-                    "protocol_version": HUB_PROTOCOL_VERSION,
-                    "runs_root": self.runs_root, "started_at": utc_now_iso(),
-                })
-                return self._running_payload(live_pid, probe_port, health, session_id=session_id, reused=True)
+            if self.port != 0:
+                probe_port = self.port if self.port is not None else self.default_port_for(self.runs_root)
+                health = self.probe_health("127.0.0.1", probe_port, self.runs_root)
+                if health is not None and isinstance(health.get("pid"), int):
+                    live_pid = int(health["pid"])
+                    save_json(self.state_file, {
+                        "pid": live_pid, "host": self.host, "port": probe_port,
+                        "protocol_version": HUB_PROTOCOL_VERSION,
+                        "runs_root": self.runs_root, "started_at": utc_now_iso(),
+                    })
+                    return self._running_payload(live_pid, probe_port, health, session_id=session_id, reused=True)
 
-            with suppress(OSError):
-                os.unlink(self.state_file)
+            # Stop a previous recorded server ONLY when its process identity is positively verified.
+            # Preserve any state file referencing an unverified live process unless replacement succeeds.
+            prev_state = _load_json_safe(self.state_file)
+            prev_state_bytes: bytes | None = None
+            if os.path.isfile(self.state_file):
+                with suppress(OSError):
+                    with open(self.state_file, "rb") as fh:
+                        prev_state_bytes = fh.read()
+
+            prev_pid = prev_state.get("pid") if prev_state else None
+            prev_port = prev_state.get("port") if prev_state else None
+            preserve_prev_state = False
+            if prev_state and isinstance(prev_pid, int) and self.is_pid_alive(prev_pid):
+                same_root = os.path.realpath(str(prev_state.get("runs_root") or "")) == self.runs_root
+                if same_root and self._verify_owned_process(
+                    prev_pid, prev_port if isinstance(prev_port, int) else None, self.runs_root,
+                    expected_state_file=self.state_file,
+                ):
+                    stop_res = self.stop(timeout=2.0)
+                    if not stop_res.get("stopped") and self.is_pid_alive(prev_pid):
+                        raise RuntimeError(
+                            f"Refusing to start replacement report server: previous owned PID {prev_pid} did not terminate."
+                        )
+                else:
+                    preserve_prev_state = True
+            else:
+                with suppress(OSError):
+                    os.unlink(self.state_file)
 
             cli = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "autorefine.py"))
             log_path = self.default_log_path(self.state_file)
@@ -2870,8 +3299,13 @@ class ReportHubServer:
                 time.sleep(0.05)
 
             self._terminate_child(proc)
-            with suppress(OSError):
-                if _load_json_safe(self.state_file).get("pid") == proc.pid:
+            cur_after_term = _load_json_safe(self.state_file)
+            if preserve_prev_state and prev_state_bytes is not None:
+                if not os.path.exists(self.state_file) or cur_after_term.get("pid") == proc.pid:
+                    with suppress(OSError):
+                        atomic_write_bytes(self.state_file, prev_state_bytes)
+            elif cur_after_term.get("pid") == proc.pid:
+                with suppress(OSError):
                     os.unlink(self.state_file)
             raise RuntimeError(
                 f"Failed to start autorefine.py report serve on {self.host} within {wait_timeout}s; check {log_path}"
@@ -2888,26 +3322,41 @@ class ReportHubServer:
         }
 
     def stop(self, *, timeout: float = 3.0) -> dict[str, Any]:
-        """Stop the per-project server recorded in `self.state_file`."""
-        pid = _load_json_safe(self.state_file).get("pid")
-        if not isinstance(pid, int):
-            return {"stopped": False, "reason": "not_running", "state_file": self.state_file}
-        if not self.is_pid_alive(pid):
-            with suppress(OSError):
-                os.unlink(self.state_file)
-            return {"stopped": False, "reason": "stale_state_removed", "pid": pid, "state_file": self.state_file}
+        """Stop the per-project server recorded in `self.state_file` after verifying process ownership and exit."""
+        os.makedirs(os.path.dirname(self.state_file), exist_ok=True)
+        with locked_file(self.state_file + ".startup"):
+            state = _load_json_safe(self.state_file)
+            pid = state.get("pid")
+            port = state.get("port")
+            if not isinstance(pid, int):
+                return {"stopped": False, "reason": "not_running", "state_file": self.state_file}
+            if not self.is_pid_alive(pid):
+                if _load_json_safe(self.state_file).get("pid") == pid:
+                    with suppress(OSError):
+                        os.unlink(self.state_file)
+                return {"stopped": False, "reason": "stale_state_removed", "pid": pid, "state_file": self.state_file}
+            if not self._verify_owned_process(
+                pid, port if isinstance(port, int) else None, self.runs_root, expected_state_file=self.state_file
+            ):
+                return {"stopped": False, "reason": "unverified_process_identity", "pid": pid, "state_file": self.state_file}
 
-        with suppress(OSError):
-            os.kill(pid, signal.SIGTERM)
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline and self.is_pid_alive(pid):
-            time.sleep(0.05)
-        if self.is_pid_alive(pid):
             with suppress(OSError):
-                os.kill(pid, signal.SIGKILL)
-        with suppress(OSError):
-            os.unlink(self.state_file)
-        return {"stopped": True, "pid": pid, "state_file": self.state_file}
+                os.kill(pid, signal.SIGTERM)
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline and self.is_pid_alive(pid):
+                time.sleep(0.05)
+            if self.is_pid_alive(pid):
+                with suppress(OSError):
+                    os.kill(pid, signal.SIGKILL)
+                kill_deadline = time.monotonic() + min(1.0, max(0.05, timeout))
+                while time.monotonic() < kill_deadline and self.is_pid_alive(pid):
+                    time.sleep(0.02)
+            if self.is_pid_alive(pid):
+                return {"stopped": False, "reason": "terminate_failed", "pid": pid, "state_file": self.state_file}
+            if _load_json_safe(self.state_file).get("pid") == pid:
+                with suppress(OSError):
+                    os.unlink(self.state_file)
+            return {"stopped": True, "pid": pid, "state_file": self.state_file}
 
 
 # ---------------------------------------------------------------------------
@@ -2961,10 +3410,21 @@ def stop_server(runs_root: str, *, state_file: str | None = None, timeout: float
 import os
 from typing import Any
 
-from _autorefine.primitives import load_json, locked_file, save_json
-from _autorefine.ledgers import summarize_behaviors, summarize_defects
+from _autorefine.primitives import atomic_write_bytes, load_json, locked_file, locked_files, save_json
+from _autorefine.ledgers import summarize_behaviors, summarize_behaviors_data, summarize_defects
 from _autorefine.exploration_map import summarize_map, validate_map
-from _autorefine.session import bank_baseline, evaluate_state, write_active_session_pointer, write_session_manifest
+from _autorefine.session import (
+    BaselineStore,
+    SessionPacer,
+    bank_baseline,
+    evaluate_state,
+    write_active_session_pointer,
+    write_session_manifest,
+)
+
+
+class ReportBuildMutationError(RuntimeError):
+    """Raised when session inputs mutate while building a report generation."""
 
 
 class InvalidMapError(ValueError):
@@ -2975,68 +3435,264 @@ class InvalidMapError(ValueError):
         self.validation = validation
 
 
-def _compute_session_revision(session_dir: str) -> str:
-    """Compute a deterministic digest across mutable session artifacts for optimistic revision checks."""
+def _compute_media_revision(media_paths: list[str] | None) -> str:
+    """Compute a deterministic digest across all referenced media files."""
     import hashlib
 
     h = hashlib.sha256()
-    for rel in ("state.json", "brief.json", "exploration_map.json", "behaviors.json", "defects.json"):
-        fp = os.path.join(session_dir, rel)
-        h.update(rel.encode("utf-8") + b"\0")
-        if os.path.isfile(fp):
-            with open(fp, "rb") as fh:
+    for mp in sorted(set(media_paths or [])):
+        h.update(f"media:{mp}\0".encode("utf-8"))
+        if mp and os.path.isfile(mp):
+            st = os.stat(mp)
+            h.update(f"{st.st_ino}:{st.st_mtime_ns}:{st.st_size}\0".encode("utf-8"))
+            with open(mp, "rb") as fh:
                 h.update(fh.read())
         h.update(b"\0")
     return h.hexdigest()
 
 
+def _compute_session_revision(
+    session_dir: str, *, map_path: str | None = None, repo_root: str | None = None,
+    media_paths: list[str] | None = None,
+) -> str:
+    """Compute a deterministic digest across effective session input artifacts and optional referenced media."""
+    import hashlib
+
+    session_abs = os.path.abspath(session_dir)
+    resolved_root = repo_root or find_repo_root(session_abs)
+    resolved_map = os.path.abspath(map_path) if map_path else os.path.join(session_abs, "exploration_map.json")
+
+    def _hash_entry(hasher: Any, label: str, fp: str) -> None:
+        hasher.update(label.encode("utf-8") + b"\0")
+        if fp and os.path.isfile(fp):
+            st = os.stat(fp)
+            hasher.update(f"{st.st_ino}:{st.st_mtime_ns}:{st.st_size}\0".encode("utf-8"))
+            with open(fp, "rb") as fh:
+                hasher.update(fh.read())
+        hasher.update(b"\0")
+
+    h = hashlib.sha256()
+    for rel in (
+        "state.json",
+        "brief.json",
+        "behaviors.json",
+        "defects.json",
+        os.path.join("source", "lock_manifest.json"),
+    ):
+        _hash_entry(h, rel.replace(os.sep, "/"), os.path.join(session_abs, rel))
+    _hash_entry(h, "effective_map", resolved_map)
+
+    # Match `_load_baseline_divergences` precedence: explicit manifest baseline_ref first, else target baseline.
+    baseline_path = ""
+    manifest_ref = str(_load_json_safe(os.path.join(session_abs, "manifest.json")).get("baseline_ref") or "").strip()
+    if manifest_ref:
+        cand = manifest_ref if os.path.isabs(manifest_ref) else os.path.join(resolved_root, manifest_ref)
+        if os.path.isfile(cand):
+            baseline_path = cand
+    if not baseline_path:
+        brief = _load_json_safe(os.path.join(session_abs, "brief.json"))
+        dest = brief.get("destination") if isinstance(brief.get("destination"), dict) else {}
+        proj = str(dest.get("project_path") or "")
+        tgt = str(dest.get("target") or dest.get("name") or "")
+        plat = str(dest.get("platform") or "")
+        if proj and tgt and plat:
+            baseline_path = resolve_baseline_path(proj, tgt, plat)
+    _hash_entry(h, "baseline", baseline_path)
+    if media_paths:
+        h.update(_compute_media_revision(media_paths).encode("utf-8"))
+    return h.hexdigest()
+
+
+def _read_optional_bytes(path: str) -> bytes | None:
+    if not os.path.isfile(path):
+        return None
+    with open(path, "rb") as fh:
+        return fh.read()
+
+
+def _restore_optional_bytes(path: str, data: bytes | None) -> None:
+    if data is not None:
+        atomic_write_bytes(path, data)
+    elif os.path.lexists(path):
+        with suppress(OSError):
+            os.unlink(path)
+
+
 def finalize_session(state_path: str, *, now: str | None, serve: bool, host: str, port: int | None) -> dict[str, Any]:
-    """Return the finalize summary for the session that owns `state_path`, reconciling mid-build mutations."""
+    """Return the finalize summary for `state_path`, using one frozen clock and a recoverable transactional commit."""
     session_dir = os.path.dirname(os.path.abspath(state_path))
     session_id, runs_root = os.path.basename(session_dir), os.path.dirname(session_dir)
     map_path = os.path.join(session_dir, "exploration_map.json")
+    brief_path = os.path.join(session_dir, "brief.json")
+    behaviors_path = os.path.join(session_dir, "behaviors.json")
+    defects_path = os.path.join(session_dir, "defects.json")
+    lock_manifest_path = os.path.join(session_dir, "source", "lock_manifest.json")
+    repo_root = find_repo_root(session_dir)
+
+    # Freeze evaluation timestamp ONCE for this finalization attempt so state, report, and baseline always agree.
+    effective_now = now if now is not None else utc_now_iso()
 
     state: dict[str, Any] = {}
     evaluation: dict[str, Any] = {}
     report_payload = map_summary = behavior_summary = defect_summary = None
     completion_status = "in_progress"
     finalized_at = ""
+    committed = False
+    baseline_payload = baseline_ref = None
+    committed_builder: ReportBuilder | None = None
+    committed_staged: dict[str, Any] | None = None
 
-    for attempt in range(3):
-        rev_before = _compute_session_revision(session_dir)
+    for _attempt in range(3):
+        rev_attempt_start = _compute_session_revision(session_dir, map_path=map_path, repo_root=repo_root)
         state = load_json(state_path)
-        evaluation = evaluate_state(state, now, for_wave=True, session_dir=session_dir)
+        evaluation = evaluate_state(state, effective_now, for_wave=True, session_dir=session_dir)
 
-        report_payload = map_summary = None
+        builder: ReportBuilder | None = None
+        staged_report: dict[str, Any] | None = None
+        map_summary = None
+        media_paths: list[str] | None = None
+        rev_media_before: str | None = None
         if os.path.isfile(map_path):
             validation = validate_map(map_path)
             if not validation.get("valid"):
                 raise InvalidMapError(validation)
-            report_payload, map_summary = build_report(session_dir), summarize_map(map_path)
-
-        behavior_summary = summarize_behaviors(bp) if os.path.isfile(bp := os.path.join(session_dir, "behaviors.json")) else None
-        defect_summary = summarize_defects(dp) if os.path.isfile(dp := os.path.join(session_dir, "defects.json")) else None
-        completion_status = evaluation.get("completion_status") or ("complete" if evaluation["action"] == "wrap_up" else "in_progress")
-        finalized_at = str(evaluation.get("now") or "")
-
-        with locked_file(state_path):
-            if _compute_session_revision(session_dir) != rev_before and attempt < 2:
+            builder = ReportBuilder(session_dir, map_path=map_path, now_override=effective_now)
+            try:
+                staged_report = builder.stage()
+            except ReportBuildMutationError:
                 continue
-            state = load_json(state_path)
-            state["finalized_at"], state["final_completion_status"] = finalized_at, completion_status
-            save_json(state_path, state)
+            if staged_report.get("rev_docs_before") != rev_attempt_start:
+                if os.path.exists(staged_report["generation_dir"]):
+                    shutil.rmtree(staged_report["generation_dir"], ignore_errors=True)
+                continue
+            media_paths = staged_report.get("media_paths")
+            rev_media_before = staged_report.get("rev_media_before")
+            map_summary = summarize_map(map_path)
+
+        behavior_summary = summarize_behaviors(behaviors_path) if os.path.isfile(behaviors_path) else None
+        defect_summary = summarize_defects(defects_path) if os.path.isfile(defects_path) else None
+        completion_status = evaluation.get("completion_status") or ("complete" if evaluation["action"] == "wrap_up" else "in_progress")
+        finalized_at = str(evaluation.get("now") or effective_now)
+
+        # Determine target baseline path for global lock acquisition.
+        candidate_baseline_path: str | None = None
+        if os.path.isfile(brief_path):
+            pre_brief = _load_json_safe(brief_path)
+            pre_dest = pre_brief.get("destination") if isinstance(pre_brief.get("destination"), dict) else {}
+            if pre_dest.get("project_path") and (pre_dest.get("target") or pre_dest.get("name")) and pre_dest.get("platform"):
+                candidate_baseline_path = resolve_baseline_path(
+                    str(pre_dest["project_path"]),
+                    str(pre_dest.get("target") or pre_dest.get("name")),
+                    str(pre_dest["platform"]),
+                )
+
+        current_json_path = os.path.join(builder.out_dir, "current.json") if builder is not None else ""
+        lock_targets = [
+            p for p in (
+                state_path,
+                brief_path if os.path.isfile(brief_path) else "",
+                behaviors_path if os.path.isfile(behaviors_path) else "",
+                defects_path if os.path.isfile(defects_path) else "",
+                map_path if os.path.isfile(map_path) else "",
+                lock_manifest_path if os.path.isfile(lock_manifest_path) else "",
+                current_json_path,
+                candidate_baseline_path or "",
+            )
+            if p
+        ]
+
+        # Acquire ALL stores in ONE global canonical order to prevent AB-BA deadlocks.
+        with locked_files(*lock_targets):
+            docs_drifted = (
+                _compute_session_revision(session_dir, map_path=map_path, repo_root=repo_root) != rev_attempt_start
+            )
+            media_drifted = (
+                rev_media_before is not None and _compute_media_revision(media_paths) != rev_media_before
+            )
+            if docs_drifted or media_drifted:
+                if staged_report is not None and os.path.exists(staged_report["generation_dir"]):
+                    shutil.rmtree(staged_report["generation_dir"], ignore_errors=True)
+                continue
+
+            # Preflight baseline validation & payload construction BEFORE mutating any live file on disk.
+            prepared_baseline_store: BaselineStore | None = None
+            prepared_baseline_payload: dict[str, Any] | None = None
+            prepared_baseline_proj: str | None = None
+            if os.path.isfile(brief_path):
+                brief = load_json(brief_path)
+                dest = brief.get("destination") or {}
+                if dest.get("project_path") and (dest.get("target") or dest.get("name")) and dest.get("platform"):
+                    b_path = resolve_baseline_path(
+                        str(dest["project_path"]),
+                        str(dest.get("target") or dest.get("name")),
+                        str(dest["platform"]),
+                    )
+                    prepared_baseline_store = BaselineStore(b_path)
+                    prepared_baseline_payload = prepared_baseline_store.prepare_bank(
+                        session_dir, brief, completed=(completion_status == "complete"), updated_at=finalized_at
+                    )
+                    prepared_baseline_proj = str(dest["project_path"])
+
+            # Snapshot prior live bytes for transactional rollback across current.json, baseline, and state.json.
+            prev_current_bytes = _read_optional_bytes(current_json_path) if current_json_path else None
+            prev_baseline_bytes = _read_optional_bytes(prepared_baseline_store.path) if prepared_baseline_store else None
+            prev_state_bytes = _read_optional_bytes(state_path)
+
+            # Mark each target attempted BEFORE writing so even post-replace fsync_dir failures roll back cleanly.
+            current_attempted = False
+            baseline_attempted = False
+            state_attempted = False
+            try:
+                if builder is not None and staged_report is not None:
+                    current_attempted = True
+                    report_payload = builder.commit_staged(staged_report, verify_revision=False, update_pointers=False)
+
+                baseline_payload = baseline_ref = None
+                if prepared_baseline_store is not None and prepared_baseline_payload is not None:
+                    baseline_attempted = True
+                    baseline_payload = prepared_baseline_store.commit_prepared_bank(prepared_baseline_payload)
+                    b_path = baseline_payload["baseline_path"]
+                    baseline_ref = (
+                        os.path.relpath(b_path, prepared_baseline_proj).replace(os.sep, "/")
+                        if (prepared_baseline_proj and os.path.isdir(prepared_baseline_proj))
+                        else b_path
+                    )
+
+                # Commit state.json (finalized_at) LAST; if it fails (before or after replace), roll back all three.
+                state = load_json(state_path)
+                state["finalized_at"], state["final_completion_status"] = finalized_at, completion_status
+                state_attempted = True
+                save_json(state_path, state)
+            except BaseException:
+                if state_attempted:
+                    with suppress(OSError):
+                        _restore_optional_bytes(state_path, prev_state_bytes)
+                if baseline_attempted and prepared_baseline_store is not None:
+                    with suppress(OSError):
+                        _restore_optional_bytes(prepared_baseline_store.path, prev_baseline_bytes)
+                if current_attempted and current_json_path:
+                    with suppress(OSError):
+                        _restore_optional_bytes(current_json_path, prev_current_bytes)
+                if staged_report is not None and os.path.exists(staged_report["generation_dir"]):
+                    if not current_json_path or _is_generation_safe_to_remove(current_json_path, str(staged_report["generation_id"])):
+                        shutil.rmtree(staged_report["generation_dir"], ignore_errors=True)
+                raise
+
+            committed_builder = builder
+            committed_staged = staged_report
+            committed = True
         break
 
-    server_payload = ensure_server(runs_root, host=host, port=port, session_id=session_id) if (serve and report_payload is not None) else None
+    if not committed:
+        raise RuntimeError(
+            "Session artifacts mutated concurrently across all finalization attempts; "
+            "refusing to finalize an inconsistent completion status."
+        )
 
-    baseline_payload = baseline_ref = None
-    if os.path.isfile(brief_path := os.path.join(session_dir, "brief.json")):
-        brief = load_json(brief_path)
-        dest = brief.get("destination") or {}
-        if dest.get("project_path") and (dest.get("target") or dest.get("name")) and dest.get("platform"):
-            baseline_payload = bank_baseline(session_dir, brief, completed=(completion_status == "complete"))
-            proj, b_path = str(dest["project_path"]), baseline_payload["baseline_path"]
-            baseline_ref = os.path.relpath(b_path, proj).replace(os.sep, "/") if os.path.isdir(proj) else b_path
+    if committed_builder is not None and committed_staged is not None and report_payload is not None:
+        report_payload["latest_pointer"] = committed_builder.update_convenience_pointers(committed_staged)
+
+    server_payload = ensure_server(runs_root, host=host, port=port, session_id=session_id) if (serve and report_payload is not None) else None
     write_session_manifest(session_dir, baseline_ref=baseline_ref)
 
     auto_refine_dir = os.path.dirname(runs_root)
@@ -3104,7 +3760,7 @@ def build_cli_main(argv: list[str] | None = None) -> int:
             stitch_videos=not args.no_video_stitch,
             include_raw_instructions=args.include_raw_instructions,
         )
-    except (FileNotFoundError, ValueError) as exc:
+    except (FileNotFoundError, ValueError, RuntimeError) as exc:
         print(f"Error ({type(exc).__name__}): {exc}", file=sys.stderr)
         return 2
     print(json.dumps(result, indent=2))

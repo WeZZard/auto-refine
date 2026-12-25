@@ -16,11 +16,12 @@ python3 -m unittest discover -s tests/ledger -t . -v
 
 - `support/` provides shared path constants, handle-safe file utilities, `ffmpeg` media generators, subprocess runners, and `SessionBuilder` without defining any test cases.
 - `fixtures/html/` stores the HTML and JSON prototype fixtures used by the browser capture tests.
-- `common/` contains in-process unit tests for `_autorefine.primitives` covering slugs, image validation, and file-system boundary checks.
+- `common/` contains in-process unit tests for `_autorefine.primitives` covering slugs, image validation, fork-safe file locking, and file-system boundary checks.
 - `ledger/` contains in-process unit tests for `_autorefine.ledgers` covering plain-language behavior validation and the behavior/defect ledgers.
 - `map/` contains in-process unit tests for `_autorefine.exploration_map` covering single-root state graphs, capture slots, and status guards.
 - `session/` contains in-process unit tests for `_autorefine.session` covering source locking, session briefs, vendor guidelines, runtime capability checks, lifecycle rollbacks, baselines, and pacing.
-- `capture/` contains in-process unit tests for `_autorefine.capture`, `_autorefine.slicer`, and `_autorefine.work_queue` covering input event integrity, slicer contracts, work-queue store invariants, and iOS continuity probe keyboard instrumentation.
+- `capture/` contains in-process unit tests for `_autorefine.capture` and `_autorefine.slicer` covering input event integrity, slicer contracts, and iOS continuity probe keyboard instrumentation.
+- `work_queue/` contains unit and process-level boundary tests for `_autorefine.work_queue` covering SQLite WAL `QueueStore`, kernel `flock` `WorkerLease`, FIFO execution with background descendants, running-item cancellation, timeouts, and `SIGKILL` recovery.
 - `audit/` contains in-process unit tests for `_autorefine.audit` covering paired job planning, blind observer isolation, prompt fencing, and two-judge reconciliation.
 - `report/` contains in-process unit tests for `_autorefine.report` covering atomic generation publication, completion status alignment, raw instruction privacy, source reference cards, and Markdown escaping.
 - `workflows/` contains in-process unit tests for session finalization (`_autorefine.report.finalize_session`).

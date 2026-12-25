@@ -186,6 +186,237 @@ class BaselinesAndManifestTests(unittest.TestCase):
             "Switching source selection to a different prototype must report source_changed=True",
         )
 
+    def test_reordered_html_entrypoints_trigger_source_changed_and_bank_refuses_mismatched_manifest(self) -> None:
+        from _autorefine.session import SourceLocker
+
+        proj = self.sb.path("apps", "orderdemo")
+        os.makedirs(proj, exist_ok=True)
+        proto_a = write_text(self.sb.path("order_protos", "a.html"), "<h1>A</h1>")
+        proto_b = write_text(self.sb.path("order_protos", "b.html"), "<h1>B</h1>")
+
+        sdir1 = self.sb.path("apps", "orderdemo", ".auto-refine", "runs", "s1")
+        os.makedirs(sdir1, exist_ok=True)
+        brief1_path = os.path.join(sdir1, "brief.json")
+        init_or_update_brief(
+            brief1_path,
+            source_kind="prototype",
+            source_paths=[proto_a, proto_b],
+            destination_name="OrderDemo",
+            project_path=proj,
+            destination_target="OrderMac",
+            destination_platform="macOS",
+        )
+        SourceLocker(sdir1).lock_and_update_brief(
+            [proto_a, proto_b], brief_path=brief1_path, kind="prototype", self_reference=False
+        )
+        banked = bank_baseline(sdir1, read_json(brief1_path), completed=True)
+        b_path = banked["baseline_path"]
+
+        # Reordering [a.html, b.html] -> [b.html, a.html] changes the entry point and MUST report source_changed=True.
+        sdir2 = self.sb.path("apps", "orderdemo", ".auto-refine", "runs", "s2")
+        os.makedirs(sdir2, exist_ok=True)
+        brief2_path = os.path.join(sdir2, "brief.json")
+        init_or_update_brief(
+            brief2_path,
+            source_kind="prototype",
+            source_paths=[proto_b, proto_a],
+            destination_name="OrderDemo",
+            project_path=proj,
+            destination_target="OrderMac",
+            destination_platform="macOS",
+        )
+        SourceLocker(sdir2).lock_and_update_brief(
+            [proto_b, proto_a], brief_path=brief2_path, kind="prototype", self_reference=False
+        )
+        scope_reordered = compute_incremental_scope(b_path, read_json(brief2_path))
+        self.assertTrue(
+            scope_reordered["source_changed"],
+            "Reordering [a.html, b.html] -> [b.html, a.html] must report source_changed=True",
+        )
+
+        # H-09: bank_baseline must refuse to certify when brief.json and lock_manifest.json disagree on source paths.
+        proto_c = write_text(self.sb.path("order_protos", "c.html"), "<h1>C</h1>")
+        init_or_update_brief(brief1_path, source_paths=[proto_c])
+        with self.assertRaises(ValueError):
+            bank_baseline(sdir1, read_json(brief1_path), completed=True)
+
+    def test_relocking_reordered_sources_revokes_cached_zero_behavior_completion_exemption(self) -> None:
+        from _autorefine.session import SourceLocker, evaluate_session_completion, record_round_state
+        from tests.support.builders import controller_args
+
+        cfg = self.sb.project()
+        proj = os.path.dirname(os.path.dirname(cfg))
+        proto_a = write_text(self.sb.path("relock_protos", "a.html"), "<h1>A</h1>")
+        proto_b = write_text(self.sb.path("relock_protos", "b.html"), "<h1>B</h1>")
+
+        boot1 = self.sb.bootstrap(
+            cfg,
+            "--mode", "rounds", "--rounds", "1",
+            "--source-path", proto_a, "--source-path", proto_b,
+            "--source-kind", "prototype", "--instruction", "Build.",
+            task="relock-seed",
+        )
+        bank_baseline(boot1["session_dir"], read_json(boot1["brief_path"]), completed=True)
+
+        # Bootstrap session 2 with identical [a, b] -> gets incremental_zero_behavior_delta=True.
+        boot2 = self.sb.bootstrap(
+            cfg,
+            "--mode", "rounds", "--rounds", "1",
+            "--source-path", proto_a, "--source-path", proto_b,
+            "--source-kind", "prototype", "--instruction", "Build.",
+            task="relock-check",
+        )
+        self.assertTrue(read_json(boot2["state_path"]).get("incremental_zero_behavior_delta"))
+
+        # Now re-lock session 2 with reordered [b, a] and finish 1 round with 0 recorded behaviors.
+        SourceLocker(boot2["session_dir"]).lock_and_update_brief(
+            [proto_b, proto_a], brief_path=boot2["brief_path"], kind="prototype", self_reference=False, force=True
+        )
+        record_round_state(
+            boot2["state_path"],
+            controller_args("record-round", "--state", boot2["state_path"], "--round-id", "r1", "--status", "pass"),
+        )
+        comp = evaluate_session_completion(boot2["session_dir"])
+        self.assertNotEqual(
+            comp["completion_status"],
+            "complete",
+            "Re-locking reordered sources left stale incremental_zero_behavior_delta certifying 0 behaviors complete",
+        )
+
+    def test_repeated_finalization_after_relock_never_restores_zero_behavior_completion(self) -> None:
+        from _autorefine.report import finalize_session
+        from _autorefine.session import SourceLocker, record_round_state, resolve_baseline_path
+        from tests.support.builders import controller_args
+
+        cfg = self.sb.project()
+        proj = os.path.dirname(os.path.dirname(cfg))
+        proto_a = write_text(self.sb.path("repeat_fin_protos", "a.html"), "<h1>A</h1>")
+        proto_b = write_text(self.sb.path("repeat_fin_protos", "b.html"), "<h1>B</h1>")
+
+        boot1 = self.sb.bootstrap(
+            cfg,
+            "--mode", "rounds", "--rounds", "1",
+            "--source-path", proto_a, "--source-path", proto_b,
+            "--source-kind", "prototype", "--instruction", "Build.",
+            task="repeat-fin-seed",
+        )
+        bank_baseline(boot1["session_dir"], read_json(boot1["brief_path"]), completed=True)
+
+        boot2 = self.sb.bootstrap(
+            cfg,
+            "--mode", "rounds", "--rounds", "1",
+            "--source-path", proto_a, "--source-path", proto_b,
+            "--source-kind", "prototype", "--instruction", "Build.",
+            task="repeat-fin-check",
+        )
+        self.assertTrue(read_json(boot2["state_path"]).get("incremental_zero_behavior_delta"))
+
+        SourceLocker(boot2["session_dir"]).lock_and_update_brief(
+            [proto_b, proto_a], brief_path=boot2["brief_path"], kind="prototype", self_reference=False, force=True
+        )
+        record_round_state(
+            boot2["state_path"],
+            controller_args("record-round", "--state", boot2["state_path"], "--round-id", "r1", "--status", "pass"),
+        )
+
+        fin1 = finalize_session(boot2["state_path"], now=None, serve=False, host="127.0.0.1", port=None)
+        self.assertNotEqual(fin1["completion_status"], "complete")
+
+        # Second finalization must NEVER promote 0 recorded behaviors to complete via the incomplete baseline.
+        fin2 = finalize_session(boot2["state_path"], now=None, serve=False, host="127.0.0.1", port=None)
+        self.assertNotEqual(
+            fin2["completion_status"],
+            "complete",
+            "Repeated finalization restored zero-behavior exemption from an incomplete baseline",
+        )
+        b_path = boot2["baseline_path"]
+        self.assertFalse(read_json(b_path).get("completed"))
+
+    def test_empty_baseline_paths_rejects_new_prototype_zero_behavior_completion_and_requires_qualifying_metadata(self) -> None:
+        from _autorefine.report import finalize_session
+        from _autorefine.session import evaluate_session_completion, record_round_state
+        from tests.support.builders import controller_args
+
+        cfg = self.sb.project()
+        proj = os.path.dirname(os.path.dirname(cfg))
+
+        # 1. Completed baseline with empty source paths (e.g., externally supplied evidence).
+        s_empty = self.sb.path("apps", "empty_seed")
+        os.makedirs(s_empty, exist_ok=True)
+        brief_empty = init_or_update_brief(
+            os.path.join(s_empty, "brief.json"),
+            source_kind="prototype",
+            source_paths=[],
+            self_reference=False,
+            instructions=["Seed baseline."],
+            destination_name="Demo",
+            project_path=proj,
+            destination_target="Demo",
+            destination_platform="macOS",
+        )
+        bank_baseline(s_empty, brief_empty, completed=True)
+
+        # 2. Bootstrapping a new session with a newly supplied local HTML prototype must detect source_changed=True.
+        proto_new = write_text(self.sb.path("new_proto", "index.html"), "<h1>Brand new</h1>")
+        boot = self.sb.bootstrap(
+            cfg,
+            "--mode", "rounds", "--rounds", "1",
+            "--source-path", proto_new,
+            "--source-kind", "prototype", "--instruction", "Build new prototype.",
+            task="new-proto-after-empty",
+        )
+        self.assertTrue(boot["incremental_scope"]["source_changed"])
+        self.assertFalse(read_json(boot["state_path"]).get("incremental_zero_behavior_delta"))
+
+        record_round_state(
+            boot["state_path"],
+            controller_args("record-round", "--state", boot["state_path"], "--round-id", "r1", "--status", "pass"),
+        )
+        fin = finalize_session(boot["state_path"], now=None, serve=False, host="127.0.0.1", port=None)
+        self.assertNotEqual(fin["completion_status"], "complete")
+
+        # 3. Legacy state carrying incremental_zero_behavior_delta without qualifying metadata must NOT grant exemption.
+        st = read_json(boot["state_path"])
+        st["incremental_zero_behavior_delta"] = True
+        st.pop("incremental_zero_behavior_qualifying", None)
+        from _autorefine.primitives import save_json
+        save_json(boot["state_path"], st)
+        comp = evaluate_session_completion(boot["session_dir"])
+        self.assertNotEqual(comp["completion_status"], "complete")
+
+    def test_source_provenance_caches_git_repo_metadata_and_batches_status_queries(self) -> None:
+        from unittest import mock
+        from _autorefine import session as session_mod
+
+        repo_dir = self.sb.path("mock_git_repo")
+        os.makedirs(repo_dir, exist_ok=True)
+        staged = {os.path.join(repo_dir, f"f_{i:02d}.html"): f"sha_{i:02d}" for i in range(25)}
+        git_calls: list[list[str]] = []
+
+        def _fake_git_out(cwd: str, args: list[str]) -> str | None:
+            git_calls.append(list(args))
+            if args[:2] == ["rev-parse", "--show-toplevel"]:
+                return repo_dir
+            if args[:2] == ["rev-parse", "HEAD"]:
+                return "abc123def456"
+            if args[:3] == ["remote", "get-url", "origin"]:
+                return "https://example.invalid/repo.git"
+            if args[:2] == ["status", "--porcelain"]:
+                return ""
+            return None
+
+        with mock.patch.object(session_mod, "_git_out", side_effect=_fake_git_out):
+            repos, standalone = session_mod.BaselineStore.collect_source_vcs_snapshot([], staged_hashes=staged)
+
+        self.assertEqual(standalone, [])
+        self.assertEqual(len(repos), 1)
+        self.assertEqual(len(repos[0]["files"]), 25)
+        self.assertLessEqual(
+            len(git_calls),
+            4,
+            f"Expected cached/batched git provenance (<=4 calls for 25 files), saw {len(git_calls)}: {git_calls}",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

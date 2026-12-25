@@ -9,7 +9,7 @@ from contextlib import contextmanager
 from typing import Any, Iterator
 
 from _autorefine.primitives import (
-    is_real_image_file, load_json, locked_file, save_json, sha256_file, sha256_text,
+    is_real_image_file, load_json, locked_file, locked_files, save_json, sha256_file, sha256_text,
     utc_now_iso, validate_image_reference, validate_slug,
 )
 
@@ -171,6 +171,17 @@ class BehaviorLedger:
         with locked_file(self.path):
             yield
 
+    @contextmanager
+    def _transaction_with_sibling_map(self) -> Iterator[str | None]:
+        """Acquire `behaviors.json` and any existing sibling `exploration_map.json` in canonical lock order."""
+        map_path = os.path.join(self.anchor_dir, "exploration_map.json")
+        if os.path.isfile(map_path):
+            with locked_files(self.path, map_path):
+                yield map_path
+        else:
+            with locked_file(self.path):
+                yield None
+
     def init(self, *, force_reset: bool = False) -> dict[str, Any]:
         """Initialize `<session_dir>/behaviors.json` (idempotent unless `force_reset=True`)."""
         with self.transaction():
@@ -178,27 +189,72 @@ class BehaviorLedger:
                 self.path, "behaviors", BEHAVIORS_SCHEMA_VERSION, force_reset=force_reset, overwrite_version=True,
             )
 
-    def _downgrade_passed_sibling_edge(self, edge_id: str) -> None:
-        """Atomically downgrade a linked `passed` edge in sibling `exploration_map.json` when a behavior reopens."""
-        clean_eid = str(edge_id or "").strip()
-        if not clean_eid:
+    @staticmethod
+    def observation_fingerprint(beh: dict[str, Any]) -> str:
+        """Compute deterministic fingerprint of a behavior's current blind app observation."""
+        obs = beh.get("app_observation")
+        if not isinstance(obs, dict):
+            return ""
+        payload = {
+            "then_app": str(obs.get("then_app") or "").strip(),
+            "frame_sha256s": [str(h) for h in (obs.get("frame_sha256s") or [])],
+        }
+        return sha256_text(json.dumps(payload, sort_keys=True))
+
+    def _reconcile_sibling_map_edges(
+        self, edge_ids: set[str], behaviors: list[dict[str, Any]],
+        *, moved_behavior_id: str | None = None, new_edge_id: str | None = None,
+        locked_map_path: str | None = None,
+    ) -> None:
+        """Reconcile reverse references and downgrade `passed` edges in sibling `exploration_map.json`."""
+        clean_eids = {str(eid or "").strip() for eid in edge_ids if str(eid or "").strip()}
+        map_path = locked_map_path
+        if not map_path or not os.path.isfile(map_path):
             return
-        map_path = os.path.join(self.anchor_dir, "exploration_map.json")
-        if not os.path.isfile(map_path):
-            return
-        with locked_file(map_path):
-            try:
-                map_data = load_json(map_path)
-            except (OSError, ValueError):
-                return
-            changed = False
-            for edge in map_data.get("edges") or []:
-                if isinstance(edge, dict) and str(edge.get("id") or "") == clean_eid and edge.get("status") == "passed":
-                    edge["status"] = "pending"
-                    changed = True
-            if changed:
-                map_data["updated_at"] = utc_now_iso()
-                save_json(map_path, map_data)
+
+        beh_by_id = {
+            str(b.get("behavior_id") or ""): b
+            for b in behaviors
+            if isinstance(b, dict) and b.get("behavior_id")
+        }
+        beh_by_edge: dict[str, list[dict[str, Any]]] = {}
+        for b in beh_by_id.values():
+            b_eid = str(b.get("edge_id") or "").strip()
+            if b_eid:
+                beh_by_edge.setdefault(b_eid, []).append(b)
+
+        map_data = load_json(map_path)
+        changed = False
+        for edge in map_data.get("edges") or []:
+            if not isinstance(edge, dict):
+                continue
+            eid = str(edge.get("id") or "")
+            raw_bids = [str(bid) for bid in (edge.get("behavior_ids") or []) if str(bid)]
+            stale_move_ref = False
+            if moved_behavior_id and new_edge_id and eid != new_edge_id and moved_behavior_id in raw_bids:
+                edge["behavior_ids"] = [bid for bid in raw_bids if bid != moved_behavior_id]
+                raw_bids = list(edge["behavior_ids"])
+                stale_move_ref = True
+                changed = True
+
+            # Check every edge explicitly impacted, or referencing any non-implemented/moved behavior.
+            linked: list[dict[str, Any]] = list(beh_by_edge.get(eid) or [])
+            seen = {str(b.get("behavior_id") or "") for b in linked}
+            for bid in raw_bids:
+                b = beh_by_id.get(bid)
+                if b is not None and bid not in seen:
+                    linked.append(b)
+                    seen.add(bid)
+
+            has_unimplemented = any(str(b.get("status") or "pending") != "implemented" for b in linked)
+            if edge.get("status") == "passed" and (
+                stale_move_ref or (has_unimplemented and (eid in clean_eids or any(bid in beh_by_id for bid in raw_bids)))
+            ):
+                edge["status"] = "pending"
+                changed = True
+        if changed:
+            map_data["updated_at"] = utc_now_iso()
+            save_json(map_path, map_data)
 
     def upsert(
         self, *, behavior_id: str, edge_id: str, title: str, given: str, when: str, then_source: str,
@@ -241,17 +297,22 @@ class BehaviorLedger:
             "motion_summary": clean_motion, "fingerprint": computed_fp,
         }
 
-        with self.transaction():
+        with self._transaction_with_sibling_map() as locked_map:
             data, behaviors = _load_or_init_ledger(self.path, "behaviors", BEHAVIORS_SCHEMA_VERSION, overwrite_version=True)
             now = utc_now_iso()
             entry = _find_entry(behaviors, "behavior_id", bid)
+            affected_edges: set[str] = {eid}
             if entry is None:
                 entry = {
                     "behavior_id": bid, "app_observation": None, "status": "pending",
+                    "behavior_revision": 1,
                     "verdict_note": "", "annotations": [], "judges": [], "created_at": now,
                 }
                 behaviors.append(entry)
             else:
+                prev_edge = str(entry.get("edge_id") or "").strip()
+                if prev_edge:
+                    affected_edges.add(prev_edge)
                 prev_src = entry.get("source_evidence") or {}
                 prev_fp = str(prev_src.get("fingerprint") or "")
                 prev_content = (
@@ -264,9 +325,13 @@ class BehaviorLedger:
                     clean_motion, frame_sha256s,
                 )
                 if (prev_fp and prev_fp != computed_fp) or prev_content != new_content:
-                    entry.update({"status": "pending", "app_observation": None, "judges": [], "annotations": [], "verdict_note": ""})
+                    entry.update({
+                        "status": "pending",
+                        "behavior_revision": int(entry.get("behavior_revision") or 0) + 1,
+                        "app_observation": None, "judges": [], "annotations": [], "verdict_note": "",
+                    })
                     entry.pop("review_state", None)
-                    self._downgrade_passed_sibling_edge(eid)
+                    entry.pop("manual_override", None)
 
             entry.update({
                 "edge_id": eid, "environment": env_dict, "dataset_id": ds_id, "title": clean_title,
@@ -276,6 +341,9 @@ class BehaviorLedger:
             data["schema_version"] = BEHAVIORS_SCHEMA_VERSION
             data["updated_at"] = now
             save_json(self.path, data)
+            self._reconcile_sibling_map_edges(
+                affected_edges, behaviors, moved_behavior_id=bid, new_edge_id=eid, locked_map_path=locked_map
+            )
             return entry
 
     def record_app_observation(
@@ -290,7 +358,7 @@ class BehaviorLedger:
             empty_error="record_app_observation requires at least one verified image in app_frames.",
         )
 
-        with self.transaction():
+        with self._transaction_with_sibling_map() as locked_map:
             data = load_json(self.path)
             item = _require_entry(data.get("behaviors") or [], "behavior_id", bid, self.path)
             prev_obs = item.get("app_observation")
@@ -306,15 +374,19 @@ class BehaviorLedger:
             }
             if observation_changed:
                 item["status"] = "pending"
+                item["behavior_revision"] = int(item.get("behavior_revision") or 0) + 1
                 item["verdict_note"] = ""
                 item["judges"] = []
                 item["annotations"] = []
                 item.pop("review_state", None)
+                item.pop("manual_override", None)
             item["updated_at"] = now
             data["updated_at"] = now
             save_json(self.path, data)
-            if observation_changed and item.get("edge_id"):
-                self._downgrade_passed_sibling_edge(str(item["edge_id"]))
+            if item.get("edge_id"):
+                self._reconcile_sibling_map_edges(
+                    {str(item["edge_id"])}, data.get("behaviors") or [], locked_map_path=locked_map
+                )
             return item
 
     def record_verdict(
@@ -333,7 +405,7 @@ class BehaviorLedger:
                 "after a prepared job, blind app observation, and two independent judges."
             )
 
-        with self.transaction():
+        with self._transaction_with_sibling_map() as locked_map:
             data = load_json(self.path)
             item = _require_entry(data.get("behaviors") or [], "behavior_id", bid, self.path)
             now = utc_now_iso()
@@ -354,33 +426,45 @@ class BehaviorLedger:
                 item["annotations"] = [ann for ann in annotations if isinstance(ann, dict)]
             if review_state is not None:
                 item["review_state"] = review_state
-            elif not _internal_verified_reconcile:
-                prev_rs = item.get("review_state") if isinstance(item.get("review_state"), dict) else {}
-                if prev_rs.get("evidence_revision") or prev_rs.get("attempt_token"):
-                    item["review_state"] = {
-                        "state": "manually_overridden",
-                        "attempt_token": prev_rs.get("attempt_token"),
-                        "evidence_revision": prev_rs.get("evidence_revision"),
-                        "overridden_at": now,
-                    }
-                else:
-                    item.pop("review_state", None)
+            if not _internal_verified_reconcile:
+                item["behavior_revision"] = int(item.get("behavior_revision") or 0) + 1
+                item["manual_override"] = {
+                    "overridden_at": now,
+                    "observation_fingerprint": self.observation_fingerprint(item),
+                }
+                if review_state is None:
+                    prev_rs = item.get("review_state") if isinstance(item.get("review_state"), dict) else {}
+                    if prev_rs.get("evidence_revision") or prev_rs.get("attempt_token"):
+                        item["review_state"] = {
+                            "state": "manually_overridden",
+                            "attempt_token": prev_rs.get("attempt_token"),
+                            "evidence_revision": prev_rs.get("evidence_revision"),
+                            "overridden_at": now,
+                        }
+                    else:
+                        item.pop("review_state", None)
                 if judges is None:
                     item["judges"] = []
+            else:
+                item.pop("manual_override", None)
 
             item["updated_at"] = now
             data["updated_at"] = now
             save_json(self.path, data)
+            if not _internal_verified_reconcile and item.get("edge_id"):
+                self._reconcile_sibling_map_edges(
+                    {str(item["edge_id"])}, data.get("behaviors") or [], locked_map_path=locked_map
+                )
             return item
 
-    def summarize(self) -> dict[str, Any] | None:
-        """Summarize behavior implementation progress and two-judge agreement rate."""
-        if not os.path.isfile(self.path):
+    @classmethod
+    def summarize_data(cls, data: dict[str, Any] | None, *, source_label: str = "behaviors.json") -> dict[str, Any] | None:
+        """Summarize an in-memory `behaviors.json` payload without rereading disk."""
+        if data is None:
             return None
-        data = load_json(self.path)
         raw_list = data.get("behaviors")
         if not isinstance(raw_list, list):
-            raise ValueError(f"Malformed behaviors.json at {self.path}: 'behaviors' must be a list.")
+            raise ValueError(f"Malformed behaviors.json at {source_label}: 'behaviors' must be a list.")
 
         counts = {status: 0 for status in VALID_BEHAVIOR_STATUSES}
         missing_list: list[dict[str, Any]] = []
@@ -389,10 +473,10 @@ class BehaviorLedger:
 
         for idx, entry in enumerate(raw_list):
             if not isinstance(entry, dict) or not str(entry.get("behavior_id") or "").strip():
-                raise ValueError(f"Malformed behavior entry at index {idx} in {self.path}.")
+                raise ValueError(f"Malformed behavior entry at index {idx} in {source_label}.")
             status = str(entry.get("status") or "pending").lower()
             if status not in VALID_BEHAVIOR_STATUSES:
-                raise ValueError(f"Invalid status '{status}' on behavior '{entry.get('behavior_id')}' in {self.path}.")
+                raise ValueError(f"Invalid status '{status}' on behavior '{entry.get('behavior_id')}' in {source_label}.")
             counts[status] += 1
             if status != "implemented":
                 missing_list.append({
@@ -423,6 +507,12 @@ class BehaviorLedger:
                 "agreement_rate": agreement_rate,
             },
         }
+
+    def summarize(self) -> dict[str, Any] | None:
+        """Summarize behavior implementation progress and two-judge agreement rate."""
+        if not os.path.isfile(self.path):
+            return None
+        return self.summarize_data(load_json(self.path), source_label=self.path)
 
 
 class DefectLedger:
@@ -608,9 +698,9 @@ class DefectLedger:
             raise ValueError(f"Malformed defects.json at {self.path}: 'defects' must be a list.")
         return [defect for defect in raw if isinstance(defect, dict)]
 
-    def summarize(self) -> dict[str, Any]:
-        """Return defect counts by status and category plus open defect details."""
-        defects = self.load()
+    @classmethod
+    def summarize_data(cls, defects: list[dict[str, Any]]) -> dict[str, Any]:
+        """Return defect counts by status and category from an in-memory defect list."""
         by_status = {status: 0 for status in VALID_DEFECT_STATUSES}
         by_category = {cat: 0 for cat in VALID_DEFECT_CATEGORIES}
         open_items: list[dict[str, Any]] = []
@@ -634,6 +724,10 @@ class DefectLedger:
             "open_count": by_status.get("open", 0), "fixed_count": by_status.get("fixed", 0),
             "open_defects": open_items,
         }
+
+    def summarize(self) -> dict[str, Any]:
+        """Return defect counts by status and category plus open defect details."""
+        return self.summarize_data(self.load())
 
 
 # ---------------------------------------------------------------------------
@@ -685,6 +779,10 @@ def record_behavior_verdict(
 
 def summarize_behaviors(behaviors_path: str) -> dict[str, Any] | None:
     return BehaviorLedger(behaviors_path).summarize()
+
+
+summarize_behaviors_data = BehaviorLedger.summarize_data
+summarize_defects_data = DefectLedger.summarize_data
 
 
 def init_defects_file(defects_path: str, *, force_reset: bool = False) -> dict[str, Any]:

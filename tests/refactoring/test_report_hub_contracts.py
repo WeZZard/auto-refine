@@ -661,6 +661,399 @@ class ReportAndHubContractTests(unittest.TestCase):
             "Timed-out ensure_server must terminate the spawned child process",
         )
 
+    def test_generation_redirect_preserves_query_params_and_port_zero_reuses_live_server(self) -> None:
+        tmp = make_temp_dir(self)
+        sb = SessionBuilder(tmp)
+        runs_root = os.path.join(tmp, "runs")
+        os.makedirs(runs_root, exist_ok=True)
+        session_dir = sb.paired_session(
+            os.path.join("runs", "20261224T020202-qparam-macos"),
+            destination_name="QParam",
+            destination_platform="macOS",
+        )
+        sb.exploration_map(os.path.join(session_dir, "exploration_map.json"))
+        gen = build_report(session_dir=session_dir)
+        session_id = os.path.basename(session_dir)
+        state_file = os.path.join(tmp, "server.json")
+
+        started = report_builder_mod.ensure_server(
+            runs_root, host="127.0.0.1", port=0, state_file=state_file, session_id=session_id
+        )
+        try:
+            # Explicit port=0 on a second ensure_server must reuse the live server instead of starting another.
+            reused = report_builder_mod.ensure_server(
+                runs_root, host="127.0.0.1", port=0, state_file=state_file, session_id=session_id
+            )
+            self.assertTrue(reused.get("reused"), "ensure_server(port=0) failed to reuse existing healthy server")
+            self.assertEqual(reused["pid"], started["pid"])
+            self.assertEqual(reused["port"], started["port"])
+
+            class _NoRedirect(urllib.request.HTTPRedirectHandler):
+                def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+                    return None
+
+            opener = urllib.request.build_opener(_NoRedirect)
+            with self.assertRaises(urllib.error.HTTPError) as redir:
+                opener.open(f"http://127.0.0.1:{started['port']}/runs/{session_id}/?mode=issues&round=round_02", timeout=5)
+            self.assertEqual(redir.exception.code, 302)
+            loc = redir.exception.headers.get("Location") or ""
+            self.assertIn(f"/runs/{session_id}/g/{gen['generation_id']}/index.html?mode=issues&round=round_02", loc)
+            redir.exception.close()
+        finally:
+            report_builder_mod.stop_server(runs_root, state_file=state_file)
+
+    def test_dagre_layout_avoids_node_intersections_fixes_disconnected_scc_virtual_entry_and_embeds_license(self) -> None:
+        import json
+        import re
+        from _autorefine.report import GraphTopologyBuilder, render_offline_html
+
+        # 1. Disconnected component c -> b ordered [entry, b, c] must produce only ONE direct_entry (entry -> c).
+        topo_disc = GraphTopologyBuilder.build_topology(
+            screens=[
+                {"screen_id": "entry", "title": "Entry"},
+                {"screen_id": "b", "title": "B"},
+                {"screen_id": "c", "title": "C"},
+            ],
+            paths=[
+                {
+                    "path_id": "p_cb", "title": "C to B", "entry_screen": "c", "focus_screen": "b",
+                    "steps": [{"from_screen": "c", "to_screen": "b", "action": "Go B"}], "defects": [],
+                }
+            ],
+            root_screen="entry",
+        )
+        direct_edges = [(e["from"], e["to"]) for e in topo_disc["edges"] if e["edge_kind"] == "direct_entry"]
+        self.assertEqual(direct_edges, [("entry", "c")], f"Expected single SCC source direct_entry, got {direct_edges}")
+
+        # 2. A real screen named 'entry' must NOT collapse into the permanent virtual entry root.
+        tmp = make_temp_dir(self)
+        sb = SessionBuilder(tmp)
+        sdir = sb.paired_session("entry_collision")
+        raw_map = {
+            "schema_version": 2,
+            "entry_node_id": "entry",
+            "nodes": [
+                {"id": "entry", "kind": "entry"},
+                {"id": "s_entry", "kind": "state", "screen": "entry", "title": "Entry Screen", "environment": {}},
+            ],
+            "edges": [
+                {"id": "e0", "kind": "launch", "from": "entry", "to": "s_entry", "status": "passed"},
+            ],
+        }
+        projected = GraphTopologyBuilder.project_v2_session(sdir, raw_map)
+        self.assertEqual(len(projected["screens"]), 2, f"Real screen 'entry' collapsed into virtual root: {projected['screens']}")
+        self.assertNotEqual(
+            projected["paths"][0]["entry_screen"],
+            projected["paths"][0]["focus_screen"],
+            "Launch edge collapsed into self-loop on screen named 'entry'",
+        )
+
+        # 3. Skip-layer graph c -> g must NOT pass through unrelated node f, and HTML must include MIT license notice.
+        screens = [{"screen_id": s, "title": s.upper()} for s in ("entry", "a", "b", "c", "d", "e", "f", "g")]
+        raw_links = [
+            ("entry", "a"), ("a", "b"), ("b", "c"), ("c", "d"), ("d", "e"),
+            ("a", "f"), ("f", "e"), ("a", "g"), ("g", "e"), ("c", "g"),
+        ]
+        paths = [
+            {
+                "path_id": f"p_{u}_{v}", "title": f"{u}->{v}", "entry_screen": u, "focus_screen": v,
+                "steps": [{"from_screen": u, "to_screen": v, "action": f"{u}->{v}"}], "defects": [],
+            }
+            for u, v in raw_links
+        ]
+        topo_skip = GraphTopologyBuilder.build_topology(screens, paths, root_screen="entry")
+        html_doc = render_offline_html(
+            {
+                "session_id": "skip-dagre", "app_name": "SkipDemo", "platform": "macOS",
+                "root_screen": "entry", "screens": screens, "paths": paths, "rounds": [],
+                "graph_topology": topo_skip,
+                "stats": {"screens_total": len(screens), "paths_total": len(paths), "paths_passed": len(paths), "defects_total": 0, "defects_fixed": 0},
+            }
+        )
+        self.assertIn("Copyright (c) 2012-2014 Chris Pettitt", html_doc)
+        self.assertIn("Permission is hereby granted, free of charge", html_doc)
+
+        script_blocks = re.findall(r"<script>\s*([\s\S]*?)\s*</script>", html_doc)
+        dagre_block, report_block = script_blocks[-2], script_blocks[-1]
+        node_check = r"""
+const vm = require('vm');
+const payload = JSON.parse(process.argv[1]);
+const startIdx = payload.report.indexOf('function computeDagreLayout');
+const endIdx = payload.report.indexOf('function esc(');
+const helpers = payload.report.slice(startIdx, endIdx);
+const ctx = { structuredClone: globalThis.structuredClone, Math, Number, String, Array, Map, Object, Set };
+vm.runInNewContext(payload.dagre + '\n' + helpers + '\nglobalThis.__compute = computeDagreLayout;', ctx);
+const layout = ctx.__compute(payload.topology);
+
+function segIntersectsBox(p1, p2, box) {
+  const [x1, y1] = p1, [x2, y2] = p2;
+  const rx1 = box.x + 1, ry1 = box.y + 1, rx2 = box.x + box.w - 1, ry2 = box.y + box.h - 1;
+  let t0 = 0, t1 = 1;
+  const dx = x2 - x1, dy = y2 - y1;
+  const checks = [[-dx, x1 - rx1], [dx, rx2 - x1], [-dy, y1 - ry1], [dy, ry2 - y1]];
+  for (const [p, q] of checks) {
+    if (Math.abs(p) < 1e-9) {
+      if (q < 0) return false;
+    } else {
+      const r = q / p;
+      if (p < 0) { if (r > t1) return false; if (r > t0) t0 = r; }
+      else { if (r < t0) return false; if (r < t1) t1 = r; }
+    }
+  }
+  return t0 <= t1;
+}
+
+const hits = [];
+for (const edge of layout.edges) {
+  if (edge.edge_kind === 'self_loop') continue;
+  for (let i = 0; i < edge.points.length - 1; i++) {
+    for (const node of layout.nodes) {
+      if (node.screen_id === edge.from || node.screen_id === edge.to) continue;
+      if (segIntersectsBox(edge.points[i], edge.points[i + 1], node)) {
+        hits.push({ edge: edge.from + '->' + edge.to, node: node.screen_id, seg: [edge.points[i], edge.points[i + 1]] });
+      }
+    }
+  }
+}
+process.stdout.write(JSON.stringify({ hits }));
+"""
+        proc = subprocess.run(
+            ["node", "-e", node_check, json.dumps({"dagre": dagre_block, "report": report_block, "topology": topo_skip})],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        hits = json.loads(proc.stdout)["hits"]
+        self.assertEqual(hits, [], f"Dagre edge routes intersected unrelated nodes: {hits}")
+
+    def test_ensure_server_does_not_terminate_unverified_pid_and_dagre_separates_reciprocal_edges_and_large_chains(self) -> None:
+        import json
+        import re
+        from _autorefine.report import GraphTopologyBuilder, ReportHubServer, render_offline_html
+
+        # 1. NEW-02 / M-07: stale server.json with live unrelated PID must NEVER be signaled with SIGTERM/SIGKILL.
+        tmp = make_temp_dir(self)
+        runs_root = os.path.join(tmp, "runs")
+        os.makedirs(runs_root, exist_ok=True)
+        state_file = os.path.join(tmp, "server.json")
+        unrelated_pid = 999999
+        write_json(state_file, {"pid": unrelated_pid, "port": 49999, "runs_root": os.path.realpath(runs_root)})
+
+        signaled_pids: list[int] = []
+        srv = ReportHubServer(runs_root, host="127.0.0.1", port=0, state_file=state_file)
+        with (
+            mock.patch.object(ReportHubServer, "is_pid_alive", side_effect=lambda p: p == unrelated_pid),
+            mock.patch.object(ReportHubServer, "probe_health", return_value=None),
+            mock.patch.object(os, "kill", side_effect=lambda p, _s: signaled_pids.append(p)),
+            mock.patch.object(
+                subprocess, "run",
+                return_value=subprocess.CompletedProcess(["ps"], 0, stdout="/usr/bin/unrelated_daemon\n", stderr=""),
+            ),
+            mock.patch.object(subprocess, "Popen", side_effect=RuntimeError("stop-before-spawn")),
+        ):
+            with self.assertRaises(RuntimeError):
+                srv.ensure_running(wait_timeout=0.1)
+
+        self.assertEqual(
+            signaled_pids,
+            [],
+            f"ensure_running signaled unverified unrelated PID(s): {signaled_pids}",
+        )
+
+        # 2. NEW-05: 1,100-node disconnected chain must succeed without RecursionError.
+        chain_screens = [{"screen_id": "entry", "title": "Entry"}] + [
+            {"screen_id": f"n_{i}", "title": f"N {i}"} for i in range(1100)
+        ]
+        chain_paths = [
+            {
+                "path_id": f"p_{i}", "title": f"{i}", "entry_screen": f"n_{i}", "focus_screen": f"n_{i + 1}",
+                "steps": [{"from_screen": f"n_{i}", "to_screen": f"n_{i + 1}", "action": "next"}], "defects": [],
+            }
+            for i in range(1099)
+        ]
+        chain_topo = GraphTopologyBuilder.build_topology(chain_screens, chain_paths, root_screen="entry")
+        direct_chain = [e for e in chain_topo["edges"] if e["edge_kind"] == "direct_entry"]
+        self.assertEqual(len(direct_chain), 1)
+        self.assertEqual(direct_chain[0]["to"], "n_0")
+
+        # 3. NEW-04: reciprocal transitions b -> d and d -> b must NOT collapse onto reversed-identical points.
+        rec_screens = [{"screen_id": s, "title": s.upper()} for s in ("root", "a", "b", "c", "d", "e", "f")]
+        rec_links = [
+            ("root", "a"), ("a", "b"), ("a", "c"), ("b", "d"), ("a", "e"), ("e", "f"),
+            ("a", "d"), ("c", "d"), ("b", "a"), ("e", "d"), ("d", "f"), ("d", "b"),
+        ]
+        rec_paths = [
+            {
+                "path_id": f"r_{u}_{v}", "title": f"{u}->{v}", "entry_screen": u, "focus_screen": v,
+                "steps": [{"from_screen": u, "to_screen": v, "action": f"{u}->{v}"}], "defects": [],
+            }
+            for u, v in rec_links
+        ]
+        rec_topo = GraphTopologyBuilder.build_topology(rec_screens, rec_paths, root_screen="root")
+        html_doc = render_offline_html(
+            {
+                "session_id": "rec-dagre", "app_name": "RecDemo", "platform": "macOS",
+                "root_screen": "root", "screens": rec_screens, "paths": rec_paths, "rounds": [],
+                "graph_topology": rec_topo,
+                "stats": {"screens_total": len(rec_screens), "paths_total": len(rec_paths), "paths_passed": len(rec_paths), "defects_total": 0, "defects_fixed": 0},
+            }
+        )
+        script_blocks = re.findall(r"<script>\s*([\s\S]*?)\s*</script>", html_doc)
+        dagre_block, report_block = script_blocks[-2], script_blocks[-1]
+        node_rec = r"""
+const vm = require('vm');
+const payload = JSON.parse(process.argv[1]);
+const startIdx = payload.report.indexOf('function computeDagreLayout');
+const endIdx = payload.report.indexOf('function esc(');
+const helpers = payload.report.slice(startIdx, endIdx);
+const ctx = { structuredClone: globalThis.structuredClone, Math, Number, String, Array, Map, Object, Set };
+vm.runInNewContext(payload.dagre + '\n' + helpers + '\nglobalThis.__compute = computeDagreLayout;', ctx);
+const layout = ctx.__compute(payload.topology);
+const bd = layout.edges.find(e => e.from === 'b' && e.to === 'd');
+const db = layout.edges.find(e => e.from === 'd' && e.to === 'b');
+process.stdout.write(JSON.stringify({ bd: bd ? bd.points : null, db: db ? db.points : null }));
+"""
+        proc = subprocess.run(
+            ["node", "-e", node_rec, json.dumps({"dagre": dagre_block, "report": report_block, "topology": rec_topo})],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        res = json.loads(proc.stdout)
+        self.assertNotEqual(
+            res["bd"],
+            list(reversed(res["db"])),
+            f"Reciprocal edges b->d and d->b collapsed onto identical geometry: {res}",
+        )
+
+    def test_server_ownership_requires_exact_runs_root_preserves_unverified_state_and_confirms_shutdown(self) -> None:
+        import sys
+        from _autorefine.report import ReportHubServer
+
+        tmp = make_temp_dir(self)
+        runs_root = os.path.join(tmp, "runs")
+        other_root = os.path.join(tmp, "runs-archive")
+        os.makedirs(runs_root, exist_ok=True)
+        os.makedirs(other_root, exist_ok=True)
+        state_file = os.path.join(tmp, "server.json")
+        other_pid = 888888
+        write_json(state_file, {"pid": other_pid, "port": 49998, "runs_root": os.path.realpath(runs_root)})
+
+        # 1. Another project's server whose --runs-root has runs_root as a prefix (/runs vs /runs-archive or '/runs archive')
+        #    must NEVER be signaled, and its state file must NOT be deleted when startup fails (even if child unlinks it).
+        signaled: list[tuple[int, int]] = []
+        srv = ReportHubServer(runs_root, host="127.0.0.1", port=0, state_file=state_file)
+        for bad_cmd in (
+            f"{sys.executable} /opt/autorefine.py report serve --runs-root {os.path.realpath(other_root)}\n",
+            f"{sys.executable} /opt/autorefine.py report serve --runs-root {os.path.realpath(runs_root)} archive --state-file {state_file} archive\n",
+        ):
+            with (
+                mock.patch.object(ReportHubServer, "is_pid_alive", side_effect=lambda p: p == other_pid),
+                mock.patch.object(ReportHubServer, "probe_health", return_value=None),
+                mock.patch.object(os, "kill", side_effect=lambda p, s: signaled.append((p, s))),
+                mock.patch.object(
+                    subprocess, "run",
+                    return_value=subprocess.CompletedProcess(["ps"], 0, stdout=bad_cmd, stderr=""),
+                ),
+                mock.patch.object(subprocess, "Popen", side_effect=RuntimeError("simulated spawn failure")),
+            ):
+                with self.assertRaises(RuntimeError):
+                    srv.ensure_running(wait_timeout=0.1)
+
+        self.assertEqual(signaled, [], f"Prefix-matched another project's server and signaled it: {signaled}")
+        self.assertTrue(
+            os.path.isfile(state_file),
+            "Failed replacement startup deleted state_file for an unverified live PID",
+        )
+
+        # Even if a failed replacement child overwrites and then unlinks state_file on exit, prior unverified state must be restored.
+        class _UnlinkingChild:
+            pid = 77777
+
+            def __init__(self, *args: object, **kwargs: object) -> None:
+                write_json(state_file, {"pid": self.pid, "port": 49997, "runs_root": os.path.realpath(runs_root)})
+
+            def poll(self) -> None:
+                return None
+
+            def terminate(self) -> None:
+                if os.path.isfile(state_file):
+                    os.unlink(state_file)
+
+            def wait(self, **_kw: object) -> int:
+                return 0
+
+        with (
+            mock.patch.object(ReportHubServer, "is_pid_alive", return_value=True),
+            mock.patch.object(ReportHubServer, "_verify_owned_process", return_value=False),
+            mock.patch.object(ReportHubServer, "probe_health", return_value=None),
+            mock.patch.object(subprocess, "Popen", _UnlinkingChild),
+        ):
+            with self.assertRaises(RuntimeError):
+                srv.ensure_running(wait_timeout=0.01)
+        self.assertTrue(os.path.isfile(state_file), "Child exit unlink wiped unverified prior server state_file")
+        self.assertEqual(read_json(state_file)["pid"], other_pid)
+
+        # 2. Owned server that stays alive after SIGKILL must NOT discard state_file or claim stopped=True.
+        owned_cmd = (
+            f"{sys.executable} /opt/autorefine.py report serve "
+            f"--runs-root {os.path.realpath(runs_root)} --state-file {os.path.realpath(state_file)}\n"
+        )
+        with (
+            mock.patch.object(ReportHubServer, "is_pid_alive", return_value=True),
+            mock.patch.object(os, "kill", return_value=None),
+            mock.patch.object(
+                subprocess, "run",
+                return_value=subprocess.CompletedProcess(["ps"], 0, stdout=owned_cmd, stderr=""),
+            ),
+        ):
+            stop_res = srv.stop(timeout=0.05)
+        self.assertFalse(stop_res["stopped"], "stop() reported stopped=True while owned process remained alive")
+        self.assertEqual(stop_res["reason"], "terminate_failed")
+        self.assertTrue(os.path.isfile(state_file), "stop() unlinked state_file without confirming process exit")
+
+        # 3. Wrapper script prefix, relative --runs-root, and omitted --state-file for custom state path must be rejected.
+        custom_state = os.path.join(tmp, "custom-server.json")
+        for forged_cmd in (
+            f"{sys.executable} worker.py autorefine.py report serve --runs-root {os.path.realpath(runs_root)} --state-file {os.path.realpath(custom_state)}\n",
+            f"{sys.executable} /opt/autorefine.py report serve --runs-root runs --state-file {os.path.realpath(custom_state)}\n",
+            f"{sys.executable} /opt/autorefine.py report serve --runs-root {os.path.realpath(runs_root)}\n",
+        ):
+            with mock.patch.object(
+                subprocess, "run",
+                return_value=subprocess.CompletedProcess(["ps"], 0, stdout=forged_cmd, stderr=""),
+            ):
+                self.assertFalse(
+                    ReportHubServer._verify_owned_process(
+                        other_pid, None, runs_root, expected_state_file=custom_state
+                    ),
+                    f"False ownership accepted for command line: {forged_cmd!r}",
+                )
+
+        # 4. If a replacement server updates state_file while old PID exits, stop() must preserve replacement state_file.
+        replacement_pid = 999111
+        alive_checks = {"count": 0}
+
+        def _alive_then_replaced(pid: int) -> bool:
+            if pid != other_pid:
+                return True
+            alive_checks["count"] += 1
+            if alive_checks["count"] == 1:
+                return True
+            write_json(state_file, {"pid": replacement_pid, "port": 50001, "runs_root": os.path.realpath(runs_root)})
+            return False
+
+        with (
+            mock.patch.object(ReportHubServer, "is_pid_alive", side_effect=_alive_then_replaced),
+            mock.patch.object(os, "kill", return_value=None),
+            mock.patch.object(
+                subprocess, "run",
+                return_value=subprocess.CompletedProcess(["ps"], 0, stdout=owned_cmd, stderr=""),
+            ),
+        ):
+            stop_replaced = srv.stop(timeout=0.05)
+        self.assertTrue(stop_replaced["stopped"])
+        self.assertTrue(os.path.isfile(state_file), "stop() deleted replacement server's state_file")
+        self.assertEqual(read_json(state_file)["pid"], replacement_pid)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,44 +1,187 @@
-"""Machine-local FIFO test queue and per-branch merge queue store and runner (Layer 1)."""
+"""Machine-local single-slot FIFO test and per-branch merge work queues (Layer 1).
+
+Architecture:
+- QueueDatabase: SQLite WAL transactional store (`queue.db`) with atomic monotonic
+  sequence allocation, strict state constraints, and pure read-only inspection.
+- WorkerLease: Kernel-managed non-blocking `flock(LOCK_EX | LOCK_NB)` on `worker.lock`
+  (`O_CLOEXEC`) providing exact OS-level worker liveness with zero PID-reuse races.
+- ProcessGroupWatchdog: PostgreSQL `postmaster_death_pipe`-style anonymous pipe EOF
+  supervisor so external commands (and all descendants in their process group) are
+  terminated immediately on cancel, timeout, or worker `SIGKILL`.
+- QueueWorker: Single-writer on-demand daemon per queue with one `selectors` event loop
+  handling UNIX Domain Socket control requests (`wake`, `cancel`), timeouts, and child
+  completion sequentially with zero launch-vs-cancel or terminal-commit races.
+"""
 
 from __future__ import annotations
 
+import argparse
 import contextlib
 import ctypes
 import errno
+import fcntl
 import hashlib
+import json
 import os
 import platform
-import re
+import select
+import selectors
 import signal
+import socket
+import sqlite3
 import subprocess
 import sys
-import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import Any, Iterator
 
 if __name__ == "__main__":
     _scripts_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
     if _scripts_root not in sys.path:
         sys.path.insert(0, _scripts_root)
 
-from _autorefine.primitives import atomic_write_text, load_json, locked_file, save_json
-
 TEST_QUEUE = "test"
 DEFAULT_TIMEOUTS = {"test": 3600.0, "merge": 1800.0}
-HEARTBEAT_INTERVAL_SEC, HEARTBEAT_STALE_SEC, POLL_INTERVAL_SEC = 2.0, 30.0, 0.5
-RETENTION_SEC, TERM_GRACE_SEC = 86400.0, 10.0
-TERMINAL_STATES = {"done", "timeout", "cancelled", "abandoned"}
+POLL_INTERVAL_SEC = 0.05
+WAIT_POLL_INTERVAL_SEC = 0.05
+RETENTION_SEC = 86400.0
+TERM_GRACE_SEC = 10.0
+WORKER_STARTUP_TIMEOUT_SEC = 5.0
+TERMINAL_STATES = frozenset({"done", "timeout", "cancelled", "abandoned"})
 EXIT_TIMEOUT, EXIT_CANCELLED, EXIT_ABANDONED, EXIT_WAIT_TIMEOUT, EXIT_USAGE = 124, 130, 69, 75, 2
 ENV_ROOT, ENV_SWITCH, ENV_ITEM, ENV_ITEM_ID = (
     "AUTO_REFINE_QUEUE_ROOT", "AUTO_REFINE_QUEUE", "AUTO_REFINE_QUEUE_ITEM", "AUTO_REFINE_QUEUE_ITEM_ID",
 )
 _VIEW_FIELDS = (
     "id", "queue", "label", "state", "exit_code", "cwd", "command",
-    "timeout_sec", "submitted_at", "started_at", "finished_at", "runner_pid", "submitter_pid", "log",
+    "timeout_sec", "submitted_at", "started_at", "finished_at", "worker_pid", "submitter_pid", "log",
 )
 _STATE_EXIT_CODES = {"abandoned": EXIT_ABANDONED, "cancelled": EXIT_CANCELLED, "timeout": EXIT_TIMEOUT}
+
+_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS items (
+    seq              INTEGER PRIMARY KEY AUTOINCREMENT,
+    id               TEXT NOT NULL UNIQUE,
+    queue            TEXT NOT NULL,
+    label            TEXT NOT NULL,
+    command_json     TEXT NOT NULL,
+    cwd              TEXT NOT NULL,
+    timeout_sec      REAL NOT NULL,
+    state            TEXT NOT NULL CHECK (state IN ('queued','running','done','timeout','cancelled','abandoned')),
+    exit_code        INTEGER,
+    submitted_at     REAL NOT NULL,
+    started_at       REAL,
+    finished_at      REAL,
+    submitter_pid    INTEGER,
+    worker_pid       INTEGER,
+    child_pgid       INTEGER,
+    child_start_id   TEXT,
+    cancel_requested INTEGER NOT NULL DEFAULT 0,
+    log_path         TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS queue_meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+"""
+
+# Minimal process-group watchdog executed in an intermediate child process:
+# - Launches the user command in its own new session/process group (`start_new_session=True`).
+# - Reports `child_pgid` back to the worker over `report_fd`.
+# - Monitors `death_fd` (anonymous pipe write-end held by Worker): EOF (worker SIGKILL or
+#   worker-initiated cancel/timeout close) triggers immediate SIGTERM -> SIGKILL of the
+#   entire user process group and waits until every descendant exits.
+_WATCHDOG_SCRIPT = """
+import contextlib, errno, os, select, signal, subprocess, sys, time
+
+death_fd = int(sys.argv[1])
+report_fd = int(sys.argv[2])
+grace_sec = float(sys.argv[3])
+cmd = sys.argv[4:]
+
+def pgid_alive(pgid):
+    if pgid <= 0:
+        return False
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+def terminate_pgid(proc, pgid):
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(pgid, signal.SIGTERM)
+    deadline = time.monotonic() + grace_sec
+    while time.monotonic() < deadline and (proc.poll() is None or pgid_alive(pgid)):
+        time.sleep(0.02)
+    if proc.poll() is None or pgid_alive(pgid):
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(pgid, signal.SIGKILL)
+        kill_deadline = time.monotonic() + 1.0
+        while time.monotonic() < kill_deadline and (proc.poll() is None or pgid_alive(pgid)):
+            time.sleep(0.02)
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        proc.wait(timeout=0.5)
+
+def _ignore_in_watchdog(_signum, _frame):
+    pass
+
+# Use a Python handler (not SIG_IGN) so POSIX exec() resets SIGTERM/SIGINT to SIG_DFL in the child command.
+signal.signal(signal.SIGTERM, _ignore_in_watchdog)
+signal.signal(signal.SIGINT, _ignore_in_watchdog)
+
+try:
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=sys.stdout,
+        stderr=sys.stderr,
+        start_new_session=True,
+        close_fds=True,
+    )
+except OSError as exc:
+    sys.stderr.write(f"[work-queue] failed to start command: {exc}\\n")
+    sys.stderr.flush()
+    with contextlib.suppress(OSError):
+        os.write(report_fd, b"0\\n")
+        os.close(report_fd)
+    with contextlib.suppress(OSError):
+        os.close(death_fd)
+    raise SystemExit(127)
+
+pgid = proc.pid
+with contextlib.suppress(OSError):
+    os.write(report_fd, f"{pgid}\\n".encode("ascii"))
+    os.close(report_fd)
+
+terminated = False
+code = None
+while True:
+    if code is None:
+        code = proc.poll()
+    if code is not None and not pgid_alive(pgid):
+        break
+    try:
+        readable, _, _ = select.select([death_fd], [], [], 0.02)
+    except (OSError, ValueError):
+        readable = [death_fd]
+    if readable:
+        try:
+            data = os.read(death_fd, 16)
+        except OSError:
+            data = b""
+        if not data or b"T" in data:
+            terminated = True
+            terminate_pgid(proc, pgid)
+            break
+
+with contextlib.suppress(OSError):
+    os.close(death_fd)
+raise SystemExit(130 if terminated else (code if code is not None else 1))
+"""
 
 
 class QueueError(Exception):
@@ -46,7 +189,7 @@ class QueueError(Exception):
 
 
 # ---------------------------------------------------------------------------
-# Pure module helpers
+# Pure OS / Process Helpers
 # ---------------------------------------------------------------------------
 
 
@@ -54,27 +197,14 @@ def note_stderr(msg: str) -> None:
     print(f"[work-queue] {msg}", file=sys.stderr, flush=True)
 
 
-def _read_json_safe(path: Path) -> dict[str, Any] | None:
-    with contextlib.suppress(OSError, ValueError):
-        return load_json(str(path))
-    return None
-
-
 def pid_alive(pid: int | None) -> bool:
-    if not pid:
+    if not pid or pid <= 0:
         return False
     try:
         os.kill(int(pid), 0)
         return True
     except OSError as exc:
         return exc.errno != errno.ESRCH
-
-
-def _heartbeat_loop(path: Path, stop: threading.Event) -> None:
-    while not stop.is_set():
-        with contextlib.suppress(OSError):
-            path.touch()
-        stop.wait(HEARTBEAT_INTERVAL_SEC)
 
 
 def _pgid_alive(pgid: int) -> bool:
@@ -89,46 +219,126 @@ def _pgid_alive(pgid: int) -> bool:
         return True
 
 
-def _terminate_group(proc: subprocess.Popen[Any]) -> None:
-    pgid = proc.pid
+def _process_start_id(pid: int) -> str:
+    """Return the OS process start timestamp token for `pid`, or `''` if unavailable."""
+    if pid <= 0:
+        return ""
+    try:
+        proc = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "lstart="],
+            capture_output=True, text=True, check=False, timeout=1.0,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return (proc.stdout or "").strip() if proc.returncode == 0 else ""
+
+
+def _terminate_verified_pgid(pgid: int, expected_start_id: str, *, grace_sec: float = TERM_GRACE_SEC) -> None:
+    """Terminate an orphaned process group only when its leader start timestamp matches (or leader already exited)."""
+    if pgid <= 0 or not _pgid_alive(pgid):
+        return
+    if pid_alive(pgid):
+        live_start = _process_start_id(pgid)
+        if expected_start_id and live_start and live_start != expected_start_id:
+            # PID was reused by an unrelated process; refuse to signal it.
+            return
     with contextlib.suppress(ProcessLookupError, PermissionError):
         os.killpg(pgid, signal.SIGTERM)
-    deadline = time.monotonic() + TERM_GRACE_SEC
-    try:
-        proc.wait(timeout=TERM_GRACE_SEC)
-    except subprocess.TimeoutExpired:
-        pass
+    deadline = time.monotonic() + grace_sec
     while time.monotonic() < deadline and _pgid_alive(pgid):
         time.sleep(0.02)
-    if proc.poll() is None or _pgid_alive(pgid):
+    if _pgid_alive(pgid):
         with contextlib.suppress(ProcessLookupError, PermissionError):
             os.killpg(pgid, signal.SIGKILL)
-        with contextlib.suppress(subprocess.TimeoutExpired):
-            proc.wait(timeout=1.0)
         kill_deadline = time.monotonic() + 1.0
         while time.monotonic() < kill_deadline and _pgid_alive(pgid):
             time.sleep(0.02)
 
 
+def _close_fd(fd_ref: list[int | None]) -> None:
+    """Single-owner descriptor close helper preventing double-close of reused FDs."""
+    fd = fd_ref[0]
+    if fd is not None:
+        fd_ref[0] = None
+        with contextlib.suppress(OSError):
+            os.close(fd)
+
+
 # ---------------------------------------------------------------------------
-# Domain objects
+# Kernel-Owned Worker Lease (`flock` with `O_CLOEXEC`)
 # ---------------------------------------------------------------------------
 
 
-_CANONICAL_ITEM_FILE_RE = re.compile(r"^([0-9]{8})\.json$")
+class WorkerLease:
+    """Exclusive OS-kernel `flock` lease owned strictly by one queue worker process."""
+
+    def __init__(self, lock_path: Path) -> None:
+        self.lock_path = lock_path
+        self._fd: int | None = None
+
+    def try_acquire(self) -> bool:
+        """Attempt non-blocking acquisition of the exclusive worker lease."""
+        if self._fd is not None:
+            return True
+        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+        flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_CLOEXEC", 0)
+        fd = os.open(str(self.lock_path), flags, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(fd)
+            return False
+        except BaseException:
+            os.close(fd)
+            raise
+        self._fd = fd
+        return True
+
+    def release(self) -> None:
+        """Release the exclusive worker lease."""
+        fd = self._fd
+        if fd is not None:
+            self._fd = None
+            with contextlib.suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+    @classmethod
+    def is_held(cls, lock_path: Path) -> bool:
+        """Pure non-mutating check: return True iff a live worker currently holds `lock_path`."""
+        if not lock_path.exists():
+            return False
+        flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
+        try:
+            fd = os.open(str(lock_path), flags)
+        except OSError:
+            return False
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            with contextlib.suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            return False
+        finally:
+            os.close(fd)
+
+
+# ---------------------------------------------------------------------------
+# SQLite WAL Transactional Queue Store
+# ---------------------------------------------------------------------------
 
 
 class QueueStore:
-    """Persistent file-backed store, locking, retention pruning, and heartbeat checks for one queue."""
+    """SQLite WAL transactional store, metadata, and paths for one work queue."""
 
-    def __init__(
-        self, queue_name: str = TEST_QUEUE, *, writer: Callable[[Path, dict[str, Any]], None] | None = None
-    ) -> None:
+    def __init__(self, queue_name: str = TEST_QUEUE) -> None:
         clean_name = str(queue_name or "").strip()
         if not clean_name:
             raise QueueError("queue_name must be a non-empty string")
         self.queue_name = clean_name
-        self._writer = writer or self.write_json_atomic
 
     @classmethod
     def host_machine_id(cls) -> str:
@@ -140,7 +350,6 @@ class QueueStore:
                 ts = (ctypes.c_long * 2)(1, 0)
                 if libc.gethostuuid(buf, ctypes.byref(ts)) == 0:
                     return str(uuid.UUID(bytes=bytes(buf))).upper()
-
         for path in ("/etc/machine-id", "/var/lib/dbus/machine-id"):
             with contextlib.suppress(OSError):
                 raw = Path(path).read_text(encoding="utf-8").strip()
@@ -160,14 +369,13 @@ class QueueStore:
 
     @classmethod
     def merge_queue_name(cls, repo: str, branch: str) -> str:
-        """Name of the merge queue for one target repository and branch."""
+        """Return the deterministic queue name for one target repository and branch."""
         try:
             out = subprocess.check_output(
                 ["git", "-C", repo, "rev-parse", "--git-common-dir"], text=True, stderr=subprocess.PIPE
             ).strip()
         except (OSError, subprocess.CalledProcessError) as exc:
             raise QueueError(f"--merge-target: {repo!r} is not a git repository ({exc})") from exc
-
         common = Path(out) if Path(out).is_absolute() else Path(repo) / out
         clean_branch = branch.strip()
         if not clean_branch:
@@ -186,13 +394,9 @@ class QueueStore:
     @classmethod
     def parse_item_id(cls, item_id: str) -> tuple[str, int]:
         name, sep, seq = item_id.rpartition(".")
-        if not sep or not name or not seq.isdigit():
+        if not sep or not name or not seq.isdigit() or int(seq) < 1:
             raise QueueError(f"invalid work item ID {item_id!r}; expected <queue>.<seq>")
         return name, int(seq)
-
-    @classmethod
-    def write_json_atomic(cls, path: Path, data: dict[str, Any]) -> None:
-        save_json(str(path), data)
 
     @classmethod
     def positions(cls, items: list[dict[str, Any]]) -> dict[int, int]:
@@ -203,30 +407,9 @@ class QueueStore:
         return pos
 
     @classmethod
-    def heartbeat_stale(cls, item: dict[str, Any], now: float | None = None) -> bool:
-        """Return True when an active work item's heartbeat file has aged past `HEARTBEAT_STALE_SEC`."""
-        if item.get("state") not in ("queued", "running"):
-            return False
-        ref_now = time.time() if now is None else now
-        last_hb: float | None = None
-        with contextlib.suppress(OSError):
-            last_hb = cls(item["queue"]).item_paths(item["seq"])["hb"].stat().st_mtime
-        if item.get("runner_pid") is None or last_hb is None:
-            return (ref_now - float(item.get("submitted_at", ref_now))) >= HEARTBEAT_STALE_SEC
-        return (not pid_alive(item["runner_pid"])) or ((ref_now - last_hb) >= HEARTBEAT_STALE_SEC)
-
-    @classmethod
-    def runner_alive(cls, item: dict[str, Any], now: float) -> bool:
-        """Return True while the runner process is alive in the OS process table (or still starting up)."""
-        runner_pid = item.get("runner_pid")
-        if runner_pid is not None:
-            return pid_alive(runner_pid)
-        return (now - float(item.get("submitted_at", now))) < HEARTBEAT_STALE_SEC
-
-    @classmethod
     def public_view(cls, item: dict[str, Any], position: int | None = None) -> dict[str, Any]:
         view = {field: item.get(field) for field in _VIEW_FIELDS}
-        view["heartbeat_stale"] = cls.heartbeat_stale(item)
+        view["runner_pid"] = item.get("worker_pid")
         if position is not None:
             view["position"] = position
         return view
@@ -236,160 +419,589 @@ class QueueStore:
         return self.queue_root() / self.queue_name
 
     @property
-    def items_dir(self) -> Path:
-        return self.queue_dir / "items"
+    def db_path(self) -> Path:
+        return self.queue_dir / "queue.db"
 
-    def item_paths(self, seq: int) -> dict[str, Path]:
-        base = self.items_dir / f"{seq:08d}"
-        return {
-            "json": base.with_suffix(".json"), "log": base.with_suffix(".log"),
-            "hb": base.with_suffix(".hb"), "runner_log": base.with_suffix(".runner.log"),
-        }
+    @property
+    def logs_dir(self) -> Path:
+        return self.queue_dir / "logs"
 
-    @staticmethod
-    def _canonical_seq_from_path(path: Path) -> int | None:
-        match = _CANONICAL_ITEM_FILE_RE.match(path.name)
-        if not match:
-            return None
-        seq = int(match.group(1))
-        return seq if seq >= 1 else None
+    @property
+    def lock_path(self) -> Path:
+        return self.queue_dir / "worker.lock"
+
+    @property
+    def worker_log_path(self) -> Path:
+        return self.queue_dir / "worker.log"
+
+    @property
+    def socket_path(self) -> Path:
+        """Short deterministic UNIX domain socket path safe under macOS's 104-byte SUN_LEN limit."""
+        real_parent = os.path.realpath(str(self.queue_dir.parent)) if self.queue_dir.parent.exists() else str(self.queue_dir.parent)
+        canonical = os.path.join(real_parent, self.queue_dir.name)
+        digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+        return Path(f"/tmp/ar-wq-{os.getuid()}-{digest}.sock")
+
+    def log_path_for(self, seq: int) -> Path:
+        if isinstance(seq, bool) or not isinstance(seq, int) or seq < 1:
+            raise QueueError(f"Invalid item sequence number: {seq!r}")
+        return self.logs_dir / f"{seq:08d}.log"
 
     @contextlib.contextmanager
-    def lock(self) -> Iterator[None]:
-        """Thread-safe, per-thread re-entrant critical section for reading and changing this queue's items."""
-        self.items_dir.mkdir(parents=True, exist_ok=True)
-        with locked_file(str(self.queue_dir / "queue")):
-            yield
+    def _connect(self, *, readonly: bool = False) -> Iterator[sqlite3.Connection]:
+        if readonly:
+            uri = f"file:{self.db_path}?mode=ro"
+            conn = sqlite3.connect(uri, uri=True, timeout=10.0, isolation_level=None)
+            conn.row_factory = sqlite3.Row
+            try:
+                yield conn
+            finally:
+                conn.close()
+            return
 
-    def read_item(self, seq: int) -> dict[str, Any] | None:
-        if isinstance(seq, bool) or not isinstance(seq, int) or seq < 1:
-            return None
-        data = _read_json_safe(self.item_paths(seq)["json"])
-        if data is None:
-            return None
+        self.queue_dir.mkdir(parents=True, exist_ok=True)
+        self.logs_dir.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(self.db_path), timeout=10.0, isolation_level=None)
+        conn.row_factory = sqlite3.Row
         try:
-            self._validate_item_ownership(data, expected_seq=seq)
-        except QueueError:
-            return None
-        return data
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=FULL")
+            conn.execute("PRAGMA busy_timeout=10000")
+            conn.executescript(_SCHEMA_SQL)
+            yield conn
+        finally:
+            conn.close()
 
-    def _validate_item_ownership(self, item: dict[str, Any], *, expected_seq: int | None = None) -> int:
-        item_queue = str(item.get("queue") or "").strip()
-        if item_queue != self.queue_name:
-            raise QueueError(
-                f"Refusing to write item for queue {item_queue!r} through QueueStore({self.queue_name!r})"
-            )
-        seq = item.get("seq")
-        if isinstance(seq, bool) or not isinstance(seq, int) or seq < 1:
-            raise QueueError(f"Invalid item sequence number {seq!r} for queue {self.queue_name!r}")
-        if expected_seq is not None and seq != expected_seq:
-            raise QueueError(
-                f"Refusing to write seq={seq} while updating seq={expected_seq} in queue {self.queue_name!r}"
-            )
-        expected_id = f"{self.queue_name}.{seq}"
-        raw_id = str(item.get("id") or "").strip()
-        if raw_id != expected_id:
-            raise QueueError(
-                f"Item id {raw_id!r} does not match expected queue identity {expected_id!r}"
-            )
-        return seq
+    @staticmethod
+    def _row_to_item(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": row["id"],
+            "seq": int(row["seq"]),
+            "queue": row["queue"],
+            "label": row["label"],
+            "command": json.loads(row["command_json"]),
+            "cwd": row["cwd"],
+            "timeout_sec": float(row["timeout_sec"]),
+            "state": row["state"],
+            "exit_code": row["exit_code"],
+            "submitted_at": float(row["submitted_at"]),
+            "started_at": row["started_at"],
+            "finished_at": row["finished_at"],
+            "submitter_pid": row["submitter_pid"],
+            "worker_pid": row["worker_pid"],
+            "child_pgid": row["child_pgid"],
+            "child_start_id": row["child_start_id"],
+            "cancel_requested": bool(row["cancel_requested"]),
+            "log": row["log_path"],
+        }
 
-    def write_item(self, item: dict[str, Any]) -> None:
-        with self.lock():
-            seq = self._validate_item_ownership(item)
-            self._writer(self.item_paths(seq)["json"], item)
-
-    def save_item(self, item: dict[str, Any]) -> None:
-        """Persist an item through this queue store under lock after validating queue identity."""
-        self.write_item(item)
-
-    def _highest_existing_seq(self) -> int:
-        highest = 0
-        if self.items_dir.is_dir():
-            for path in self.items_dir.iterdir():
-                if not path.is_file():
-                    continue
-                canonical_seq = self._canonical_seq_from_path(path)
-                if canonical_seq is not None:
-                    highest = max(highest, canonical_seq)
-        return highest
-
-    def allocate_seq(self) -> int:
-        with self.lock():
-            seq_path = self.queue_dir / "next_seq"
-            parsed = 0
+    def set_target_meta(self, meta: dict[str, Any]) -> None:
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             try:
-                raw_val = int(seq_path.read_text(encoding="utf-8").strip())
-                if raw_val >= 1:
-                    parsed = raw_val
-            except (OSError, ValueError):
-                parsed = 0
-            seq = max(parsed, self._highest_existing_seq() + 1)
-            atomic_write_text(str(seq_path), f"{seq + 1}\n")
-            return seq
-
-    def load_items(self) -> list[dict[str, Any]]:
-        if not self.items_dir.is_dir():
-            return []
-        loaded: list[dict[str, Any]] = []
-        for path in sorted(self.items_dir.iterdir()):
-            if not path.is_file():
-                continue
-            canonical_seq = self._canonical_seq_from_path(path)
-            if canonical_seq is None:
-                continue
-            data = _read_json_safe(path)
-            if data is None:
-                continue
-            try:
-                self._validate_item_ownership(data, expected_seq=canonical_seq)
-            except QueueError:
-                continue
-            loaded.append(data)
-        loaded.sort(key=lambda it: it.get("seq", 0))
-        return loaded
-
-    def prune(self, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        with self.lock():
-            now = time.time()
-            kept: list[dict[str, Any]] = []
-            for item in items:
-                seq = self._validate_item_ownership(item)
-                canonical = self.read_item(seq)
-                if canonical is None:
-                    continue
-                if canonical.get("state") in ("queued", "running") and not self.runner_alive(canonical, now):
-                    if canonical.get("pgid"):
-                        with contextlib.suppress(ProcessLookupError, PermissionError):
-                            os.killpg(int(canonical["pgid"]), signal.SIGKILL)
-                    canonical.update(state="abandoned", finished_at=now)
-                    self.write_item(canonical)
-
-                if canonical.get("state") in TERMINAL_STATES and now - float(canonical.get("finished_at") or now) > RETENTION_SEC:
-                    for path in self.item_paths(seq).values():
-                        with contextlib.suppress(OSError):
-                            path.unlink()
-                    continue
-                kept.append(canonical)
-            return kept
-
-    def pruned_items(self) -> list[dict[str, Any]]:
-        with self.lock():
-            return self.prune(self.load_items())
+                conn.execute(
+                    "INSERT INTO queue_meta(key, value) VALUES ('target', ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    (json.dumps(meta),),
+                )
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
 
     def read_target_meta(self) -> dict[str, Any] | None:
-        return _read_json_safe(self.queue_dir / "meta.json") or None
+        if not self.db_path.is_file():
+            return None
+        try:
+            with self._connect(readonly=True) as conn:
+                row = conn.execute("SELECT value FROM queue_meta WHERE key='target'").fetchone()
+                return json.loads(row["value"]) if row else None
+        except (sqlite3.Error, ValueError):
+            return None
 
-    def update_item(self, seq: int, fallback: dict[str, Any], **fields: Any) -> None:
-        with self.lock():
-            current = self.read_item(seq) or dict(fallback)
-            current.update(fields)
-            self._validate_item_ownership(current, expected_seq=seq)
-            self.write_item(current)
+    def enqueue(
+        self, command: list[str], *, cwd: str, timeout_sec: float, label: str, submitter_pid: int
+    ) -> dict[str, Any]:
+        """Atomically allocate the next sequence number and insert a new `queued` work item."""
+        now = time.time()
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                placeholder_id = f"__pending__.{uuid.uuid4().hex}"
+                cur = conn.execute(
+                    """
+                    INSERT INTO items (
+                        id, queue, label, command_json, cwd, timeout_sec,
+                        state, submitted_at, submitter_pid, log_path
+                    ) VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?, '')
+                    """,
+                    (placeholder_id, self.queue_name, label, json.dumps(list(command)), cwd, float(timeout_sec), now, submitter_pid),
+                )
+                seq = int(cur.lastrowid or 0)
+                item_id = f"{self.queue_name}.{seq}"
+                log_path = self.log_path_for(seq)
+                log_path.touch()
+                conn.execute(
+                    "UPDATE items SET id=?, log_path=? WHERE seq=?",
+                    (item_id, str(log_path), seq),
+                )
+                row = conn.execute("SELECT * FROM items WHERE seq=?", (seq,)).fetchone()
+                conn.execute("COMMIT")
+                assert row is not None
+                return self._row_to_item(row)
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+
+    def load_items(self) -> list[dict[str, Any]]:
+        """Pure read-only snapshot of all items in this queue ordered by `seq`."""
+        if not self.db_path.is_file():
+            return []
+        try:
+            with self._connect(readonly=True) as conn:
+                rows = conn.execute("SELECT * FROM items WHERE queue=? ORDER BY seq ASC", (self.queue_name,)).fetchall()
+                return [self._row_to_item(r) for r in rows]
+        except sqlite3.Error:
+            return []
+
+    def read_item(self, seq: int) -> dict[str, Any] | None:
+        if isinstance(seq, bool) or not isinstance(seq, int) or seq < 1 or not self.db_path.is_file():
+            return None
+        try:
+            with self._connect(readonly=True) as conn:
+                row = conn.execute(
+                    "SELECT * FROM items WHERE queue=? AND seq=?", (self.queue_name, seq)
+                ).fetchone()
+                return self._row_to_item(row) if row else None
+        except sqlite3.Error:
+            return None
+
+    def claim_next_queued(self, worker_pid: int) -> dict[str, Any] | None:
+        """Atomically claim the head `queued` item (skipping pre-cancelled items) and mark it `running`."""
+        now = time.time()
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                while True:
+                    row = conn.execute(
+                        "SELECT * FROM items WHERE queue=? AND state='queued' ORDER BY seq ASC LIMIT 1",
+                        (self.queue_name,),
+                    ).fetchone()
+                    if row is None:
+                        conn.execute("COMMIT")
+                        return None
+                    if row["cancel_requested"]:
+                        conn.execute(
+                            "UPDATE items SET state='cancelled', exit_code=?, finished_at=? WHERE seq=?",
+                            (EXIT_CANCELLED, now, row["seq"]),
+                        )
+                        continue
+                    conn.execute(
+                        "UPDATE items SET state='running', started_at=?, worker_pid=? WHERE seq=?",
+                        (now, worker_pid, row["seq"]),
+                    )
+                    updated = conn.execute("SELECT * FROM items WHERE seq=?", (row["seq"],)).fetchone()
+                    conn.execute("COMMIT")
+                    assert updated is not None
+                    return self._row_to_item(updated)
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+
+    def record_child_pgid(self, seq: int, pgid: int, start_id: str) -> None:
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute(
+                    "UPDATE items SET child_pgid=?, child_start_id=? WHERE queue=? AND seq=?",
+                    (pgid, start_id, self.queue_name, seq),
+                )
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+
+    def commit_terminal(self, seq: int, *, state: str, exit_code: int) -> dict[str, Any] | None:
+        """Atomically transition an active item to a terminal state, honoring `cancel_requested`."""
+        now = time.time()
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = conn.execute(
+                    "SELECT * FROM items WHERE queue=? AND seq=?", (self.queue_name, seq)
+                ).fetchone()
+                if row is None:
+                    conn.execute("COMMIT")
+                    return None
+                if row["state"] in TERMINAL_STATES:
+                    conn.execute("COMMIT")
+                    return self._row_to_item(row)
+                eff_state = state
+                eff_code = exit_code
+                if row["cancel_requested"] and eff_state != "abandoned":
+                    eff_state = "cancelled"
+                    eff_code = EXIT_CANCELLED
+                conn.execute(
+                    "UPDATE items SET state=?, exit_code=?, finished_at=? WHERE queue=? AND seq=?",
+                    (eff_state, eff_code, now, self.queue_name, seq),
+                )
+                updated = conn.execute("SELECT * FROM items WHERE seq=?", (seq,)).fetchone()
+                conn.execute("COMMIT")
+                return self._row_to_item(updated) if updated else None
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+
+    def request_cancel(self, seq: int) -> dict[str, Any]:
+        """Atomically cancel a `queued` item or set `cancel_requested=1` on a `running` item."""
+        now = time.time()
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = conn.execute(
+                    "SELECT * FROM items WHERE queue=? AND seq=?", (self.queue_name, seq)
+                ).fetchone()
+                if row is None:
+                    conn.execute("COMMIT")
+                    raise QueueError(f"unknown work item '{self.queue_name}.{seq}'")
+                if row["state"] == "queued":
+                    conn.execute(
+                        "UPDATE items SET state='cancelled', exit_code=?, cancel_requested=1, finished_at=? WHERE seq=?",
+                        (EXIT_CANCELLED, now, seq),
+                    )
+                elif row["state"] == "running":
+                    conn.execute("UPDATE items SET cancel_requested=1 WHERE seq=?", (seq,))
+                updated = conn.execute("SELECT * FROM items WHERE seq=?", (seq,)).fetchone()
+                conn.execute("COMMIT")
+                assert updated is not None
+                return self._row_to_item(updated)
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+
+    def recover_stranded_running(self) -> list[dict[str, Any]]:
+        """Reap any `running` items left behind by a crashed worker (caller MUST hold `WorkerLease`)."""
+        if not self.db_path.is_file():
+            return []
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM items WHERE queue=? AND state='running' ORDER BY seq ASC",
+                (self.queue_name,),
+            ).fetchall()
+            stranded = [self._row_to_item(r) for r in rows]
+
+        # Reap verified orphaned process groups BEFORE marking abandoned (reap-before-admit).
+        for item in stranded:
+            pgid = item.get("child_pgid")
+            start_id = str(item.get("child_start_id") or "")
+            if isinstance(pgid, int) and pgid > 0:
+                _terminate_verified_pgid(pgid, start_id)
+
+        if not stranded:
+            return []
+
+        now = time.time()
+        recovered: list[dict[str, Any]] = []
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                for item in stranded:
+                    conn.execute(
+                        "UPDATE items SET state='abandoned', exit_code=?, finished_at=? WHERE queue=? AND seq=? AND state='running'",
+                        (EXIT_ABANDONED, now, self.queue_name, item["seq"]),
+                    )
+                    row = conn.execute("SELECT * FROM items WHERE seq=?", (item["seq"],)).fetchone()
+                    if row is not None:
+                        recovered.append(self._row_to_item(row))
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+        return recovered
+
+    def purge_expired(self, *, retention_sec: float = RETENTION_SEC) -> int:
+        """Delete terminal items whose `finished_at` is older than `retention_sec`, removing their log files."""
+        if not self.db_path.is_file():
+            return 0
+        cutoff = time.time() - retention_sec
+        removed_logs: list[str] = []
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                rows = conn.execute(
+                    "SELECT seq, log_path FROM items WHERE queue=? AND state IN ('done','timeout','cancelled','abandoned') "
+                    "AND finished_at IS NOT NULL AND finished_at < ?",
+                    (self.queue_name, cutoff),
+                ).fetchall()
+                for row in rows:
+                    removed_logs.append(str(row["log_path"]))
+                    conn.execute("DELETE FROM items WHERE seq=?", (row["seq"],))
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+        for lp in removed_logs:
+            if lp:
+                with contextlib.suppress(OSError):
+                    os.unlink(lp)
+        return len(removed_logs)
+
+    def has_queued_items(self) -> bool:
+        if not self.db_path.is_file():
+            return False
+        try:
+            with self._connect(readonly=True) as conn:
+                row = conn.execute(
+                    "SELECT 1 FROM items WHERE queue=? AND state='queued' LIMIT 1", (self.queue_name,)
+                ).fetchone()
+                return row is not None
+        except sqlite3.Error:
+            return False
+
+
+# ---------------------------------------------------------------------------
+# Single-Writer Queue Worker (`selectors` + UNIX Socket + Pipe Watchdog)
+# ---------------------------------------------------------------------------
+
+
+class QueueWorker:
+    """Single-writer per-queue worker that owns execution, cancellation, and crash recovery."""
+
+    def __init__(self, queue_name: str = TEST_QUEUE) -> None:
+        self.queue_name = queue_name
+        self.store = QueueStore(queue_name)
+        self.lease = WorkerLease(self.store.lock_path)
+        self._shutdown_requested = False
+
+    def _bind_control_socket(self) -> socket.socket:
+        sock_path = self.store.socket_path
+        with contextlib.suppress(OSError):
+            sock_path.unlink()
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.setblocking(False)
+        old_umask = os.umask(0o077)
+        try:
+            srv.bind(str(sock_path))
+        finally:
+            os.umask(old_umask)
+        srv.listen(32)
+        return srv
+
+    def _close_control_socket(self, srv: socket.socket | None) -> None:
+        if srv is not None:
+            with contextlib.suppress(OSError):
+                srv.close()
+        with contextlib.suppress(OSError):
+            self.store.socket_path.unlink()
+
+    def _handle_control_connection(
+        self, srv: socket.socket, active_seq: int | None, on_cancel_active: Any
+    ) -> None:
+        try:
+            conn, _ = srv.accept()
+        except OSError:
+            return
+        with conn:
+            conn.settimeout(1.0)
+            try:
+                raw = b""
+                while b"\n" not in raw and len(raw) < 4096:
+                    chunk = conn.recv(1024)
+                    if not chunk:
+                        break
+                    raw += chunk
+                req = json.loads(raw.decode("utf-8").strip() or "{}")
+            except (OSError, ValueError):
+                return
+            op = req.get("op")
+            resp: dict[str, Any]
+            if op == "wake":
+                resp = {"ok": True}
+            elif op == "cancel":
+                seq = req.get("seq")
+                if isinstance(seq, int) and seq >= 1:
+                    try:
+                        updated = self.store.request_cancel(seq)
+                        if active_seq == seq and updated.get("state") == "running":
+                            on_cancel_active()
+                        resp = {"ok": True, "item": updated}
+                    except QueueError as exc:
+                        resp = {"ok": False, "error": str(exc)}
+                else:
+                    resp = {"ok": False, "error": "invalid seq"}
+            else:
+                resp = {"ok": False, "error": f"unknown op: {op!r}"}
+            with contextlib.suppress(OSError):
+                conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+
+    def _execute_item(self, item: dict[str, Any], srv: socket.socket) -> tuple[str, int]:
+        """Run one claimed item under the pipe-EOF process-group watchdog inside the single event loop."""
+        seq = int(item["seq"])
+        timeout = float(item.get("timeout_sec") or 0.0)
+        log_path = Path(item["log"])
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        env = {**os.environ, ENV_ITEM: self.queue_name, ENV_ITEM_ID: item["id"]}
+
+        death_r_raw, death_w_raw = os.pipe()
+        report_r_raw, report_w_raw = os.pipe()
+        death_r: list[int | None] = [death_r_raw]
+        death_w: list[int | None] = [death_w_raw]
+        report_r: list[int | None] = [report_r_raw]
+        report_w: list[int | None] = [report_w_raw]
+
+        os.set_inheritable(death_r_raw, True)
+        os.set_inheritable(report_w_raw, True)
+
+        cancelled = False
+        timed_out = False
+        watchdog: subprocess.Popen[Any] | None = None
+
+        def _trigger_cancel() -> None:
+            nonlocal cancelled
+            cancelled = True
+            _close_fd(death_w)
+
+        try:
+            with open(log_path, "ab") as log_fh:
+                try:
+                    watchdog = subprocess.Popen(
+                        [
+                            sys.executable, "-c", _WATCHDOG_SCRIPT,
+                            str(death_r_raw), str(report_w_raw), str(TERM_GRACE_SEC),
+                            *item["command"],
+                        ],
+                        cwd=item["cwd"],
+                        env=env,
+                        stdin=subprocess.DEVNULL,
+                        stdout=log_fh,
+                        stderr=subprocess.STDOUT,
+                        pass_fds=(death_r_raw, report_w_raw),
+                    )
+                except OSError as exc:
+                    log_fh.write(f"[work-queue] failed to start command: {exc}\n".encode("utf-8"))
+                    log_fh.flush()
+                    return ("done", 127)
+                finally:
+                    _close_fd(death_r)
+                    _close_fd(report_w)
+
+                # Read child_pgid from watchdog (short bounded read).
+                pgid_buf = b""
+                read_deadline = time.monotonic() + 5.0
+                while b"\n" not in pgid_buf and time.monotonic() < read_deadline:
+                    r_ready, _, _ = select.select([report_r_raw], [], [], 0.05)
+                    if r_ready:
+                        chunk = os.read(report_r_raw, 64)
+                        if not chunk:
+                            break
+                        pgid_buf += chunk
+                    elif watchdog.poll() is not None:
+                        break
+                _close_fd(report_r)
+
+                pgid_str = pgid_buf.decode("ascii", errors="ignore").strip()
+                if pgid_str.isdigit() and int(pgid_str) > 0:
+                    pgid_val = int(pgid_str)
+                    self.store.record_child_pgid(seq, pgid_val, _process_start_id(pgid_val))
+
+                deadline = time.monotonic() + timeout if timeout > 0 else None
+                sel = selectors.DefaultSelector()
+                sel.register(srv, selectors.EVENT_READ)
+                try:
+                    while True:
+                        # Check if a cancellation request arrived right before/during spawn.
+                        if not cancelled:
+                            if self._shutdown_requested:
+                                _trigger_cancel()
+                            else:
+                                cur = self.store.read_item(seq)
+                                if cur is not None and cur.get("cancel_requested"):
+                                    _trigger_cancel()
+
+                        rc = watchdog.poll()
+                        if rc is not None:
+                            if cancelled:
+                                return ("cancelled", EXIT_CANCELLED)
+                            if timed_out:
+                                return ("timeout", EXIT_TIMEOUT)
+                            return ("done", int(rc))
+
+                        if not cancelled and not timed_out and deadline is not None and time.monotonic() >= deadline:
+                            timed_out = True
+                            log_fh.write(f"\n[work-queue] time limit of {timeout:g}s reached; terminating\n".encode("utf-8"))
+                            log_fh.flush()
+                            _close_fd(death_w)
+
+                        events = sel.select(timeout=POLL_INTERVAL_SEC)
+                        for _key, _mask in events:
+                            self._handle_control_connection(srv, seq, _trigger_cancel)
+                finally:
+                    sel.close()
+        except BaseException:
+            _close_fd(death_w)
+            if watchdog is not None and watchdog.poll() is None:
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    watchdog.wait(timeout=TERM_GRACE_SEC + 2.0)
+            raise
+        finally:
+            _close_fd(death_r)
+            _close_fd(death_w)
+            _close_fd(report_r)
+            _close_fd(report_w)
+
+    def serve(self) -> int:
+        """Acquire exclusive worker lease, recover any stranded items, and drain the queue until empty."""
+        if not self.lease.try_acquire():
+            return 0
+
+        def _on_signal(_signum: int, _frame: Any) -> None:
+            self._shutdown_requested = True
+
+        prev_term = signal.signal(signal.SIGTERM, _on_signal)
+        prev_int = signal.signal(signal.SIGINT, _on_signal)
+        srv: socket.socket | None = None
+        try:
+            self.store.recover_stranded_running()
+            self.store.purge_expired()
+            srv = self._bind_control_socket()
+
+            while not self._shutdown_requested:
+                item = self.store.claim_next_queued(os.getpid())
+                if item is None:
+                    # Close control socket BEFORE re-checking SQLite so no concurrent submitter can
+                    # receive a `wake` ACK from a worker that is about to exit.
+                    self._close_control_socket(srv)
+                    srv = None
+                    if self.store.has_queued_items() and not self._shutdown_requested:
+                        srv = self._bind_control_socket()
+                        continue
+                    break
+
+                seq = int(item["seq"])
+                committed = False
+                try:
+                    state, code = self._execute_item(item, srv)
+                    self.store.commit_terminal(seq, state=state, exit_code=code)
+                    committed = True
+                finally:
+                    if not committed:
+                        with contextlib.suppress(Exception):
+                            self.store.commit_terminal(seq, state="abandoned", exit_code=EXIT_ABANDONED)
+            return 0
+        finally:
+            self._close_control_socket(srv)
+            self.lease.release()
+            signal.signal(signal.SIGTERM, prev_term)
+            signal.signal(signal.SIGINT, prev_int)
+
+
+# ---------------------------------------------------------------------------
+# Client Facade (`WorkQueueRunner`)
+# ---------------------------------------------------------------------------
 
 
 class WorkQueueRunner:
-    """Submits, schedules, executes, waits on, cancels, and inspects FIFO work queue items."""
+    """Submits, waits on, cancels, prunes, and inspects single-slot FIFO work queues."""
 
     def __init__(self, queue_name: str = TEST_QUEUE) -> None:
         self.queue_name = queue_name
@@ -402,6 +1014,63 @@ class WorkQueueRunner:
             return mapped
         return int(item["exit_code"]) if item.get("exit_code") is not None else 1
 
+    def _send_control(self, payload: dict[str, Any], *, timeout: float = 1.0) -> dict[str, Any] | None:
+        sock_path = self.store.socket_path
+        if not sock_path.exists():
+            return None
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(timeout)
+        try:
+            sock.connect(str(sock_path))
+            sock.sendall((json.dumps(payload) + "\n").encode("utf-8"))
+            raw = b""
+            while b"\n" not in raw and len(raw) < 65536:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                raw += chunk
+            return json.loads(raw.decode("utf-8").strip()) if raw.strip() else None
+        except (OSError, ValueError):
+            return None
+        finally:
+            sock.close()
+
+    def _spawn_worker_process(self) -> None:
+        cli_entry = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "autorefine.py"))
+        cmd = (
+            [sys.executable, cli_entry, "work-queue", "_worker", self.queue_name]
+            if os.path.isfile(cli_entry)
+            else [sys.executable, os.path.abspath(__file__), "_worker", self.queue_name]
+        )
+        self.store.queue_dir.mkdir(parents=True, exist_ok=True)
+        with open(self.store.worker_log_path, "ab") as wlog:
+            subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=wlog,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+                close_fds=True,
+            )
+
+    def ensure_worker(self, *, timeout: float = WORKER_STARTUP_TIMEOUT_SEC) -> None:
+        """Ensure the queue's single worker process is awake and draining queued items."""
+        deadline = time.monotonic() + timeout
+        spawned = False
+        while time.monotonic() < deadline:
+            resp = self._send_control({"op": "wake"}, timeout=0.35)
+            if resp and resp.get("ok"):
+                return
+            if not WorkerLease.is_held(self.store.lock_path):
+                if not self.store.has_queued_items():
+                    return
+                if not spawned:
+                    self._spawn_worker_process()
+                    spawned = True
+            time.sleep(0.03)
+        if not spawned and self.store.has_queued_items():
+            self._spawn_worker_process()
+
     def submit(
         self, command: list[str], cwd: str | None = None, timeout: float | None = None, label: str | None = None
     ) -> dict[str, Any]:
@@ -411,146 +1080,18 @@ class WorkQueueRunner:
             raise QueueError(
                 f"already running inside a {self.queue_name!r} work item; use `run` to run nested work inline"
             )
-
         eff_timeout = DEFAULT_TIMEOUTS[QueueStore.queue_kind(self.queue_name)] if timeout is None else float(timeout)
-        cli_entry = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "autorefine.py"))
-
-        with self.store.lock():
-            seq = self.store.allocate_seq()
-            paths = self.store.item_paths(seq)
-            item: dict[str, Any] = {
-                "id": f"{self.queue_name}.{seq}", "seq": seq, "queue": self.queue_name,
-                "label": label or os.path.basename(command[0]), "command": list(command),
-                "cwd": os.path.abspath(cwd or os.getcwd()), "timeout_sec": eff_timeout,
-                "state": "queued", "exit_code": None, "submitted_at": time.time(),
-                "started_at": None, "finished_at": None, "submitter_pid": os.getpid(),
-                "runner_pid": None, "log": str(paths["log"]),
-            }
-            self.store.save_item(item)
-            paths["log"].touch()
-            with open(paths["runner_log"], "ab") as rlog:
-                proc = subprocess.Popen(
-                    ([sys.executable, cli_entry, "work-queue", "_runner", self.queue_name, str(seq)] if os.path.isfile(cli_entry) else [sys.executable, os.path.abspath(__file__), "_runner", self.queue_name, str(seq)]),
-                    stdin=subprocess.DEVNULL, stdout=rlog, stderr=subprocess.STDOUT,
-                    start_new_session=True, close_fds=True,
-                )
-            item["runner_pid"] = proc.pid
-            self.store.save_item(item)
-            pos = QueueStore.positions(self.store.prune(self.store.load_items())).get(seq)
-
+        item = self.store.enqueue(
+            command,
+            cwd=os.path.abspath(cwd or os.getcwd()),
+            timeout_sec=eff_timeout,
+            label=label or os.path.basename(command[0]),
+            submitter_pid=os.getpid(),
+        )
+        self.ensure_worker()
+        items = self.store.load_items()
+        pos = QueueStore.positions(items).get(item["seq"])
         return QueueStore.public_view(item, pos)
-
-    def _wait_for_turn(self, seq: int, cancelled: threading.Event) -> dict[str, Any] | None:
-        while True:
-            with self.store.lock():
-                items = self.store.prune(self.store.load_items())
-                mine = next((it for it in items if it["seq"] == seq), None)
-                if mine is None or mine.get("state") != "queued":
-                    return None
-                if cancelled.is_set():
-                    mine.update(state="cancelled", exit_code=EXIT_CANCELLED, finished_at=time.time())
-                    self.store.save_item(mine)
-                    return None
-
-                has_running = any(it.get("state") == "running" for it in items)
-                head = next((it for it in items if it.get("state") == "queued"), None)
-                if not has_running and head is not None and head["seq"] == seq:
-                    mine.update(state="running", started_at=time.time(), runner_pid=os.getpid())
-                    self.store.save_item(mine)
-                    return mine
-            time.sleep(POLL_INTERVAL_SEC)
-
-    _LAUNCH_GATE_SCRIPT = (
-        "import os, sys\n"
-        "fd = int(sys.argv[1])\n"
-        "cmd = sys.argv[2:]\n"
-        "try:\n"
-        "    sig = os.read(fd, 1)\n"
-        "finally:\n"
-        "    os.close(fd)\n"
-        "if sig != b'1':\n"
-        "    raise SystemExit(125)\n"
-        "try:\n"
-        "    os.execvpe(cmd[0], cmd, os.environ)\n"
-        "except OSError as exc:\n"
-        "    sys.stderr.write(f'[work-queue] failed to start command: {exc}\\n')\n"
-        "    sys.stderr.flush()\n"
-        "    raise SystemExit(127)\n"
-    )
-
-    def _execute_command(
-        self, item: dict[str, Any], seq: int, log_path: Path, cancelled: threading.Event
-    ) -> tuple[str, int]:
-        env = {**os.environ, ENV_ITEM: self.queue_name, ENV_ITEM_ID: item["id"]}
-        timeout = float(item.get("timeout_sec") or 0)
-        state = "done"
-
-        with open(log_path, "ab") as log:
-            r_fd, w_fd = os.pipe()
-            os.set_inheritable(r_fd, True)
-            try:
-                proc = subprocess.Popen(
-                    [sys.executable, "-c", self._LAUNCH_GATE_SCRIPT, str(r_fd), *item["command"]],
-                    cwd=item["cwd"], env=env, stdin=subprocess.DEVNULL,
-                    stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
-                    pass_fds=(r_fd,),
-                )
-            except OSError as exc:
-                os.close(r_fd)
-                os.close(w_fd)
-                log.write(f"[work-queue] failed to start command: {exc}\n".encode("utf-8"))
-                log.flush()
-                return state, 127
-            os.close(r_fd)
-
-            try:
-                self.store.update_item(seq, item, pgid=proc.pid)
-                os.write(w_fd, b"1")
-            except BaseException:
-                with contextlib.suppress(OSError):
-                    os.close(w_fd)
-                _terminate_group(proc)
-                raise
-            with contextlib.suppress(OSError):
-                os.close(w_fd)
-
-            deadline = time.time() + timeout if timeout > 0 else None
-            code: int | None = None
-            while code is None:
-                try:
-                    code = proc.wait(timeout=POLL_INTERVAL_SEC)
-                except subprocess.TimeoutExpired:
-                    timed_out = deadline is not None and time.time() >= deadline
-                    if not cancelled.is_set() and not timed_out:
-                        continue
-                    if not cancelled.is_set():
-                        log.write(f"\n[work-queue] time limit of {timeout:g}s reached; terminating\n".encode("utf-8"))
-                        log.flush()
-                    _terminate_group(proc)
-                    if cancelled.is_set():
-                        state, code = "cancelled", EXIT_CANCELLED
-                    else:
-                        state, code = "timeout", EXIT_TIMEOUT
-        return state, code
-
-    def run_item(self, seq: int) -> int:
-        paths = self.store.item_paths(seq)
-        stop = threading.Event()
-        cancelled = threading.Event()
-        threading.Thread(target=_heartbeat_loop, args=(paths["hb"], stop), daemon=True).start()
-        signal.signal(signal.SIGTERM, lambda *_: cancelled.set())
-        signal.signal(signal.SIGINT, lambda *_: cancelled.set())
-
-        try:
-            mine = self._wait_for_turn(seq, cancelled)
-            if mine is None:
-                return 0
-            # Log file is closed and flushed before publishing terminal state.
-            state, code = self._execute_command(mine, seq, paths["log"], cancelled)
-            self.store.update_item(seq, mine, state=state, exit_code=code, finished_at=time.time())
-            return 0
-        finally:
-            stop.set()
 
     def run(
         self, command: list[str], cwd: str | None = None, timeout: float | None = None, label: str | None = None
@@ -566,22 +1107,52 @@ class WorkQueueRunner:
     @classmethod
     def wait(cls, item_id: str, timeout: float | None = None, stream_log: bool = True) -> int:
         name, seq = QueueStore.parse_item_id(item_id)
-        store = QueueStore(name)
-        log_path = store.item_paths(seq)["log"]
-        if store.read_item(seq) is None:
+        runner = cls(name)
+        store = runner.store
+        initial = store.read_item(seq)
+        if initial is None:
             raise QueueError(f"unknown work item {item_id!r}")
+        log_path = Path(initial["log"])
 
         deadline = time.time() + timeout if timeout else None
         offset = 0
         last_note: str | None = None
 
+        def _drain_log() -> None:
+            nonlocal offset
+            if not stream_log:
+                return
+            with contextlib.suppress(OSError):
+                with open(log_path, "rb") as fh:
+                    fh.seek(offset)
+                    chunk = fh.read()
+                    if chunk:
+                        sys.stdout.buffer.write(chunk)
+                        sys.stdout.buffer.flush()
+                        offset += len(chunk)
+
         while True:
-            items = store.pruned_items()
+            items = store.load_items()
             item = next((it for it in items if it["seq"] == seq), None) or store.read_item(seq)
             if item is None:
                 raise QueueError(f"work item {item_id!r} disappeared")
 
             state = item.get("state")
+            if state in ("queued", "running") and not WorkerLease.is_held(store.lock_path):
+                # Worker exited or crashed: wake a fresh worker to recover stranded state and resume.
+                if state == "running":
+                    lease = WorkerLease(store.lock_path)
+                    if lease.try_acquire():
+                        try:
+                            store.recover_stranded_running()
+                        finally:
+                            lease.release()
+                if store.has_queued_items():
+                    runner.ensure_worker()
+                items = store.load_items()
+                item = next((it for it in items if it["seq"] == seq), None) or item
+                state = item.get("state")
+
             note: str | None = None
             if state == "queued":
                 note = f"{item_id} queued at position {QueueStore.positions(items).get(seq)}"
@@ -591,15 +1162,7 @@ class WorkQueueRunner:
                 note_stderr(note)
                 last_note = note
 
-            if stream_log:
-                with contextlib.suppress(OSError):
-                    with open(log_path, "rb") as fh:
-                        fh.seek(offset)
-                        chunk = fh.read()
-                        if chunk:
-                            sys.stdout.buffer.write(chunk)
-                            sys.stdout.buffer.flush()
-                            offset += len(chunk)
+            _drain_log()
 
             if state in TERMINAL_STATES:
                 code = cls.exit_code_for(item)
@@ -608,32 +1171,18 @@ class WorkQueueRunner:
             if deadline is not None and time.time() >= deadline:
                 note_stderr(f"{item_id} still {state}; wait limit reached, the item continues")
                 return EXIT_WAIT_TIMEOUT
-            time.sleep(POLL_INTERVAL_SEC)
+            time.sleep(WAIT_POLL_INTERVAL_SEC)
 
     @classmethod
-    def _collect_queues(
-        cls, name: str | None, all_queues: bool, *, prune_first: bool, include_target: bool
-    ) -> dict[str, Any]:
+    def _discover_queue_names(cls, name: str | None, all_queues: bool) -> list[str]:
         root = QueueStore.queue_root()
-        names = sorted(p.name for p in root.iterdir() if p.is_dir()) if (all_queues and root.is_dir()) else [name or TEST_QUEUE]
-
-        queues: list[dict[str, Any]] = []
-        for qname in names:
-            store = QueueStore(qname)
-            items = store.pruned_items() if prune_first else store.load_items()
-            pos = QueueStore.positions(items)
-            entry: dict[str, Any] = {
-                "queue": qname,
-                "items": [QueueStore.public_view(it, pos.get(it["seq"])) for it in items],
-            }
-            if include_target:
-                entry["target"] = store.read_target_meta()
-            queues.append(entry)
-        return {"root": str(root), "queues": queues}
+        if all_queues and root.is_dir():
+            return sorted(p.name for p in root.iterdir() if p.is_dir() and (p / "queue.db").is_file())
+        return [name or TEST_QUEUE]
 
     @classmethod
     def status(cls, name: str | None, item_id: str | None, all_queues: bool) -> dict[str, Any]:
-        """Return a pure read-only snapshot of queue items without reaping or mutating disk state."""
+        """Pure read-only snapshot of queue items without mutating disk state."""
         if item_id:
             qname, seq = QueueStore.parse_item_id(item_id)
             items = QueueStore(qname).load_items()
@@ -641,28 +1190,72 @@ class WorkQueueRunner:
             if item is None:
                 raise QueueError(f"unknown work item {item_id!r}")
             return QueueStore.public_view(item, QueueStore.positions(items).get(seq))
-        return cls._collect_queues(name, all_queues, prune_first=False, include_target=True)
+
+        root = QueueStore.queue_root()
+        queues: list[dict[str, Any]] = []
+        for qname in cls._discover_queue_names(name, all_queues):
+            store = QueueStore(qname)
+            items = store.load_items()
+            pos = QueueStore.positions(items)
+            queues.append({
+                "queue": qname,
+                "worker_alive": WorkerLease.is_held(store.lock_path),
+                "items": [QueueStore.public_view(it, pos.get(it["seq"])) for it in items],
+                "target": store.read_target_meta(),
+            })
+        return {"root": str(root), "queues": queues}
 
     @classmethod
     def prune_queues(cls, name: str | None, all_queues: bool) -> dict[str, Any]:
-        """Explicitly reap dead runners and purge expired terminal work-queue items."""
-        return cls._collect_queues(name, all_queues, prune_first=True, include_target=False)
+        """Explicitly recover stranded items (when no worker holds the lease) and purge expired terminal items."""
+        root = QueueStore.queue_root()
+        queues: list[dict[str, Any]] = []
+        for qname in cls._discover_queue_names(name, all_queues):
+            store = QueueStore(qname)
+            if store.db_path.is_file():
+                lease = WorkerLease(store.lock_path)
+                if lease.try_acquire():
+                    try:
+                        store.recover_stranded_running()
+                    finally:
+                        lease.release()
+                store.purge_expired()
+            items = store.load_items()
+            pos = QueueStore.positions(items)
+            queues.append({
+                "queue": qname,
+                "worker_alive": WorkerLease.is_held(store.lock_path),
+                "items": [QueueStore.public_view(it, pos.get(it["seq"])) for it in items],
+            })
+        return {"root": str(root), "queues": queues}
 
     @classmethod
     def cancel(cls, item_id: str) -> dict[str, Any]:
+        """Cancel a queued or running item via the worker control socket (or directly in SQLite)."""
         name, seq = QueueStore.parse_item_id(item_id)
-        store = QueueStore(name)
-        with store.lock():
-            item = next((it for it in store.prune(store.load_items()) if it["seq"] == seq), None)
-            if item is None:
-                raise QueueError(f"unknown work item {item_id!r}")
-            if item.get("state") == "queued":
-                item.update(state="cancelled", exit_code=EXIT_CANCELLED, finished_at=time.time())
-                store.save_item(item)
-            elif item.get("state") == "running" and item.get("runner_pid"):
-                with contextlib.suppress(ProcessLookupError, PermissionError):
-                    os.kill(int(item["runner_pid"]), signal.SIGTERM)
-        return QueueStore.public_view(item)
+        runner = cls(name)
+        resp = runner._send_control({"op": "cancel", "seq": seq}, timeout=1.0)
+        if resp and resp.get("ok") and isinstance(resp.get("item"), dict):
+            return QueueStore.public_view(resp["item"])
+        if resp and not resp.get("ok") and resp.get("error"):
+            raise QueueError(str(resp["error"]))
+
+        updated = runner.store.request_cancel(seq)
+        # If the item was running and no worker holds the lease, recover it immediately.
+        if updated.get("state") == "running":
+            lease = WorkerLease(runner.store.lock_path)
+            if lease.try_acquire():
+                try:
+                    runner.store.recover_stranded_running()
+                finally:
+                    lease.release()
+            else:
+                # Worker is alive and may have just opened its socket; notify once more.
+                runner._send_control({"op": "cancel", "seq": seq}, timeout=0.5)
+            refreshed = runner.store.read_item(seq)
+            if refreshed is not None:
+                updated = refreshed
+        return QueueStore.public_view(updated)
 
     @classmethod
     def ensure_queued(
@@ -685,22 +1278,11 @@ class WorkQueueRunner:
         sys.exit(code)
 
     @classmethod
-    def _parse_runner_seq(cls, raw_seq: str) -> int | None:
-        try:
-            val = int(raw_seq)
-        except ValueError:
-            return None
-        return val if val >= 1 else None
-
-    @classmethod
     def main(cls, argv: list[str] | None = None) -> int:
         args = sys.argv[1:] if argv is None else argv
-        if args[:1] == ["_runner"] and len(args) >= 3:
-            seq = cls._parse_runner_seq(args[2])
-            if seq is None:
-                note_stderr(f"invalid runner sequence number: {args[2]!r}")
-                return EXIT_USAGE
-            return cls(args[1]).run_item(seq)
+        if args[:1] == ["_worker"] and len(args) == 2 and args[1].strip():
+            return QueueWorker(args[1].strip()).serve()
+        note_stderr(f"invalid internal work-queue arguments: {args!r}")
         return EXIT_USAGE
 
 
@@ -714,9 +1296,6 @@ merge_queue_name = QueueStore.merge_queue_name
 queue_kind = QueueStore.queue_kind
 queue_disabled = QueueStore.queue_disabled
 parse_item_id = QueueStore.parse_item_id
-write_json_atomic = QueueStore.write_json_atomic
-heartbeat_stale = QueueStore.heartbeat_stale
-runner_alive = QueueStore.runner_alive
 positions = QueueStore.positions
 public_view = QueueStore.public_view
 exit_code_for = WorkQueueRunner.exit_code_for
@@ -731,48 +1310,10 @@ def queue_dir(name: str) -> Path:
     return QueueStore(name).queue_dir
 
 
-def items_dir(name: str) -> Path:
-    return QueueStore(name).items_dir
-
-
-def item_paths(name: str, seq: int) -> dict[str, Path]:
-    return QueueStore(name).item_paths(seq)
-
-
-@contextlib.contextmanager
-def queue_lock(name: str) -> Iterator[None]:
-    """Short critical section for reading and changing a queue's items."""
-    with QueueStore(name).lock():
-        yield
-
-
-def read_item(name: str, seq: int) -> dict[str, Any] | None:
-    return QueueStore(name).read_item(seq)
-
-
-def save_item(item: dict[str, Any]) -> None:
-    QueueStore(str(item.get("queue") or "")).write_item(item)
-
-
-def load_items(name: str) -> list[dict[str, Any]]:
-    return QueueStore(name).load_items()
-
-
-inspect_items = load_items
-
-
-def prune(name: str, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    return QueueStore(name).prune(items)
-
-
 def submit(
     name: str, command: list[str], cwd: str | None = None, timeout: float | None = None, label: str | None = None
 ) -> dict[str, Any]:
     return WorkQueueRunner(name).submit(command, cwd=cwd, timeout=timeout, label=label)
-
-
-def run_item(name: str, seq: int) -> int:
-    return WorkQueueRunner(name).run_item(seq)
 
 
 def run(
@@ -785,20 +1326,16 @@ def run(
 # CLI subcommand handler (`autorefine.py work-queue ...`)
 # ---------------------------------------------------------------------------
 
-import argparse as _argparse
-import json as _json
 
-
-def _cli_resolve_queue(args: _argparse.Namespace) -> str:
+def _cli_resolve_queue(args: argparse.Namespace) -> str:
     target = getattr(args, "merge_target", None)
     if not target:
         return TEST_QUEUE
     repo, branch = target
     name = merge_queue_name(repo, branch)
-    meta_path = queue_dir(name) / "meta.json"
-    if not meta_path.exists():
-        queue_dir(name).mkdir(parents=True, exist_ok=True)
-        write_json_atomic(meta_path, {"kind": "merge", "repo": os.path.realpath(repo), "branch": branch})
+    store = QueueStore(name)
+    if store.read_target_meta() is None:
+        store.set_target_meta({"kind": "merge", "repo": os.path.realpath(repo), "branch": branch})
     return name
 
 
@@ -812,17 +1349,17 @@ def _cli_split_command(argv: list[str]) -> tuple[list[str], list[str]]:
 def cli_main(argv: list[str] | None = None) -> int:
     """Entrypoint for `autorefine.py work-queue ...`."""
     raw_argv = list(sys.argv[1:] if argv is None else argv)
-    if raw_argv[:1] == ["_runner"]:
+    if raw_argv[:1] in (["_worker"], ["_runner"]):
         return WorkQueueRunner.main(raw_argv)
     own, command = _cli_split_command(raw_argv)
 
-    parser = _argparse.ArgumentParser(
+    parser = argparse.ArgumentParser(
         prog="autorefine.py work-queue",
-        description="auto-refine one-slot FIFO work queues (test and per-target merge).",
+        description="auto-refine single-slot FIFO work queues (test and per-target merge).",
     )
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    def add_target(p: _argparse.ArgumentParser) -> None:
+    def add_target(p: argparse.ArgumentParser) -> None:
         p.add_argument(
             "--merge-target",
             nargs=2,
@@ -849,7 +1386,7 @@ def cli_main(argv: list[str] | None = None) -> int:
     p.add_argument("id", nargs="?")
     add_target(p)
     p.add_argument("--all", action="store_true", help="Show every queue under the queue root.")
-    p = sub.add_parser("prune", help="Reap dead runners and delete expired terminal items.")
+    p = sub.add_parser("prune", help="Recover stranded items when no worker is alive and delete expired terminal items.")
     add_target(p)
     p.add_argument("--all", action="store_true", help="Prune every queue under the queue root.")
     p = sub.add_parser("cancel")
@@ -859,10 +1396,10 @@ def cli_main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(own)
     try:
         if args.cmd == "host-id":
-            print(_json.dumps({"host_id": host_machine_id(), "platform": sys.platform}, indent=2))
+            print(json.dumps({"host_id": host_machine_id(), "platform": sys.platform}, indent=2))
             return 0
         if args.cmd == "submit":
-            print(_json.dumps(submit(_cli_resolve_queue(args), command, args.cwd, args.timeout, args.label), indent=2))
+            print(json.dumps(submit(_cli_resolve_queue(args), command, args.cwd, args.timeout, args.label), indent=2))
             return 0
         if args.cmd == "run":
             return run(_cli_resolve_queue(args), command, args.cwd, args.timeout, args.label)
@@ -870,13 +1407,13 @@ def cli_main(argv: list[str] | None = None) -> int:
             return wait(args.id, args.timeout, stream_log=not args.no_log)
         if args.cmd == "status":
             name = None if args.id else _cli_resolve_queue(args)
-            print(_json.dumps(status(name, args.id, args.all), indent=2))
+            print(json.dumps(status(name, args.id, args.all), indent=2))
             return 0
         if args.cmd == "prune":
-            print(_json.dumps(prune_queues(_cli_resolve_queue(args), args.all), indent=2))
+            print(json.dumps(prune_queues(_cli_resolve_queue(args), args.all), indent=2))
             return 0
         if args.cmd == "cancel":
-            print(_json.dumps(cancel(args.id), indent=2))
+            print(json.dumps(cancel(args.id), indent=2))
             return 0
     except QueueError as exc:
         note_stderr(str(exc))

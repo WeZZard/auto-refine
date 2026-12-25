@@ -40,6 +40,18 @@ python3 "$SKILL_SCRIPTS/autorefine.py" exploration-map upsert-node \
   --environment-json '{"appearance":"light","window_size":"1280x800","network":"online"}' \
   --dataset-id "standard_devices"
 
+python3 "$SKILL_SCRIPTS/autorefine.py" exploration-map upsert-node \
+  --map "$session_dir/exploration_map.json" \
+  --node-id "s1" --screen "detail_panel" --title "Device Detail" \
+  --environment-json '{"appearance":"light","window_size":"1280x800","network":"online"}' \
+  --dataset-id "standard_devices"
+
+python3 "$SKILL_SCRIPTS/autorefine.py" exploration-map upsert-node \
+  --map "$session_dir/exploration_map.json" \
+  --node-id "s2" --screen "detail_panel" --title "Device Detail (Dark Compact)" \
+  --environment-json '{"appearance":"dark","window_size":"760x800","network":"online"}' \
+  --dataset-id "standard_devices"
+
 python3 "$SKILL_SCRIPTS/autorefine.py" exploration-map upsert-edge \
   --map "$session_dir/exploration_map.json" \
   --edge-id "e0" --kind launch --from-node "entry" --to-node "s0" \

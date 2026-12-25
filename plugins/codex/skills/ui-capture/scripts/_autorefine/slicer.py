@@ -35,6 +35,8 @@ XCUITEST_KEYBOARD_PROBE_CATEGORIES = {"keyboard", "key", "touch", "uiview_anim",
 _FAILED_RESULT_STATUSES = frozenset({"error", "failed", "fail", "timeout", "unavailable"})
 _TEXT_INPUT_CLASSES = frozenset({"typing_text", "typing", "text"})
 _UNPROBED_INPUT_CLASSES = frozenset({"device_controls", "motion", "shake"})
+_UNPINNED = object()
+_ABSENT_CASE = object()
 
 
 # ---------------------------------------------------------------------------
@@ -245,22 +247,27 @@ class RunManifestStore:
             return exact
         return slug_matches
 
-    def get_case_generation(self, case_id: Any) -> int | None:
-        """Return the current `capture_generation` for `case_id` when present in `run_manifest.json`."""
+    def get_case_state(self, case_id: Any) -> tuple[bool, int | None]:
+        """Return `(found, capture_generation)` for `case_id` in `run_manifest.json`."""
         if not os.path.isfile(self.path):
-            return None
+            return (False, None)
         with locked_file(self.path):
             manifest = self.load(strict_unique=True)
             matches = self._match_case_entries(manifest, case_id)
             if len(matches) > 1:
                 raise ValueError(f"Ambiguous case_id '{case_id}' matched multiple entries in {self.path}")
             if not matches:
-                return None
+                return (False, None)
             raw_gen = matches[0].get("capture_generation")
-            return raw_gen if (isinstance(raw_gen, int) and not isinstance(raw_gen, bool)) else None
+            gen = raw_gen if (isinstance(raw_gen, int) and not isinstance(raw_gen, bool)) else None
+            return (True, gen)
+
+    def get_case_generation(self, case_id: Any) -> int | None:
+        """Return the current `capture_generation` for `case_id` when present in `run_manifest.json`."""
+        return self.get_case_state(case_id)[1]
 
     def invalidate_case_for_rerecording(self, case_id: Any) -> bool:
-        """Mark an existing case entry unverified before destructive artifact reset."""
+        """Advance `capture_generation` and mark an existing case unverified before destructive artifact reset."""
         target_cid = normalize_case_id(case_id)
         if not target_cid or not os.path.isfile(self.path):
             return False
@@ -270,6 +277,9 @@ class RunManifestStore:
             if not matches:
                 return False
             for entry in matches:
+                raw_gen = entry.get("capture_generation")
+                cur_gen = raw_gen if (isinstance(raw_gen, int) and not isinstance(raw_gen, bool) and raw_gen >= 0) else 0
+                entry["capture_generation"] = cur_gen + 1
                 entry["status"] = "recording_in_progress"
                 entry["integrity_verified"] = False
                 entry["inputs_check_passed"] = False
@@ -280,11 +290,13 @@ class RunManifestStore:
 
     def record_integrity_check(
         self, case_id: Any, *, failed_reason: str | None = None, check_key: str | None = None,
-        expected_generation: int | None = None,
+        expected_generation: Any = _UNPINNED,
     ) -> bool:
         """Update integrity verification status under lock, enforcing unique identity and generation match."""
         target_cid = normalize_case_id(case_id)
         if not target_cid or not os.path.isfile(self.path):
+            return False
+        if expected_generation is _ABSENT_CASE:
             return False
 
         with locked_file(self.path):
@@ -297,7 +309,11 @@ class RunManifestStore:
                 return False
 
             entry = matches[0]
-            if expected_generation is not None and entry.get("capture_generation") != expected_generation:
+            if str(entry.get("status") or "").strip().lower() == "recording_in_progress":
+                return False
+            raw_gen = entry.get("capture_generation")
+            actual_gen = raw_gen if (isinstance(raw_gen, int) and not isinstance(raw_gen, bool)) else None
+            if expected_generation is not _UNPINNED and actual_gen != expected_generation:
                 return False
 
             if failed_reason:
@@ -351,21 +367,25 @@ class CaptureIntegrityVerifier:
             return False
         return False
 
-    def _capture_current_generation(self) -> int | None:
+    def _capture_current_generation(self) -> Any:
         if not self.update_manifest or not self.run_dir or not self.case_id:
-            return None
-        return RunManifestStore(self.run_dir).get_case_generation(self.case_id)
+            return _UNPINNED
+        store = RunManifestStore(self.run_dir)
+        if not os.path.isfile(store.path):
+            return _ABSENT_CASE
+        found, gen = store.get_case_state(self.case_id)
+        return gen if found else _ABSENT_CASE
 
     def update_manifest_case(
         self, *, failed_reason: str | None = None, check_key: str | None = None,
-        expected_generation: int | None = None,
+        expected_generation: Any = _UNPINNED,
     ) -> bool:
         """Record pass/fail integrity state on the matching case entry in `run_manifest.json`."""
         if not self.update_manifest or not self.run_dir or not self.case_id:
             return True
         store = RunManifestStore(self.run_dir)
         if not os.path.isfile(store.path):
-            return True
+            return expected_generation in (_UNPINNED, _ABSENT_CASE)
         return store.record_integrity_check(
             self.case_id,
             failed_reason=failed_reason,
@@ -376,10 +396,10 @@ class CaptureIntegrityVerifier:
     def _stale_failure(
         self, detail: str, *, max_mean_l1: float, max_block_l1: float,
         mean_l1: float | None = None, max_tile_l1: float | None = None,
-        expected_generation: int | None = None,
+        expected_generation: Any = _UNPINNED,
     ) -> dict[str, Any]:
         updated = self.update_manifest_case(failed_reason="capture_stale", expected_generation=expected_generation)
-        reason = "stale_capture_generation" if (not updated and expected_generation is not None) else "capture_stale"
+        reason = "stale_capture_generation" if (not updated and expected_generation is not _UNPINNED) else "capture_stale"
         result: dict[str, Any] = {
             "ok": False, "mean_l1": mean_l1, "max_tile_l1": max_tile_l1,
             "failure_reason": reason, "detail": detail,
@@ -424,12 +444,12 @@ class CaptureIntegrityVerifier:
             updated = self.update_manifest_case(
                 check_key="stale_check_passed", expected_generation=expected_generation
             )
-            if not updated and expected_generation is not None:
+            if not updated and expected_generation is not _UNPINNED:
                 return {
                     "ok": False, "mean_l1": mean_l1, "max_mean_l1": max_mean_l1,
                     "max_tile_l1": max_tile_l1, "max_block_l1": max_block_l1,
                     "failure_reason": "stale_capture_generation",
-                    "detail": f"Case '{self.case_id}' capture_generation changed during stale-frame check (expected {expected_generation}).",
+                    "detail": f"Case '{self.case_id}' capture_generation changed during stale-frame check (expected {expected_generation!r}).",
                 }
             return {
                 "ok": True, "mean_l1": mean_l1, "max_mean_l1": max_mean_l1,
@@ -524,20 +544,20 @@ class CaptureIntegrityVerifier:
 
     def _input_check_result(
         self, ok: bool, setup_events: int, test_events_count: int, violations: list[str],
-        *, expected_generation: int | None = None,
+        *, expected_generation: Any = _UNPINNED,
     ) -> dict[str, Any]:
         updated = self.update_manifest_case(
             check_key="inputs_check_passed" if ok else None,
             failed_reason=None if ok else "hardware_input_unavailable",
             expected_generation=expected_generation,
         )
-        if not updated and expected_generation is not None:
+        if not updated and expected_generation is not _UNPINNED:
             return {
                 "ok": False, "setup_events": setup_events, "test_events": test_events_count,
                 "failure_reason": "stale_capture_generation",
                 "violations": [
                     *violations,
-                    f"Case '{self.case_id}' capture_generation changed during input check (expected {expected_generation}).",
+                    f"Case '{self.case_id}' capture_generation changed during input check (expected {expected_generation!r}).",
                 ],
             }
         return {
@@ -1265,14 +1285,18 @@ class CaseSlicer:
     def _slice_case(
         self, case_entry: dict[str, Any], *, hard_max_frames_per_window: int, overlap_frames: int,
         skip_extract: bool, min_update_window_sec: float, filter_micro_update_windows: bool, dedup_static_holds: bool,
+        stage_root: str | None = None,
     ) -> tuple[list[dict[str, Any]], int]:
         case_id = _normalize_case_id(case_entry.get("case_id"))
         video_path = os.path.join(self.run_dir, str(case_entry["video"]))
         if not os.path.isfile(video_path):
             raise FileNotFoundError(f"Missing video for case {case_id}: {video_path}")
 
+        case_slices_root = os.path.join(self.run_dir, "slices", case_id)
         table = VideoFrameTable.from_video(video_path)
         if not table.rows:
+            if stage_root is None and not skip_extract and os.path.isdir(case_slices_root):
+                shutil.rmtree(case_slices_root, ignore_errors=True)
             return [], 0
 
         if case_entry.get("recording_meta"):
@@ -1307,32 +1331,75 @@ class CaseSlicer:
         needed_coded = {int(e["coded_index"]) for _dir, seg in planned_segments for e in seg if "coded_index" in e}
         needed_coded.update(int(idx) for idx in settled_indices)
 
-        case_slices_root = os.path.join(self.run_dir, "slices", case_id)
-        if not skip_extract and os.path.isdir(case_slices_root):
-            shutil.rmtree(case_slices_root, ignore_errors=True)
-        pool_dir = os.path.join(case_slices_root, "_coded_pool")
-        coded_pool: dict[int, str] | None = None
-        try:
-            if not skip_extract and needed_coded:
-                coded_pool = VideoFrameTable.extract_coded_frame_set(video_path, pool_dir, needed_coded)
-                for slice_dir, seg_frames in planned_segments:
-                    _reset_dir(slice_dir)
-                    for entry in seg_frames:
-                        link_or_copy_file(coded_pool[int(entry["coded_index"])], str(entry["path"]))
-
+        if skip_extract:
             if settled_indices:
-                vis_dir = os.path.join(self.run_dir, "slices", case_id, "visual")
+                vis_dir = os.path.join(case_slices_root, "visual")
                 vis_meta = self._extract_settled_grid_frames(
-                    video_path, vis_dir, table.rows, settled_indices, target_fps,
-                    skip_extract=skip_extract, coded_pool=coded_pool,
+                    video_path, vis_dir, table.rows, settled_indices, target_fps, skip_extract=True, coded_pool=None,
                 )
                 case_items.append({
                     "item_id": f"{case_id}:visual_settled", "case_id": case_id, "check_type": "visual_check",
                     "target_fps": target_fps, "frame_count": len(vis_meta), "frames": vis_meta,
                 })
-        finally:
+            return case_items, filtered_micro
+
+        slices_parent = os.path.join(self.run_dir, "slices")
+        os.makedirs(slices_parent, exist_ok=True)
+        own_stage = stage_root is None
+        if stage_root is not None:
+            stage_dir = os.path.join(stage_root, case_id)
+            os.makedirs(stage_dir, exist_ok=True)
+        else:
+            stage_dir = tempfile.mkdtemp(prefix=f".stage_{case_id}_", dir=slices_parent)
+        pool_dir = os.path.join(stage_dir, "_coded_pool")
+        coded_pool: dict[int, str] | None = None
+        try:
+            if needed_coded:
+                coded_pool = VideoFrameTable.extract_coded_frame_set(video_path, pool_dir, needed_coded)
+                for final_slice_dir, seg_frames in planned_segments:
+                    staged_slice_dir = os.path.join(stage_dir, os.path.basename(final_slice_dir))
+                    _reset_dir(staged_slice_dir)
+                    for entry in seg_frames:
+                        staged_frame = os.path.join(staged_slice_dir, str(entry["filename"]))
+                        link_or_copy_file(coded_pool[int(entry["coded_index"])], staged_frame)
+
+            if settled_indices:
+                staged_vis_dir = os.path.join(stage_dir, "visual")
+                final_vis_dir = os.path.join(case_slices_root, "visual")
+                vis_meta = self._extract_settled_grid_frames(
+                    video_path, staged_vis_dir, table.rows, settled_indices, target_fps,
+                    skip_extract=False, coded_pool=coded_pool,
+                )
+                for entry in vis_meta:
+                    final_dst = os.path.join(final_vis_dir, str(entry["filename"]))
+                    entry["path"] = final_dst
+                    entry["rel_path"] = os.path.relpath(final_dst, self.run_dir).replace(os.sep, "/")
+                case_items.append({
+                    "item_id": f"{case_id}:visual_settled", "case_id": case_id, "check_type": "visual_check",
+                    "target_fps": target_fps, "frame_count": len(vis_meta), "frames": vis_meta,
+                })
+
             if os.path.exists(pool_dir):
                 shutil.rmtree(pool_dir, ignore_errors=True)
+
+            if own_stage:
+                backup_dir: str | None = None
+                try:
+                    if os.path.exists(case_slices_root):
+                        backup_dir = os.path.join(slices_parent, f".backup_{case_id}_{os.getpid()}")
+                        if os.path.exists(backup_dir):
+                            shutil.rmtree(backup_dir)
+                        os.replace(case_slices_root, backup_dir)
+                    os.replace(stage_dir, case_slices_root)
+                except BaseException:
+                    if backup_dir and os.path.exists(backup_dir) and not os.path.exists(case_slices_root):
+                        os.replace(backup_dir, case_slices_root)
+                    raise
+                if backup_dir and os.path.exists(backup_dir):
+                    shutil.rmtree(backup_dir, ignore_errors=True)
+        finally:
+            if own_stage and os.path.exists(stage_dir):
+                shutil.rmtree(stage_dir, ignore_errors=True)
         return case_items, filtered_micro
 
     def rebase_audit_plan(self) -> dict[str, Any]:
@@ -1387,43 +1454,101 @@ class CaseSlicer:
 
         items: list[dict[str, Any]] = []
         filtered_micro = 0
-        for case_entry in cases:
-            case_items, case_filtered = self._slice_case(
-                case_entry, hard_max_frames_per_window=hard_max_frames_per_window, overlap_frames=overlap_frames,
-                skip_extract=skip_extract, min_update_window_sec=min_update_window_sec,
-                filter_micro_update_windows=filter_micro_update_windows, dedup_static_holds=dedup_static_holds,
-            )
-            items.extend(case_items)
-            filtered_micro += case_filtered
+        slices_parent = os.path.join(self.run_dir, "slices")
+        run_stage_root: str | None = None
+        if not skip_extract:
+            os.makedirs(slices_parent, exist_ok=True)
+            run_stage_root = tempfile.mkdtemp(prefix=".stage_run_", dir=slices_parent)
+        try:
+            case_ids_processed: list[str] = []
+            for case_entry in cases:
+                cid = _normalize_case_id(case_entry.get("case_id"))
+                case_ids_processed.append(cid)
+                case_items, case_filtered = self._slice_case(
+                    case_entry, hard_max_frames_per_window=hard_max_frames_per_window, overlap_frames=overlap_frames,
+                    skip_extract=skip_extract, min_update_window_sec=min_update_window_sec,
+                    filter_micro_update_windows=filter_micro_update_windows, dedup_static_holds=dedup_static_holds,
+                    stage_root=run_stage_root,
+                )
+                items.extend(case_items)
+                filtered_micro += case_filtered
 
-        jobs = self.schedule_audit_jobs(items, target_frames_per_job, max_cases_per_job, heavy_window_frames)
-        md = manifest or {}
-        continuity_count = sum(1 for job in jobs if job["check_type"] == "continuity_check")
-        visual_count = sum(1 for job in jobs if job["check_type"] == "visual_check")
+            jobs = self.schedule_audit_jobs(items, target_frames_per_job, max_cases_per_job, heavy_window_frames)
+            md = manifest or {}
+            continuity_count = sum(1 for job in jobs if job["check_type"] == "continuity_check")
+            visual_count = sum(1 for job in jobs if job["check_type"] == "visual_check")
 
-        plan = {
-            "session_id": md.get("session_id", os.path.basename(os.path.dirname(self.run_dir))),
-            "run_index": md.get("run_index", 1), "run_dir": self.run_dir, "platform": md.get("platform", ""),
-            "case_count": len(cases), "job_count": len(jobs),
-            "continuity_job_count": continuity_count, "visual_job_count": visual_count,
-            "filtered_micro_update_windows": filtered_micro,
-            "scheduling": {
-                "target_frames_per_job": target_frames_per_job, "max_cases_per_job": max_cases_per_job,
-                "heavy_window_frames": heavy_window_frames, "hard_max_frames_per_window": hard_max_frames_per_window,
-                "overlap_frames": overlap_frames, "min_update_window_sec": min_update_window_sec,
-                "filter_micro_update_windows": filter_micro_update_windows,
-                "filtered_micro_update_windows": filtered_micro, "dedup_static_holds": dedup_static_holds,
-            },
-            "jobs": jobs,
-        }
-        plan_path = os.path.join(self.run_dir, "audit_plan.json")
-        save_json(plan_path, plan)
-        return {
-            "audit_plan_path": plan_path, "session_id": plan["session_id"], "run_index": plan["run_index"],
-            "case_count": plan["case_count"], "job_count": plan["job_count"],
-            "continuity_job_count": continuity_count, "visual_job_count": visual_count,
-            "filtered_micro_update_windows": filtered_micro,
-        }
+            plan = {
+                "session_id": md.get("session_id", os.path.basename(os.path.dirname(self.run_dir))),
+                "run_index": md.get("run_index", 1), "run_dir": self.run_dir, "platform": md.get("platform", ""),
+                "case_count": len(cases), "job_count": len(jobs),
+                "continuity_job_count": continuity_count, "visual_job_count": visual_count,
+                "filtered_micro_update_windows": filtered_micro,
+                "scheduling": {
+                    "target_frames_per_job": target_frames_per_job, "max_cases_per_job": max_cases_per_job,
+                    "heavy_window_frames": heavy_window_frames, "hard_max_frames_per_window": hard_max_frames_per_window,
+                    "overlap_frames": overlap_frames, "min_update_window_sec": min_update_window_sec,
+                    "filter_micro_update_windows": filter_micro_update_windows,
+                    "filtered_micro_update_windows": filtered_micro, "dedup_static_holds": dedup_static_holds,
+                },
+                "jobs": jobs,
+            }
+
+            # Publish staged slice directories and commit audit_plan.json transactionally;
+            # never discard previous slices until audit_plan.json is durably committed on disk.
+            plan_path = os.path.join(self.run_dir, "audit_plan.json")
+            swapped_cases: list[tuple[str, str | None]] = []
+            deferred_removals: list[str] = []
+            try:
+                if run_stage_root is not None:
+                    for cid in case_ids_processed:
+                        if not cid:
+                            continue
+                        staged_case = os.path.join(run_stage_root, cid)
+                        final_case = os.path.join(slices_parent, cid)
+                        if os.path.isdir(staged_case):
+                            backup_case: str | None = None
+                            if os.path.exists(final_case):
+                                backup_case = os.path.join(slices_parent, f".backup_{cid}_{os.getpid()}")
+                                if os.path.exists(backup_case):
+                                    shutil.rmtree(backup_case)
+                                os.replace(final_case, backup_case)
+                            try:
+                                os.replace(staged_case, final_case)
+                            except BaseException:
+                                if backup_case and os.path.exists(backup_case) and not os.path.exists(final_case):
+                                    os.replace(backup_case, final_case)
+                                raise
+                            swapped_cases.append((final_case, backup_case))
+                        elif os.path.isdir(final_case):
+                            deferred_removals.append(final_case)
+                save_json(plan_path, plan)
+            except BaseException:
+                for final_case, backup_case in reversed(swapped_cases):
+                    if os.path.exists(final_case):
+                        shutil.rmtree(final_case, ignore_errors=True)
+                    if backup_case and os.path.exists(backup_case):
+                        try:
+                            os.replace(backup_case, final_case)
+                        except OSError:
+                            pass
+                raise
+
+            for _final_case, backup_case in swapped_cases:
+                if backup_case and os.path.exists(backup_case):
+                    shutil.rmtree(backup_case, ignore_errors=True)
+            for obsolete_case in deferred_removals:
+                if os.path.isdir(obsolete_case):
+                    shutil.rmtree(obsolete_case, ignore_errors=True)
+            return {
+                "audit_plan_path": plan_path, "session_id": plan["session_id"], "run_index": plan["run_index"],
+                "case_count": plan["case_count"], "job_count": plan["job_count"],
+                "continuity_job_count": continuity_count, "visual_job_count": visual_count,
+                "filtered_micro_update_windows": filtered_micro,
+            }
+        finally:
+            if run_stage_root and os.path.exists(run_stage_root):
+                shutil.rmtree(run_stage_root, ignore_errors=True)
 
 
 # ---------------------------------------------------------------------------
@@ -1526,19 +1651,29 @@ def slice_cli_main(argv: list[str] | None = None) -> int:
         print(json.dumps(summary, indent=2))
         return 0
 
-    ensure_queued(label=f"prepare_audit_jobs {os.path.basename(os.path.normpath(args.run_dir))}")
-
-    summary = prepare_audit_jobs(
-        run_dir=args.run_dir,
-        target_frames_per_job=args.target_frames_per_job,
-        max_cases_per_job=args.max_cases_per_job,
-        heavy_window_frames=args.heavy_window_frames,
-        hard_max_frames_per_window=args.hard_max_frames_per_window,
-        overlap_frames=args.overlap_frames,
-        min_update_window_sec=args.min_update_window_sec,
-        filter_micro_update_windows=args.filter_micro_update_windows,
-        dedup_static_holds=args.dedup_static_holds,
+    cli_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "autorefine.py"))
+    raw_sub_argv = list(sys.argv[1:] if argv is None else argv)
+    ensure_queued(
+        label=f"prepare_audit_jobs {os.path.basename(os.path.normpath(args.run_dir))}",
+        argv=["capture", "slice", *raw_sub_argv],
+        script_path=cli_path,
     )
+
+    try:
+        summary = prepare_audit_jobs(
+            run_dir=args.run_dir,
+            target_frames_per_job=args.target_frames_per_job,
+            max_cases_per_job=args.max_cases_per_job,
+            heavy_window_frames=args.heavy_window_frames,
+            hard_max_frames_per_window=args.hard_max_frames_per_window,
+            overlap_frames=args.overlap_frames,
+            min_update_window_sec=args.min_update_window_sec,
+            filter_micro_update_windows=args.filter_micro_update_windows,
+            dedup_static_holds=args.dedup_static_holds,
+        )
+    except (ValueError, FileNotFoundError, KeyError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
     print(json.dumps(summary, indent=2))
     return 0
 
@@ -1623,4 +1758,8 @@ def build_integrity_parser() -> argparse.ArgumentParser:
 def integrity_cli_main(argv: list[str] | None = None) -> int:
     parser = build_integrity_parser()
     args = parser.parse_args(argv)
-    return args.func(args)
+    try:
+        return args.func(args)
+    except (ValueError, FileNotFoundError, KeyError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2

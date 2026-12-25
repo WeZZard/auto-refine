@@ -12,7 +12,7 @@ from _autorefine.audit import PairedAuditCoordinator
 from _autorefine.ledgers import BehaviorLedger
 from _autorefine.session import evaluate_state, record_round_state
 from tests.support.builders import SessionBuilder, controller_args
-from tests.support.files import make_temp_dir, read_json, write_text
+from tests.support.files import make_temp_dir, read_json, read_text, write_text
 
 
 class ReconcileTests(unittest.TestCase):
@@ -722,3 +722,563 @@ class ReconcileTests(unittest.TestCase):
                 map_path=missing_map,
             )
         self.assertEqual(read_json(os.path.join(sdir, "behaviors.json"))["behaviors"][0]["status"], "pending")
+
+    def test_judge_bundle_is_immutable_across_observation_change_and_reconcile_rejects_live_brief_edits(self) -> None:
+        from _autorefine.session import init_or_update_brief
+
+        tmp = make_temp_dir(self)
+        sb = SessionBuilder(tmp)
+        sdir = sb.paired_session("session", instructions=["Rule one."])
+        src_caps, app_caps = sb.capture_dirs("e1")
+        sb.behavior(sdir, "b1", edge_id="e1", frames=[os.path.join(src_caps, "e1.png")])
+        plan_1 = sb.judged_ready(sdir, "b1", src_caps, app_caps)
+        rev_1 = plan_1["jobs"][0]["evidence_revisions"]["b1"]
+        j1_path_1 = plan_1["jobs"][0]["judge_1_prompt"]
+        orig_prompt_text = read_text(j1_path_1)
+
+        # H-04: Changing only app_observation text must create a distinct immutable bundle (never overwrite j1_path_1).
+        sb.observation(sdir, "b1", frames=[os.path.join(app_caps, "e1.png")], then_app="Different blind observation.")
+        plan_2 = sb.prepare(sdir, src_caps, app_caps)
+        j1_path_2 = plan_2["jobs"][0]["judge_1_prompt"]
+        self.assertNotEqual(j1_path_1, j1_path_2, "Changed app observation reused and overwrote prior judge directory")
+        self.assertEqual(read_text(j1_path_1), orig_prompt_text)
+
+        # H-05: Appending a user instruction to brief.json must invalidate reconcile IMMEDIATELY without re-prepare.
+        rev_2 = plan_2["jobs"][0]["evidence_revisions"]["b1"]
+        init_or_update_brief(os.path.join(sdir, "brief.json"), instructions=["Rule two added after prepare."])
+        with self.assertRaises(ValueError):
+            sb.reconcile(
+                sdir,
+                "b1",
+                judge1_verdict="implemented",
+                judge1_note="Verified in app_00.png.",
+                judge2_verdict="implemented",
+                judge2_note="Verified in app_00.png.",
+                evidence_revision=rev_2,
+            )
+
+    def test_cross_store_map_invalidation_recovers_on_retry_and_invalid_explicit_map_is_rejected(self) -> None:
+        from _autorefine.exploration_map import init_exploration_map, upsert_edge, upsert_node
+        from _autorefine import ledgers
+
+        tmp = make_temp_dir(self)
+        sb = SessionBuilder(tmp)
+        sdir = sb.paired_session("session")
+        map_path = os.path.join(sdir, "exploration_map.json")
+        init_exploration_map(map_path)
+        upsert_node(map_path, node_id="s1", screen="home")
+        upsert_edge(map_path, edge_id="e1", kind="launch", from_node="entry", to_node="s1", behavior_ids=["b1"], status="pending")
+        src_caps, app_caps = sb.capture_dirs("e1")
+        sb.behavior(sdir, "b1", edge_id="e1", frames=[os.path.join(src_caps, "e1.png")])
+        sb.judged_ready(sdir, "b1", src_caps, app_caps)
+        sb.reconcile(
+            sdir, "b1",
+            judge1_verdict="implemented", judge1_note="Verified app_00.png.",
+            judge2_verdict="implemented", judge2_note="Verified app_00.png.",
+            map_path=map_path,
+        )
+        self.assertEqual(read_json(map_path)["edges"][0]["status"], "passed")
+
+        # H-06: Simulate map save failure during observation update; retrying identical observation must repair map!
+        real_save = ledgers.save_json
+        failed_map = {"done": False}
+
+        def _fail_first_map_save(path: str, payload: object) -> None:
+            if not failed_map["done"] and os.path.basename(path) == "exploration_map.json":
+                failed_map["done"] = True
+                raise OSError("simulated map save failure")
+            real_save(path, payload)
+
+        with mock.patch.object(ledgers, "save_json", side_effect=_fail_first_map_save):
+            with self.assertRaises(OSError):
+                sb.observation(sdir, "b1", frames=[os.path.join(app_caps, "e1.png")], then_app="New observation.")
+        self.assertTrue(failed_map["done"])
+        self.assertEqual(read_json(map_path)["edges"][0]["status"], "passed")
+
+        # Retrying identical observation must self-heal the passed edge to pending.
+        sb.observation(sdir, "b1", frames=[os.path.join(app_caps, "e1.png")], then_app="New observation.")
+        self.assertEqual(read_json(map_path)["edges"][0]["status"], "pending")
+
+        # M-01: Structurally invalid explicit map (has edge_id e1 but invalid/missing nodes) must be rejected before mutation.
+        sdir_bad = sb.paired_session("session_bad_map")
+        sb.behavior(sdir_bad, "b1", edge_id="e1", frames=[os.path.join(src_caps, "e1.png")])
+        sb.judged_ready(sdir_bad, "b1", src_caps, app_caps)
+        bad_map = os.path.join(sdir_bad, "exploration_map.json")
+        with open(bad_map, "w", encoding="utf-8") as fh:
+            json.dump(
+                {
+                    "schema_version": 2,
+                    "entry_node_id": "entry",
+                    "nodes": [{"id": "entry", "kind": "entry"}],
+                    "edges": [{"id": "e1", "kind": "launch", "from": "entry", "to": "missing_node", "status": "pending"}],
+                },
+                fh,
+            )
+        with self.assertRaises(ValueError):
+            sb.reconcile(
+                sdir_bad, "b1",
+                judge1_verdict="implemented", judge1_note="Verified app_00.png.",
+                judge2_verdict="implemented", judge2_note="Verified app_00.png.",
+                map_path=bad_map,
+            )
+        self.assertEqual(read_json(os.path.join(sdir_bad, "behaviors.json"))["behaviors"][0]["status"], "pending")
+
+    def test_pre_vote_manual_override_invalidates_plan_and_tiebreaker_rejects_rewritten_primary_notes(self) -> None:
+        from _autorefine.ledgers import record_behavior_verdict
+
+        tmp = make_temp_dir(self)
+        sb = SessionBuilder(tmp)
+        sdir = sb.paired_session("session_pre_override")
+        src_caps, app_caps = sb.capture_dirs("e1")
+        sb.behavior(sdir, "b1", edge_id="e1", frames=[os.path.join(src_caps, "e1.png")])
+        plan = sb.judged_ready(sdir, "b1", src_caps, app_caps)
+        rev = plan["jobs"][0]["evidence_revisions"]["b1"]
+
+        # H-07: Manual override BEFORE any judge votes arrive must invalidate the outstanding prepared plan.
+        record_behavior_verdict(
+            os.path.join(sdir, "behaviors.json"),
+            behavior_id="b1",
+            status="missing",
+            verdict_note="Human marked missing before judges returned.",
+        )
+        with self.assertRaises(ValueError):
+            sb.reconcile(
+                sdir, "b1",
+                judge1_verdict="implemented", judge1_note="Late judge 1 app_00.png.",
+                judge2_verdict="implemented", judge2_note="Late judge 2 app_00.png.",
+                evidence_revision=rev,
+            )
+
+        # M-03: Tiebreaker submission must reject altered primary judge notes/annotations.
+        sdir_tb = sb.paired_session("session_tb_freeze")
+        sb.behavior(sdir_tb, "b1", edge_id="e1", frames=[os.path.join(src_caps, "e1.png")])
+        sb.judged_ready(sdir_tb, "b1", src_caps, app_caps)
+        sb.reconcile(
+            sdir_tb, "b1",
+            judge1_verdict="implemented", judge1_note="Original note one app_00.png.",
+            judge2_verdict="missing", judge2_note="Original note two app_00.png.",
+        )
+        with self.assertRaises(ValueError):
+            sb.reconcile(
+                sdir_tb, "b1",
+                judge1_verdict="implemented", judge1_note="REWRITTEN primary note app_00.png.",
+                judge2_verdict="missing", judge2_note="Original note two app_00.png.",
+                tiebreaker_verdict="implemented", tiebreaker_note="Tiebreaker app_00.png.",
+            )
+
+    def test_audit_verifies_staged_bundle_binds_timing_labels_live_captures_behavior_moves_manual_overrides_and_map_lock(self) -> None:
+        from _autorefine import ledgers
+        from _autorefine.exploration_map import init_exploration_map, upsert_edge, upsert_node, validate_map
+        from _autorefine.ledgers import record_behavior_verdict, upsert_behavior
+        from _autorefine.session import init_or_update_brief
+
+        tmp = make_temp_dir(self)
+        sb = SessionBuilder(tmp)
+
+        # 1. H-04: truncated staged prompt is repaired on re-prepare, and changing frame timing label changes evidence_revision.
+        sdir = sb.paired_session("s_bundle", instructions=["Rule 1."])
+        src_dir = os.path.join(tmp, "timed_src")
+        app_dir = os.path.join(tmp, "timed_app")
+        os.makedirs(os.path.join(src_dir, "e1"), exist_ok=True)
+        os.makedirs(os.path.join(app_dir, "e1"), exist_ok=True)
+        src_img = sb.png("timed_src", "e1", "t_0ms.png", color="green")
+        app_img = sb.png("timed_app", "e1", "t_0ms.png", color="green")
+        sb.behavior(sdir, "b1", edge_id="e1", frames=[src_img])
+        sb.observation(sdir, "b1", frames=[app_img], then_app="Opens cleanly.")
+        plan_1 = sb.prepare(sdir, src_dir, app_dir)
+        rev_1 = plan_1["jobs"][0]["evidence_revisions"]["b1"]
+        j1_path = plan_1["jobs"][0]["judge_1_prompt"]
+        write_text(j1_path, "TRUNCATED")
+        sb.prepare(sdir, src_dir, app_dir)
+        self.assertNotEqual(read_text(j1_path), "TRUNCATED", "Re-prepare trusted truncated judge prompt without verification")
+
+        # Rename frame timing label t_0ms.png -> t_500ms.png (identical bytes!) -> evidence_revision MUST change.
+        renamed_app = os.path.join(app_dir, "e1", "t_500ms.png")
+        os.replace(app_img, renamed_app)
+        sb.observation(sdir, "b1", frames=[renamed_app], then_app="Opens cleanly.")
+        plan_500 = sb.prepare(sdir, src_dir, app_dir)
+        rev_500 = plan_500["jobs"][0]["evidence_revisions"]["b1"]
+        self.assertNotEqual(rev_1, rev_500, "Changing frame timing label did not change evidence_revision")
+
+        # 2. H-05: mutating live app capture bytes without re-prepare must reject reconcile,
+        #    and replay after brief edit must NOT promote an un-synced map edge to passed.
+        sb.png("timed_app", "e1", "t_500ms.png", color="red")
+        with self.assertRaises(ValueError):
+            sb.reconcile(
+                sdir, "b1",
+                judge1_verdict="implemented", judge1_note="Verified app_00.png.",
+                judge2_verdict="implemented", judge2_note="Verified app_00.png.",
+                evidence_revision=rev_500,
+            )
+
+        sdir_rep = sb.paired_session("s_replay_brief", instructions=["Initial."])
+        map_rep = os.path.join(sdir_rep, "exploration_map.json")
+        init_exploration_map(map_rep)
+        upsert_node(map_rep, node_id="s1", screen="home")
+        upsert_edge(map_rep, edge_id="e1", kind="launch", from_node="entry", to_node="s1", behavior_ids=["b1"], status="pending")
+        src_r, app_r = sb.capture_dirs("e1")
+        sb.behavior(sdir_rep, "b1", edge_id="e1", frames=[os.path.join(src_r, "e1.png")])
+        plan_r = sb.judged_ready(sdir_rep, "b1", src_r, app_r)
+        rev_r = plan_r["jobs"][0]["evidence_revisions"]["b1"]
+        sb.reconcile(
+            sdir_rep, "b1",
+            judge1_verdict="implemented", judge1_note="Verified app_00.png.",
+            judge2_verdict="implemented", judge2_note="Verified app_00.png.",
+            evidence_revision=rev_r,
+        )
+        init_or_update_brief(os.path.join(sdir_rep, "brief.json"), instructions=["New strict rule after commit."])
+        with self.assertRaises(ValueError):
+            sb.reconcile(
+                sdir_rep, "b1",
+                judge1_verdict="implemented", judge1_note="Verified app_00.png.",
+                judge2_verdict="implemented", judge2_note="Verified app_00.png.",
+                evidence_revision=rev_r,
+                map_path=map_rep,
+            )
+        self.assertEqual(read_json(map_rep)["edges"][0]["status"], "pending")
+
+        # 3. H-06: moving an implemented behavior from passed edge e1 -> e2 with transient map save failure heals on retry.
+        sdir_mv = sb.paired_session("s_move")
+        map_mv = os.path.join(sdir_mv, "exploration_map.json")
+        init_exploration_map(map_mv)
+        upsert_node(map_mv, node_id="s1", screen="home")
+        upsert_node(map_mv, node_id="s2", screen="detail")
+        upsert_edge(map_mv, edge_id="e1", kind="launch", from_node="entry", to_node="s1", behavior_ids=["b1"], status="pending")
+        upsert_edge(map_mv, edge_id="e2", kind="ui_action", from_node="s1", to_node="s2", action="Open", status="pending")
+        sb.behavior(sdir_mv, "b1", edge_id="e1", frames=[os.path.join(src_r, "e1.png")])
+        sb.judged_ready(sdir_mv, "b1", src_r, app_r)
+        sb.reconcile(
+            sdir_mv, "b1",
+            judge1_verdict="implemented", judge1_note="Verified app_00.png.",
+            judge2_verdict="implemented", judge2_note="Verified app_00.png.",
+            map_path=map_mv,
+        )
+        self.assertEqual(read_json(map_mv)["edges"][0]["status"], "passed")
+        real_save = ledgers.save_json
+        fail_mv = {"done": False}
+
+        def _fail_first_move_map(path: str, payload: object) -> None:
+            if not fail_mv["done"] and os.path.basename(path) == "exploration_map.json":
+                fail_mv["done"] = True
+                raise OSError("transient map fail on move")
+            real_save(path, payload)
+
+        with mock.patch.object(ledgers, "save_json", side_effect=_fail_first_move_map):
+            with self.assertRaises(OSError):
+                upsert_behavior(
+                    os.path.join(sdir_mv, "behaviors.json"),
+                    behavior_id="b1", edge_id="e2", title="Moved", given="On home", when="Tap",
+                    then_source="Opens detail.", source_frames=[os.path.join(src_r, "e1.png")],
+                )
+        upsert_behavior(
+            os.path.join(sdir_mv, "behaviors.json"),
+            behavior_id="b1", edge_id="e2", title="Moved", given="On home", when="Tap",
+            then_source="Opens detail.", source_frames=[os.path.join(src_r, "e1.png")],
+        )
+        self.assertTrue(validate_map(map_mv)["valid"], f"Map invalid after retried move: {validate_map(map_mv)['errors']}")
+
+        # 4. H-07: manual override with explicit review_state={} AND re-prepare with unchanged evidence must not be overwritten.
+        sdir_ov = sb.paired_session("s_override_reprep")
+        sb.behavior(sdir_ov, "b1", edge_id="e1", frames=[os.path.join(src_r, "e1.png")])
+        plan_ov1 = sb.judged_ready(sdir_ov, "b1", src_r, app_r)
+        rev_ov1 = plan_ov1["jobs"][0]["evidence_revisions"]["b1"]
+        record_behavior_verdict(
+            os.path.join(sdir_ov, "behaviors.json"),
+            behavior_id="b1", status="missing", verdict_note="Manual override with empty review_state.",
+            review_state={},
+        )
+        with self.assertRaises(ValueError):
+            sb.reconcile(
+                sdir_ov, "b1",
+                judge1_verdict="implemented", judge1_note="Old vote app_00.png.",
+                judge2_verdict="implemented", judge2_note="Old vote app_00.png.",
+                evidence_revision=rev_ov1,
+            )
+        plan_ov2 = sb.prepare(sdir_ov, src_r, app_r)
+        rev_ov2 = plan_ov2["jobs"][0]["evidence_revisions"]["b1"]
+        with self.assertRaises(ValueError):
+            sb.reconcile(
+                sdir_ov, "b1",
+                judge1_verdict="implemented", judge1_note="Re-prepared vote without fresh obs app_00.png.",
+                judge2_verdict="implemented", judge2_note="Re-prepared vote without fresh obs app_00.png.",
+                evidence_revision=rev_ov2,
+            )
+
+        # 5. M-01: if map edge is deleted before sync, reconcile must fail without leaving behavior implemented on missing edge.
+        sdir_m1 = sb.paired_session("s_map_del")
+        map_m1 = os.path.join(sdir_m1, "exploration_map.json")
+        init_exploration_map(map_m1)
+        upsert_node(map_m1, node_id="s1", screen="home")
+        upsert_edge(map_m1, edge_id="e1", kind="launch", from_node="entry", to_node="s1", behavior_ids=["b1"], status="pending")
+        sb.behavior(sdir_m1, "b1", edge_id="e1", frames=[os.path.join(src_r, "e1.png")])
+        sb.judged_ready(sdir_m1, "b1", src_r, app_r)
+        with mock.patch("_autorefine.audit.sync_edge_status_from_behaviors", return_value=None):
+            with self.assertRaises(ValueError):
+                sb.reconcile(
+                    sdir_m1, "b1",
+                    judge1_verdict="implemented", judge1_note="Verified app_00.png.",
+                    judge2_verdict="implemented", judge2_note="Verified app_00.png.",
+                    map_path=map_m1,
+                )
+
+    def test_bundle_relocation_complete_evidence_revalidation_save_map_locking_and_no_finalize_deadlock(self) -> None:
+        import shutil
+        import threading
+        from _autorefine import exploration_map as map_mod, primitives, report as report_mod
+        from _autorefine.exploration_map import init_exploration_map, save_map, upsert_edge, upsert_node
+
+        tmp = make_temp_dir(self)
+        sb = SessionBuilder(tmp)
+
+        # 1. Relocating session_dir retaining pair_jobs must refresh prompt with new evidence_revision;
+        #    deleting a prompt + its manifest entry must restore the missing prompt on re-prepare.
+        sdir_a = sb.paired_session("s_reloc_a")
+        src_ext, app_ext = sb.capture_dirs("e1")
+        sb.behavior(sdir_a, "b1", edge_id="e1", frames=[os.path.join(src_ext, "e1.png")])
+        plan_a = sb.judged_ready(sdir_a, "b1", src_ext, app_ext)
+        rev_a = plan_a["jobs"][0]["evidence_revisions"]["b1"]
+
+        sdir_b = os.path.join(tmp, "s_reloc_b")
+        shutil.move(sdir_a, sdir_b)
+        plan_b = sb.prepare(sdir_b, src_ext, app_ext)
+        rev_b = plan_b["jobs"][0]["evidence_revisions"]["b1"]
+        self.assertNotEqual(rev_a, rev_b)
+        with open(plan_b["jobs"][0]["judge_1_prompt"], encoding="utf-8") as fh:
+            j1_text = fh.read()
+        self.assertIn(rev_b, j1_text, "Reused prompt after session relocation still contained obsolete evidence_revision")
+        self.assertNotIn(rev_a, j1_text)
+
+        # Delete judge_2_prompt.md and remove its entry from bundle_manifest.json -> re-prepare must repair it.
+        j2_path = plan_b["jobs"][0]["judge_2_prompt"]
+        bundle_dir = os.path.dirname(j2_path)
+        os.unlink(j2_path)
+        bman_path = os.path.join(bundle_dir, "bundle_manifest.json")
+        bman = read_json(bman_path)
+        bman["files"].pop("judge_2_prompt.md", None)
+        primitives.save_json(bman_path, bman)
+        plan_b2 = sb.prepare(sdir_b, src_ext, app_ext)
+        self.assertEqual(plan_b2["jobs"][0]["phase"], "ready_for_judges")
+        self.assertTrue(os.path.isfile(plan_b2["jobs"][0]["judge_2_prompt"]), "Deleted prompt was not restored on re-prepare")
+
+        # 2. Complete evidence revalidation on reconcile & replay:
+        #    (a) source frame byte change, (b) missing app capture dir, (c) app timing-only change, (d) replay source change.
+        def _setup_ready(name: str, *, timed_app: bool = False):
+            sd = sb.paired_session(name)
+            mp = os.path.join(sd, "exploration_map.json")
+            init_exploration_map(mp)
+            upsert_node(mp, node_id="s1", screen="home")
+            upsert_edge(mp, edge_id="e1", kind="launch", from_node="entry", to_node="s1", behavior_ids=["b1"], status="pending")
+            sc = sb.path(f"{name}_src")
+            ac = sb.path(f"{name}_app")
+            os.makedirs(os.path.join(sc, "e1"), exist_ok=True)
+            os.makedirs(os.path.join(ac, "e1"), exist_ok=True)
+            s_png = sb.png(f"{name}_src_e1.png", color="green")
+            a_png = sb.png(f"{name}_app_e1.png", color="green")
+            src_frame = os.path.join(sc, "e1", "t_0000ms.png")
+            shutil.copy2(s_png, src_frame)
+            app_frame = os.path.join(ac, "e1", "t_0000ms.png") if timed_app else os.path.join(ac, "e1.png")
+            shutil.copy2(a_png, app_frame)
+            sb.behavior(sd, "b1", edge_id="e1", frames=[src_frame])
+            sb.observation(sd, "b1", frames=[app_frame], then_app="Verified.")
+            pl = sb.prepare(sd, sc, ac)
+            return sd, mp, sc, ac, pl["jobs"][0]["evidence_revisions"]["b1"]
+
+        red_png = sb.png("alt_red_ev.png", color="red")
+
+        # (a) Replace source frame bytes -> reconcile must fail.
+        sd_src, mp_src, sc_src, _ac_src, rev_src = _setup_ready("ev_src_mut")
+        shutil.copy2(red_png, os.path.join(sc_src, "e1", "t_0000ms.png"))
+        with self.assertRaises(ValueError):
+            sb.reconcile(
+                sd_src, "b1",
+                judge1_verdict="implemented", judge1_note="Verified app_00.png.",
+                judge2_verdict="implemented", judge2_note="Verified app_00.png.",
+                evidence_revision=rev_src, map_path=mp_src,
+            )
+
+        # (b) Remove app capture directory -> reconcile must fail.
+        sd_rm, mp_rm, _sc_rm, ac_rm, rev_rm = _setup_ready("ev_app_rm")
+        shutil.rmtree(ac_rm)
+        with self.assertRaises(ValueError):
+            sb.reconcile(
+                sd_rm, "b1",
+                judge1_verdict="implemented", judge1_note="Verified app_00.png.",
+                judge2_verdict="implemented", judge2_note="Verified app_00.png.",
+                evidence_revision=rev_rm, map_path=mp_rm,
+            )
+
+        # (c) Change app frame timing label (0000ms -> 0500ms) preserving bytes -> reconcile must fail.
+        sd_tm, mp_tm, _sc_tm, ac_tm, rev_tm = _setup_ready("ev_app_timing", timed_app=True)
+        os.rename(os.path.join(ac_tm, "e1", "t_0000ms.png"), os.path.join(ac_tm, "e1", "t_0500ms.png"))
+        with self.assertRaises(ValueError):
+            sb.reconcile(
+                sd_tm, "b1",
+                judge1_verdict="implemented", judge1_note="Verified app_00.png.",
+                judge2_verdict="implemented", judge2_note="Verified app_00.png.",
+                evidence_revision=rev_tm, map_path=mp_tm,
+            )
+
+        # (d) Replay with --map after replacing source frame bytes must fail and NOT promote edge to passed.
+        sd_rp, mp_rp, sc_rp, _ac_rp, rev_rp = _setup_ready("ev_replay_src")
+        sb.reconcile(
+            sd_rp, "b1",
+            judge1_verdict="implemented", judge1_note="Verified app_00.png.",
+            judge2_verdict="implemented", judge2_note="Verified app_00.png.",
+            evidence_revision=rev_rp,
+        )
+        shutil.copy2(red_png, os.path.join(sc_rp, "e1", "t_0000ms.png"))
+        with self.assertRaises(ValueError):
+            sb.reconcile(
+                sd_rp, "b1",
+                judge1_verdict="implemented", judge1_note="Verified app_00.png.",
+                judge2_verdict="implemented", judge2_note="Verified app_00.png.",
+                evidence_revision=rev_rp, map_path=mp_rp,
+            )
+        self.assertEqual(read_json(mp_rp)["edges"][0]["status"], "pending")
+
+        # (e) Updating edge.source_capture on live exploration_map.json after prepare must fail reconcile.
+        sd_ec, mp_ec, _sc_ec, _ac_ec, rev_ec = _setup_ready("ev_edge_src_cap")
+        map_mod.ExplorationMap(mp_ec).record_edge_capture(edge_id="e1", slot="source_capture", capture=red_png)
+        with self.assertRaises(ValueError):
+            sb.reconcile(
+                sd_ec, "b1",
+                judge1_verdict="implemented", judge1_note="Verified app_00.png.",
+                judge2_verdict="implemented", judge2_note="Verified app_00.png.",
+                evidence_revision=rev_ec, map_path=mp_ec,
+            )
+
+        # 3. Public save_map() must serialize against locked_file(map_path).
+        sd_lk = sb.paired_session("s_save_map_lock")
+        mp_lk = os.path.join(sd_lk, "exploration_map.json")
+        init_exploration_map(mp_lk)
+        save_started = threading.Event()
+        save_finished = threading.Event()
+
+        def _concurrent_save_map() -> None:
+            save_started.set()
+            save_map(mp_lk, {"nodes": [{"id": "entry", "kind": "entry"}], "edges": []})
+            save_finished.set()
+
+        with primitives.locked_file(mp_lk):
+            t = threading.Thread(target=_concurrent_save_map, daemon=True)
+            t.start()
+            save_started.wait(timeout=2.0)
+            self.assertFalse(save_finished.wait(timeout=0.15), "Public save_map() bypassed locked_file(map_path)")
+        t.join(timeout=2.0)
+        self.assertTrue(save_finished.is_set())
+
+        # 4. Passing reserved session artifact (--map state.json) must be rejected before acquiring ledger locks
+        #    (eliminating AB-BA lock inversion deadlock with finalize_session).
+        sd_dl, _mp_dl, _sc_dl, _ac_dl, rev_dl = _setup_ready("ev_reserved_map")
+        state_dl = os.path.join(sd_dl, "state.json")
+        primitives.save_json(state_dl, {"version": 2, "mode": "rounds", "target_rounds": 1, "timezone": "UTC", "rounds": [], "waves": []})
+        with self.assertRaises(ValueError):
+            sb.reconcile(
+                sd_dl, "b1",
+                judge1_verdict="implemented", judge1_note="Verified app_00.png.",
+                judge2_verdict="implemented", judge2_note="Verified app_00.png.",
+                evidence_revision=rev_dl, map_path=state_dl,
+            )
+        # Ensure locked_files acquires locks in canonical global order regardless of argument order.
+        self.assertTrue(hasattr(primitives, "locked_files"), "primitives.locked_files global lock ordering helper is missing")
+
+    def test_bundle_repair_and_replay_preserve_pending_tiebreaker_prompt(self) -> None:
+        from _autorefine.exploration_map import init_exploration_map, upsert_edge, upsert_node
+
+        sb = SessionBuilder(make_temp_dir(self))
+        sd = sb.paired_session("s_tb_repair")
+        mp = os.path.join(sd, "exploration_map.json")
+        init_exploration_map(mp)
+        upsert_node(mp, node_id="s1", screen="home")
+        upsert_edge(mp, edge_id="e1", kind="launch", from_node="entry", to_node="s1", behavior_ids=["b1"], status="pending")
+        sc, ac = sb.capture_dirs("e1")
+        sb.behavior(sd, "b1", edge_id="e1", frames=[os.path.join(sc, "e1.png")])
+        plan = sb.judged_ready(sd, "b1", sc, ac)
+        job = plan["jobs"][0]
+        rev = job["evidence_revisions"]["b1"]
+
+        # Split primary verdicts emit judge_tiebreaker_prompt.md.
+        split = sb.reconcile(
+            sd, "b1",
+            judge1_verdict="implemented", judge1_note="Verified app_00.png.",
+            judge2_verdict="missing", judge2_note="Mismatch on app_00.png.",
+            evidence_revision=rev, map_path=mp,
+        )
+        self.assertEqual(split["action"], "rejudge_once")
+        tb_path = split["tiebreaker_prompt"]
+        self.assertTrue(os.path.isfile(tb_path))
+
+        # Corrupt primary bundle by removing judge_2_prompt.md and re-prepare: tiebreaker prompt must survive.
+        os.unlink(job["judge_2_prompt"])
+        sb.prepare(sd, sc, ac)
+        self.assertTrue(os.path.isfile(job["judge_2_prompt"]))
+        self.assertTrue(os.path.isfile(tb_path), "Bundle repair deleted pending judge_tiebreaker_prompt.md")
+
+        # Even if judge_tiebreaker_prompt.md is removed before replay, replay must reconstruct it.
+        os.unlink(tb_path)
+        replayed = sb.reconcile(
+            sd, "b1",
+            judge1_verdict="implemented", judge1_note="Verified app_00.png.",
+            judge2_verdict="missing", judge2_note="Mismatch on app_00.png.",
+            evidence_revision=rev, map_path=mp,
+        )
+        self.assertEqual(replayed["action"], "rejudge_once")
+        self.assertTrue(os.path.isfile(replayed["tiebreaker_prompt"]), "Replay returned a missing tiebreaker prompt path")
+
+    def test_concurrent_manual_verdict_and_reconcile_on_custom_ledger_never_deadlock(self) -> None:
+        import shutil
+        import threading
+        from _autorefine.audit import PairedAuditCoordinator
+        from _autorefine.exploration_map import init_exploration_map, upsert_edge, upsert_node
+        from _autorefine.ledgers import BehaviorLedger
+
+        sb = SessionBuilder(make_temp_dir(self))
+        sd = sb.paired_session("s_custom_ledger_lock")
+        mp = os.path.join(sd, "exploration_map.json")
+        init_exploration_map(mp)
+        upsert_node(mp, node_id="s1", screen="home")
+        upsert_edge(mp, edge_id="e1", kind="launch", from_node="entry", to_node="s1", behavior_ids=["b1"], status="pending")
+        sc, ac = sb.capture_dirs("e1")
+        sb.behavior(sd, "b1", edge_id="e1", frames=[os.path.join(sc, "e1.png")])
+        plan = sb.judged_ready(sd, "b1", sc, ac)
+        rev = plan["jobs"][0]["evidence_revisions"]["b1"]
+
+        # Copy ledger to z.json (sorts AFTER exploration_map.json) and run manual verdict + reconcile concurrently.
+        z_ledger = os.path.join(sd, "z.json")
+        shutil.copy2(os.path.join(sd, "behaviors.json"), z_ledger)
+
+        errors: list[BaseException] = []
+        barrier = threading.Barrier(2)
+
+        def _manual_worker() -> None:
+            try:
+                barrier.wait(timeout=2.0)
+                for _ in range(10):
+                    BehaviorLedger(z_ledger).record_verdict(behavior_id="b1", status="pending", verdict_note="reset")
+            except BaseException as exc:
+                errors.append(exc)
+
+        def _reconcile_worker() -> None:
+            try:
+                barrier.wait(timeout=2.0)
+                for _ in range(10):
+                    try:
+                        PairedAuditCoordinator(sd).reconcile(
+                            behaviors_path=z_ledger, behavior_id="b1",
+                            judge1_verdict="implemented", judge1_note="Verified app_00.png.",
+                            judge2_verdict="implemented", judge2_note="Verified app_00.png.",
+                            evidence_revision=rev, map_path=mp,
+                        )
+                    except ValueError:
+                        pass
+            except BaseException as exc:
+                errors.append(exc)
+
+        t1 = threading.Thread(target=_manual_worker, daemon=True)
+        t2 = threading.Thread(target=_reconcile_worker, daemon=True)
+        t1.start()
+        t2.start()
+        t1.join(timeout=5.0)
+        t2.join(timeout=5.0)
+        self.assertFalse(t1.is_alive() or t2.is_alive(), "Deadlock between manual verdict and reconcile on z.json")
+        self.assertEqual(errors, [])

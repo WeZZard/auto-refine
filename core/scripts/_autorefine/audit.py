@@ -10,6 +10,7 @@ import os
 import re
 import shutil
 import stat
+import tempfile
 from typing import Any
 
 from _autorefine.slicer import RunManifestStore
@@ -18,6 +19,8 @@ from _autorefine.primitives import (
     assert_within_real_root,
     link_or_copy_file,
     load_json,
+    locked_file,
+    locked_files,
     normalize_case_id,
     save_json,
     sha256_bytes,
@@ -25,7 +28,7 @@ from _autorefine.primitives import (
     slug_variants,
 )
 from _autorefine.ledgers import BehaviorLedger, normalize_annotations
-from _autorefine.exploration_map import extract_capture_frames, load_map, sync_edge_status_from_behaviors
+from _autorefine.exploration_map import ExplorationMap, extract_capture_frames, load_map, sync_edge_status_from_behaviors
 from _autorefine.session import evaluate_state
 
 ADAPTER_RUNTIME_PATH = os.path.abspath(os.path.join(os.path.dirname(__file__), "adapter_runtime.json"))
@@ -537,6 +540,60 @@ class PairedAuditCoordinator:
             return from_edge
         return FrameStager.collect_capture_dir_frames(source_captures_dir, edge_id)
 
+    @classmethod
+    def compute_brief_context_digest(cls, brief: dict[str, Any]) -> str:
+        """Compute deterministic digest of all judge-relevant brief context (instructions, guidelines, refs, labels)."""
+        source = brief.get("source") if isinstance(brief.get("source"), dict) else {}
+        destination = brief.get("destination") if isinstance(brief.get("destination"), dict) else {}
+        quotes = [
+            str(item.get("quote")) for item in (brief.get("instructions") or [])
+            if isinstance(item, dict) and str(item.get("quote") or "").strip()
+        ]
+        source_kind = str(source.get("kind") or "prototype")
+        payload = {
+            "source_kind": source_kind,
+            "source_label": "prototype" if source_kind == "prototype" else "source product",
+            "app_label": str(destination.get("name") or destination.get("target") or "app"),
+            "instructions_txt": json.dumps(quotes, indent=2),
+            "guidelines_txt": AuditPromptBuilder.format_guidelines_block(brief),
+            "named_refs_txt": AuditPromptBuilder.format_named_refs_block(brief),
+        }
+        return sha256_bytes(json.dumps(payload, sort_keys=True).encode("utf-8"))
+
+    _RESERVED_NON_MAP_FILES = frozenset({
+        "state.json", "brief.json", "behaviors.json", "defects.json", "manifest.json",
+        "lock_manifest.json", "current.json", "active_session.json", "internal_plan.json",
+        "audit_plan.json", "run_manifest.json", "pair_audit_plan.json", "bundle_manifest.json",
+    })
+
+    @staticmethod
+    def _verify_bundle_matches_expected(
+        bundle_dir: str,
+        *,
+        expected_attempt_token: str,
+        expected_revisions: dict[str, str],
+        expected_files: dict[str, str],
+    ) -> bool:
+        manifest_path = os.path.join(bundle_dir, "bundle_manifest.json")
+        if not os.path.isfile(manifest_path):
+            return False
+        try:
+            manifest = load_json(manifest_path)
+        except (OSError, ValueError):
+            return False
+        if manifest.get("attempt_token") != expected_attempt_token:
+            return False
+        if manifest.get("evidence_revisions") != expected_revisions:
+            return False
+        files_map = manifest.get("files")
+        if not isinstance(files_map, dict) or files_map != expected_files:
+            return False
+        for rel, expected_sha in expected_files.items():
+            full = os.path.join(bundle_dir, str(rel))
+            if not os.path.isfile(full) or sha256_file(full) != str(expected_sha):
+                return False
+        return True
+
     def _prepare_edge_job(
         self, *, job_index: int, edge_id: str, beh_list: list[dict[str, Any]], edge_obj: dict[str, Any],
         source_captures_dir: str, app_run_dir: str | None, app_captures_dir: str | None,
@@ -549,123 +606,206 @@ class PairedAuditCoordinator:
             raise ValueError(f"Zero source frames found for edge '{edge_id}' under '{source_captures_dir}'.")
 
         capture_notes: list[str] = []
+        app_capture_gen: tuple[bool, int | None] | None = None
+        app_native_case_id: str | None = None
         if app_captures_dir:
             app_raw = FrameStager.collect_capture_dir_frames(app_captures_dir, edge_id)
+            if os.path.isfile(os.path.join(app_captures_dir, "run_manifest.json")):
+                app_native_case_id = FrameStager._resolve_native_case_id(os.path.abspath(app_captures_dir), edge_id)
+                if app_native_case_id is not None:
+                    app_capture_gen = RunManifestStore(os.path.abspath(app_captures_dir)).get_case_state(app_native_case_id)
         else:
             assert app_run_dir is not None
             app_raw, capture_notes = FrameStager.collect_native_run_frames(app_run_dir, edge_id)
+            app_native_case_id = FrameStager._resolve_native_case_id(os.path.abspath(app_run_dir), edge_id)
+            if app_native_case_id is not None:
+                app_capture_gen = RunManifestStore(os.path.abspath(app_run_dir)).get_case_state(app_native_case_id)
         if not app_raw:
             raise ValueError(f"Zero verified app frames found for edge '{edge_id}'.")
 
-        app_frame_hashes: list[str] = []
-        capture_hasher, attempt_hasher = hashlib.sha256(), hashlib.sha256()
-        for frame_idx, (_lbl, src_path) in enumerate(src_raw):
-            attempt_hasher.update(f"src:{frame_idx}:{sha256_file(src_path)}\n".encode("utf-8"))
-        for frame_idx, (_lbl, app_path) in enumerate(app_raw):
-            frame_sha = sha256_file(app_path)
-            app_frame_hashes.append(frame_sha)
-            capture_hasher.update(f"{frame_idx}:{frame_sha}\n".encode("utf-8"))
-            attempt_hasher.update(f"app:{frame_idx}:{frame_sha}\n".encode("utf-8"))
-
-        edge_digest = hashlib.sha256(edge_id.encode("utf-8")).hexdigest()[:12]
-        obs_job_dir = os.path.join(observer_root, f"obs_{edge_digest}_{capture_hasher.hexdigest()[:8]}")
-        obs_staged_app = FrameStager.stage_frames(
-            app_raw, os.path.join(obs_job_dir, "frames"), "app", neutral_labels=True, copy_if_missing=True
-        )
-
-        notes_txt = (
-            "\n".join(f"- {note}" for note in capture_notes)
-            if capture_notes
-            else "- Frames are ordered chronologically around the input."
-        )
-        attempt_hasher.update(
-            json.dumps(
-                {
-                    "source_kind": prompt_shared["source_kind"],
-                    "source_label": prompt_shared["source_label"],
-                    "app_label": prompt_shared["app_label"],
-                    "instructions_txt": prompt_shared["instructions_txt"],
-                    "guidelines_txt": prompt_shared["guidelines_txt"],
-                    "named_refs_txt": prompt_shared["named_refs_txt"],
-                    "notes_txt": notes_txt,
-                },
-                sort_keys=True,
-            ).encode("utf-8")
-        )
-        obs_token_map: dict[str, str] = {}
-        trigger_lines: list[str] = []
-        for trigger_idx, beh in enumerate(beh_list, start=1):
-            token = f"obs_{trigger_idx:02d}"
-            obs_token_map[token] = str(beh["behavior_id"])
-            given_txt = AuditPromptBuilder.fence_untrusted_evidence(str(beh["given"]))
-            when_txt = AuditPromptBuilder.fence_untrusted_evidence(str(beh["when"]))
-            trigger_lines.append(f"- `{token}`: Given {given_txt} — When {when_txt}")
-            attempt_hasher.update(f"beh:{beh['behavior_id']}:{beh.get('then_source', '')}\n".encode("utf-8"))
-        attempt_token = attempt_hasher.hexdigest()
-
-        obs_prompt_path = os.path.join(obs_job_dir, "observe_app_prompt.md")
-        _write_text(
-            obs_prompt_path,
-            AuditPromptBuilder.build_observer_prompt(
-                read_tool_name=effective_read_tool, staged_app_frames=obs_staged_app, trigger_lines=trigger_lines
-            ),
-        )
-
-        # Immutable per-attempt judge bundle directory so a later prepare never clobbers in-flight judge files.
-        judge_job_dir = os.path.join(judges_root, f"{job_id}_{attempt_token[:12]}")
-
-        judge_prompts: dict[int, str | None] = {1: None, 2: None}
-        staged_source: list[str] = []
-        staged_app: list[str] = list(obs_staged_app)
-        phase, tiebreaker_body = "awaiting_app_observation", ""
-
-        behaviors_path = os.path.join(self.session_dir, "behaviors.json")
-        evidence_revisions: dict[str, str] = {}
-        current_app_hash_set = set(app_frame_hashes)
-        all_observed = all(
-            FrameStager.observation_matches_capture(
-                beh, session_abs=self.session_dir, current_app_hashes=current_app_hash_set
+        # Stage frames first and hash the actually copied bytes so staged bytes and hashes can never diverge.
+        tmp_stage = tempfile.mkdtemp(prefix=f".stage_{job_id}_", dir=judges_root)
+        try:
+            stage_frames_dir = os.path.join(tmp_stage, "frames")
+            tmp_staged_src = FrameStager.stage_frames(
+                src_raw, stage_frames_dir, "source", neutral_labels=False, copy_if_missing=False
             )
-            for beh in beh_list
-        )
-        if all_observed:
-            phase = "ready_for_judges"
-            judge_frames_dir = os.path.join(judge_job_dir, "frames")
-            staged_source = FrameStager.stage_frames(
-                src_raw, judge_frames_dir, "source", neutral_labels=False, copy_if_missing=True
+            tmp_staged_app = FrameStager.stage_frames(
+                app_raw, stage_frames_dir, "app", neutral_labels=True, copy_if_missing=False
             )
-            staged_app = FrameStager.stage_frames(
-                app_raw, judge_frames_dir, "app", neutral_labels=True, copy_if_missing=True
+            src_frame_hashes = [sha256_file(p) for p in tmp_staged_src]
+            app_frame_hashes = [sha256_file(p) for p in tmp_staged_app]
+
+            capture_hasher = hashlib.sha256()
+            for frame_idx, frame_sha in enumerate(app_frame_hashes):
+                capture_hasher.update(f"{frame_idx}:{frame_sha}\n".encode("utf-8"))
+
+            edge_digest = hashlib.sha256(edge_id.encode("utf-8")).hexdigest()[:12]
+            obs_job_dir = os.path.join(observer_root, f"obs_{edge_digest}_{capture_hasher.hexdigest()[:8]}")
+            obs_staged_app = FrameStager.stage_frames(
+                app_raw, os.path.join(obs_job_dir, "frames"), "app", neutral_labels=True, copy_if_missing=False
             )
-            for beh in beh_list:
-                rev = self.compute_evidence_revision(behaviors_path, beh, attempt_token)
-                if rev:
-                    evidence_revisions[str(beh["behavior_id"])] = rev
-            beh_lines = [
-                AuditPromptBuilder.format_behavior_for_judge(
-                    beh,
-                    source_label=prompt_shared["source_label"],
-                    app_label=prompt_shared["app_label"],
-                    evidence_revision=evidence_revisions.get(str(beh["behavior_id"])),
+
+            notes_txt = (
+                "\n".join(f"- {note}" for note in capture_notes)
+                if capture_notes
+                else "- Frames are ordered chronologically around the input."
+            )
+            obs_token_map: dict[str, str] = {}
+            trigger_lines: list[str] = []
+            for trigger_idx, beh in enumerate(beh_list, start=1):
+                token = f"obs_{trigger_idx:02d}"
+                obs_token_map[token] = str(beh["behavior_id"])
+                given_txt = AuditPromptBuilder.fence_untrusted_evidence(str(beh["given"]))
+                when_txt = AuditPromptBuilder.fence_untrusted_evidence(str(beh["when"]))
+                trigger_lines.append(f"- `{token}`: Given {given_txt} — When {when_txt}")
+
+            obs_prompt_path = os.path.join(obs_job_dir, "observe_app_prompt.md")
+            _write_text(
+                obs_prompt_path,
+                AuditPromptBuilder.build_observer_prompt(
+                    read_tool_name=effective_read_tool, staged_app_frames=obs_staged_app, trigger_lines=trigger_lines
+                ),
+            )
+
+            # One canonical content-addressed bundle digest governing BOTH judge_job_dir and verdict revisions.
+            bundle_payload = {
+                "source_kind": prompt_shared["source_kind"],
+                "source_label": prompt_shared["source_label"],
+                "app_label": prompt_shared["app_label"],
+                "instructions_txt": prompt_shared["instructions_txt"],
+                "guidelines_txt": prompt_shared["guidelines_txt"],
+                "named_refs_txt": prompt_shared["named_refs_txt"],
+                "notes_txt": notes_txt,
+                "read_tool": effective_read_tool,
+                "src_frames": [[lbl, h] for (lbl, _), h in zip(src_raw, src_frame_hashes)],
+                "app_frames": [[lbl, h] for (lbl, _), h in zip(app_raw, app_frame_hashes)],
+                "app_capture_generation": list(app_capture_gen) if app_capture_gen is not None else None,
+                "behaviors": [
+                    {
+                        "behavior_id": str(b.get("behavior_id") or ""),
+                        "edge_id": str(b.get("edge_id") or ""),
+                        "behavior_revision": int(b.get("behavior_revision") or 0),
+                        "title": str(b.get("title") or ""),
+                        "given": str(b.get("given") or ""),
+                        "when": str(b.get("when") or ""),
+                        "then_source": str(b.get("then_source") or ""),
+                        "environment": dict(b.get("environment") or {}) if isinstance(b.get("environment"), dict) else {},
+                        "dataset_id": b.get("dataset_id"),
+                        "motion_summary": str((b.get("source_evidence") or {}).get("motion_summary") or ""),
+                        "source_frame_sha256s": [str(h) for h in ((b.get("source_evidence") or {}).get("frame_sha256s") or [])],
+                        "then_app": str(((b.get("app_observation") or {}).get("then_app")) or ""),
+                        "app_frame_sha256s": [str(h) for h in (((b.get("app_observation") or {}).get("frame_sha256s")) or [])],
+                    }
+                    for b in beh_list
+                ],
+            }
+            attempt_token = sha256_bytes(json.dumps(bundle_payload, sort_keys=True).encode("utf-8"))
+            judge_job_dir = os.path.join(judges_root, f"{job_id}_{attempt_token[:12]}")
+
+            judge_prompts: dict[int, str | None] = {1: None, 2: None}
+            staged_source: list[str] = []
+            staged_app: list[str] = list(obs_staged_app)
+            phase, tiebreaker_body = "awaiting_app_observation", ""
+
+            behaviors_path = os.path.join(self.session_dir, "behaviors.json")
+            evidence_revisions: dict[str, str] = {}
+            current_app_hash_set = set(app_frame_hashes)
+            all_observed = all(
+                FrameStager.observation_matches_capture(
+                    beh, session_abs=self.session_dir, current_app_hashes=current_app_hash_set
                 )
                 for beh in beh_list
-            ]
-            ctx = {
-                **prompt_shared, "read_tool_name": effective_read_tool,
-                "all_frames_ordered": staged_source + staged_app, "notes_txt": notes_txt, "beh_lines": beh_lines,
-            }
-            for judge_num in (1, 2):
-                jp_path = os.path.join(judge_job_dir, f"judge_{judge_num}_prompt.md")
-                _write_text(
-                    jp_path,
-                    AuditPromptBuilder.build_judge_prompt(
-                        f"You are independent blind Judge #{judge_num}", self._STANDARD_VERDICT_SCHEMA, ctx
-                    ),
-                )
-                judge_prompts[judge_num] = jp_path
-            tiebreaker_body = AuditPromptBuilder.build_judge_prompt(
-                "You are the independent blind Tiebreaker Judge", self._TIEBREAKER_VERDICT_SCHEMA, ctx
             )
+            if all_observed:
+                phase = "ready_for_judges"
+                final_frames_dir = os.path.join(judge_job_dir, "frames")
+                staged_source = [os.path.join(final_frames_dir, os.path.basename(p)) for p in tmp_staged_src]
+                staged_app = [os.path.join(final_frames_dir, os.path.basename(p)) for p in tmp_staged_app]
+                for beh in beh_list:
+                    rev = self.compute_evidence_revision(behaviors_path, beh, attempt_token)
+                    if rev:
+                        evidence_revisions[str(beh["behavior_id"])] = rev
+                beh_lines = [
+                    AuditPromptBuilder.format_behavior_for_judge(
+                        beh,
+                        source_label=prompt_shared["source_label"],
+                        app_label=prompt_shared["app_label"],
+                        evidence_revision=evidence_revisions.get(str(beh["behavior_id"])),
+                    )
+                    for beh in beh_list
+                ]
+                ctx = {
+                    **prompt_shared, "read_tool_name": effective_read_tool,
+                    "all_frames_ordered": staged_source + staged_app, "notes_txt": notes_txt, "beh_lines": beh_lines,
+                }
+                bundle_files: dict[str, str] = {}
+                for p, h in zip(tmp_staged_src, src_frame_hashes):
+                    bundle_files[f"frames/{os.path.basename(p)}"] = h
+                for p, h in zip(tmp_staged_app, app_frame_hashes):
+                    bundle_files[f"frames/{os.path.basename(p)}"] = h
+                for judge_num in (1, 2):
+                    prompt_text = AuditPromptBuilder.build_judge_prompt(
+                        f"You are independent blind Judge #{judge_num}", self._STANDARD_VERDICT_SCHEMA, ctx
+                    )
+                    stage_jp = os.path.join(tmp_stage, f"judge_{judge_num}_prompt.md")
+                    _write_text(stage_jp, prompt_text)
+                    bundle_files[f"judge_{judge_num}_prompt.md"] = sha256_file(stage_jp)
+                    judge_prompts[judge_num] = os.path.join(judge_job_dir, f"judge_{judge_num}_prompt.md")
+                save_json(
+                    os.path.join(tmp_stage, "bundle_manifest.json"),
+                    {
+                        "attempt_token": attempt_token,
+                        "evidence_revisions": evidence_revisions,
+                        "files": bundle_files,
+                    },
+                )
+                tiebreaker_body = AuditPromptBuilder.build_judge_prompt(
+                    "You are the independent blind Tiebreaker Judge", self._TIEBREAKER_VERDICT_SCHEMA, ctx
+                )
+
+                # Preserve or reconstruct any pending tiebreaker prompt when repairing an existing bundle.
+                needs_tiebreaker_prompt = (
+                    os.path.isfile(os.path.join(judge_job_dir, "judge_tiebreaker_prompt.md"))
+                    or any(
+                        isinstance(b.get("review_state"), dict)
+                        and b["review_state"].get("state") == "awaiting_tiebreaker"
+                        and b["review_state"].get("attempt_token") == attempt_token
+                        for b in beh_list
+                    )
+                )
+                if needs_tiebreaker_prompt and tiebreaker_body:
+                    _write_text(os.path.join(tmp_stage, "judge_tiebreaker_prompt.md"), tiebreaker_body)
+
+                # Reuse an existing bundle ONLY when every file, prompt, and revision matches the freshly computed expected manifest.
+                existing_tiebreaker_ok = (
+                    not needs_tiebreaker_prompt
+                    or os.path.isfile(os.path.join(judge_job_dir, "judge_tiebreaker_prompt.md"))
+                )
+                if (
+                    os.path.isdir(judge_job_dir)
+                    and existing_tiebreaker_ok
+                    and self._verify_bundle_matches_expected(
+                        judge_job_dir,
+                        expected_attempt_token=attempt_token,
+                        expected_revisions=evidence_revisions,
+                        expected_files=bundle_files,
+                    )
+                ):
+                    shutil.rmtree(tmp_stage, ignore_errors=True)
+                else:
+                    backup_bundle: str | None = None
+                    if os.path.exists(judge_job_dir):
+                        backup_bundle = os.path.join(judges_root, f".corrupt_{job_id}_{os.getpid()}")
+                        if os.path.exists(backup_bundle):
+                            shutil.rmtree(backup_bundle, ignore_errors=True)
+                        os.replace(judge_job_dir, backup_bundle)
+                    os.replace(tmp_stage, judge_job_dir)
+                    if backup_bundle and os.path.exists(backup_bundle):
+                        shutil.rmtree(backup_bundle, ignore_errors=True)
+        finally:
+            if os.path.exists(tmp_stage):
+                shutil.rmtree(tmp_stage, ignore_errors=True)
 
         public_job: dict[str, Any] = {
             "job_id": job_id, "edge_id": edge_id, "phase": phase, "read_tool": effective_read_tool,
@@ -675,6 +815,8 @@ class PairedAuditCoordinator:
             "source_frames": staged_source, "app_frames": staged_app, "observe_app_prompt": obs_prompt_path,
             "judge_1_prompt": judge_prompts[1], "judge_2_prompt": judge_prompts[2],
         }
+        staged_src_pairs = [[lbl, h] for (lbl, _), h in zip(src_raw, src_frame_hashes)]
+        staged_app_pairs = [[lbl, h] for (lbl, _), h in zip(app_raw, app_frame_hashes)]
         internal_entries = {
             str(beh["behavior_id"]): {
                 "job_id": job_id,
@@ -684,6 +826,16 @@ class PairedAuditCoordinator:
                 "evidence_revision": evidence_revisions.get(str(beh["behavior_id"])),
                 "judge_job_dir": judge_job_dir,
                 "tiebreaker_prompt_body": tiebreaker_body,
+                "source_captures_dir": os.path.abspath(source_captures_dir),
+                "source_edge_obj": dict(edge_obj) if isinstance(edge_obj, dict) else {},
+                "app_run_dir": os.path.abspath(app_run_dir) if app_run_dir else None,
+                "app_captures_dir": os.path.abspath(app_captures_dir) if app_captures_dir else None,
+                "app_native_case_id": app_native_case_id,
+                "app_capture_generation": list(app_capture_gen) if app_capture_gen is not None else None,
+                "staged_source_hashes": src_frame_hashes,
+                "staged_app_hashes": app_frame_hashes,
+                "staged_source_frames": staged_src_pairs,
+                "staged_app_frames": staged_app_pairs,
             }
             for beh in beh_list
         }
@@ -760,11 +912,13 @@ class PairedAuditCoordinator:
             jobs.append(public_job)
             internal_jobs.update(internal_entries)
 
+        brief_context_digest = self.compute_brief_context_digest(brief)
         save_json(
             os.path.join(self.jobs_root, "internal_plan.json"),
             {
                 "session_dir": os.path.realpath(self.session_dir),
                 "behaviors_path": os.path.realpath(behaviors_path),
+                "brief_context_digest": brief_context_digest,
                 "jobs_root": self.jobs_root,
                 "regression_pass": regression_pass,
                 "behaviors": internal_jobs,
@@ -866,6 +1020,7 @@ class PairedAuditCoordinator:
         payload = {
             "behaviors_path": os.path.realpath(behaviors_path),
             "behavior_id": str(beh.get("behavior_id") or ""),
+            "behavior_revision": int(beh.get("behavior_revision") or 0),
             "edge_id": str(beh.get("edge_id") or ""),
             "environment": dict(beh.get("environment") or {}) if isinstance(beh.get("environment"), dict) else {},
             "dataset_id": beh.get("dataset_id"),
@@ -896,13 +1051,24 @@ class PairedAuditCoordinator:
         judges_log: list[dict[str, str]], review_state: dict[str, Any],
         annotations: list[dict[str, Any]] | None = None, clear_app_obs: bool = False,
     ) -> None:
+        prev_ledger_bytes: bytes | None = None
+        if map_path and os.path.isfile(ledger.path):
+            with open(ledger.path, "rb") as fh:
+                prev_ledger_bytes = fh.read()
         updated = ledger.record_verdict(
             behavior_id=behavior_id, status=status, verdict_note=note_text, judges=judges_log,
             annotations=annotations, review_state=review_state, clear_app_observation=clear_app_obs,
             _internal_verified_reconcile=True,
         )
         if map_path and os.path.isfile(map_path) and updated.get("edge_id"):
-            sync_edge_status_from_behaviors(map_path, ledger.path, str(updated["edge_id"]))
+            synced = sync_edge_status_from_behaviors(map_path, ledger.path, str(updated["edge_id"]))
+            if synced is None:
+                if prev_ledger_bytes is not None:
+                    with open(ledger.path, "wb") as fh:
+                        fh.write(prev_ledger_bytes)
+                raise ValueError(
+                    f"Cannot reconcile '{behavior_id}': edge '{updated['edge_id']}' no longer exists in exploration map '{map_path}'."
+                )
 
     @classmethod
     def _validate_submitted_revision(
@@ -944,21 +1110,143 @@ class PairedAuditCoordinator:
             raise ValueError(
                 f"Cannot reconcile '{behavior_id}': map path '{map_path}' belongs outside session '{self.session_dir}'."
             ) from exc
+        if os.path.basename(resolved) in self._RESERVED_NON_MAP_FILES or not resolved.lower().endswith(".json"):
+            raise ValueError(
+                f"Cannot reconcile '{behavior_id}': '{map_path}' is a reserved non-map session artifact."
+            )
         if not os.path.isfile(resolved):
             raise FileNotFoundError(
                 f"Cannot reconcile '{behavior_id}': explicit exploration map does not exist at '{map_path}'."
             )
         if edge_id:
-            raw_map = load_map(resolved)
-            if not any(isinstance(e, dict) and str(e.get("id") or "") == edge_id for e in (raw_map.get("edges") or [])):
-                raise ValueError(
-                    f"Cannot reconcile '{behavior_id}': edge '{edge_id}' does not exist in explicit exploration map '{map_path}'."
-                )
+            with locked_file(resolved):
+                raw_map = load_map(resolved)
+                diag = ExplorationMap.validate_data(raw_map)
+                if not diag["valid"]:
+                    raise ValueError(
+                        f"Cannot reconcile '{behavior_id}': explicit exploration map '{map_path}' is invalid: "
+                        + "; ".join(diag["errors"])
+                    )
+                if not any(isinstance(e, dict) and str(e.get("id") or "") == edge_id for e in (raw_map.get("edges") or [])):
+                    raise ValueError(
+                        f"Cannot reconcile '{behavior_id}': edge '{edge_id}' does not exist in explicit exploration map '{map_path}'."
+                    )
         return resolved
+
+    def _verify_live_brief_and_captures(
+        self, plan_doc: dict[str, Any], job_meta: dict[str, Any], behavior_id: str,
+        *, live_map_path: str | None = None,
+    ) -> None:
+        expected_brief_digest = str(plan_doc.get("brief_context_digest") or "").strip()
+        if expected_brief_digest:
+            brief_path = os.path.join(self.session_dir, "brief.json")
+            live_brief = load_json(brief_path) if os.path.isfile(brief_path) else {}
+            if self.compute_brief_context_digest(live_brief) != expected_brief_digest:
+                raise ValueError(
+                    f"Cannot reconcile '{behavior_id}': brief.json instructions, guidelines, or references "
+                    "changed after prepare; re-run autorefine.py audit prepare."
+                )
+
+        edge_id = str(job_meta.get("edge_id") or "")
+        expected_src_frames = job_meta.get("staged_source_frames")
+        expected_src_hashes = job_meta.get("staged_source_hashes")
+        src_caps_dir = job_meta.get("source_captures_dir")
+        if edge_id and src_caps_dir and (isinstance(expected_src_frames, list) or isinstance(expected_src_hashes, list)):
+            # Consult live exploration map edge when present so source_capture updates invalidate prepared plans.
+            src_edge_obj = job_meta.get("source_edge_obj") if isinstance(job_meta.get("source_edge_obj"), dict) else {}
+            effective_map_path = live_map_path or os.path.join(self.session_dir, "exploration_map.json")
+            if effective_map_path and os.path.isfile(effective_map_path):
+                live_edges = load_map(effective_map_path).get("edges") or []
+                live_edge = next(
+                    (e for e in live_edges if isinstance(e, dict) and str(e.get("id") or "") == edge_id),
+                    None,
+                )
+                if isinstance(live_edge, dict):
+                    src_edge_obj = live_edge
+            if not src_edge_obj.get("source_capture") and not os.path.isdir(str(src_caps_dir)):
+                raise ValueError(
+                    f"Cannot reconcile '{behavior_id}': source capture directory '{src_caps_dir}' no longer exists; "
+                    "re-run autorefine.py audit prepare."
+                )
+            live_src_raw = self._resolve_source_frames(src_edge_obj, edge_id, str(src_caps_dir))
+            if not live_src_raw:
+                raise ValueError(
+                    f"Cannot reconcile '{behavior_id}': prepared source frames are no longer present; "
+                    "re-run autorefine.py audit prepare."
+                )
+            if isinstance(expected_src_frames, list):
+                live_src_pairs = [[lbl, sha256_file(p)] for lbl, p in live_src_raw]
+                if live_src_pairs != expected_src_frames:
+                    raise ValueError(
+                        f"Cannot reconcile '{behavior_id}': live source capture files or timing labels changed after prepare; "
+                        "re-run autorefine.py audit prepare."
+                    )
+            elif isinstance(expected_src_hashes, list):
+                if [sha256_file(p) for _, p in live_src_raw] != expected_src_hashes:
+                    raise ValueError(
+                        f"Cannot reconcile '{behavior_id}': live source capture files changed after prepare; "
+                        "re-run autorefine.py audit prepare."
+                    )
+
+        expected_app_frames = job_meta.get("staged_app_frames")
+        expected_app_hashes = job_meta.get("staged_app_hashes")
+        app_caps_dir = job_meta.get("app_captures_dir")
+        app_run_dir = job_meta.get("app_run_dir")
+        if edge_id and (app_caps_dir or app_run_dir) and (isinstance(expected_app_frames, list) or isinstance(expected_app_hashes, list)):
+            expected_gen = job_meta.get("app_capture_generation")
+            native_cid = job_meta.get("app_native_case_id")
+            if app_caps_dir:
+                if not os.path.isdir(str(app_caps_dir)):
+                    raise ValueError(
+                        f"Cannot reconcile '{behavior_id}': app capture directory '{app_caps_dir}' no longer exists; "
+                        "re-run autorefine.py audit prepare."
+                    )
+                if isinstance(expected_gen, list) and native_cid:
+                    live_gen = list(RunManifestStore(str(app_caps_dir)).get_case_state(str(native_cid)))
+                    if live_gen != expected_gen:
+                        raise ValueError(
+                            f"Cannot reconcile '{behavior_id}': app capture generation changed after prepare; "
+                            "re-run autorefine.py audit prepare."
+                        )
+                live_app_raw = FrameStager.collect_capture_dir_frames(str(app_caps_dir), edge_id)
+            else:
+                assert app_run_dir is not None
+                if not os.path.isdir(str(app_run_dir)):
+                    raise ValueError(
+                        f"Cannot reconcile '{behavior_id}': app run directory '{app_run_dir}' no longer exists; "
+                        "re-run autorefine.py audit prepare."
+                    )
+                if isinstance(expected_gen, list) and native_cid:
+                    live_gen = list(RunManifestStore(str(app_run_dir)).get_case_state(str(native_cid)))
+                    if live_gen != expected_gen:
+                        raise ValueError(
+                            f"Cannot reconcile '{behavior_id}': app capture generation changed after prepare; "
+                            "re-run autorefine.py audit prepare."
+                        )
+                live_app_raw, _ = FrameStager.collect_native_run_frames(str(app_run_dir), edge_id)
+
+            if not live_app_raw:
+                raise ValueError(
+                    f"Cannot reconcile '{behavior_id}': prepared app frames are no longer present; "
+                    "re-run autorefine.py audit prepare."
+                )
+            if isinstance(expected_app_frames, list):
+                live_app_pairs = [[lbl, sha256_file(p)] for lbl, p in live_app_raw]
+                if live_app_pairs != expected_app_frames:
+                    raise ValueError(
+                        f"Cannot reconcile '{behavior_id}': live app capture files or timing labels changed after prepare; "
+                        "re-run autorefine.py audit prepare."
+                    )
+            elif isinstance(expected_app_hashes, list):
+                if [sha256_file(p) for _, p in live_app_raw] != expected_app_hashes:
+                    raise ValueError(
+                        f"Cannot reconcile '{behavior_id}': live app capture files changed after prepare; "
+                        "re-run autorefine.py audit prepare."
+                    )
 
     def _validate_plan_binding(
         self, plan_doc: dict[str, Any], behaviors_abs: str, behavior_id: str, target_beh: dict[str, Any],
-        *, require_live_observation: bool = True,
+        *, require_live_observation: bool = True, live_map_path: str | None = None,
     ) -> dict[str, Any]:
         plan_session = str(plan_doc.get("session_dir") or "").strip()
         plan_behaviors = str(plan_doc.get("behaviors_path") or "").strip()
@@ -987,6 +1275,15 @@ class PairedAuditCoordinator:
             app_obs = target_beh.get("app_observation")
             if not isinstance(app_obs, dict) or not str(app_obs.get("then_app") or "").strip():
                 raise ValueError(f"Cannot reconcile '{behavior_id}': blind app observation is missing.")
+
+            self._verify_live_brief_and_captures(plan_doc, job_meta, behavior_id, live_map_path=live_map_path)
+
+            manual_ov = target_beh.get("manual_override")
+            if isinstance(manual_ov, dict) and manual_ov.get("observation_fingerprint") == BehaviorLedger.observation_fingerprint(target_beh):
+                raise ValueError(
+                    f"Cannot reconcile '{behavior_id}': behavior was manually overridden for the current observation; "
+                    "record a fresh blind app observation and re-run prepare before re-judging."
+                )
 
             attempt_token = str(job_meta["attempt_token"])
             live_revision = self.compute_evidence_revision(behaviors_abs, target_beh, attempt_token)
@@ -1051,8 +1348,27 @@ class PairedAuditCoordinator:
                 f"Cannot reconcile '{behavior_id}': no prepared pair_audit_jobs plan found at '{internal_plan_path}'."
             )
 
+        # Reject incompatible session/ledger identity BEFORE acquiring multi-file transaction locks.
+        pre_plan_doc = load_json(internal_plan_path)
+        pre_session = str(pre_plan_doc.get("session_dir") or "").strip()
+        if not pre_session or os.path.realpath(pre_session) != os.path.realpath(self.session_dir):
+            raise ValueError(
+                f"Cannot reconcile '{behavior_id}': prepared plan belongs to session '{pre_session}' "
+                f"rather than '{self.session_dir}'."
+            )
+        pre_expected_behaviors = str(pre_plan_doc.get("behaviors_path") or "").strip() or os.path.join(
+            pre_session, "behaviors.json"
+        )
+        if os.path.realpath(behaviors_abs) != os.path.realpath(pre_expected_behaviors):
+            raise ValueError(
+                f"Cannot reconcile '{behavior_id}': behaviors ledger '{behaviors_abs}' does not match "
+                f"prepared session ledger '{pre_expected_behaviors}'."
+            )
+
         ledger = BehaviorLedger(behaviors_abs)
-        with ledger.transaction():
+        lock_targets = [behaviors_abs] + ([resolved_map_path] if resolved_map_path is not None else [])
+        with locked_files(*lock_targets):
+
             plan_doc = load_json(internal_plan_path)
             all_behaviors = load_json(behaviors_abs).get("behaviors") or []
             target_beh = next(
@@ -1120,13 +1436,38 @@ class PairedAuditCoordinator:
                 and str(target_beh.get("status") or "") == str(prev_review.get("committed_status") or "")
                 and isinstance(prev_review.get("committed_response"), dict)
             ):
+                if committed_state == "awaiting_tiebreaker":
+                    replay_job_dir = str(
+                        job_meta.get("judge_job_dir") or os.path.join(self.jobs_root, "judges", job_meta["job_id"])
+                    )
+                    replay_tb_path = str(
+                        prev_review["committed_response"].get("tiebreaker_prompt")
+                        or os.path.join(replay_job_dir, "judge_tiebreaker_prompt.md")
+                    )
+                    if not os.path.isfile(replay_tb_path):
+                        tb_body = str(job_meta.get("tiebreaker_prompt_body") or "")
+                        if not tb_body:
+                            raise ValueError(
+                                f"Cannot replay tiebreaker for '{behavior_id}': missing prompt at '{replay_tb_path}'; "
+                                "re-run autorefine.py audit prepare."
+                            )
+                        os.makedirs(os.path.dirname(replay_tb_path), exist_ok=True)
+                        _write_text(replay_tb_path, tb_body)
                 if resolved_map_path and target_beh.get("edge_id"):
-                    sync_edge_status_from_behaviors(resolved_map_path, behaviors_abs, str(target_beh["edge_id"]))
+                    self._verify_live_brief_and_captures(
+                        plan_doc, job_meta, behavior_id, live_map_path=resolved_map_path
+                    )
+                    synced = sync_edge_status_from_behaviors(resolved_map_path, behaviors_abs, str(target_beh["edge_id"]))
+                    if synced is None:
+                        raise ValueError(
+                            f"Cannot reconcile '{behavior_id}': edge '{target_beh['edge_id']}' no longer exists in exploration map '{resolved_map_path}'."
+                        )
                 return dict(prev_review["committed_response"])
 
             # Non-replay path: enforce live observation and revision match before applying state transition.
             self._validate_plan_binding(
-                plan_doc, behaviors_abs, behavior_id, target_beh, require_live_observation=True
+                plan_doc, behaviors_abs, behavior_id, target_beh,
+                require_live_observation=True, live_map_path=resolved_map_path,
             )
 
             judge_job_dir = str(
@@ -1288,7 +1629,9 @@ class VerdictEvaluator:
                     "review_state": {
                         "attempt_token": attempt_token, "evidence_revision": evidence_revision,
                         "state": "awaiting_tiebreaker", "tiebreaker_used": False,
-                        "initial_judges": judges_log, "tiebreaker_prompt": tiebreaker_prompt_path,
+                        "initial_judges": judges_log,
+                        "initial_annotations": {"judge_1": judge1_annotations, "judge_2": judge2_annotations},
+                        "tiebreaker_prompt": tiebreaker_prompt_path,
                     },
                     "annotations": None,
                     "clear_app_obs": False,
@@ -1326,9 +1669,18 @@ class VerdictEvaluator:
             raise ValueError(f"Second tiebreaker is forbidden for '{behavior_id}' on the same prepared attempt.")
         recorded_initial = prev_review.get("initial_judges") or []
         if len(recorded_initial) == 2 and (
-            recorded_initial[0].get("verdict") != v1 or recorded_initial[1].get("verdict") != v2
+            recorded_initial[0].get("verdict") != v1
+            or recorded_initial[1].get("verdict") != v2
+            or str(recorded_initial[0].get("note") or "") != n1
+            or str(recorded_initial[1].get("note") or "") != n2
         ):
-            raise ValueError("Initial Judge #1 and Judge #2 verdicts cannot be altered during tiebreaker reconciliation.")
+            raise ValueError("Initial Judge #1 and Judge #2 verdicts and notes cannot be altered during tiebreaker reconciliation.")
+        recorded_initial_anns = prev_review.get("initial_annotations")
+        if isinstance(recorded_initial_anns, dict) and (
+            recorded_initial_anns.get("judge_1") != judge1_annotations
+            or recorded_initial_anns.get("judge_2") != judge2_annotations
+        ):
+            raise ValueError("Initial Judge #1 and Judge #2 annotations cannot be altered during tiebreaker reconciliation.")
 
         vt = cls.normalize_verdict(tiebreaker_verdict, allow_inconclusive=True)
         nt = cls.validate_judge_note(tiebreaker_note, "Tiebreaker Judge")

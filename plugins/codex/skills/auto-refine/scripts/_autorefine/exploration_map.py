@@ -364,11 +364,12 @@ class ExplorationMap:
         return load_json(self.path)
 
     def save(self, payload: dict[str, Any]) -> None:
-        """Atomically write an `exploration_map.json` v2 payload with refreshed `updated_at`."""
-        payload["schema_version"] = MAP_SCHEMA_VERSION
-        payload["entry_node_id"] = ENTRY_NODE_ID
-        payload["updated_at"] = utc_now_iso()
-        save_json(self.path, payload)
+        """Atomically write an `exploration_map.json` v2 payload under the map transaction lock."""
+        with locked_file(self.path):
+            payload["schema_version"] = MAP_SCHEMA_VERSION
+            payload["entry_node_id"] = ENTRY_NODE_ID
+            payload["updated_at"] = utc_now_iso()
+            save_json(self.path, payload)
 
     def init(self, *, force: bool = False) -> dict[str, Any]:
         """Initialize `<session_dir>/exploration_map.json` v2 with the permanent virtual `entry` node."""

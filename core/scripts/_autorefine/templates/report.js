@@ -73,6 +73,188 @@
       maxBottom = Math.max(maxBottom, y + meta.h);
     });
 
+    function segIntersectsBox(p1, p2, box, padPx) {
+      const x1 = p1[0], y1 = p1[1], x2 = p2[0], y2 = p2[1];
+      const rx1 = box.x - padPx, ry1 = box.y - padPx;
+      const rx2 = box.x + box.w + padPx, ry2 = box.y + box.h + padPx;
+      let t0 = 0, t1 = 1;
+      const dx = x2 - x1, dy = y2 - y1;
+      const checks = [[-dx, x1 - rx1], [dx, rx2 - x1], [-dy, y1 - ry1], [dy, ry2 - y1]];
+      for (let c = 0; c < checks.length; c++) {
+        const p = checks[c][0], q = checks[c][1];
+        if (Math.abs(p) < 1e-9) {
+          if (q < 0) return false;
+        } else {
+          const r = q / p;
+          if (p < 0) {
+            if (r > t1) return false;
+            if (r > t0) t0 = r;
+          } else {
+            if (r < t0) return false;
+            if (r < t1) t1 = r;
+          }
+        }
+      }
+      return t0 <= t1;
+    }
+
+    function countRouteHits(pts, fromId, toId, padPx) {
+      let hits = 0;
+      for (let i = 0; i < pts.length - 1; i++) {
+        for (let j = 0; j < nodesOut.length; j++) {
+          const nd = nodesOut[j];
+          if (nd.screen_id === fromId || nd.screen_id === toId) continue;
+          if (segIntersectsBox(pts[i], pts[i + 1], nd, padPx)) hits++;
+        }
+      }
+      return hits;
+    }
+
+    function routeLength(pts) {
+      let total = 0;
+      for (let i = 0; i < pts.length - 1; i++) {
+        total += Math.hypot(pts[i + 1][0] - pts[i][0], pts[i + 1][1] - pts[i][1]);
+      }
+      return total;
+    }
+
+    function dedupPoints(pts) {
+      const out = [];
+      for (let i = 0; i < pts.length; i++) {
+        const pt = [Math.round(pts[i][0] * 10) / 10, Math.round(pts[i][1] * 10) / 10];
+        if (out.length === 0 || Math.abs(out[out.length - 1][0] - pt[0]) > 0.2 || Math.abs(out[out.length - 1][1] - pt[1]) > 0.2) {
+          out.push(pt);
+        }
+      }
+      return out;
+    }
+
+    const edgePairSet = new Set(regularEdges.map(e => `${String(e.from || '')}->${String(e.to || '')}`));
+    const assignedRoutes = [];
+
+    function pointsMatchOrReverse(ptsA, ptsB) {
+      if (!Array.isArray(ptsA) || !Array.isArray(ptsB) || ptsA.length !== ptsB.length) return false;
+      let same = true, rev = true;
+      for (let i = 0; i < ptsA.length; i++) {
+        if (Math.hypot(ptsA[i][0] - ptsB[i][0], ptsA[i][1] - ptsB[i][1]) > 2.0) same = false;
+        const j = ptsB.length - 1 - i;
+        if (Math.hypot(ptsA[i][0] - ptsB[j][0], ptsA[i][1] - ptsB[j][1]) > 2.0) rev = false;
+      }
+      return same || rev;
+    }
+
+    function segOverlapPenalty(pts, existingRoutes, fromId, toId) {
+      let penalty = 0;
+      for (let r = 0; r < existingRoutes.length; r++) {
+        const other = existingRoutes[r];
+        if (pointsMatchOrReverse(pts, other.points)) {
+          penalty += 1000;
+          continue;
+        }
+        const isRecip = (other.from === toId && other.to === fromId);
+        for (let i = 0; i < pts.length - 1; i++) {
+          const a1 = pts[i], a2 = pts[i + 1];
+          for (let j = 0; j < other.points.length - 1; j++) {
+            const b1 = other.points[j], b2 = other.points[j + 1];
+            // Penalize collinear overlapping horizontal or vertical segments.
+            if (Math.abs(a1[1] - a2[1]) < 1.5 && Math.abs(b1[1] - b2[1]) < 1.5 && Math.abs(a1[1] - b1[1]) < 4.0) {
+              const lo = Math.max(Math.min(a1[0], a2[0]), Math.min(b1[0], b2[0]));
+              const hi = Math.min(Math.max(a1[0], a2[0]), Math.max(b1[0], b2[0]));
+              if (hi - lo > 6.0) penalty += isRecip ? 200 : 25;
+            }
+            if (Math.abs(a1[0] - a2[0]) < 1.5 && Math.abs(b1[0] - b2[0]) < 1.5 && Math.abs(a1[0] - b1[0]) < 4.0) {
+              const lo = Math.max(Math.min(a1[1], a2[1]), Math.min(b1[1], b2[1]));
+              const hi = Math.min(Math.max(a1[1], a2[1]), Math.max(b1[1], b2[1]));
+              if (hi - lo > 6.0) penalty += isRecip ? 200 : 25;
+            }
+          }
+        }
+      }
+      return penalty;
+    }
+
+    function routeClearOfNodes(rawPts, uNode, vNode) {
+      const uId = uNode.screen_id, vId = vNode.screen_id;
+      const isReciprocal = edgePairSet.has(`${vId}->${uId}`);
+      const rawHits = countRouteHits(rawPts, uId, vId, 3);
+      const rawOverlap = segOverlapPenalty(rawPts, assignedRoutes, uId, vId);
+      if (rawHits === 0 && rawOverlap < 200) return rawPts;
+
+      const forward = (vNode.x + vNode.w / 2) >= (uNode.x + uNode.w / 2);
+      const laneOffset = isReciprocal ? (forward ? -8 : 8) : 0;
+      const startPt = forward
+        ? [Math.round((uNode.x + uNode.w) * 10) / 10, Math.round((uNode.y + uNode.h / 2 + laneOffset) * 10) / 10]
+        : [Math.round(uNode.x * 10) / 10, Math.round((uNode.y + uNode.h / 2 + laneOffset) * 10) / 10];
+      const endPt = forward
+        ? [Math.round(vNode.x * 10) / 10, Math.round((vNode.y + vNode.h / 2 + laneOffset) * 10) / 10]
+        : [Math.round((vNode.x + vNode.w) * 10) / 10, Math.round((vNode.y + vNode.h / 2 + laneOffset) * 10) / 10];
+
+      const xShift = isReciprocal ? (forward ? -6 : 6) : 0;
+      const xStartCandidates = forward
+        ? [uNode.x + uNode.w + 22 + xShift, uNode.x + uNode.w + 36 + xShift, uNode.x + uNode.w + 14]
+        : [uNode.x - 22 + xShift, uNode.x - 36 + xShift, uNode.x - 14];
+      const xEndCandidates = forward
+        ? [vNode.x - 22 + xShift, vNode.x - 36 + xShift, vNode.x - 14]
+        : [vNode.x + vNode.w + 22 + xShift, vNode.x + vNode.w + 36 + xShift, vNode.x + vNode.w + 14];
+
+      const isXClear = (xVal) => {
+        for (let j = 0; j < nodesOut.length; j++) {
+          const nd = nodesOut[j];
+          if (nd.screen_id === uId || nd.screen_id === vId) continue;
+          if (xVal >= nd.x - 6 && xVal <= nd.x + nd.w + 6) return false;
+        }
+        return true;
+      };
+      const gx1 = xStartCandidates.find(isXClear) ?? xStartCandidates[0];
+      const gx2 = xEndCandidates.find(isXClear) ?? xEndCandidates[0];
+
+      const minSpanX = Math.min(gx1, gx2) - 6;
+      const maxSpanX = Math.max(gx1, gx2) + 6;
+      const spanNodes = nodesOut
+        .filter(nd => nd.screen_id !== uId && nd.screen_id !== vId && (nd.x + nd.w) >= minSpanX && nd.x <= maxSpanX)
+        .sort((a, b) => a.y - b.y);
+
+      const candidateYs = [];
+      let globalMinY = Infinity;
+      let globalMaxY = -Infinity;
+      nodesOut.forEach(nd => {
+        globalMinY = Math.min(globalMinY, nd.y);
+        globalMaxY = Math.max(globalMaxY, nd.y + nd.h);
+      });
+      if (spanNodes.length > 0) {
+        candidateYs.push(spanNodes[0].y - 18, spanNodes[0].y - 30);
+        candidateYs.push(spanNodes[spanNodes.length - 1].y + spanNodes[spanNodes.length - 1].h + 18);
+        candidateYs.push(spanNodes[spanNodes.length - 1].y + spanNodes[spanNodes.length - 1].h + 30);
+        for (let i = 0; i < spanNodes.length - 1; i++) {
+          const topBottom = spanNodes[i].y + spanNodes[i].h;
+          const nextTop = spanNodes[i + 1].y;
+          if (nextTop - topBottom >= 14) {
+            const mid = (topBottom + nextTop) / 2;
+            candidateYs.push(mid);
+            if (nextTop - topBottom >= 24) {
+              candidateYs.push(mid - 6, mid + 6);
+            }
+          }
+        }
+      }
+      candidateYs.push(globalMinY - 24, globalMinY - 38, globalMaxY + 24, globalMaxY + 38);
+
+      let bestPts = rawPts;
+      let bestCost = rawHits * 100000 + rawOverlap * 500 + routeLength(rawPts);
+      for (let k = 0; k < candidateYs.length; k++) {
+        const yLane = candidateYs[k];
+        const cand = dedupPoints([startPt, [gx1, startPt[1]], [gx1, yLane], [gx2, yLane], [gx2, endPt[1]], endPt]);
+        const hits = countRouteHits(cand, uId, vId, 3);
+        const overlap = segOverlapPenalty(cand, assignedRoutes, uId, vId);
+        const cost = hits * 100000 + overlap * 500 + routeLength(cand);
+        if (cost < bestCost) {
+          bestPts = cand;
+          bestCost = cost;
+        }
+      }
+      return bestPts;
+    }
+
     const edgesOut = [];
     regularEdges.forEach(e => {
       const u = String(e.from || '');
@@ -81,10 +263,12 @@
       const vNode = positioned.get(v);
       const edgeLayout = g.edge(u, v);
       if (!uNode || !vNode || !edgeLayout || !Array.isArray(edgeLayout.points)) return;
-      const points = edgeLayout.points.map(pt => [
+      const rawPoints = edgeLayout.points.map(pt => [
         Math.round(pt.x * 10) / 10,
         Math.round(pt.y * 10) / 10,
       ]);
+      const points = routeClearOfNodes(rawPoints, uNode, vNode);
+      assignedRoutes.push({ from: u, to: v, points });
       const reversed = (vNode.x + vNode.w / 2) <= (uNode.x + uNode.w / 2);
       edgesOut.push({
         from: u,
@@ -118,13 +302,40 @@
       });
     });
 
+    // Shift layout if any rerouted edge extended above or left of canvas padding.
+    let minEdgeX = pad, minEdgeY = pad;
+    edgesOut.forEach(e => {
+      (e.points || []).forEach(pt => {
+        minEdgeX = Math.min(minEdgeX, pt[0]);
+        minEdgeY = Math.min(minEdgeY, pt[1]);
+        maxRight = Math.max(maxRight, pt[0]);
+        maxBottom = Math.max(maxBottom, pt[1]);
+      });
+    });
+    const shiftX = minEdgeX < 20 ? Math.ceil(20 - minEdgeX) : 0;
+    const shiftY = minEdgeY < 20 ? Math.ceil(20 - minEdgeY) : 0;
+    if (shiftX > 0 || shiftY > 0) {
+      nodesOut.forEach(nd => {
+        nd.x = Math.round((nd.x + shiftX) * 10) / 10;
+        nd.y = Math.round((nd.y + shiftY) * 10) / 10;
+      });
+      edgesOut.forEach(e => {
+        e.points = (e.points || []).map(pt => [
+          Math.round((pt[0] + shiftX) * 10) / 10,
+          Math.round((pt[1] + shiftY) * 10) / 10,
+        ]);
+      });
+      maxRight += shiftX;
+      maxBottom += shiftY;
+    }
+
     const graphMeta = g.graph() || {};
-    const width = Math.max(560, Math.ceil(Math.max(Number(graphMeta.width) || 0, maxRight + pad)));
-    const height = Math.max(240, Math.ceil(Math.max(Number(graphMeta.height) || 0, maxBottom + pad)));
+    const width = Math.max(560, Math.ceil(Math.max((Number(graphMeta.width) || 0) + shiftX, maxRight + pad)));
+    const height = Math.max(240, Math.ceil(Math.max((Number(graphMeta.height) || 0) + shiftY, maxBottom + pad)));
     return { nodes: nodesOut, edges: edgesOut, width, height };
   }
 
-  if (!MODEL.graph_layout && MODEL.graph_topology) {
+  if (typeof MODEL !== 'undefined' && MODEL && !MODEL.graph_layout && MODEL.graph_topology) {
     MODEL.graph_layout = computeDagreLayout(MODEL.graph_topology);
   }
 
@@ -1284,11 +1495,21 @@
     }
     let d = `M ${points[0][0]} ${points[0][1]}`;
     for (let i = 1; i < points.length - 1; i++) {
+      const prev = points[i - 1];
       const curr = points[i];
       const next = points[i + 1];
-      const midX = Math.round(((curr[0] + next[0]) / 2) * 10) / 10;
-      const midY = Math.round(((curr[1] + next[1]) / 2) * 10) / 10;
-      d += ` Q ${curr[0]} ${curr[1]}, ${midX} ${midY}`;
+      const len1 = Math.hypot(curr[0] - prev[0], curr[1] - prev[1]);
+      const len2 = Math.hypot(next[0] - curr[0], next[1] - curr[1]);
+      const r = Math.min(8, len1 * 0.4, len2 * 0.4);
+      if (r < 0.5) {
+        d += ` L ${curr[0]} ${curr[1]}`;
+      } else {
+        const bx = Math.round((curr[0] - ((curr[0] - prev[0]) / len1) * r) * 10) / 10;
+        const by = Math.round((curr[1] - ((curr[1] - prev[1]) / len1) * r) * 10) / 10;
+        const ax = Math.round((curr[0] + ((next[0] - curr[0]) / len2) * r) * 10) / 10;
+        const ay = Math.round((curr[1] + ((next[1] - curr[1]) / len2) * r) * 10) / 10;
+        d += ` L ${bx} ${by} Q ${curr[0]} ${curr[1]}, ${ax} ${ay}`;
+      }
     }
     const last = points[points.length - 1];
     d += ` L ${last[0]} ${last[1]}`;

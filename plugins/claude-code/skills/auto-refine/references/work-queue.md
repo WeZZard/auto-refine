@@ -8,7 +8,7 @@ Several `auto-refine` sessions, in any agent runtime, may run on one machine at 
 - **External `exclusive` bypass.** When test-time workloads (compilation, synchronized recording, frame extraction, and `full_test_command`) are offloaded to an external worker with verified whole-host `isolation: "exclusive"` isolation (locking the remote worker host, excluding the local control host, and passing live CPU/memory/thermal/`ci-idle` telemetry gates), they run outside the local `test` queue so multiple platforms execute in parallel without blocking each other.
 - **Strict local fallback.** Whenever no external provider is available, when an external tool cannot guarantee whole-host resource isolation and exclusivity, or when an external provider returns `CAPABILITY_UNAVAILABLE`, execute locally through the built-in `test` queue.
 - **Per-target merge queue (`merge-<hash>`).** One per merge target (repository and branch). Worktrees of one repository share their target's merge queue; different repositories or branches never share a queue.
-- Queues live under `~/Library/Application Support/AutoRefine/queues` on macOS (`$AUTO_REFINE_QUEUE_ROOT` overrides it; `${XDG_STATE_HOME:-~/.local/state}/auto-refine/queues` on Linux). Each `QueueStore` serializes reads, writes, sequence allocation, and pruning under a re-entrant queue lock, validates queue ownership and `id == "<queue>.<seq>"` correspondence, and recovers corrupt sequence counters above the highest existing item sequence.
+- Queues live under `~/Library/Application Support/AutoRefine/queues` on macOS (`$AUTO_REFINE_QUEUE_ROOT` overrides it; `${XDG_STATE_HOME:-~/.local/state}/auto-refine/queues` on Linux). Each queue stores state in an ACID SQLite WAL database (`queue.db`), runs through one single-writer worker process gated by a kernel `flock` lease (`worker.lock`) and a local UNIX domain socket control channel, and supervises external commands in an isolated process group watched via an anonymous pipe EOF so worker crashes, timeouts, and cancellations never leave orphaned processes or head-of-line deadlocks.
 
 ## 2. What Goes Through the Local Test-Time Queue
 
@@ -39,7 +39,7 @@ q cancel <id>
 When any session (local or externally offloaded) lands a verified wave from its worktree onto a shared branch, run the landing command through that branch's merge queue:
 
 ```bash
-$Q run --merge-target <target_repo> <target_branch> -- \
+q run --merge-target <target_repo> <target_branch> -- \
   git -C <target_repo> merge --ff-only <session_branch>
 ```
 

@@ -2368,15 +2368,19 @@ def ios_cli_main(argv: list[str] | None = None) -> int:
                 device = str(td[0])
         if not product or not platform:
             parser.error("init-session requires --product and --platform (or .auto-refine/config.json defaults).")
-        manifest = init_session_and_run(
-            runs_root=args.runs_root,
-            task=args.task,
-            product=str(product),
-            platform=str(platform),
-            tz_name=args.tz,
-            session_dir=args.session_dir,
-            device=device,
-        )
+        try:
+            manifest = init_session_and_run(
+                runs_root=args.runs_root,
+                task=args.task,
+                product=str(product),
+                platform=str(platform),
+                tz_name=args.tz,
+                session_dir=args.session_dir,
+                device=device,
+            )
+        except (RuntimeError, ValueError, FileNotFoundError) as exc:
+            print(f"Error ({type(exc).__name__}): {exc}", file=sys.stderr)
+            return 2
         print(json.dumps(manifest, indent=2))
         return 0
 
@@ -2386,7 +2390,13 @@ def ios_cli_main(argv: list[str] | None = None) -> int:
             cmd = cmd[1:]
         if not cmd:
             parser.error("record-case requires a test command after `--`.")
-        ensure_queued(label=f"record_ios_probe record-case {args.case_id}")
+        cli_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "autorefine.py"))
+        raw_sub_argv = list(sys.argv[1:] if argv is None else argv)
+        ensure_queued(
+            label=f"record_ios_probe record-case {args.case_id}",
+            argv=["capture", "ios", *raw_sub_argv],
+            script_path=cli_path,
+        )
         res = record_ios_case(
             run_dir=args.run_dir,
             case_id=args.case_id,
@@ -2524,15 +2534,19 @@ def macos_cli_main(argv: list[str] | None = None) -> int:
         device = args.device or (str(td[0]) if isinstance(td, list) and td else "pilot-macos27")
         if not product:
             parser.error("init-session requires --product (or app_name in .auto-refine/config.json).")
-        manifest = init_session_and_run(
-            runs_root=args.runs_root,
-            task=args.task,
-            product=str(product),
-            platform=str(platform),
-            tz_name=args.tz,
-            session_dir=args.session_dir,
-            device=device,
-        )
+        try:
+            manifest = init_session_and_run(
+                runs_root=args.runs_root,
+                task=args.task,
+                product=str(product),
+                platform=str(platform),
+                tz_name=args.tz,
+                session_dir=args.session_dir,
+                device=device,
+            )
+        except (RuntimeError, ValueError, FileNotFoundError) as exc:
+            print(f"Error ({type(exc).__name__}): {exc}", file=sys.stderr)
+            return 2
         print(json.dumps(manifest, indent=2))
         return 0
     if args.cmd == "doctor":
@@ -2623,7 +2637,13 @@ def macos_cli_main(argv: list[str] | None = None) -> int:
             cmd = cmd[1:]
         if not cmd:
             parser.error("record-case requires a target command after `--`.")
-        ensure_queued(label=f"record_macos_probe record-case {args.case_id}")
+        cli_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "autorefine.py"))
+        raw_sub_argv = list(sys.argv[1:] if argv is None else argv)
+        ensure_queued(
+            label=f"record_macos_probe record-case {args.case_id}",
+            argv=["capture", "macos", *raw_sub_argv],
+            script_path=cli_path,
+        )
         res = record_macos_case(
             run_dir=args.run_dir,
             case_id=args.case_id,

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 import sys
 from typing import Any
 
@@ -31,16 +32,27 @@ def _installed_modules() -> set[str]:
         if fn.endswith(".py") and fn != "__init__.py" and os.path.isfile(os.path.join(pkg_dir, fn))
     }
     runtime_path = os.path.join(pkg_dir, "adapter_runtime.json")
-    if os.path.isfile(runtime_path):
-        try:
-            with open(runtime_path, "r", encoding="utf-8") as fh:
-                payload = json.load(fh)
-            declared = payload.get("modules")
-            if isinstance(declared, list) and all(isinstance(m, str) for m in declared):
-                return on_disk & set(declared)
-        except (OSError, ValueError):
-            pass
-    return on_disk
+    try:
+        st = os.stat(runtime_path)
+    except FileNotFoundError:
+        return on_disk
+    except OSError as exc:
+        raise ValueError(f"Cannot inspect adapter_runtime.json at {runtime_path}: {exc}") from exc
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"Malformed adapter_runtime.json at {runtime_path}: expected a regular file.")
+    try:
+        with open(runtime_path, "r", encoding="utf-8") as fh:
+            payload = json.load(fh)
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"Malformed adapter_runtime.json at {runtime_path}: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise ValueError(f"Malformed adapter_runtime.json at {runtime_path}: top-level JSON must be an object.")
+    declared = payload.get("modules")
+    if not isinstance(declared, list) or not all(isinstance(m, str) for m in declared):
+        raise ValueError(
+            f"Malformed adapter_runtime.json at {runtime_path}: 'modules' must be a list of module names."
+        )
+    return on_disk & set(declared)
 
 
 def _format_usage(installed: set[str]) -> str:
@@ -73,12 +85,19 @@ def _cmd_session_finalize(args: Any) -> int:
     except InvalidMapError as exc:
         print(json.dumps(exc.validation, indent=2), file=sys.stderr)
         return 2
+    except (RuntimeError, ValueError, FileNotFoundError) as exc:
+        print(f"Error ({type(exc).__name__}): {exc}", file=sys.stderr)
+        return 2
     print(json.dumps(summary, indent=2))
     return 0
 
 
 def main(argv: list[str] | None = None) -> int:
-    installed = _installed_modules()
+    try:
+        installed = _installed_modules()
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
     usage = _format_usage(installed)
     raw = list(sys.argv[1:] if argv is None else argv)
     if not raw or raw[0] in ("-h", "--help"):

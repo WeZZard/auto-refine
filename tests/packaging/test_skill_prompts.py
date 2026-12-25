@@ -127,6 +127,115 @@ class SkillPromptTests(unittest.TestCase):
 
         self.assertEqual(violations, [], "Non-executable or stale CLI docs found:\n" + "\n".join(violations))
 
+    def test_documented_work_queue_and_exploration_map_examples_and_cli_exit_two_policies(self) -> None:
+        import io
+        import json
+        import tempfile
+        from unittest import mock
+        from tests.support.paths import SCRIPTS_DIR
+
+        # L-01: work-queue.md must not reference undefined $Q after switching to function q().
+        wq_doc = read_text(os.path.join(CORE_DIR, "references", "work-queue.md"))
+        self.assertNotIn("$Q ", wq_doc, "work-queue.md still contains undefined $Q variable")
+
+        # L-01: exploration-path-discovery.md example sequence must define s0, s1, s2 before creating edges to them.
+        map_doc = read_text(os.path.join(CORE_DIR, "references", "exploration-path-discovery.md"))
+        for nid in ("--node-id \"s0\"", "--node-id \"s1\"", "--node-id \"s2\""):
+            self.assertIn(nid, map_doc, f"exploration-path-discovery.md missing node definition {nid}")
+
+        # L-02: invalid --rounds 0 in session bootstrap and duplicate case_id in capture check-inputs return exit 2.
+        cli_path = os.path.join(SCRIPTS_DIR, "autorefine.py")
+        proc_rounds = subprocess.run(
+            [sys.executable, cli_path, "session", "bootstrap", "--task", "demo", "--mode", "rounds", "--rounds", "0"],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(proc_rounds.returncode, 2, f"Expected exit 2 for --rounds 0, got {proc_rounds.returncode}: {proc_rounds.stderr}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = os.path.join(tmp, "run-1")
+            os.makedirs(os.path.join(run_dir, "cases", "0"), exist_ok=True)
+            with open(os.path.join(run_dir, "run_manifest.json"), "w", encoding="utf-8") as fh:
+                json.dump(
+                    {"session_id": "s1", "run_index": 1, "cases": [{"case_id": 0, "exit_code": 0}, {"case_id": "0", "exit_code": 0}]},
+                    fh,
+                )
+            ev_path = os.path.join(run_dir, "cases", "0", "input_events.jsonl")
+            with open(ev_path, "w", encoding="utf-8") as fh:
+                fh.write('{"t": 1.0, "phase": "test", "class": "pointer", "path": "browser", "target": "btn", "result": {"ok": true}}\n')
+            proc_dup = subprocess.run(
+                [sys.executable, cli_path, "capture", "check-inputs", "--input-events", ev_path, "--run-dir", run_dir, "--case-id", "0"],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(proc_dup.returncode, 2, f"Expected exit 2 on duplicate case_id, got {proc_dup.returncode}: {proc_dup.stderr}")
+            self.assertNotIn("Traceback", proc_dup.stderr)
+
+            # L-03: Malformed JSON-array adapter_runtime.json must fail cleanly with exit 2 (never AttributeError).
+            fake_scripts = os.path.join(tmp, "fake_scripts")
+            os.makedirs(os.path.join(fake_scripts, "_autorefine"), exist_ok=True)
+            with open(cli_path, "r", encoding="utf-8") as src, open(os.path.join(fake_scripts, "autorefine.py"), "w", encoding="utf-8") as dst:
+                dst.write(src.read())
+            with open(os.path.join(fake_scripts, "_autorefine", "__init__.py"), "w", encoding="utf-8") as fh:
+                fh.write("")
+            with open(os.path.join(fake_scripts, "_autorefine", "adapter_runtime.json"), "w", encoding="utf-8") as fh:
+                fh.write('["not", "an", "object"]\n')
+            proc_bad_rt = subprocess.run(
+                [sys.executable, os.path.join(fake_scripts, "autorefine.py"), "--help"],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(proc_bad_rt.returncode, 2, f"Expected exit 2 on malformed adapter_runtime.json, got {proc_bad_rt.returncode}: {proc_bad_rt.stderr}")
+            self.assertNotIn("AttributeError", proc_bad_rt.stderr)
+
+            # L-02: capture slice with duplicate canonical case_id must exit 2 without Python traceback.
+            proc_slice_dup = subprocess.run(
+                [sys.executable, cli_path, "capture", "slice", "--run-dir", run_dir],
+                env={**os.environ, "AUTO_REFINE_QUEUE": "off"},
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(proc_slice_dup.returncode, 2, f"Expected exit 2 on slice duplicate case_id, got {proc_slice_dup.returncode}: {proc_slice_dup.stderr}")
+            self.assertNotIn("Traceback", proc_slice_dup.stderr)
+
+            # L-03: adapter_runtime.json with missing or null 'modules' must exit 2 instead of enabling all on-disk modules.
+            for bad_payload in ("{}\n", '{"modules": null}\n'):
+                with open(os.path.join(fake_scripts, "_autorefine", "adapter_runtime.json"), "w", encoding="utf-8") as fh:
+                    fh.write(bad_payload)
+                proc_miss = subprocess.run(
+                    [sys.executable, os.path.join(fake_scripts, "autorefine.py"), "--help"],
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(proc_miss.returncode, 2, f"Expected exit 2 for {bad_payload!r}, got {proc_miss.returncode}")
+
+            # adapter_runtime.json occupied by a directory or failing stat() with EIO must fail closed (never discover from disk).
+            rt_path = os.path.join(fake_scripts, "_autorefine", "adapter_runtime.json")
+            os.unlink(rt_path)
+            os.makedirs(rt_path)
+            proc_dir_rt = subprocess.run(
+                [sys.executable, os.path.join(fake_scripts, "autorefine.py"), "--help"],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(proc_dir_rt.returncode, 2, f"Directory adapter_runtime.json fell back to disk discovery: {proc_dir_rt.stdout}")
+
+            os.rmdir(rt_path)
+            with open(rt_path, "w", encoding="utf-8") as fh:
+                fh.write('{"modules": []}\n')
+            eio_script = (
+                "import errno, os, sys\n"
+                f"sys.path.insert(0, {fake_scripts!r})\n"
+                "import autorefine\n"
+                "real_stat = os.stat\n"
+                f"target = os.path.abspath({rt_path!r})\n"
+                "def bad_stat(p, *a, **kw):\n"
+                "    if os.path.abspath(str(p)) == target:\n"
+                "        raise OSError(errno.EIO, 'io error', str(p))\n"
+                "    return real_stat(p, *a, **kw)\n"
+                "os.stat = bad_stat\n"
+                "raise SystemExit(autorefine.main(['--help']))\n"
+            )
+            proc_eio_rt = subprocess.run(
+                [sys.executable, "-c", eio_script],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(proc_eio_rt.returncode, 2, f"EIO stat on adapter_runtime.json fell back to disk discovery: {proc_eio_rt.stdout}")
+
 
 if __name__ == "__main__":
     unittest.main()

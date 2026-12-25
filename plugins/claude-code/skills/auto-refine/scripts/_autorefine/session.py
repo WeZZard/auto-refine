@@ -13,10 +13,13 @@ from typing import Any, Iterator
 from urllib.parse import unquote, urlparse, urlsplit
 
 from _autorefine.primitives import (
-    assert_within_real_root, compute_tree_manifest, ensure_auto_refine_gitignore,
-    load_json, locked_file, nearest_existing_dir, save_json, sha256_bytes, sha256_file, slugify, utc_now_iso,
+    assert_within_real_root, atomic_write_bytes, compute_tree_manifest, ensure_auto_refine_gitignore,
+    load_json, locked_file, locked_files, nearest_existing_dir, save_json, session_admission_lock,
+    sha256_bytes, sha256_file, slugify, utc_now_iso,
 )
-from _autorefine.ledgers import summarize_behaviors, summarize_defects
+from _autorefine.ledgers import (
+    summarize_behaviors, summarize_behaviors_data, summarize_defects, summarize_defects_data,
+)
 
 BRIEF_SCHEMA_VERSION = 2
 MANIFEST_SCHEMA_VERSION = 1
@@ -192,6 +195,7 @@ class SessionBrief:
             kind = "product"
 
         if kind == "prototype":
+            is_self = False
             source: dict[str, Any] = {"kind": "prototype", "paths": resolved_paths}
         else:
             if self_reference is not None:
@@ -204,9 +208,20 @@ class SessionBrief:
             if not is_self:
                 source["paths"] = resolved_paths
 
-        for lock_key in _LOCK_KEYS:
-            if lock_key in prev_source:
-                source[lock_key] = prev_source[lock_key]
+        prev_sel = (
+            prev_source.get("kind"),
+            bool(prev_source.get("self_reference", False)),
+            tuple(prev_source.get("paths") or []) if not prev_source.get("self_reference", False) else (),
+        )
+        new_sel = (
+            source.get("kind"),
+            bool(source.get("self_reference", False)),
+            tuple(source.get("paths") or []) if not source.get("self_reference", False) else (),
+        )
+        if prev_source and prev_sel == new_sel:
+            for lock_key in _LOCK_KEYS:
+                if lock_key in prev_source:
+                    source[lock_key] = prev_source[lock_key]
         return source
 
     @classmethod
@@ -254,18 +269,17 @@ class SessionBrief:
         destination_target: str | None = None, destination_platform: str | None = None,
         destination_version: str | None = None, named_references: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
-        """Create or incrementally update `<session_dir>/brief.json` under the brief transaction lock."""
-        with locked_file(self.brief_path):
+        """Create or incrementally update `<session_dir>/brief.json` under canonical brief + lock_manifest locks."""
+        lock_manifest_path = os.path.join(os.path.dirname(self.brief_path), "source", "lock_manifest.json")
+        with locked_files(self.brief_path, lock_manifest_path):
             now = utc_now_iso()
             existing = _load_optional_json(self.brief_path)
             prev_source = dict(existing.get("source") or {})
-            prev_source_sig = (prev_source.get("kind"), tuple(prev_source.get("paths") or []), prev_source.get("self_reference"))
+            prev_cap_sig = self._capability_input_signature(existing) if existing else None
 
             source = self._resolve_source(
                 prev_source, source_kind=source_kind, source_paths=source_paths, self_reference=self_reference,
             )
-            new_source_sig = (source.get("kind"), tuple(source.get("paths") or []), source.get("self_reference"))
-            source_changed = bool(existing and prev_source_sig != new_source_sig)
 
             inst_list = [dict(item) for item in (existing.get("instructions") or []) if isinstance(item, dict)]
             for raw_quote in instructions or []:
@@ -294,14 +308,38 @@ class SessionBrief:
                         by_name[ref_name] = ref
                 refs = list(by_name.values())
 
-            brief: dict[str, Any] = {
+            candidate_brief: dict[str, Any] = {
                 "schema_version": BRIEF_SCHEMA_VERSION, "created_at": existing.get("created_at") or now,
                 "updated_at": now, "source": source, "instructions": inst_list, "named_references": refs,
                 "destination": destination, "guidelines": guidelines_list,
-                "capabilities": None if (target_changed or source_changed) else existing.get("capabilities"),
+                "capabilities": existing.get("capabilities"),
             }
-            save_json(self.brief_path, brief)
-            return brief
+            if prev_cap_sig is not None and self._capability_input_signature(candidate_brief) != prev_cap_sig:
+                candidate_brief["capabilities"] = None
+
+            # Invalidate stale source/lock_manifest.json BEFORE committing a changed brief selection so an
+            # invalidation I/O failure can never leave brief.json pointing to B while lock_manifest.json still serves A.
+            prev_sel = (
+                prev_source.get("kind"),
+                bool(prev_source.get("self_reference", False)),
+                tuple(prev_source.get("paths") or []) if not prev_source.get("self_reference", False) else (),
+            )
+            new_sel = (
+                source.get("kind"),
+                bool(source.get("self_reference", False)),
+                tuple(source.get("paths") or []) if not source.get("self_reference", False) else (),
+            )
+            if existing and prev_sel != new_sel and os.path.isfile(lock_manifest_path):
+                save_json(
+                    lock_manifest_path,
+                    {
+                        "invalidated": True,
+                        "reason": "source_selection_changed",
+                        "invalidated_at": now,
+                    },
+                )
+            save_json(self.brief_path, candidate_brief)
+            return candidate_brief
 
     @staticmethod
     def _capability_input_signature(brief: dict[str, Any]) -> tuple[Any, ...]:
@@ -336,13 +374,20 @@ class SessionBrief:
             return brief
 
     def merge_capabilities(self, expected_sig: tuple[Any, ...], capabilities: dict[str, Any]) -> dict[str, Any]:
-        """Transactionally merge capability check results into `brief.json` without clobbering concurrent edits."""
+        """Transactionally merge capability check results into `brief.json` without clobbering concurrent or authoritative checks."""
         with locked_file(self.brief_path):
             current = load_json(self.brief_path)
-            if self._capability_input_signature(current) == expected_sig:
-                current["capabilities"] = capabilities
-                current["updated_at"] = utc_now_iso()
-                save_json(self.brief_path, current)
+            if self._capability_input_signature(current) != expected_sig:
+                return current
+            existing_caps = current.get("capabilities")
+            existing_authoritative = isinstance(existing_caps, dict) and not bool(existing_caps.get("preliminary", False))
+            incoming_preliminary = bool(capabilities.get("preliminary", False))
+            if existing_authoritative and incoming_preliminary:
+                # Never allow a late preliminary (--skip-live-doctor) check to overwrite an authoritative live check (pass or fail).
+                return current
+            current["capabilities"] = capabilities
+            current["updated_at"] = utc_now_iso()
+            save_json(self.brief_path, current)
             return current
 
     @classmethod
@@ -376,10 +421,22 @@ class SessionBrief:
         artifacts["datasets"] = datasets
         artifacts["capture_runs"] = [rel for _, rel in capture_runs]
 
+        source_urls: list[str] = []
+        brief_data = _load_optional_json(os.path.join(session_abs, "brief.json"), ignore_errors=True)
+        for p in ((brief_data.get("source") or {}).get("paths") or []):
+            if isinstance(p, str) and p.startswith(("http://", "https://")) and p not in source_urls:
+                source_urls.append(p)
+        lock_data = _load_optional_json(os.path.join(session_abs, "source", "lock_manifest.json"), ignore_errors=True)
+        if not lock_data.get("invalidated"):
+            for u in (lock_data.get("remote_urls") or []):
+                if isinstance(u, str) and u.startswith(("http://", "https://")) and u not in source_urls:
+                    source_urls.append(u)
+
         payload: dict[str, Any] = {
             "schema_version": MANIFEST_SCHEMA_VERSION, "session_id": os.path.basename(session_abs),
             "updated_at": utc_now_iso(),
             "baseline_ref": baseline_ref if baseline_ref is not None else prev.get("baseline_ref"),
+            "source_urls": source_urls,
             "artifacts": artifacts,
         }
         save_json(manifest_path, payload)
@@ -445,20 +502,49 @@ class SourceLocker:
         return entry_rel
 
     @classmethod
-    def _stage_file_and_assets(cls, src_abs: str, rel: str, base_anchor: str, tmp_snap: str) -> None:
+    def selection_fingerprint(
+        cls, *, kind: str, self_reference: bool, paths: list[str], remote_urls: list[str] | None = None
+    ) -> str:
+        """Compute canonical SHA-256 fingerprint for a source selection (kind, self_reference, local paths, URLs)."""
+        locals_norm: list[str] = []
+        urls_norm: list[str] = []
+        for raw in [*paths, *(remote_urls or [])]:
+            text = str(raw or "").strip()
+            if not text:
+                continue
+            if text.startswith(("http://", "https://")):
+                if text not in urls_norm:
+                    urls_norm.append(text)
+            elif not self_reference:
+                norm = os.path.realpath(text) if os.path.exists(text) else os.path.abspath(text)
+                if norm not in locals_norm:
+                    locals_norm.append(norm)
+        payload = {
+            "kind": str(kind or "prototype"),
+            "self_reference": bool(self_reference),
+            "local_paths": locals_norm,
+            "remote_urls": urls_norm,
+        }
+        return sha256_bytes(json.dumps(payload, sort_keys=True).encode("utf-8"))
+
+    @classmethod
+    def _stage_file_and_assets(cls, src_abs: str, rel: str, base_anchor: str, tmp_snap: str) -> list[tuple[str, str]]:
         assert_within_real_root(os.path.realpath(base_anchor), src_abs)
         dst = os.path.join(tmp_snap, rel)
         os.makedirs(os.path.dirname(dst), exist_ok=True)
         shutil.copy2(src_abs, dst)
+        staged_pairs: list[tuple[str, str]] = [(src_abs, rel)]
         if src_abs.lower().endswith((".html", ".htm")):
             for rel_asset, abs_asset in cls.discover_local_html_assets(src_abs, allowed_root=base_anchor):
                 dst_asset = os.path.join(tmp_snap, rel_asset)
                 os.makedirs(os.path.dirname(dst_asset), exist_ok=True)
                 shutil.copy2(abs_asset, dst_asset)
+                staged_pairs.append((abs_asset, rel_asset))
+        return staged_pairs
 
     @classmethod
     def _check_existing_lock(cls, existing: dict[str, Any] | None, digest: str, force: bool, msg: str) -> bool:
-        if existing and not force:
+        if existing and not existing.get("invalidated") and not force:
             if existing.get("sha256") == digest:
                 return True
             raise ValueError(msg)
@@ -492,9 +578,14 @@ class SourceLocker:
         save_json(self.manifest_path, lock_meta)
         return lock_meta
 
-    def _stage_paths_into(self, abs_paths: list[str], tmp_snap: str) -> str | None:
+    def _stage_paths_into(self, abs_paths: list[str], tmp_snap: str) -> tuple[str | None, dict[str, str]]:
+        """Stage paths into `tmp_snap` and return `(entry_rel, staged_hash_by_abs_path)`."""
+        staged_hashes: dict[str, str] = {}
         if len(abs_paths) == 1 and os.path.isdir(abs_paths[0]):
-            return self._copy_directory_into(abs_paths[0], tmp_snap)
+            entry_rel = self._copy_directory_into(abs_paths[0], tmp_snap)
+            for full, rel in _walk_source_files(tmp_snap):
+                staged_hashes[os.path.join(abs_paths[0], rel)] = sha256_file(full)
+            return entry_rel, staged_hashes
 
         try:
             common_root = os.path.commonpath([os.path.dirname(p) if os.path.isfile(p) else p for p in abs_paths])
@@ -508,7 +599,11 @@ class SourceLocker:
             if os.path.isfile(src_abs):
                 base_anchor = common_root if use_common else os.path.dirname(src_abs)
                 rel = os.path.relpath(src_abs, common_root).replace(os.sep, "/") if use_common else os.path.basename(src_abs)
-                self._stage_file_and_assets(src_abs, rel, base_anchor, tmp_snap)
+                staged_pairs = self._stage_file_and_assets(src_abs, rel, base_anchor, tmp_snap)
+                for origin_abs, staged_rel in staged_pairs:
+                    staged_file = os.path.join(tmp_snap, staged_rel)
+                    if os.path.isfile(staged_file):
+                        staged_hashes[origin_abs] = sha256_file(staged_file)
                 if entry_rel is None and (len(abs_paths) == 1 or src_abs.lower().endswith((".html", ".htm"))):
                     entry_rel = rel
             else:
@@ -519,9 +614,11 @@ class SourceLocker:
                 sub_dst = os.path.join(tmp_snap, sub_rel) if sub_rel != "." else tmp_snap
                 os.makedirs(sub_dst, exist_ok=True)
                 sub_entry = self._copy_directory_into(src_abs, sub_dst)
+                for full, rel in _walk_source_files(sub_dst):
+                    staged_hashes[os.path.join(src_abs, rel)] = sha256_file(full)
                 if sub_entry and entry_rel is None:
                     entry_rel = f"{sub_rel}/{sub_entry}" if sub_rel != "." else sub_entry
-        return entry_rel
+        return entry_rel, staged_hashes
 
     @classmethod
     def _is_snapshot_dir_intact(cls, snapshot_dir: str, expected_sha: str, entry_rel: str | None = None) -> bool:
@@ -589,14 +686,21 @@ class SourceLocker:
 
     def lock(
         self, source_path: str | list[str], kind: str = "prototype", self_reference: bool = False,
-        git_commit: str | None = None, force: bool = False,
+        git_commit: str | None = None, force: bool = False, extra_remote_urls: list[str] | None = None,
     ) -> dict[str, Any]:
         """Copy and lock one or more source paths into `<session_dir>/source/snapshots/<sha16>` without symlinks."""
         if kind not in VALID_SOURCE_KINDS:
             raise ValueError(f"Unsupported source kind '{kind}'; expected one of {VALID_SOURCE_KINDS}")
 
         raw_list = [source_path] if isinstance(source_path, str) else source_path
-        abs_paths = [os.path.abspath(p) for p in raw_list if str(p or "").strip()]
+        abs_paths = list(dict.fromkeys(os.path.abspath(p) for p in raw_list if str(p or "").strip()))
+        clean_urls = list(
+            dict.fromkeys(
+                str(u).strip()
+                for u in (extra_remote_urls or [])
+                if str(u or "").strip().startswith(("http://", "https://"))
+            )
+        )
         if not abs_paths:
             raise ValueError("lock_source_artifact requires at least one source path.")
         for path in abs_paths:
@@ -607,28 +711,38 @@ class SourceLocker:
         git_dir = primary_abs if os.path.isdir(primary_abs) else os.path.dirname(primary_abs)
         resolved_commit = git_commit or _git_out(git_dir, ["rev-parse", "HEAD"])
         now = utc_now_iso()
+        sel_fp = self.selection_fingerprint(
+            kind=kind, self_reference=self_reference, paths=abs_paths, remote_urls=clean_urls
+        )
 
         with locked_file(self.manifest_path):
             existing_lock = load_json(self.manifest_path) if os.path.isfile(self.manifest_path) else None
 
             if self_reference:
-                return self._lock_self_reference(
+                meta_sr = self._lock_self_reference(
                     abs_paths=abs_paths, primary_abs=primary_abs, git_dir=git_dir, kind=kind,
                     git_commit=git_commit, resolved_commit=resolved_commit,
                     existing_lock=existing_lock, force=force, now=now,
                 )
+                if meta_sr.get("selection_fingerprint") != sel_fp or meta_sr.get("remote_urls") != clean_urls:
+                    meta_sr["selection_fingerprint"] = sel_fp
+                    meta_sr["remote_urls"] = clean_urls
+                    save_json(self.manifest_path, meta_sr)
+                return meta_sr
 
             os.makedirs(self.lock_dir, exist_ok=True)
             tmp_snap = tempfile.mkdtemp(prefix=".snapshot_stage_", dir=self.lock_dir)
             try:
-                entry_rel = self._stage_paths_into(abs_paths, tmp_snap)
+                entry_rel, staged_hashes = self._stage_paths_into(abs_paths, tmp_snap)
                 tree = compute_tree_manifest(tmp_snap, include_build_dirs=True, exclude_standard=False)
                 digest = str(tree["sha256"])
                 is_identical = self._check_existing_lock(
                     existing_lock, digest, force,
                     "Session already has a locked source artifact with a different SHA-256; pass --force.",
                 )
-                vcs_repos, vcs_standalone = BaselineStore.collect_source_vcs_snapshot(abs_paths)
+                vcs_repos, vcs_standalone = BaselineStore.collect_source_vcs_snapshot(
+                    [*abs_paths, *clean_urls], staged_hashes=staged_hashes
+                )
                 if (
                     is_identical
                     and existing_lock is not None
@@ -636,12 +750,15 @@ class SourceLocker:
                     and existing_lock.get("entry_rel") == entry_rel
                     and existing_lock.get("paths") == abs_paths
                     and existing_lock.get("kind") == kind
+                    and list(existing_lock.get("remote_urls") or []) == clean_urls
+                    and existing_lock.get("selection_fingerprint") == sel_fp
                 ):
                     shutil.rmtree(tmp_snap, ignore_errors=True)
                     return existing_lock
 
                 lock_meta: dict[str, Any] = {
-                    "kind": kind, "self_reference": False, "paths": abs_paths, "locked_path": "",
+                    "kind": kind, "self_reference": False, "paths": abs_paths, "remote_urls": clean_urls,
+                    "selection_fingerprint": sel_fp, "locked_path": "",
                     "entry_path": "", "entry_rel": entry_rel, "git_commit": resolved_commit,
                     "sha256": digest, "file_count": tree["file_count"], "files": tree["files"],
                     "vcs_repos": vcs_repos, "vcs_standalone_files": vcs_standalone, "locked_at": now,
@@ -656,22 +773,41 @@ class SourceLocker:
     def lock_and_update_brief(
         self, source_path: str | list[str], *, brief_path: str | None = None, kind: str = "prototype",
         self_reference: bool = False, git_commit: str | None = None, force: bool = False,
+        extra_remote_urls: list[str] | None = None,
     ) -> dict[str, Any]:
-        """Atomically lock source artifacts and synchronize `brief.json` under consistent lock order (source -> brief)."""
+        """Atomically lock source artifacts and synchronize `brief.json` under canonical multi-file lock order."""
         target_brief = os.path.abspath(brief_path or os.path.join(self.session_dir, "brief.json"))
-        with locked_file(self.manifest_path):
-            meta = self.lock(
-                source_path, kind=kind, self_reference=self_reference, git_commit=git_commit, force=force,
+        with locked_files(self.manifest_path, target_brief):
+            prev_manifest_bytes: bytes | None = None
+            if os.path.isfile(self.manifest_path):
+                with open(self.manifest_path, "rb") as fh:
+                    prev_manifest_bytes = fh.read()
+            existing_brief_urls: list[str] = []
+            if os.path.isfile(target_brief) and not self_reference:
+                try:
+                    existing_brief_doc = load_json(target_brief)
+                    existing_brief_urls = [
+                        str(p) for p in ((existing_brief_doc.get("source") or {}).get("paths") or [])
+                        if isinstance(p, str) and p.startswith(("http://", "https://"))
+                    ]
+                except (OSError, ValueError):
+                    existing_brief_urls = []
+            merged_urls = list(
+                dict.fromkeys([
+                    *(str(u).strip() for u in (extra_remote_urls or []) if str(u or "").strip().startswith(("http://", "https://"))),
+                    *existing_brief_urls,
+                ])
             )
-            if os.path.isfile(target_brief):
-                with locked_file(target_brief):
+            meta: dict[str, Any] | None = None
+            try:
+                meta = self.lock(
+                    source_path, kind=kind, self_reference=self_reference, git_commit=git_commit,
+                    force=force, extra_remote_urls=merged_urls,
+                )
+                if os.path.isfile(target_brief):
                     brief = load_json(target_brief)
                     source_obj = brief.setdefault("source", {})
                     prev_sig = SessionBrief._capability_input_signature(brief)
-                    existing_urls = [
-                        str(p) for p in (source_obj.get("paths") or [])
-                        if isinstance(p, str) and p.startswith(("http://", "https://"))
-                    ]
                     source_obj.update(
                         {
                             "kind": meta["kind"],
@@ -683,11 +819,41 @@ class SourceLocker:
                         }
                     )
                     if not self_reference:
-                        source_obj["paths"] = list(dict.fromkeys([*meta["paths"], *existing_urls]))
+                        source_obj["paths"] = list(dict.fromkeys([*meta["paths"], *merged_urls]))
                     if SessionBrief._capability_input_signature(brief) != prev_sig:
                         brief["capabilities"] = None
                     brief["updated_at"] = utc_now_iso()
                     save_json(target_brief, brief)
+            except BaseException:
+                # Inspect actual on-disk brief before rolling back: if os.replace already committed the new
+                # brief (e.g., post-replace fsync_dir failed), keep the matching new lock_manifest.json;
+                # otherwise (including post-replace fsync_dir failure on lock_manifest.json itself) restore prior manifest.
+                brief_already_committed = False
+                if meta is not None and os.path.isfile(target_brief):
+                    try:
+                        cur_brief = load_json(target_brief)
+                        cur_src = cur_brief.get("source") if isinstance(cur_brief.get("source"), dict) else {}
+                        cur_fp = self.selection_fingerprint(
+                            kind=str(cur_src.get("kind") or "prototype"),
+                            self_reference=bool(cur_src.get("self_reference", False)),
+                            paths=[str(p) for p in (cur_src.get("paths") or []) if str(p).strip()],
+                        )
+                        brief_already_committed = (
+                            str(cur_src.get("sha256") or "") == str(meta.get("sha256") or "")
+                            and cur_fp == str(meta.get("selection_fingerprint") or "")
+                        )
+                    except (OSError, ValueError):
+                        brief_already_committed = False
+                if not brief_already_committed:
+                    if prev_manifest_bytes is not None:
+                        atomic_write_bytes(self.manifest_path, prev_manifest_bytes)
+                    elif os.path.isfile(self.manifest_path):
+                        try:
+                            os.unlink(self.manifest_path)
+                        except OSError:
+                            pass
+                raise
+            assert meta is not None
             return meta
 
 
@@ -852,6 +1018,7 @@ class CapabilityChecker:
         ]
         return {
             "ready": ready, "verified": verified, "preliminary": bool(skip_live_doctor),
+            "authoritative": not bool(skip_live_doctor),
             "source": src_res, "destination": dest_res, "checked_at": utc_now_iso(), "reasons": reasons,
         }
 
@@ -930,52 +1097,129 @@ class BaselineStore:
         return os.path.abspath(os.path.join(project_path, ".auto-refine", "baselines", filename))
 
     @classmethod
-    def collect_source_vcs_snapshot(cls, source_paths: list[str]) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+    def collect_source_vcs_snapshot(
+        cls, source_paths: list[str], *, staged_hashes: dict[str, str] | None = None
+    ) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
         """Cluster source paths by Git repository root, returning `(repos, standalone_files)`."""
         by_repo: dict[str, dict[str, Any]] = {}
         standalone: list[dict[str, str]] = []
+        seen_standalone: set[str] = set()
+
+        def _add_standalone(path_str: str, digest_str: str) -> None:
+            if path_str in seen_standalone:
+                return
+            seen_standalone.add(path_str)
+            standalone.append({"path": path_str, "sha256": digest_str})
+
+        dir_repo_cache: dict[str, tuple[str, str] | None] = {}
+        repo_commit_cache: dict[str, str | None] = {}
+
+        def _resolve_repo_for_dir(probe_dir: str | None) -> tuple[str, str] | None:
+            if not probe_dir:
+                return None
+            key = os.path.realpath(probe_dir) if os.path.exists(probe_dir) else os.path.abspath(probe_dir)
+            if key in dir_repo_cache:
+                return dir_repo_cache[key]
+            repo_root = _git_out(probe_dir, ["rev-parse", "--show-toplevel"])
+            if not repo_root:
+                dir_repo_cache[key] = None
+                return None
+            repo_real = os.path.realpath(repo_root)
+            if repo_real not in repo_commit_cache:
+                repo_commit_cache[repo_real] = _git_out(repo_real, ["rev-parse", "HEAD"])
+            commit = repo_commit_cache[repo_real]
+            res = (repo_real, commit) if commit else None
+            dir_repo_cache[key] = res
+            return res
+
+        def _get_or_init_repo_entry(repo_real: str, commit: str) -> dict[str, Any]:
+            entry = by_repo.get(repo_real)
+            if entry is None:
+                entry = {
+                    "root": repo_real,
+                    "remote": _git_out(repo_real, ["remote", "get-url", "origin"]) or "",
+                    "commit": commit,
+                    "dirty": False,
+                    "paths": [],
+                    "files": {},
+                }
+                by_repo[repo_real] = entry
+            return entry
+
+        def _finalize_repos() -> list[dict[str, Any]]:
+            repos = [by_repo[key] for key in sorted(by_repo)]
+            for repo in repos:
+                repo["paths"].sort()
+                repo_paths = repo["paths"]
+                # Batch path-scoped git status checks per repository instead of spawning git per file.
+                for idx in range(0, len(repo_paths), 200):
+                    chunk = repo_paths[idx:idx + 200]
+                    if chunk and (_git_out(repo["root"], ["status", "--porcelain", "--", *chunk]) or "").strip():
+                        repo["dirty"] = True
+                        break
+            return repos
+
+        if staged_hashes is not None:
+            for raw in source_paths:
+                if str(raw).startswith(("http://", "https://")):
+                    _add_standalone(str(raw), "")
+            for raw_staged, sdigest in sorted(staged_hashes.items()):
+                spath = os.path.abspath(str(raw_staged))
+                probe_dir = spath if os.path.isdir(spath) else nearest_existing_dir(os.path.dirname(spath))
+                resolved = _resolve_repo_for_dir(probe_dir)
+                if resolved is not None:
+                    repo_real, commit = resolved
+                    real_file = os.path.realpath(spath) if os.path.exists(spath) else os.path.join(
+                        os.path.realpath(os.path.dirname(spath)) if os.path.exists(os.path.dirname(spath)) else os.path.dirname(spath),
+                        os.path.basename(spath),
+                    )
+                    try:
+                        in_repo = os.path.commonpath([repo_real, real_file]) == repo_real
+                    except ValueError:
+                        in_repo = False
+                    if in_repo:
+                        rel_file = os.path.relpath(real_file, repo_real).replace(os.sep, "/")
+                        entry = _get_or_init_repo_entry(repo_real, commit)
+                        if rel_file not in entry["files"]:
+                            entry["paths"].append(rel_file)
+                        entry["files"][rel_file] = sdigest
+                        continue
+                _add_standalone(spath, sdigest)
+            return _finalize_repos(), standalone
 
         for raw in source_paths:
             if str(raw).startswith(("http://", "https://")):
-                standalone.append({"path": str(raw), "sha256": ""})
+                _add_standalone(str(raw), "")
                 continue
             abs_path = os.path.abspath(raw)
             if not os.path.exists(abs_path):
                 continue
 
             probe_dir = abs_path if os.path.isdir(abs_path) else os.path.dirname(abs_path)
-            repo_root = _git_out(probe_dir, ["rev-parse", "--show-toplevel"])
-            commit = _git_out(repo_root, ["rev-parse", "HEAD"]) if repo_root else None
+            resolved = _resolve_repo_for_dir(probe_dir)
 
-            if repo_root and commit:
-                repo_real = os.path.realpath(repo_root)
+            if resolved is not None:
+                repo_real, commit = resolved
                 real_src = os.path.realpath(abs_path)
                 rel_path = os.path.relpath(real_src, repo_real).replace(os.sep, "/")
-                entry = by_repo.setdefault(repo_real, {
-                    "root": repo_real, "remote": _git_out(repo_real, ["remote", "get-url", "origin"]) or "",
-                    "commit": commit, "dirty": False, "paths": [], "files": {},
-                })
+                entry = _get_or_init_repo_entry(repo_real, commit)
                 if rel_path not in entry["paths"]:
                     entry["paths"].append(rel_path)
-                    if (_git_out(repo_real, ["status", "--porcelain", "--", rel_path]) or "").strip():
-                        entry["dirty"] = True
                 entry["files"].update(_hash_files_under(real_src, repo_real))
             elif os.path.isfile(abs_path):
-                standalone.append({"path": abs_path, "sha256": sha256_file(abs_path)})
+                _add_standalone(abs_path, sha256_file(abs_path))
             else:
                 for rel, digest in sorted(_hash_files_under(abs_path, abs_path).items()):
-                    standalone.append({"path": os.path.join(abs_path, rel), "sha256": digest})
+                    _add_standalone(os.path.join(abs_path, rel), digest)
 
-        repos = [by_repo[key] for key in sorted(by_repo)]
-        for repo in repos:
-            repo["paths"].sort()
-        return repos, standalone
+        return _finalize_repos(), standalone
 
     def compute_incremental_scope(self, brief: dict[str, Any]) -> dict[str, Any]:
         """Compare current source and destination state against committed baseline via path-scoped `git diff`."""
         if not os.path.isfile(self.path):
             return {
-                "has_baseline": False, "baseline_path": self.path, "full_build_required": True,
+                "has_baseline": False, "baseline_completed": False, "baseline_updated_at": None,
+                "baseline_path": self.path, "full_build_required": True,
                 "source_changed": True, "destination_changed": False, "os_version_changed": False,
                 "changed_source_files": [], "changed_destination_files": [], "pending_items": [], "divergences": [],
             }
@@ -996,20 +1240,31 @@ class BaselineStore:
         if bool(src_base.get("self_reference")) != bool(curr_src.get("self_reference")):
             selection_changed = True
 
-        prev_paths = sorted(
+        prev_paths = [
             os.path.realpath(p) if not str(p).startswith(("http://", "https://")) and os.path.exists(str(p)) else str(p)
             for p in (src_base.get("paths") or []) if str(p).strip()
-        )
-        curr_paths = sorted(
+        ]
+        curr_paths = [
             os.path.realpath(p) if not str(p).startswith(("http://", "https://")) and os.path.exists(str(p)) else str(p)
             for p in (curr_src.get("paths") or []) if str(p).strip()
+        ]
+        if curr_paths != prev_paths:
+            selection_changed = True
+
+        prev_entry_rel = str(src_base.get("entry_rel") or "").strip()
+        curr_entry_path = str(curr_src.get("entry_path") or "").strip()
+        curr_locked_path = str(curr_src.get("locked_path") or "").strip()
+        curr_entry_rel = (
+            os.path.relpath(curr_entry_path, curr_locked_path).replace(os.sep, "/")
+            if (curr_entry_path and curr_locked_path)
+            else ""
         )
-        if prev_paths and curr_paths != prev_paths:
+        if prev_entry_rel != curr_entry_rel:
             selection_changed = True
 
         prev_locked_sha = str(src_base.get("sha256") or "").strip()
         curr_locked_sha = str(curr_src.get("sha256") or "").strip()
-        if prev_locked_sha and curr_locked_sha and prev_locked_sha != curr_locked_sha:
+        if prev_locked_sha != curr_locked_sha:
             selection_changed = True
 
         for repo in src_base.get("repos") or []:
@@ -1054,7 +1309,9 @@ class BaselineStore:
         prev_ver = str(dest_base.get("version") or "").strip()
         curr_ver = str(curr_dest.get("version") or "").strip()
         return {
-            "has_baseline": True, "baseline_path": self.path, "full_build_required": False,
+            "has_baseline": True, "baseline_completed": bool(baseline.get("completed", False)),
+            "baseline_updated_at": baseline.get("updated_at"),
+            "baseline_path": self.path, "full_build_required": False,
             "source_changed": bool(changed_source or selection_changed),
             "destination_changed": bool(changed_dest),
             "os_version_changed": bool(prev_ver and curr_ver and prev_ver != curr_ver),
@@ -1063,33 +1320,98 @@ class BaselineStore:
             "divergences": [d for d in (baseline.get("divergences") or []) if isinstance(d, dict)],
         }
 
-    def bank(
+    def prepare_bank(
         self, session_dir: str, brief: dict[str, Any], *, completed: bool,
-        watch_paths: list[str] | None = None,
+        watch_paths: list[str] | None = None, updated_at: str | None = None,
     ) -> dict[str, Any]:
-        """Write or update this baseline file (`self.path`) from the session's locked source provenance."""
+        """Validate source provenance and build the baseline payload in memory without mutating disk."""
         session_abs = os.path.abspath(session_dir)
         dest = brief.get("destination") or {}
         source = brief.get("source") or {}
         project_path = str(dest.get("project_path") or os.getcwd())
         target = str(dest.get("target") or dest.get("name") or "app")
         platform = str(dest.get("platform") or "default")
+
         prev = _load_optional_json(self.path)
 
         src_paths = [str(p) for p in (source.get("paths") or []) if str(p).strip()]
-        lock_manifest = _load_optional_json(os.path.join(session_abs, "source", "lock_manifest.json"), ignore_errors=True)
+        lock_manifest_path = os.path.join(session_abs, "source", "lock_manifest.json")
+        lock_manifest: dict[str, Any] = {}
+        if os.path.isfile(lock_manifest_path):
+            try:
+                lock_manifest = load_json(lock_manifest_path)
+            except (OSError, ValueError) as exc:
+                raise ValueError(f"Cannot bank baseline: corrupted lock_manifest.json at {lock_manifest_path}: {exc}") from exc
         locked_sha = str(lock_manifest.get("sha256") or source.get("sha256") or "").strip() or None
+        entry_rel: str | None = None
+
         if source.get("self_reference"):
             repos, standalone = [], []
-        elif (
-            isinstance(lock_manifest, dict)
-            and lock_manifest.get("sha256")
-            and isinstance(lock_manifest.get("vcs_repos"), list)
-            and isinstance(lock_manifest.get("vcs_standalone_files"), list)
-        ):
-            # Bank the exact provenance recorded when the source was locked, never mutable live files edited later.
-            repos = list(lock_manifest["vcs_repos"])
-            standalone = list(lock_manifest["vcs_standalone_files"])
+        elif os.path.isfile(lock_manifest_path):
+            if lock_manifest.get("invalidated") or not lock_manifest.get("sha256"):
+                raise ValueError(f"Cannot bank baseline: lock_manifest.json at {lock_manifest_path} is invalidated or missing sha256.")
+            brief_local = list(dict.fromkeys(
+                os.path.realpath(p) if os.path.exists(p) else os.path.abspath(p)
+                for p in src_paths if not p.startswith(("http://", "https://"))
+            ))
+            lock_local = list(dict.fromkeys(
+                os.path.realpath(str(p)) if os.path.exists(str(p)) else os.path.abspath(str(p))
+                for p in (lock_manifest.get("paths") or [])
+                if str(p).strip() and not str(p).startswith(("http://", "https://"))
+            ))
+            brief_sha = str(source.get("sha256") or "").strip()
+            lock_sha = str(lock_manifest.get("sha256") or "").strip()
+            brief_kind = str(source.get("kind") or "").strip()
+            lock_kind = str(lock_manifest.get("kind") or "").strip()
+            brief_entry_path = str(source.get("entry_path") or "").strip()
+            brief_locked_path = str(source.get("locked_path") or "").strip()
+            lock_locked_path = str(lock_manifest.get("locked_path") or "").strip()
+            lock_entry_path = str(lock_manifest.get("entry_path") or "").strip()
+            brief_entry_rel = (
+                os.path.relpath(brief_entry_path, brief_locked_path).replace(os.sep, "/")
+                if (brief_entry_path and brief_locked_path)
+                else None
+            )
+            lock_entry_rel = str(lock_manifest.get("entry_rel") or "").strip() or None
+            if (
+                brief_local != lock_local
+                or brief_sha != lock_sha
+                or (brief_kind and lock_kind and brief_kind != lock_kind)
+                or (brief_entry_rel and lock_entry_rel and brief_entry_rel != lock_entry_rel)
+            ):
+                raise ValueError(
+                    "Cannot bank baseline: brief.json source selection does not match source/lock_manifest.json. "
+                    "Re-lock source before banking baseline."
+                )
+            # Validate canonical entry_path and snapshot integrity so contradictory entry_path cannot be certified.
+            if not lock_locked_path or not os.path.isdir(lock_locked_path):
+                raise ValueError(
+                    f"Cannot bank baseline: locked snapshot directory does not exist at '{lock_locked_path}'."
+                )
+            expected_entry_abs = os.path.realpath(
+                os.path.join(lock_locked_path, lock_entry_rel) if lock_entry_rel else lock_locked_path
+            )
+            if not lock_entry_path or os.path.realpath(lock_entry_path) != expected_entry_abs:
+                raise ValueError(
+                    f"Cannot bank baseline: lock_manifest.json entry_path '{lock_entry_path}' contradicts "
+                    f"locked snapshot entry '{expected_entry_abs}'."
+                )
+            if brief_entry_path and os.path.realpath(brief_entry_path) != expected_entry_abs:
+                raise ValueError(
+                    f"Cannot bank baseline: brief.json entry_path '{brief_entry_path}' contradicts "
+                    f"locked snapshot entry '{expected_entry_abs}'."
+                )
+            if not SourceLocker._is_snapshot_dir_intact(lock_locked_path, lock_sha, entry_rel=lock_entry_rel):
+                raise ValueError(
+                    f"Cannot bank baseline: locked snapshot at '{lock_locked_path}' failed SHA-256 integrity check."
+                )
+            if isinstance(lock_manifest.get("vcs_repos"), list) and isinstance(lock_manifest.get("vcs_standalone_files"), list):
+                repos = list(lock_manifest["vcs_repos"])
+                standalone = list(lock_manifest["vcs_standalone_files"])
+            else:
+                repos, standalone = self.collect_source_vcs_snapshot(src_paths)
+            if lock_entry_rel:
+                entry_rel = lock_entry_rel
         else:
             repos, standalone = self.collect_source_vcs_snapshot(src_paths)
         dest_repo_root = _git_out(project_path, ["rev-parse", "--show-toplevel"]) if os.path.isdir(project_path) else None
@@ -1128,6 +1450,8 @@ class BaselineStore:
             }
             if locked_sha:
                 source_payload["sha256"] = locked_sha
+            if entry_rel:
+                source_payload["entry_rel"] = entry_rel
 
         dest_payload: dict[str, Any] = {
             "kind": "product", "name": str(dest.get("name") or target), "target": target,
@@ -1137,13 +1461,28 @@ class BaselineStore:
             dest_payload["version"] = str(dest["version"])
 
         payload: dict[str, Any] = {
-            "schema_version": BASELINE_SCHEMA_VERSION, "updated_at": utc_now_iso(),
+            "schema_version": BASELINE_SCHEMA_VERSION, "updated_at": updated_at or utc_now_iso(),
             "source": source_payload, "destination": dest_payload,
             "completed": bool(completed), "pending_items": pending_items,
             "divergences": list(prev.get("divergences") or []),
         }
-        _save_baseline_json(self.path, payload)
-        return {"baseline_path": self.path, **payload}
+        return payload
+
+    def commit_prepared_bank(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Atomically persist a pre-validated baseline payload."""
+        with locked_file(self.path):
+            _save_baseline_json(self.path, payload)
+            return {"baseline_path": self.path, **payload}
+
+    def bank(
+        self, session_dir: str, brief: dict[str, Any], *, completed: bool,
+        watch_paths: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Write or update this baseline file (`self.path`) from the session's locked source provenance."""
+        with locked_file(self.path):
+            payload = self.prepare_bank(session_dir, brief, completed=completed, watch_paths=watch_paths)
+            _save_baseline_json(self.path, payload)
+            return {"baseline_path": self.path, **payload}
 
     def record_divergence(
         self, *, divergence_id: str, summary: str, rationale: str = "", backport_suggestion: str = "",
@@ -1153,32 +1492,33 @@ class BaselineStore:
         if not summary.strip():
             raise ValueError("Divergence --summary must be non-empty.")
 
-        now = utc_now_iso()
-        data = _load_optional_json(self.path)
-        if not data:
-            data = {
-                "schema_version": BASELINE_SCHEMA_VERSION, "updated_at": now,
-                "source": {}, "destination": {}, "completed": False, "pending_items": [], "divergences": [],
+        with locked_file(self.path):
+            now = utc_now_iso()
+            data = _load_optional_json(self.path)
+            if not data:
+                data = {
+                    "schema_version": BASELINE_SCHEMA_VERSION, "updated_at": now,
+                    "source": {}, "destination": {}, "completed": False, "pending_items": [], "divergences": [],
+                }
+
+            divergences: list[dict[str, Any]] = data.setdefault("divergences", [])
+            entry: dict[str, Any] = {
+                "divergence_id": divergence_id.strip(), "summary": summary.strip(), "rationale": rationale.strip(),
+                "backport_suggestion": backport_suggestion.strip(), "edge_id": edge_id.strip(), "defect_id": defect_id.strip(),
+                "changed_files": [f.strip() for f in (changed_files or []) if f.strip()], "updated_at": now,
             }
+            for idx, existing in enumerate(divergences):
+                if isinstance(existing, dict) and existing.get("divergence_id") == entry["divergence_id"]:
+                    entry["created_at"] = existing.get("created_at") or now
+                    divergences[idx] = entry
+                    break
+            else:
+                entry["created_at"] = now
+                divergences.append(entry)
 
-        divergences: list[dict[str, Any]] = data.setdefault("divergences", [])
-        entry: dict[str, Any] = {
-            "divergence_id": divergence_id.strip(), "summary": summary.strip(), "rationale": rationale.strip(),
-            "backport_suggestion": backport_suggestion.strip(), "edge_id": edge_id.strip(), "defect_id": defect_id.strip(),
-            "changed_files": [f.strip() for f in (changed_files or []) if f.strip()], "updated_at": now,
-        }
-        for idx, existing in enumerate(divergences):
-            if isinstance(existing, dict) and existing.get("divergence_id") == entry["divergence_id"]:
-                entry["created_at"] = existing.get("created_at") or now
-                divergences[idx] = entry
-                break
-        else:
-            entry["created_at"] = now
-            divergences.append(entry)
-
-        data["updated_at"] = now
-        _save_baseline_json(self.path, data)
-        return entry
+            data["updated_at"] = now
+            _save_baseline_json(self.path, data)
+            return entry
 
 
 # ---------------------------------------------------------------------------
@@ -1671,15 +2011,72 @@ class SessionPacer:
 
         raise ValueError(f"Unsupported mode: {mode}")
 
+    @classmethod
+    def inspect_artifacts_from_snapshot(
+        cls, *, brief: dict[str, Any] | None, behaviors_doc: dict[str, Any] | None, defects_list: list[dict[str, Any]] | None
+    ) -> dict[str, Any]:
+        """Derive artifact summary strictly from already-snapshotted in-memory documents."""
+        if isinstance(brief, dict):
+            caps = brief.get("capabilities")
+            if isinstance(caps, dict) and caps.get("ready") is False:
+                reasons = "; ".join(str(r) for r in (caps.get("reasons") or [])) or "capability check failed"
+                raise SessionIntegrityError(f"Capture capability gate failed: {reasons}")
+        beh_summary = summarize_behaviors_data(behaviors_doc) if behaviors_doc is not None else None
+        def_summary = summarize_defects_data(defects_list) if defects_list is not None else None
+        source = (brief or {}).get("source") or {}
+        is_paired = bool(brief and not source.get("self_reference", False) and source.get("kind") == "prototype")
+        return {
+            "brief": brief,
+            "is_paired": is_paired,
+            "beh_summary": beh_summary,
+            "def_summary": def_summary,
+            "has_source_tracking": bool(is_paired or (beh_summary and beh_summary.get("total", 0) > 0)),
+            "map_edge_summary": None,
+        }
+
     def _apply_completion_gate(
-        self, *, action: str, reason: str, recommended_wave_size: int, mode: str, wave_size: int
+        self, *, action: str, reason: str, recommended_wave_size: int, mode: str, wave_size: int,
+        preloaded_artifacts: dict[str, Any] | None = None,
     ) -> tuple[str, str, int, dict[str, Any]]:
-        if not self.session_dir:
+        if not self.session_dir and preloaded_artifacts is None:
             return (action, reason, recommended_wave_size, {})
 
-        artifacts = self.inspect_artifacts(self.session_dir)
+        artifacts = preloaded_artifacts if preloaded_artifacts is not None else self.inspect_artifacts(self.session_dir or "")
         beh, df, is_paired = artifacts["beh_summary"], artifacts["def_summary"], artifacts["is_paired"]
         allow_zero = bool(self.state.get("incremental_zero_behavior_delta"))
+        if allow_zero and isinstance(artifacts.get("brief"), dict):
+            brief_obj = artifacts["brief"]
+            qualifying = self.state.get("incremental_zero_behavior_qualifying")
+            if not isinstance(qualifying, dict) or not str(qualifying.get("selection_fingerprint") or "").strip():
+                allow_zero = False
+            else:
+                cur_src = brief_obj.get("source") or {}
+                cur_fp = cur_src.get("selection_fingerprint") or SourceLocker.selection_fingerprint(
+                    kind=str(cur_src.get("kind") or "prototype"),
+                    self_reference=bool(cur_src.get("self_reference", False)),
+                    paths=[str(p) for p in (cur_src.get("paths") or []) if str(p).strip()],
+                )
+                if cur_fp != qualifying.get("selection_fingerprint"):
+                    allow_zero = False
+                qual_sha = str(qualifying.get("source_sha256") or "").strip()
+                cur_sha = str(cur_src.get("sha256") or "").strip()
+                if qual_sha != cur_sha:
+                    allow_zero = False
+            dest = brief_obj.get("destination") or {}
+            proj = str(dest.get("project_path") or "")
+            tgt = str(dest.get("target") or dest.get("name") or "")
+            plat = str(dest.get("platform") or "")
+            if allow_zero and proj and tgt and plat:
+                b_path = resolve_baseline_path(proj, tgt, plat)
+                inc = compute_incremental_scope(b_path, brief_obj)
+                has_pending_beh = any(item.get("kind") == "behavior" for item in inc["pending_items"])
+                if not (
+                    inc["has_baseline"]
+                    and inc.get("baseline_completed")
+                    and not inc["source_changed"]
+                    and not has_pending_beh
+                ):
+                    allow_zero = False
         open_defects = int((df or {}).get("open_count") or 0)
         has_source = bool(artifacts["has_source_tracking"])
 
@@ -1718,7 +2115,10 @@ class SessionPacer:
             extra["missing_behaviors"] = beh["missing_behaviors"]
         return (action, reason, recommended_wave_size, extra)
 
-    def evaluate(self, *, now_override: str | None = None, for_wave: bool = False) -> dict[str, Any]:
+    def evaluate(
+        self, *, now_override: str | None = None, for_wave: bool = False,
+        preloaded_artifacts: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         """Evaluate stop policy, deadline budget, capability gates, and behavior completion."""
         tz, now = _state_tz_now(self.state, now_override)
         now_utc = now.astimezone(dt.timezone.utc)
@@ -1744,6 +2144,7 @@ class SessionPacer:
         )
         action, reason, rec_wave, extra = self._apply_completion_gate(
             action=action, reason=reason, recommended_wave_size=rec_wave, mode=mode, wave_size=wave_size,
+            preloaded_artifacts=preloaded_artifacts,
         )
         if not for_wave and action == "continue":
             rec_wave = 1
@@ -1758,9 +2159,31 @@ class SessionPacer:
         }
 
     @classmethod
-    def evaluate_completion(cls, session_dir: str, now_override: str | None = None) -> dict[str, Any]:
+    def evaluate_completion(
+        cls, session_dir: str, now_override: str | None = None,
+        *, state_doc: dict[str, Any] | None = None, brief_doc: dict[str, Any] | None = None,
+        behaviors_doc: dict[str, Any] | None = None, defects_list: list[dict[str, Any]] | None = None,
+        use_snapshot: bool = False,
+    ) -> dict[str, Any]:
         """Evaluate session completion status for report rendering and finalizers."""
         s_abs = os.path.abspath(session_dir)
+        if use_snapshot:
+            preloaded = cls.inspect_artifacts_from_snapshot(
+                brief=brief_doc, behaviors_doc=behaviors_doc, defects_list=defects_list
+            )
+            if state_doc:
+                ev = cls(state_doc, session_dir=s_abs).evaluate(
+                    now_override=now_override, for_wave=True, preloaded_artifacts=preloaded
+                )
+                status = ev.get("completion_status") or ("complete" if ev["action"] == "wrap_up" else "in_progress")
+                return {"completion_status": status, "evaluation": ev}
+            beh, df = preloaded["beh_summary"], preloaded["def_summary"]
+            if preloaded["is_paired"] and (not beh or beh.get("total", 0) == 0):
+                return {"completion_status": "in_progress", "evaluation": None}
+            if (beh and not beh["all_implemented"]) or (df and int(df.get("open_count") or 0) > 0):
+                return {"completion_status": "incomplete", "evaluation": None}
+            return {"completion_status": "complete", "evaluation": None}
+
         state_path = os.path.join(s_abs, "state.json")
         if os.path.isfile(state_path):
             ev = cls(load_json(state_path), session_dir=s_abs).evaluate(now_override=now_override, for_wave=True)
@@ -1829,7 +2252,7 @@ class SessionController:
 
     @classmethod
     def bootstrap(cls, args: argparse.Namespace) -> dict[str, Any]:
-        cls.validate_policy_args(args)
+        _tz, now = cls.validate_policy_args(args)
         raw_src = getattr(args, "source_path", None) or []
         src_paths = [raw_src] if isinstance(raw_src, str) else [str(p) for p in raw_src if str(p).strip()]
         for sp in src_paths:
@@ -1851,17 +2274,25 @@ class SessionController:
         devices = cfg.get("target_devices") or []
         device = args.device.strip() or (str(devices[0]) if isinstance(devices, list) and devices else "")
 
-        base_session_id = format_session_id(args.task, product, platform, args.tz)
-        session_id, session_dir = reserve_new_session_dir(args.runs_root, base_session_id)
+        base_session_id = format_session_id(args.task, product, platform, args.tz, now=now)
+        session_id, session_dir = reserve_new_session_dir(args.runs_root, base_session_id, bootstrap_marker=True)
         created_session_dir = session_dir
+        bootstrap_marker = os.path.join(session_dir, ".bootstrapping")
         state_path = os.path.join(session_dir, "state.json")
+        owned_run_name: str | None = None
+        owned_bootstrap_entries = {
+            ".bootstrapping", "state.json", "state.json.lock", "exploration_map.json", "exploration_map.json.lock",
+            "defects.json", "defects.json.lock", "brief.json", "brief.json.lock", "manifest.json", "source",
+        }
 
         try:
             manifest = allocate_session_and_run(
                 runs_root=args.runs_root, task=args.task, product=product,
                 platform=platform, tz_name=args.tz, session_id=session_id,
-                session_dir=session_dir, device=device,
+                session_dir=session_dir, device=device, allow_bootstrapping=True,
             )
+            owned_run_name = os.path.basename(os.path.abspath(manifest["run_dir"]))
+            owned_bootstrap_entries.add(owned_run_name)
             state, now = cls.build_initial_state(args, state_path, allow_pending_config=allow_pending)
             ensure_auto_refine_gitignore(state_path)
 
@@ -1889,8 +2320,23 @@ class SessionController:
             baseline_path = resolve_baseline_path(project_path, target_name, platform)
             inc_scope = compute_incremental_scope(baseline_path, brief_obj)
             has_pending_beh = any(item.get("kind") == "behavior" for item in inc_scope["pending_items"])
-            if inc_scope["has_baseline"] and not inc_scope["source_changed"] and not has_pending_beh:
+            if (
+                inc_scope["has_baseline"]
+                and inc_scope.get("baseline_completed")
+                and not inc_scope["source_changed"]
+                and not has_pending_beh
+            ):
+                src_block = brief_obj.get("source") or {}
                 state["incremental_zero_behavior_delta"] = True
+                state["incremental_zero_behavior_qualifying"] = {
+                    "selection_fingerprint": SourceLocker.selection_fingerprint(
+                        kind=str(src_block.get("kind") or "prototype"),
+                        self_reference=bool(src_block.get("self_reference", False)),
+                        paths=[str(p) for p in (src_block.get("paths") or []) if str(p).strip()],
+                    ),
+                    "source_sha256": src_block.get("sha256"),
+                    "baseline_updated_at": inc_scope.get("baseline_updated_at"),
+                }
 
             save_json(state_path, state)
             baseline_ref = (
@@ -1898,9 +2344,26 @@ class SessionController:
                 if os.path.isdir(project_path) else baseline_path
             )
             manifest_payload = write_session_manifest(session_dir, baseline_ref=baseline_ref)
+            with session_admission_lock(session_dir):
+                if os.path.exists(bootstrap_marker):
+                    os.unlink(bootstrap_marker)
         except BaseException:
-            if created_session_dir and os.path.exists(created_session_dir):
-                shutil.rmtree(created_session_dir, ignore_errors=True)
+            if created_session_dir and os.path.isdir(created_session_dir):
+                with session_admission_lock(created_session_dir):
+                    for name in owned_bootstrap_entries:
+                        target = os.path.join(created_session_dir, name)
+                        if os.path.isdir(target) and not os.path.islink(target):
+                            shutil.rmtree(target, ignore_errors=True)
+                        elif os.path.lexists(target):
+                            try:
+                                os.unlink(target)
+                            except OSError:
+                                pass
+                    # Remove session_dir ONLY if completely empty (POSIX rmdir refuses ENOTEMPTY if any foreign entry exists).
+                    try:
+                        os.rmdir(created_session_dir)
+                    except OSError:
+                        pass
             raise
 
         ActiveSessionPointer.write(state_path, now.isoformat())
@@ -2489,14 +2952,24 @@ def _brief_cmd_lock_source(args: argparse.Namespace) -> int:
     if not src_paths:
         raise ValueError("--source-path is required (or pass --self-reference for product refinement).")
 
+    lock_targets = src_paths
+    explicit_urls: list[str] = []
+    if not self_ref:
+        explicit_urls = [str(p) for p in src_paths if str(p).startswith(("http://", "https://"))]
+        local_paths = [p for p in src_paths if not str(p).startswith(("http://", "https://"))]
+        if not local_paths:
+            raise ValueError("No local --source-path to lock (only remote URLs provided).")
+        lock_targets = local_paths
+
     kind = args.kind or ((brief or {}).get("source") or {}).get("kind") or ("product" if self_ref else "prototype")
     meta = SourceLocker(session_dir).lock_and_update_brief(
-        src_paths,
+        lock_targets,
         brief_path=brief_path,
         kind=str(kind),
         self_reference=self_ref,
         git_commit=args.git_commit,
         force=args.force,
+        extra_remote_urls=explicit_urls,
     )
     write_session_manifest(session_dir)
     print(json.dumps(meta, indent=2))
@@ -2544,7 +3017,25 @@ def _brief_cmd_check_capabilities(args: argparse.Namespace) -> int:
         source_driver=args.source_driver,
         destination_driver=args.destination_driver,
     )
-    store.merge_capabilities(expected_sig, res)
+    updated_brief = store.merge_capabilities(expected_sig, res)
+    merged_caps = updated_brief.get("capabilities") if isinstance(updated_brief.get("capabilities"), dict) else {}
+    superseded_by_authoritative = (
+        bool(res.get("preliminary", False))
+        and bool(merged_caps)
+        and not bool(merged_caps.get("preliminary", False))
+    )
+    if SessionBrief._capability_input_signature(updated_brief) != expected_sig or superseded_by_authoritative:
+        stale_payload = {
+            **res,
+            "stale": True,
+            "error": (
+                "Preliminary capability probe was superseded by an authoritative verified check."
+                if superseded_by_authoritative
+                else "brief.json changed while capability check was running; re-run check-capabilities."
+            ),
+        }
+        print(json.dumps(stale_payload, indent=2), file=sys.stderr)
+        return 2
     print(json.dumps(res, indent=2))
     return 0 if res["ready"] else 2
 
@@ -2733,6 +3224,11 @@ def cli_main(argv: list[str] | None = None, *, finalize_handler: Any = None) -> 
     except SessionIntegrityError as exc:
         print(json.dumps({"valid": False, "error": str(exc)}, indent=2), file=sys.stderr)
         return 2
+    except SystemExit as exc:
+        if isinstance(exc.code, str):
+            print(f"Error: {exc.code}", file=sys.stderr)
+            return 2
+        raise
     except (ValueError, FileNotFoundError, KeyError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
