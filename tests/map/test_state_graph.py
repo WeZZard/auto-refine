@@ -1,4 +1,4 @@
-"""Unit tests for `exploration_map.json` v2 permanent virtual `entry` state graph."""
+"""Unit tests for `exploration_map.json` v3 permanent virtual `entry` state graph and embedded behaviors."""
 
 from __future__ import annotations
 
@@ -13,7 +13,6 @@ from _autorefine.exploration_map import (
     record_edge_capture,
     set_edge_status,
     summarize_map,
-    sync_edge_status_from_behaviors,
     upsert_edge,
     upsert_node,
     validate_map,
@@ -140,7 +139,7 @@ class ExplorationStateGraphTests(unittest.TestCase):
         res = delete_edge(self.map_path, "e0", prune_orphan_nodes=True)
         self.assertEqual(res["remaining_nodes"], 0)
 
-    def test_sync_edge_status_from_behaviors(self) -> None:
+    def test_reconciling_embedded_behavior_updates_edge_status_atomically(self) -> None:
         init_exploration_map(self.map_path)
         upsert_node(self.map_path, node_id="s0", screen="home")
         upsert_edge(self.map_path, edge_id="e1", kind="launch", from_node="entry", to_node="s0")
@@ -156,10 +155,9 @@ class ExplorationStateGraphTests(unittest.TestCase):
             judge2_note="Verified in app_00.png.",
             map_path=self.map_path,
         )
-        sync_edge_status_from_behaviors(self.map_path, self.sb.behaviors_path(self.sdir), "e1")
         edge = read_json(self.map_path)["edges"][0]
         self.assertEqual(edge["status"], "passed")
-        self.assertIn("b1", edge["behavior_ids"])
+        self.assertEqual([b["behavior_id"] for b in edge["behaviors"]], ["b1"])
 
     def test_upsert_edge_preserves_omitted_captures_and_clears_explicit_empty_captures(self) -> None:
         init_exploration_map(self.map_path)

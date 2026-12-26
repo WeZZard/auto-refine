@@ -1,4 +1,4 @@
-"""Exploration state graph v2 schema, mutations, validation, and summary (Layer 2)."""
+"""Exploration state graph v3 schema, embedded edge behaviors, validation, and summary (Layer 2)."""
 
 from __future__ import annotations
 
@@ -10,15 +10,17 @@ import sys
 from collections import deque
 from typing import Any
 
-from _autorefine.primitives import load_json, locked_file, save_json, utc_now_iso, validate_slug
-from _autorefine.ledgers import load_defects, summarize_defects
+from _autorefine.primitives import load_json, locked_file, save_json, sha256_text, utc_now_iso, validate_slug
+from _autorefine.ledgers import PlainTextValidator, load_defects, summarize_defects, validate_and_hash_frames
 
-MAP_SCHEMA_VERSION = 2
+MAP_SCHEMA_VERSION = 3
 ENTRY_NODE_ID = "entry"
 VALID_NODE_KINDS = ("entry", "state")
 VALID_EDGE_KINDS = ("launch", "ui_action", "environment_change", "dataset_change")
 VALID_EDGE_STATUSES = ("pending", "in_progress", "passed", "deferred", "skipped")
 VALID_SURFACE_KINDS = ("accessibility", "responder_chain", "keyboard", "menu", "gesture", "dom", "runtime")
+VALID_BEHAVIOR_STATUSES = ("pending", "under_review", "implemented", "missing", "unresolved")
+CLI_MUTABLE_BEHAVIOR_STATUSES = ("pending", "missing", "unresolved")
 SCREEN_ID_RE = re.compile(r"^[a-z][a-z0-9_-]*$")
 _CAPTURE_SLOTS = ("source_capture", "initial_capture", "final_capture")
 _UNSET: Any = object()
@@ -70,21 +72,44 @@ def _validate_slug_unique(item: Any, field: str, seen: Any, dup_label: str, erro
     return slug_id
 
 
-def _load_session_ledgers(
-    map_path: str, behaviors_path: str | None = None, defects_path: str | None = None,
-) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
+def _load_session_defects(map_path: str, defects_path: str | None = None) -> list[dict[str, Any]]:
     session_dir = os.path.dirname(os.path.abspath(map_path))
-    resolved_beh_path = behaviors_path or os.path.join(session_dir, "behaviors.json")
     resolved_def_path = defects_path or os.path.join(session_dir, "defects.json")
+    return load_defects(resolved_def_path) if os.path.isfile(resolved_def_path) else []
 
-    beh_idx: dict[str, dict[str, Any]] = {}
-    if os.path.isfile(resolved_beh_path):
-        for behavior in load_json(resolved_beh_path).get("behaviors") or []:
-            if isinstance(behavior, dict) and behavior.get("behavior_id"):
-                beh_idx[str(behavior["behavior_id"])] = behavior
 
-    defects = load_defects(resolved_def_path) if os.path.isfile(resolved_def_path) else []
-    return beh_idx, defects
+def _open_defects_by_edge(defects_list: list[dict[str, Any]] | None) -> dict[str, list[str]]:
+    by_edge: dict[str, list[str]] = {}
+    for defect in defects_list or []:
+        if isinstance(defect, dict) and str(defect.get("status") or "open").lower() == "open":
+            defect_id = str(defect.get("defect_id") or "<unknown>")
+            for eid in defect.get("edge_ids") or []:
+                by_edge.setdefault(str(eid), []).append(defect_id)
+    return by_edge
+
+
+def _node_context_for_edge(node_map: dict[str, dict[str, Any]], edge: dict[str, Any]) -> tuple[dict[str, Any], str | None]:
+    to_node = node_map.get(str(edge.get("to") or ""))
+    from_node = node_map.get(str(edge.get("from") or ""))
+    ref_node = to_node if (isinstance(to_node, dict) and to_node.get("kind") != "entry") else from_node
+    if not isinstance(ref_node, dict) or ref_node.get("kind") == "entry":
+        return {}, None
+    env = dict(ref_node.get("environment") or {}) if isinstance(ref_node.get("environment"), dict) else {}
+    raw_ds = ref_node.get("dataset_id")
+    ds_id = (str(raw_ds).strip() if raw_ds is not None else "") or None
+    return env, ds_id
+
+
+def _enrich_behavior(
+    beh: dict[str, Any], edge: dict[str, Any], node_map: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    env, ds_id = _node_context_for_edge(node_map, edge)
+    return {
+        **beh,
+        "edge_id": str(edge.get("id") or ""),
+        "environment": env,
+        "dataset_id": ds_id,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -152,7 +177,7 @@ class CaptureRef:
 
 
 class ExplorationMap:
-    """Manages `exploration_map.json` v2 schema mutations, graph reachability, and coverage summaries."""
+    """Manages `exploration_map.json` v3 schema mutations, embedded behaviors, validation, and summaries."""
 
     def __init__(self, path: str) -> None:
         self.path = os.path.abspath(path)
@@ -184,19 +209,6 @@ class ExplorationMap:
         return {"kind": kind, "target": target}
 
     @classmethod
-    def clean_behavior_ids(cls, raw_ids: list[str] | None) -> list[str]:
-        """Validate and deduplicate behavior IDs attached to an edge."""
-        out: list[str] = []
-        for raw in raw_ids or []:
-            text = str(raw or "").strip()
-            if not text:
-                continue
-            bid = validate_slug(text, "behavior_ids")
-            if bid not in out:
-                out.append(bid)
-        return out
-
-    @classmethod
     def find_node(cls, data: dict[str, Any], node_id: str) -> dict[str, Any]:
         """Locate a node by `id` or raise KeyError."""
         return _find_by_id(data.get("nodes"), node_id, "node")
@@ -205,6 +217,59 @@ class ExplorationMap:
     def find_edge(cls, data: dict[str, Any], edge_id: str) -> dict[str, Any]:
         """Locate an edge by `id` or raise KeyError."""
         return _find_by_id(data.get("edges"), edge_id, "edge")
+
+    @classmethod
+    def find_behavior(cls, data: dict[str, Any], behavior_id: str) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Locate an embedded behavior by `behavior_id` across all edges, returning `(edge, behavior)`."""
+        for edge in data.get("edges") or []:
+            if not isinstance(edge, dict):
+                continue
+            for beh in edge.get("behaviors") or []:
+                if isinstance(beh, dict) and beh.get("behavior_id") == behavior_id:
+                    return edge, beh
+        raise KeyError(f"Unknown behavior_id '{behavior_id}' in exploration_map.json")
+
+    @classmethod
+    def iter_behaviors(cls, data: dict[str, Any] | None) -> list[dict[str, Any]]:
+        """Flatten embedded edge behaviors with derived `edge_id`, `environment`, and `dataset_id`."""
+        if not isinstance(data, dict):
+            return []
+        node_map = {
+            str(n.get("id")): n
+            for n in (data.get("nodes") or [])
+            if isinstance(n, dict) and n.get("id")
+        }
+        out: list[dict[str, Any]] = []
+        edges = data.get("edges")
+        if edges is None:
+            return out
+        if not isinstance(edges, list):
+            raise ValueError("Malformed exploration_map.json: 'edges' must be a list.")
+        for edge in edges:
+            if not isinstance(edge, dict):
+                continue
+            raw_behs = edge.get("behaviors")
+            if raw_behs is None:
+                continue
+            if not isinstance(raw_behs, list):
+                raise ValueError(f"Malformed edge '{edge.get('id')}': 'behaviors' must be a list.")
+            for beh in raw_behs:
+                if not isinstance(beh, dict):
+                    raise ValueError(f"Malformed behavior entry on edge '{edge.get('id')}': expected object.")
+                out.append(_enrich_behavior(beh, edge, node_map))
+        return out
+
+    @staticmethod
+    def observation_fingerprint(beh: dict[str, Any]) -> str:
+        """Compute deterministic fingerprint of a behavior's current blind app observation."""
+        obs = beh.get("app_observation")
+        if not isinstance(obs, dict):
+            return ""
+        payload = {
+            "then_app": str(obs.get("then_app") or "").strip(),
+            "frame_sha256s": [str(h) for h in (obs.get("frame_sha256s") or [])],
+        }
+        return sha256_text(json.dumps(payload, sort_keys=True))
 
     @classmethod
     def reachable_from_entry(cls, data: dict[str, Any], *, exclude_edge_id: str | None = None) -> set[str]:
@@ -229,6 +294,34 @@ class ExplorationMap:
                     visited.add(nxt)
                     queue.append(nxt)
         return visited
+
+    @classmethod
+    def _reconcile_edge_status(
+        cls, edge: dict[str, Any], open_defect_edges: dict[str, list[str]],
+        *, promote: bool, behavior_removed: bool = False,
+    ) -> None:
+        behaviors = [b for b in (edge.get("behaviors") or []) if isinstance(b, dict)]
+        if not behaviors:
+            if behavior_removed and edge.get("status") == "passed":
+                edge["status"] = "pending"
+            return
+
+        eid = str(edge.get("id") or "")
+        statuses = {str(b.get("status") or "pending").lower() for b in behaviors}
+        has_open_defect = eid in open_defect_edges
+
+        if statuses == {"implemented"} and not has_open_defect:
+            if promote:
+                edge["status"] = "passed"
+            return
+
+        if promote:
+            if statuses & {"missing", "unresolved", "under_review"}:
+                edge["status"] = "in_progress"
+            else:
+                edge["status"] = "pending"
+        elif edge.get("status") == "passed":
+            edge["status"] = "pending"
 
     @classmethod
     def _validate_nodes(
@@ -279,22 +372,16 @@ class ExplorationMap:
     @classmethod
     def _validate_edges(
         cls, edges_raw: Any, node_map: dict[str, dict[str, Any]],
-        behaviors_index: dict[str, dict[str, Any]] | None,
         defects_list: list[dict[str, Any]] | None, errors: list[str],
     ) -> set[str]:
         if not isinstance(edges_raw, list):
             errors.append("'edges' must be a list.")
             return set()
 
-        open_defects_by_edge: dict[str, list[str]] = {}
-        for defect in defects_list or []:
-            if isinstance(defect, dict) and str(defect.get("status") or "open").lower() == "open":
-                defect_id = str(defect.get("defect_id") or "<unknown>")
-                for eid in defect.get("edge_ids") or []:
-                    open_defects_by_edge.setdefault(str(eid), []).append(defect_id)
-
+        open_defects_by_edge = _open_defects_by_edge(defects_list)
         edge_ids: set[str] = set()
-        beh_idx = behaviors_index or {}
+        seen_behavior_ids: set[str] = set()
+
         for idx, edge in enumerate(edges_raw):
             eid = _validate_slug_unique(edge, f"edges[{idx}].id", edge_ids, "edge id", errors)
             if eid is None:
@@ -315,27 +402,54 @@ class ExplorationMap:
                     errors.append(f"Edge '{eid}' references unknown '{role}' node '{nid}'.")
             errors.extend(_edge_invariant_errors(eid, kind, from_node, to_node, edge.get("delta"), edge.get("dataset_id")))
 
+            raw_behaviors = edge.get("behaviors")
+            edge_behaviors: list[dict[str, Any]] = []
+            if raw_behaviors is not None:
+                if not isinstance(raw_behaviors, list):
+                    errors.append(f"Edge '{eid}': 'behaviors' must be a list.")
+                else:
+                    for b_idx, beh in enumerate(raw_behaviors):
+                        if not isinstance(beh, dict):
+                            errors.append(f"Edge '{eid}': behaviors[{b_idx}] must be an object.")
+                            continue
+                        try:
+                            bid = validate_slug(str(beh.get("behavior_id") or "").strip(), f"edges[{eid}].behaviors[{b_idx}].behavior_id")
+                        except ValueError as exc:
+                            errors.append(str(exc))
+                            continue
+                        if bid in seen_behavior_ids:
+                            errors.append(f"Duplicate behavior_id '{bid}' across exploration_map.json edges.")
+                            continue
+                        seen_behavior_ids.add(bid)
+                        b_status = str(beh.get("status") or "pending").strip().lower()
+                        if b_status not in VALID_BEHAVIOR_STATUSES:
+                            errors.append(
+                                f"Edge '{eid}' behavior '{bid}' has invalid status {b_status!r}; "
+                                f"expected one of {VALID_BEHAVIOR_STATUSES}."
+                            )
+                        edge_behaviors.append(beh)
+
             if status == "passed":
                 if eid in open_defects_by_edge:
                     errors.append(
                         f"Edge '{eid}' cannot have status='passed' while open defects reference it: "
                         f"{open_defects_by_edge[eid]}."
                     )
-                for bid in edge.get("behavior_ids") or []:
-                    behavior_obj = beh_idx.get(str(bid))
-                    if behavior_obj is not None and str(behavior_obj.get("status") or "pending") != "implemented":
+                for beh in edge_behaviors:
+                    bid = str(beh.get("behavior_id") or "")
+                    b_status = str(beh.get("status") or "pending").strip().lower()
+                    if b_status != "implemented":
                         errors.append(
                             f"Edge '{eid}' cannot have status='passed' while behavior '{bid}' "
-                            f"has status='{behavior_obj.get('status')}'."
+                            f"has status='{b_status}'."
                         )
         return edge_ids
 
     @classmethod
     def validate_data(
-        cls, data: dict[str, Any], *, behaviors_index: dict[str, dict[str, Any]] | None = None,
-        defects_list: list[dict[str, Any]] | None = None,
+        cls, data: dict[str, Any], *, defects_list: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
-        """Validate `exploration_map.json` v2 invariants and single-root reachability from `entry`."""
+        """Validate `exploration_map.json` v3 invariants, embedded behaviors, and single-root reachability."""
         errors: list[str] = []
         version = data.get("schema_version")
         if version != MAP_SCHEMA_VERSION:
@@ -345,7 +459,7 @@ class ExplorationMap:
             errors.append(f"Expected entry_node_id={ENTRY_NODE_ID!r}, got {entry_id!r}.")
 
         node_ids, node_map, screens, has_entry = cls._validate_nodes(data.get("nodes"), errors)
-        edge_ids = cls._validate_edges(data.get("edges"), node_map, behaviors_index, defects_list, errors)
+        edge_ids = cls._validate_edges(data.get("edges"), node_map, defects_list, errors)
 
         reachable = cls.reachable_from_entry(data) if has_entry else set()
         state_node_ids = [nid for nid in node_ids if nid != ENTRY_NODE_ID]
@@ -366,7 +480,7 @@ class ExplorationMap:
         return load_json(self.path)
 
     def save(self, payload: dict[str, Any]) -> None:
-        """Atomically write an `exploration_map.json` v2 payload under the map transaction lock."""
+        """Atomically write an `exploration_map.json` v3 payload under the map transaction lock."""
         with locked_file(self.path):
             payload["schema_version"] = MAP_SCHEMA_VERSION
             payload["entry_node_id"] = ENTRY_NODE_ID
@@ -374,7 +488,7 @@ class ExplorationMap:
             save_json(self.path, payload)
 
     def init(self, *, force: bool = False) -> dict[str, Any]:
-        """Initialize `<session_dir>/exploration_map.json` v2 with the permanent virtual `entry` node."""
+        """Initialize `<session_dir>/exploration_map.json` v3 with the permanent virtual `entry` node."""
         with locked_file(self.path):
             now = utc_now_iso()
             payload = self.load() if (os.path.isfile(self.path) and not force) else {"created_at": now, "nodes": [], "edges": []}
@@ -444,10 +558,10 @@ class ExplorationMap:
     def upsert_edge(
         self, *, edge_id: str, kind: str, from_node: str, to_node: str, action: str | None = None,
         surface: dict[str, str] | None = None, delta: dict[str, Any] | None = None,
-        dataset_id: str | None = None, behavior_ids: list[str] | None = None, status: str = "pending",
+        dataset_id: str | None = None, status: str = "pending",
         source_capture: Any = _UNSET, initial_capture: Any = _UNSET, final_capture: Any = _UNSET,
     ) -> dict[str, Any]:
-        """Create or update a typed edge in `exploration_map.json` v2."""
+        """Create or update a typed edge in `exploration_map.json` v3."""
         eid = validate_slug(edge_id, "edge_id")
         if kind not in VALID_EDGE_KINDS:
             raise ValueError(f"Invalid edge kind '{kind}'; expected one of {VALID_EDGE_KINDS}")
@@ -471,8 +585,10 @@ class ExplorationMap:
             edges: list[dict[str, Any]] = data.setdefault("edges", [])
             entry = next((edge for edge in edges if isinstance(edge, dict) and edge.get("id") == eid), None)
             if entry is None:
-                entry = {"id": eid, "behavior_ids": []}
+                entry = {"id": eid, "behaviors": []}
                 edges.append(entry)
+            else:
+                entry.setdefault("behaviors", [])
 
             entry.update({"kind": kind, "from": u, "to": v, "status": status})
 
@@ -491,8 +607,6 @@ class ExplorationMap:
                     entry["surface"] = normalized_surface
             if delta is not None:
                 entry["delta"] = dict(delta)
-            if behavior_ids is not None:
-                entry["behavior_ids"] = self.clean_behavior_ids(behavior_ids)
 
             captures = (
                 ("source_capture", source_capture),
@@ -527,7 +641,7 @@ class ExplorationMap:
             return edge
 
     def set_edge_status(self, edge_id: str, status: str) -> dict[str, Any]:
-        """Update an edge's status after verifying preconditions against sibling behaviors and defects."""
+        """Update an edge's status after verifying preconditions against embedded behaviors and defects."""
         if status not in VALID_EDGE_STATUSES:
             raise ValueError(f"Invalid edge status '{status}'; expected one of {VALID_EDGE_STATUSES}")
 
@@ -536,8 +650,8 @@ class ExplorationMap:
             edge = self.find_edge(candidate, edge_id)
             edge["status"] = status
             if status == "passed":
-                beh_idx, defects = _load_session_ledgers(self.path)
-                diag = self.validate_data(candidate, behaviors_index=beh_idx, defects_list=defects)
+                defects = _load_session_defects(self.path)
+                diag = self.validate_data(candidate, defects_list=defects)
                 edge_errs = [err for err in diag["errors"] if f"Edge '{edge_id}'" in err]
                 if edge_errs:
                     raise ValueError("; ".join(edge_errs))
@@ -572,54 +686,299 @@ class ExplorationMap:
             self.save(candidate)
             return {"deleted_edge": edge_id, "remaining_edges": len(edges), "remaining_nodes": len(candidate["nodes"]) - 1}
 
-    def sync_edge_status_from_behaviors(self, behaviors_path: str, edge_id: str) -> dict[str, Any] | None:
-        """Refresh an edge's status from all behaviors linked to `edge_id` without overriding open defects."""
-        if not os.path.isfile(self.path) or not os.path.isfile(behaviors_path):
-            return None
+    def upsert_behavior(
+        self, *, behavior_id: str, edge_id: str, title: str, given: str, when: str, then_source: str,
+        source_frames: list[str] | None = None, motion_summary: str = "", source_fingerprint: str = "",
+    ) -> dict[str, Any]:
+        """Insert or update an observed BDD behavior directly inside `edge.behaviors[]`."""
+        bid = validate_slug(behavior_id, "behavior_id")
+        eid = validate_slug(edge_id, "edge_id")
+
+        clean_title = PlainTextValidator.validate(title, "title")
+        clean_given = PlainTextValidator.validate(given, "given")
+        clean_when = PlainTextValidator.validate(when, "when")
+        clean_then = PlainTextValidator.validate(then_source, "then_source")
+        clean_motion = PlainTextValidator.validate(motion_summary, "motion_summary", allow_empty=True)
 
         with locked_file(self.path):
             data = self.load()
-            edge = next((e for e in (data.get("edges") or []) if isinstance(e, dict) and e.get("id") == edge_id), None)
-            if edge is None:
-                return None
+            target_edge = self.find_edge(data, eid)
+            node_map = {
+                str(n.get("id")): n
+                for n in (data.get("nodes") or [])
+                if isinstance(n, dict) and n.get("id")
+            }
+            env_dict, ds_id = _node_context_for_edge(node_map, target_edge)
 
-            linked_behaviors = [
-                b for b in (load_json(behaviors_path).get("behaviors") or [])
-                if isinstance(b, dict) and str(b.get("edge_id") or "") == edge_id
-            ]
-            if not linked_behaviors:
-                return edge
-
-            merged_ids = [
-                *(edge.get("behavior_ids") or []),
-                *(str(b["behavior_id"]) for b in linked_behaviors if b.get("behavior_id")),
-            ]
-            edge["behavior_ids"] = list(dict.fromkeys(merged_ids))
-
-            statuses = {str(b.get("status") or "pending").lower() for b in linked_behaviors}
-            _, defects = _load_session_ledgers(self.path, behaviors_path=behaviors_path)
-            has_open_defect = any(
-                str(d.get("status") or "open").lower() == "open" and edge_id in (d.get("edge_ids") or [])
-                for d in defects
+            raw_frames = source_frames if source_frames else CaptureRef.extract_frames(target_edge.get("source_capture"))
+            validated_frames, frame_sha256s = validate_and_hash_frames(
+                raw_frames, self.session_dir, field_name="source_frames", require_existing=False,
+                empty_error="Behaviors require at least one image in source_frames (or source_capture on the edge).",
             )
 
-            if statuses == {"implemented"} and not has_open_defect:
-                edge["status"] = "passed"
-            elif statuses & {"missing", "unresolved", "under_review"}:
-                edge["status"] = "in_progress"
+            explicit_fp = source_fingerprint.strip()
+            if explicit_fp:
+                computed_fp = explicit_fp
             else:
-                edge["status"] = "pending"
+                fp_payload = {
+                    "edge_id": eid, "environment": env_dict, "dataset_id": ds_id,
+                    "given": clean_given, "when": clean_when, "then_source": clean_then,
+                    "motion_summary": clean_motion, "frame_sha256s": frame_sha256s,
+                }
+                computed_fp = sha256_text(json.dumps(fp_payload, sort_keys=True))
+
+            evidence = {
+                "frames": validated_frames, "frame_sha256s": frame_sha256s,
+                "motion_summary": clean_motion, "fingerprint": computed_fp,
+            }
+
+            now = utc_now_iso()
+            existing_edge: dict[str, Any] | None = None
+            entry: dict[str, Any] | None = None
+            for edge in data.get("edges") or []:
+                if not isinstance(edge, dict):
+                    continue
+                for beh in edge.get("behaviors") or []:
+                    if isinstance(beh, dict) and beh.get("behavior_id") == bid:
+                        existing_edge, entry = edge, beh
+                        break
+                if entry is not None:
+                    break
+
+            moved_from_edge: dict[str, Any] | None = None
+            if entry is None:
+                entry = {
+                    "behavior_id": bid, "app_observation": None, "status": "pending",
+                    "behavior_revision": 1,
+                    "verdict_note": "", "annotations": [], "judges": [], "created_at": now,
+                }
+                target_edge.setdefault("behaviors", []).append(entry)
+            else:
+                prev_src = entry.get("source_evidence") or {}
+                prev_fp = str(prev_src.get("fingerprint") or "")
+                prev_edge_id = str(existing_edge.get("id") or "") if existing_edge is not None else ""
+                prev_env, prev_ds = _node_context_for_edge(node_map, existing_edge) if existing_edge is not None else ({}, None)
+                prev_content = (
+                    prev_edge_id, prev_env, prev_ds,
+                    entry.get("title"), entry.get("given"), entry.get("when"), entry.get("then_source"),
+                    prev_src.get("motion_summary"), list(prev_src.get("frame_sha256s") or []),
+                )
+                new_content = (
+                    eid, env_dict, ds_id, clean_title, clean_given, clean_when, clean_then,
+                    clean_motion, frame_sha256s,
+                )
+                if existing_edge is not None and existing_edge is not target_edge:
+                    existing_edge["behaviors"] = [
+                        b for b in (existing_edge.get("behaviors") or [])
+                        if not (isinstance(b, dict) and b.get("behavior_id") == bid)
+                    ]
+                    target_edge.setdefault("behaviors", []).append(entry)
+                    moved_from_edge = existing_edge
+
+                if (prev_fp and prev_fp != computed_fp) or prev_content != new_content:
+                    entry.update({
+                        "status": "pending",
+                        "behavior_revision": int(entry.get("behavior_revision") or 0) + 1,
+                        "app_observation": None, "judges": [], "annotations": [], "verdict_note": "",
+                    })
+                    entry.pop("review_state", None)
+                    entry.pop("manual_override", None)
+
+            entry.update({
+                "title": clean_title, "given": clean_given, "when": clean_when,
+                "then_source": clean_then, "source_evidence": evidence, "updated_at": now,
+            })
+
+            open_defects = _open_defects_by_edge(_load_session_defects(self.path))
+            self._reconcile_edge_status(target_edge, open_defects, promote=False)
+            if moved_from_edge is not None:
+                self._reconcile_edge_status(moved_from_edge, open_defects, promote=False, behavior_removed=True)
 
             self.save(data)
-            return edge
+            return _enrich_behavior(entry, target_edge, node_map)
 
-    def validate(self, *, behaviors_path: str | None = None, defects_path: str | None = None) -> dict[str, Any]:
-        """Load and validate an `exploration_map.json` v2 file alongside sibling `behaviors.json` / `defects.json`."""
-        beh_idx, defects = _load_session_ledgers(self.path, behaviors_path=behaviors_path, defects_path=defects_path)
-        return self.validate_data(self.load(), behaviors_index=beh_idx, defects_list=defects)
+    def record_app_observation(
+        self, *, behavior_id: str, then_app: str, app_frames: list[str] | None = None,
+        observer_id: str = "blind-app-observer",
+    ) -> dict[str, Any]:
+        """Record what a blind observer saw on the destination product for `behavior_id`."""
+        bid = validate_slug(behavior_id, "behavior_id")
+        clean_then_app = PlainTextValidator.validate(then_app, "then_app")
+        validated_frames, frame_sha256s = validate_and_hash_frames(
+            app_frames, self.session_dir, field_name="app_frames", require_existing=True,
+            empty_error="record_app_observation requires at least one verified image in app_frames.",
+        )
+
+        with locked_file(self.path):
+            data = self.load()
+            edge, item = self.find_behavior(data, bid)
+            node_map = {
+                str(n.get("id")): n
+                for n in (data.get("nodes") or [])
+                if isinstance(n, dict) and n.get("id")
+            }
+            prev_obs = item.get("app_observation")
+            observation_changed = (
+                not isinstance(prev_obs, dict)
+                or str(prev_obs.get("then_app") or "") != clean_then_app
+                or list(prev_obs.get("frame_sha256s") or []) != frame_sha256s
+            )
+            now = utc_now_iso()
+            item["app_observation"] = {
+                "then_app": clean_then_app, "frames": validated_frames, "frame_sha256s": frame_sha256s,
+                "observer_id": observer_id.strip() or "blind-app-observer", "observed_at": now,
+            }
+            if observation_changed:
+                item["status"] = "pending"
+                item["behavior_revision"] = int(item.get("behavior_revision") or 0) + 1
+                item["verdict_note"] = ""
+                item["judges"] = []
+                item["annotations"] = []
+                item.pop("review_state", None)
+                item.pop("manual_override", None)
+            item["updated_at"] = now
+
+            open_defects = _open_defects_by_edge(_load_session_defects(self.path))
+            self._reconcile_edge_status(edge, open_defects, promote=False)
+            self.save(data)
+            return _enrich_behavior(item, edge, node_map)
+
+    def record_verdict(
+        self, *, behavior_id: str, status: str, verdict_note: str = "", judges: list[dict[str, Any]] | None = None,
+        annotations: list[dict[str, Any]] | None = None, review_state: dict[str, Any] | None = None,
+        clear_app_observation: bool = False, _internal_verified_reconcile: bool = False,
+    ) -> dict[str, Any]:
+        """Record judge verdict for `behavior_id`, atomically reconciling its enclosing edge status."""
+        bid = validate_slug(behavior_id, "behavior_id")
+        normalized_status = status.strip().lower()
+        if normalized_status not in VALID_BEHAVIOR_STATUSES:
+            raise ValueError(f"status '{status}' must be one of {VALID_BEHAVIOR_STATUSES}")
+        if normalized_status in ("implemented", "under_review") and not _internal_verified_reconcile:
+            raise ValueError(
+                f"Direct mutation to status='{normalized_status}' is forbidden; run autorefine.py audit reconcile "
+                "after a prepared job, blind app observation, and two independent judges."
+            )
+
+        with locked_file(self.path):
+            data = self.load()
+            edge, item = self.find_behavior(data, bid)
+            node_map = {
+                str(n.get("id")): n
+                for n in (data.get("nodes") or [])
+                if isinstance(n, dict) and n.get("id")
+            }
+            now = utc_now_iso()
+            item["status"] = normalized_status
+            item["verdict_note"] = verdict_note.strip()
+            if clear_app_observation:
+                item["app_observation"] = None
+            if judges is not None:
+                item["judges"] = [
+                    {
+                        "judge_id": str(j.get("judge_id") or "").strip(),
+                        "verdict": str(j.get("verdict") or "").strip().lower(),
+                        "note": str(j.get("note") or "").strip(),
+                    }
+                    for j in judges if isinstance(j, dict)
+                ]
+            if annotations is not None:
+                item["annotations"] = [ann for ann in annotations if isinstance(ann, dict)]
+            if review_state is not None:
+                item["review_state"] = review_state
+            if not _internal_verified_reconcile:
+                item["behavior_revision"] = int(item.get("behavior_revision") or 0) + 1
+                item["manual_override"] = {
+                    "overridden_at": now,
+                    "observation_fingerprint": self.observation_fingerprint(item),
+                }
+                if review_state is None:
+                    prev_rs = item.get("review_state") if isinstance(item.get("review_state"), dict) else {}
+                    if prev_rs.get("evidence_revision") or prev_rs.get("attempt_token"):
+                        item["review_state"] = {
+                            "state": "manually_overridden",
+                            "attempt_token": prev_rs.get("attempt_token"),
+                            "evidence_revision": prev_rs.get("evidence_revision"),
+                            "overridden_at": now,
+                        }
+                    else:
+                        item.pop("review_state", None)
+                if judges is None:
+                    item["judges"] = []
+            else:
+                item.pop("manual_override", None)
+
+            item["updated_at"] = now
+            open_defects = _open_defects_by_edge(_load_session_defects(self.path))
+            self._reconcile_edge_status(edge, open_defects, promote=_internal_verified_reconcile)
+            self.save(data)
+            return _enrich_behavior(item, edge, node_map)
+
+    @classmethod
+    def summarize_behaviors_data(
+        cls, data: dict[str, Any] | None, *, source_label: str = "exploration_map.json",
+    ) -> dict[str, Any] | None:
+        """Summarize embedded edge behaviors from an in-memory `exploration_map.json` v3 payload."""
+        if data is None:
+            return None
+        if not isinstance(data, dict) or not isinstance(data.get("edges"), list):
+            raise ValueError(f"Malformed exploration_map.json at {source_label}: 'edges' must be a list.")
+
+        raw_list = cls.iter_behaviors(data)
+        counts = {status: 0 for status in VALID_BEHAVIOR_STATUSES}
+        missing_list: list[dict[str, Any]] = []
+        judged_pairs = 0
+        initial_agreements = 0
+
+        for idx, entry in enumerate(raw_list):
+            if not isinstance(entry, dict) or not str(entry.get("behavior_id") or "").strip():
+                raise ValueError(f"Malformed behavior entry at index {idx} in {source_label}.")
+            status = str(entry.get("status") or "pending").lower()
+            if status not in VALID_BEHAVIOR_STATUSES:
+                raise ValueError(f"Invalid status '{status}' on behavior '{entry.get('behavior_id')}' in {source_label}.")
+            counts[status] += 1
+            if status != "implemented":
+                missing_list.append({
+                    "behavior_id": str(entry.get("behavior_id") or ""), "edge_id": str(entry.get("edge_id") or ""),
+                    "title": str(entry.get("title") or ""), "given": str(entry.get("given") or ""),
+                    "when": str(entry.get("when") or ""), "then_source": str(entry.get("then_source") or ""),
+                    "environment": dict(entry.get("environment") or {}), "dataset_id": entry.get("dataset_id"),
+                    "status": status, "verdict_note": str(entry.get("verdict_note") or ""),
+                })
+
+            judges = [j for j in (entry.get("judges") or []) if isinstance(j, dict) and j.get("verdict")]
+            if len(judges) >= 2:
+                judged_pairs += 1
+                if str(judges[0].get("verdict")).lower() == str(judges[1].get("verdict")).lower():
+                    initial_agreements += 1
+
+        total = len(raw_list)
+        agreement_rate = round(initial_agreements / judged_pairs, 4) if judged_pairs > 0 else None
+        return {
+            "schema_version": int(data.get("schema_version") or MAP_SCHEMA_VERSION),
+            "total": total, "by_status": counts, "implemented_count": counts["implemented"],
+            "remaining_count": total - counts["implemented"],
+            "all_implemented": total > 0 and counts["implemented"] == total,
+            "missing_behaviors": missing_list,
+            "judge_agreement": {
+                "judged_with_two_judges": judged_pairs,
+                "initial_agreements": initial_agreements,
+                "agreement_rate": agreement_rate,
+            },
+        }
+
+    def summarize_behaviors(self) -> dict[str, Any] | None:
+        """Summarize embedded behavior implementation progress and two-judge agreement rate."""
+        if not os.path.isfile(self.path):
+            return None
+        return self.summarize_behaviors_data(self.load(), source_label=self.path)
+
+    def validate(self, *, defects_path: str | None = None) -> dict[str, Any]:
+        """Load and validate an `exploration_map.json` v3 file alongside sibling `defects.json`."""
+        defects = _load_session_defects(self.path, defects_path=defects_path)
+        return self.validate_data(self.load(), defects_list=defects)
 
     def summarize(self) -> dict[str, Any]:
-        """Compute node, screen, edge, and defect coverage summary for `exploration_map.json` v2."""
+        """Compute node, screen, edge, behavior, and defect coverage summary for `exploration_map.json` v3."""
         data = self.load()
         diag = self.validate()
         nodes = [n for n in (data.get("nodes") or []) if isinstance(n, dict) and n.get("id") != ENTRY_NODE_ID]
@@ -639,11 +998,13 @@ class ExplorationMap:
             None,
         )
 
+        beh_summary = self.summarize_behaviors_data(data, source_label=self.path)
         out: dict[str, Any] = {
             "schema_version": data.get("schema_version"), "entry_node_id": ENTRY_NODE_ID,
             "valid": diag["valid"], "validation_errors": diag["errors"], "unreachable_nodes": diag["unreachable_nodes"],
             "node_count": len(nodes), "screen_count": len(screens), "screens": screens, "edge_count": len(edges),
             "edges_by_status": edges_by_status, "edges_by_kind": edges_by_kind, "next_pending_edge": next_pending_edge,
+            "behaviors": beh_summary,
         }
         defects_path = os.path.join(self.session_dir, "defects.json")
         if os.path.isfile(defects_path):
@@ -660,6 +1021,7 @@ class ExplorationMap:
 
 extract_capture_frames = CaptureRef.extract_frames
 extract_capture_settled_frame = CaptureRef.extract_settled_frame
+summarize_behaviors_data = ExplorationMap.summarize_behaviors_data
 
 
 def load_map(path: str) -> dict[str, Any]:
@@ -690,12 +1052,12 @@ def delete_node(map_path: str, node_id: str) -> dict[str, Any]:
 def upsert_edge(
     map_path: str, *, edge_id: str, kind: str, from_node: str, to_node: str, action: str | None = None,
     surface: dict[str, str] | None = None, delta: dict[str, Any] | None = None,
-    dataset_id: str | None = None, behavior_ids: list[str] | None = None, status: str = "pending",
+    dataset_id: str | None = None, status: str = "pending",
     source_capture: Any = _UNSET, initial_capture: Any = _UNSET, final_capture: Any = _UNSET,
 ) -> dict[str, Any]:
     return ExplorationMap(map_path).upsert_edge(
         edge_id=edge_id, kind=kind, from_node=from_node, to_node=to_node, action=action, surface=surface,
-        delta=delta, dataset_id=dataset_id, behavior_ids=behavior_ids, status=status,
+        delta=delta, dataset_id=dataset_id, status=status,
         source_capture=source_capture, initial_capture=initial_capture, final_capture=final_capture,
     )
 
@@ -716,22 +1078,64 @@ def delete_edge(map_path: str, edge_id: str, *, prune_orphan_nodes: bool = False
     return ExplorationMap(map_path).delete_edge(edge_id, prune_orphan_nodes=prune_orphan_nodes)
 
 
-def sync_edge_status_from_behaviors(map_path: str, behaviors_path: str, edge_id: str) -> dict[str, Any] | None:
-    return ExplorationMap(map_path).sync_edge_status_from_behaviors(behaviors_path, edge_id)
-
-
-def validate_map(
-    map_path: str, *, behaviors_path: str | None = None, defects_path: str | None = None,
+def upsert_behavior(
+    map_path: str, *, behavior_id: str, edge_id: str, title: str, given: str, when: str, then_source: str,
+    source_frames: list[str] | None = None, motion_summary: str = "", source_fingerprint: str = "",
 ) -> dict[str, Any]:
-    return ExplorationMap(map_path).validate(behaviors_path=behaviors_path, defects_path=defects_path)
+    return ExplorationMap(map_path).upsert_behavior(
+        behavior_id=behavior_id, edge_id=edge_id, title=title, given=given, when=when, then_source=then_source,
+        source_frames=source_frames, motion_summary=motion_summary, source_fingerprint=source_fingerprint,
+    )
+
+
+def record_app_observation(
+    map_path: str, *, behavior_id: str, then_app: str, app_frames: list[str] | None = None,
+    observer_id: str = "blind-app-observer",
+) -> dict[str, Any]:
+    return ExplorationMap(map_path).record_app_observation(
+        behavior_id=behavior_id, then_app=then_app, app_frames=app_frames, observer_id=observer_id,
+    )
+
+
+def record_behavior_verdict(
+    map_path: str, *, behavior_id: str, status: str, verdict_note: str = "",
+    judges: list[dict[str, Any]] | None = None, annotations: list[dict[str, Any]] | None = None,
+    review_state: dict[str, Any] | None = None, clear_app_observation: bool = False,
+    _internal_verified_reconcile: bool = False,
+) -> dict[str, Any]:
+    return ExplorationMap(map_path).record_verdict(
+        behavior_id=behavior_id, status=status, verdict_note=verdict_note, judges=judges,
+        annotations=annotations, review_state=review_state, clear_app_observation=clear_app_observation,
+        _internal_verified_reconcile=_internal_verified_reconcile,
+    )
+
+
+def summarize_behaviors(map_path: str) -> dict[str, Any] | None:
+    return ExplorationMap(map_path).summarize_behaviors()
+
+
+def validate_map(map_path: str, *, defects_path: str | None = None) -> dict[str, Any]:
+    return ExplorationMap(map_path).validate(defects_path=defects_path)
 
 
 def summarize_map(map_path: str) -> dict[str, Any]:
     return ExplorationMap(map_path).summarize()
 
+
 # ---------------------------------------------------------------------------
 # CLI subcommand handler (`autorefine.py exploration-map ...`)
 # ---------------------------------------------------------------------------
+
+
+def _resolve_map_path(args: argparse.Namespace) -> str:
+    if getattr(args, "map", None):
+        return os.path.abspath(args.map)
+    return os.path.abspath(os.path.join(args.session_dir, "exploration_map.json"))
+
+
+def _add_map_location_args(subparser: argparse.ArgumentParser) -> None:
+    subparser.add_argument("--session-dir", default=".", help="Session directory containing exploration_map.json.")
+    subparser.add_argument("--map", default=None, help="Explicit path to exploration_map.json (overrides --session-dir).")
 
 
 def _parse_json_object(raw: str | None, flag_name: str) -> dict[str, Any] | None:
@@ -767,16 +1171,16 @@ def _split_csv(raw: str | None) -> list[str] | None:
 def build_exploration_map_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="autorefine.py exploration-map",
-        description="Manage single-root exploration state graphs (exploration_map.json v2) anchored at virtual 'entry'."
+        description="Manage single-root exploration state graphs and embedded edge behaviors (exploration_map.json v3)."
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_init = sub.add_parser("init", help="Initialize exploration_map.json v2 with permanent virtual 'entry' node.")
-    p_init.add_argument("--map", required=True)
+    p_init = sub.add_parser("init", help="Initialize exploration_map.json v3 with permanent virtual 'entry' node.")
+    _add_map_location_args(p_init)
     p_init.add_argument("--force", action="store_true")
 
     p_node = sub.add_parser("upsert-node", help="Create or update a state node (screen, environment, dataset_id).")
-    p_node.add_argument("--map", required=True)
+    _add_map_location_args(p_node)
     p_node.add_argument("--node-id", required=True)
     p_node.add_argument("--screen", required=True)
     p_node.add_argument("--title", default=None)
@@ -784,11 +1188,11 @@ def build_exploration_map_parser() -> argparse.ArgumentParser:
     p_node.add_argument("--dataset-id", default=None)
 
     p_del_node = sub.add_parser("delete-node", help="Delete an unreferenced state node.")
-    p_del_node.add_argument("--map", required=True)
+    _add_map_location_args(p_del_node)
     p_del_node.add_argument("--node-id", required=True)
 
     p_edge = sub.add_parser("upsert-edge", help="Create or update a typed edge (launch, ui_action, environment_change, dataset_change).")
-    p_edge.add_argument("--map", required=True)
+    _add_map_location_args(p_edge)
     p_edge.add_argument("--edge-id", required=True)
     p_edge.add_argument("--kind", required=True, choices=list(VALID_EDGE_KINDS))
     p_edge.add_argument("--from-node", required=True)
@@ -797,7 +1201,6 @@ def build_exploration_map_parser() -> argparse.ArgumentParser:
     p_edge.add_argument("--surface-json", default=None)
     p_edge.add_argument("--delta-json", default=None)
     p_edge.add_argument("--dataset-id", default=None)
-    p_edge.add_argument("--behavior-ids", default=None)
     p_edge.add_argument("--status", default="pending", choices=list(VALID_EDGE_STATUSES))
     p_edge.add_argument("--source-capture", default=None)
     p_edge.add_argument("--source-capture-json", default=None)
@@ -807,39 +1210,66 @@ def build_exploration_map_parser() -> argparse.ArgumentParser:
     p_edge.add_argument("--final-capture-json", default=None)
 
     p_del_edge = sub.add_parser("delete-edge", help="Delete an edge while preserving reachability from 'entry'.")
-    p_del_edge.add_argument("--map", required=True)
+    _add_map_location_args(p_del_edge)
     p_del_edge.add_argument("--edge-id", required=True)
     p_del_edge.add_argument("--prune-orphan-nodes", action="store_true")
 
     p_cap = sub.add_parser("record-capture", help="Attach source_capture, initial_capture, or final_capture to an edge.")
-    p_cap.add_argument("--map", required=True)
+    _add_map_location_args(p_cap)
     p_cap.add_argument("--edge-id", required=True)
     p_cap.add_argument("--slot", required=True, choices=["source_capture", "initial_capture", "final_capture"])
     p_cap.add_argument("--capture", default=None, help="Single frame path string.")
     p_cap.add_argument("--capture-json", default=None, help="Structured capture span JSON object or file.")
     p_cap.add_argument("--overwrite", action="store_true")
 
-    p_st = sub.add_parser("set-edge-status", help="Set status on an edge after checking behavior and defect guards.")
-    p_st.add_argument("--map", required=True)
+    p_st = sub.add_parser("set-edge-status", help="Set status on an edge after checking embedded behavior and defect guards.")
+    _add_map_location_args(p_st)
     p_st.add_argument("--edge-id", required=True)
     p_st.add_argument("--status", required=True, choices=list(VALID_EDGE_STATUSES))
 
-    p_val = sub.add_parser("validate", help="Validate single-root reachability from 'entry' and schema invariants.")
-    p_val.add_argument("--map", required=True)
+    p_beh = sub.add_parser("upsert-behavior", help="Add or update an observed BDD behavior directly on an edge.")
+    _add_map_location_args(p_beh)
+    p_beh.add_argument("--behavior-id", required=True)
+    p_beh.add_argument("--edge-id", required=True)
+    p_beh.add_argument("--title", required=True)
+    p_beh.add_argument("--given", required=True)
+    p_beh.add_argument("--when", required=True)
+    p_beh.add_argument("--then-source", required=True)
+    p_beh.add_argument("--source-frames", default=None, help="Comma-separated source frame paths (falls back to edge.source_capture).")
+    p_beh.add_argument("--motion-summary", default="")
+    p_beh.add_argument("--source-fingerprint", default="")
 
-    p_sum = sub.add_parser("summary", help="Print JSON summary of exploration_map.json v2.")
-    p_sum.add_argument("--map", required=True)
+    p_obs = sub.add_parser("record-app-observation", help="Record blind destination observation for an edge behavior.")
+    _add_map_location_args(p_obs)
+    p_obs.add_argument("--behavior-id", required=True)
+    p_obs.add_argument("--then-app", required=True)
+    p_obs.add_argument("--app-frames", required=True, help="Comma-separated observed app frame paths.")
+    p_obs.add_argument("--observer-id", default="blind-app-observer")
+
+    p_ver = sub.add_parser("record-verdict", help="Record non-completing behavior status (pending, missing, unresolved).")
+    _add_map_location_args(p_ver)
+    p_ver.add_argument("--behavior-id", required=True)
+    p_ver.add_argument("--status", choices=list(CLI_MUTABLE_BEHAVIOR_STATUSES), required=True)
+    p_ver.add_argument("--note", default="")
+    p_ver.add_argument("--judges-json", default=None)
+
+    p_val = sub.add_parser("validate", help="Validate single-root reachability from 'entry', embedded behaviors, and schema invariants.")
+    _add_map_location_args(p_val)
+
+    p_sum = sub.add_parser("summary", help="Print JSON summary of exploration_map.json v3 (graph, behaviors, and defects).")
+    _add_map_location_args(p_sum)
     return parser
 
 
 def cli_main(argv: list[str] | None = None) -> int:
     args = build_exploration_map_parser().parse_args(argv)
+    map_path = _resolve_map_path(args)
     try:
         if args.command == "init":
-            out = init_exploration_map(args.map, force=args.force)
+            out = init_exploration_map(map_path, force=args.force)
         elif args.command == "upsert-node":
             out = upsert_node(
-                args.map,
+                map_path,
                 node_id=args.node_id,
                 screen=args.screen,
                 title=args.title,
@@ -847,10 +1277,10 @@ def cli_main(argv: list[str] | None = None) -> int:
                 dataset_id=args.dataset_id,
             )
         elif args.command == "delete-node":
-            out = delete_node(args.map, args.node_id)
+            out = delete_node(map_path, args.node_id)
         elif args.command == "upsert-edge":
             out = upsert_edge(
-                args.map,
+                map_path,
                 edge_id=args.edge_id,
                 kind=args.kind,
                 from_node=args.from_node,
@@ -859,27 +1289,57 @@ def cli_main(argv: list[str] | None = None) -> int:
                 surface=_parse_json_object(args.surface_json, "--surface-json"),
                 delta=_parse_json_object(args.delta_json, "--delta-json"),
                 dataset_id=args.dataset_id,
-                behavior_ids=_split_csv(args.behavior_ids),
                 status=args.status,
                 source_capture=_parse_capture_arg(args.source_capture, args.source_capture_json, default=_UNSET),
                 initial_capture=_parse_capture_arg(args.initial_capture, args.initial_capture_json, default=_UNSET),
                 final_capture=_parse_capture_arg(args.final_capture, args.final_capture_json, default=_UNSET),
             )
         elif args.command == "delete-edge":
-            out = delete_edge(args.map, args.edge_id, prune_orphan_nodes=args.prune_orphan_nodes)
+            out = delete_edge(map_path, args.edge_id, prune_orphan_nodes=args.prune_orphan_nodes)
         elif args.command == "record-capture":
             cap = _parse_capture_arg(args.capture, args.capture_json)
             if cap is None:
                 raise ValueError("record-capture requires --capture or --capture-json.")
-            out = record_edge_capture(args.map, edge_id=args.edge_id, slot=args.slot, capture=cap, overwrite=args.overwrite)
+            out = record_edge_capture(map_path, edge_id=args.edge_id, slot=args.slot, capture=cap, overwrite=args.overwrite)
         elif args.command == "set-edge-status":
-            out = set_edge_status(args.map, args.edge_id, args.status)
+            out = set_edge_status(map_path, args.edge_id, args.status)
+        elif args.command == "upsert-behavior":
+            out = upsert_behavior(
+                map_path,
+                behavior_id=args.behavior_id,
+                edge_id=args.edge_id,
+                title=args.title,
+                given=args.given,
+                when=args.when,
+                then_source=args.then_source,
+                source_frames=_split_csv(args.source_frames),
+                motion_summary=args.motion_summary,
+                source_fingerprint=args.source_fingerprint,
+            )
+        elif args.command == "record-app-observation":
+            out = record_app_observation(
+                map_path,
+                behavior_id=args.behavior_id,
+                then_app=args.then_app,
+                app_frames=_split_csv(args.app_frames),
+                observer_id=args.observer_id,
+            )
+        elif args.command == "record-verdict":
+            judges = json.loads(args.judges_json) if args.judges_json else None
+            out = record_behavior_verdict(
+                map_path,
+                behavior_id=args.behavior_id,
+                status=args.status,
+                verdict_note=args.note,
+                judges=judges,
+                _internal_verified_reconcile=False,
+            )
         elif args.command == "validate":
-            diag = validate_map(args.map)
+            diag = validate_map(map_path)
             print(json.dumps(diag, indent=2))
             return 0 if diag["valid"] else 2
         elif args.command == "summary":
-            out = summarize_map(args.map)
+            out = summarize_map(map_path)
         else:
             return 1
         print(json.dumps(out, indent=2))

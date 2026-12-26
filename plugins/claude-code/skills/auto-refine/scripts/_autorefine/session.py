@@ -23,9 +23,11 @@ from _autorefine.primitives import (
     sha256_bytes, sha256_file, slugify, utc_now_iso,
 )
 from _autorefine.ledgers import (
-    init_defects_file, summarize_behaviors, summarize_behaviors_data, summarize_defects, summarize_defects_data,
+    init_defects_file, summarize_defects, summarize_defects_data,
 )
-from _autorefine.exploration_map import init_exploration_map, load_map
+from _autorefine.exploration_map import (
+    ExplorationMap, init_exploration_map, load_map, summarize_behaviors, summarize_behaviors_data,
+)
 
 BRIEF_SCHEMA_VERSION = 2
 MANIFEST_SCHEMA_VERSION = 1
@@ -41,7 +43,7 @@ _RUN_DIR_RE = re.compile(r"^run-([1-9][0-9]*)$")
 _MANIFEST_ARTIFACTS = (
     ("brief", "brief.json"), ("state", "state.json"), ("source_lock", "source/lock_manifest.json"),
     ("environment", "source/environment.json"), ("data_schema", "source/data_schema.json"),
-    ("data_flow", "source/data_flow.json"), ("behaviors", "behaviors.json"),
+    ("data_flow", "source/data_flow.json"),
     ("exploration_map", "exploration_map.json"), ("defects", "defects.json"), ("report", "report/manifest.json"),
 )
 _DRIVER_FAMILIES = {
@@ -1376,9 +1378,9 @@ class BaselineStore:
 
         pending_items: list[dict[str, Any]] = []
         if not completed:
-            beh_path = os.path.join(session_abs, "behaviors.json")
-            if os.path.isfile(beh_path):
-                missing = (summarize_behaviors(beh_path) or {}).get("missing_behaviors") or []
+            map_path = os.path.join(session_abs, "exploration_map.json")
+            if os.path.isfile(map_path):
+                missing = (summarize_behaviors(map_path) or {}).get("missing_behaviors") or []
                 pending_items.extend({"kind": "behavior", **item} for item in missing)
             def_path = os.path.join(session_abs, "defects.json")
             if os.path.isfile(def_path):
@@ -1862,7 +1864,7 @@ class SessionPacer:
 
     @classmethod
     def inspect_artifacts(cls, session_dir: str) -> dict[str, Any]:
-        """Inspect `brief.json`, `behaviors.json`, `defects.json`, and `exploration_map.json` v2."""
+        """Inspect `brief.json`, `defects.json`, and `exploration_map.json` v3 (including embedded behaviors)."""
         s_abs = os.path.abspath(session_dir)
 
         brief_path = os.path.join(s_abs, "brief.json")
@@ -1873,16 +1875,19 @@ class SessionPacer:
                 reasons = "; ".join(str(r) for r in (caps.get("reasons") or [])) or "capability check failed"
                 raise SessionIntegrityError(f"Capture capability gate failed: {reasons}")
 
-        beh_path = os.path.join(s_abs, "behaviors.json")
-        beh_summary = _load_checked_json(beh_path, "behaviors.json", summarize_behaviors) if os.path.isfile(beh_path) else None
-
         def_path = os.path.join(s_abs, "defects.json")
         def_summary = _load_checked_json(def_path, "defects.json", summarize_defects) if os.path.isfile(def_path) else None
 
         map_path = os.path.join(s_abs, "exploration_map.json")
         map_data = _load_checked_json(map_path, "exploration_map.json", load_map) if os.path.isfile(map_path) else None
+        beh_summary: dict[str, Any] | None = None
         map_edge_summary: dict[str, int] | None = None
         if isinstance(map_data, dict):
+            beh_summary = _load_checked_json(
+                map_path,
+                "exploration_map.json",
+                lambda p: ExplorationMap.summarize_behaviors_data(map_data, source_label=p),
+            )
             edges = [e for e in (map_data.get("edges") or []) if isinstance(e, dict)]
             map_edge_summary = {
                 "total": len(edges),
@@ -1945,7 +1950,7 @@ class SessionPacer:
 
     @classmethod
     def inspect_artifacts_from_snapshot(
-        cls, *, brief: dict[str, Any] | None, behaviors_doc: dict[str, Any] | None, defects_list: list[dict[str, Any]] | None
+        cls, *, brief: dict[str, Any] | None, map_doc: dict[str, Any] | None, defects_list: list[dict[str, Any]] | None
     ) -> dict[str, Any]:
         """Derive artifact summary strictly from already-snapshotted in-memory documents."""
         if isinstance(brief, dict):
@@ -1953,7 +1958,7 @@ class SessionPacer:
             if isinstance(caps, dict) and caps.get("ready") is False:
                 reasons = "; ".join(str(r) for r in (caps.get("reasons") or [])) or "capability check failed"
                 raise SessionIntegrityError(f"Capture capability gate failed: {reasons}")
-        beh_summary = summarize_behaviors_data(behaviors_doc) if behaviors_doc is not None else None
+        beh_summary = summarize_behaviors_data(map_doc) if map_doc is not None else None
         def_summary = summarize_defects_data(defects_list) if defects_list is not None else None
         source = (brief or {}).get("source") or {}
         is_paired = bool(brief and not source.get("self_reference", False) and source.get("kind") == "prototype")
@@ -2094,14 +2099,14 @@ class SessionPacer:
     def evaluate_completion(
         cls, session_dir: str, now_override: str | None = None,
         *, state_doc: dict[str, Any] | None = None, brief_doc: dict[str, Any] | None = None,
-        behaviors_doc: dict[str, Any] | None = None, defects_list: list[dict[str, Any]] | None = None,
+        map_doc: dict[str, Any] | None = None, defects_list: list[dict[str, Any]] | None = None,
         use_snapshot: bool = False,
     ) -> dict[str, Any]:
         """Evaluate session completion status for report rendering and finalizers."""
         s_abs = os.path.abspath(session_dir)
         if use_snapshot:
             preloaded = cls.inspect_artifacts_from_snapshot(
-                brief=brief_doc, behaviors_doc=behaviors_doc, defects_list=defects_list
+                brief=brief_doc, map_doc=map_doc, defects_list=defects_list
             )
             if state_doc:
                 ev = cls(state_doc, session_dir=s_abs).evaluate(
@@ -2112,7 +2117,7 @@ class SessionPacer:
             beh, df = preloaded["beh_summary"], preloaded["def_summary"]
             if preloaded["is_paired"] and (not beh or beh.get("total", 0) == 0):
                 return {"completion_status": "in_progress", "evaluation": None}
-            if (beh and not beh["all_implemented"]) or (df and int(df.get("open_count") or 0) > 0):
+            if (beh and beh.get("total", 0) > 0 and not beh["all_implemented"]) or (df and int(df.get("open_count") or 0) > 0):
                 return {"completion_status": "incomplete", "evaluation": None}
             return {"completion_status": "complete", "evaluation": None}
 
@@ -2126,7 +2131,7 @@ class SessionPacer:
         beh, df = artifacts["beh_summary"], artifacts["def_summary"]
         if artifacts["is_paired"] and (not beh or beh.get("total", 0) == 0):
             return {"completion_status": "in_progress", "evaluation": None}
-        if (beh and not beh["all_implemented"]) or (df and int(df.get("open_count") or 0) > 0):
+        if (beh and beh.get("total", 0) > 0 and not beh["all_implemented"]) or (df and int(df.get("open_count") or 0) > 0):
             return {"completion_status": "incomplete", "evaluation": None}
         return {"completion_status": "complete", "evaluation": None}
 

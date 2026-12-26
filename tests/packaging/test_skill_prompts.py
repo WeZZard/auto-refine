@@ -103,6 +103,8 @@ class SkillPromptTests(unittest.TestCase):
         stale_subcommands = (
             'autorefine.py" session init ',
             "autorefine.py session init ",
+            'autorefine.py" behaviors ',
+            "autorefine.py behaviors ",
             "rank-images",
             "audit-cluster-sync",
             "<session_dir>/report/summary.md",

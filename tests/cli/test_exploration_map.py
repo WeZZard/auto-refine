@@ -1,7 +1,8 @@
-"""CLI contract tests for core/scripts/exploration_map.py (v2 single-root state graph)."""
+"""CLI contract tests for unified `autorefine.py exploration-map` (v3 state graph and embedded behaviors)."""
 
 from __future__ import annotations
 
+import os
 import unittest
 
 from tests.support.builders import SessionBuilder
@@ -13,9 +14,10 @@ class ExplorationMapCliTests(unittest.TestCase):
     def setUp(self) -> None:
         tmp = make_temp_dir(self)
         self.builder = SessionBuilder(tmp)
-        self.map_path = self.builder.exploration_map(self.builder.path("session", "exploration_map.json"))
+        self.session_dir = self.builder.path("session")
+        self.map_path = self.builder.exploration_map(os.path.join(self.session_dir, "exploration_map.json"))
 
-    def test_validate_and_record_capture_work_on_v2_edges(self) -> None:
+    def test_validate_and_record_capture_work_on_v3_edges(self) -> None:
         png = self.builder.png("frame.png")
         run_cli_json(
             "autorefine.py", "exploration-map",
@@ -37,6 +39,7 @@ class ExplorationMapCliTests(unittest.TestCase):
 
         diagnostics = run_cli_json("autorefine.py", "exploration-map", "validate", "--map", self.map_path)
         self.assertTrue(diagnostics["valid"])
+        self.assertEqual(diagnostics["schema_version"], 3)
         self.assertEqual(diagnostics["entry_node_id"], "entry")
 
     def test_upsert_edge_clears_explicit_empty_capture_json_and_preserves_omitted_slots(self) -> None:
@@ -68,6 +71,35 @@ class ExplorationMapCliTests(unittest.TestCase):
         self.assertIsNone(edge["source_capture"])
         self.assertEqual(edge["initial_capture"], init_png)
         self.assertEqual(edge["final_capture"], final_png)
+
+    def test_upsert_behavior_observe_and_summary_via_session_dir(self) -> None:
+        src_png = self.builder.png("src.png", color="green")
+        app_png = self.builder.png("app.png", color="blue")
+
+        run_cli_json(
+            "autorefine.py", "exploration-map",
+            "upsert-behavior",
+            "--session-dir", self.session_dir,
+            "--behavior-id", "panel_open",
+            "--edge-id", "e0",
+            "--title", "Panel opens",
+            "--given", "Home screen is visible.",
+            "--when", "You click the device row.",
+            "--then-source", "The detail panel opens.",
+            "--source-frames", src_png,
+        )
+        run_cli_json(
+            "autorefine.py", "exploration-map",
+            "record-app-observation",
+            "--session-dir", self.session_dir,
+            "--behavior-id", "panel_open",
+            "--then-app", "The detail panel slides open.",
+            "--app-frames", app_png,
+        )
+        payload = run_cli_json("autorefine.py", "exploration-map", "summary", "--session-dir", self.session_dir)
+        self.assertEqual(payload["behaviors"]["total"], 1)
+        self.assertEqual(payload["behaviors"]["remaining_count"], 1)
+        self.assertEqual(payload["edges_by_status"]["pending"], 1)
 
 
 if __name__ == "__main__":

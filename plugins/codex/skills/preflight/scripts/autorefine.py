@@ -11,9 +11,8 @@ from typing import Any
 
 _GROUP_SPECS: tuple[tuple[str, str, str], ...] = (
     ("session", "session", "Manage config, brief, source lock, guidelines, baselines, pacing, and finalization"),
-    ("behaviors", "ledgers", "Manage observed BDD behaviors in <session_dir>/behaviors.json"),
     ("defects", "ledgers", "Manage standalone tracked defects in <session_dir>/defects.json"),
-    ("exploration-map", "exploration_map", "Manage single-root exploration state graphs in exploration_map.json"),
+    ("exploration-map", "exploration_map", "Manage single-root exploration state graphs and edge behaviors in exploration_map.json"),
     ("capture", "capture", "Build probes, run iOS/macOS capture, pack/unpack workspace, slice frames, verify integrity"),
     ("audit", "audit", "Prepare blind observer/judge jobs and reconcile paired verdicts"),
     ("report", "report", "Build versioned offline comparison reports and manage the HTTP Range report hub"),
@@ -116,9 +115,6 @@ def main(argv: list[str] | None = None) -> int:
     if group == "session":
         from _autorefine.session import cli_main
         return cli_main(rest, finalize_handler=_cmd_session_finalize if "report" in installed else None)
-    if group == "behaviors":
-        from _autorefine.ledgers import behaviors_cli_main
-        return behaviors_cli_main(rest)
     if group == "defects":
         from _autorefine.ledgers import defects_cli_main
         return defects_cli_main(rest)

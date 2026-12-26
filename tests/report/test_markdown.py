@@ -5,7 +5,6 @@ from __future__ import annotations
 import os
 import unittest
 
-from _autorefine.ledgers import init_behaviors_file
 from _autorefine.report import build_report
 from _autorefine.session import init_or_update_brief
 from tests.support.builders import SessionBuilder
@@ -28,7 +27,6 @@ class ReportMarkdownTests(unittest.TestCase):
             destination_platform="macOS",
         )
         fpng = sb.png("f.png")
-        init_behaviors_file(sb.behaviors_path(sdir))
         sb.behavior(
             sdir,
             "b1",
@@ -54,7 +52,6 @@ class ReportMarkdownTests(unittest.TestCase):
         sdir = sb.path("session")
         sb.exploration_map(os.path.join(sdir, "exploration_map.json"))
         fpng = sb.png("f.png")
-        init_behaviors_file(sb.behaviors_path(sdir))
         sb.behavior(
             sdir,
             "b_pipe",

@@ -4,7 +4,7 @@ Every target workspace uses `.auto-refine/config.json` as its explicit, versione
 
 ## Artifact & Run Directory Convention
 
-Store round recordings, logs, extracted frames, audited PNGs, locked source snapshots (`<session_dir>/source/`), internal session briefs (`<session_dir>/brief.json`), observed behavior ledgers (`<session_dir>/behaviors.json`), and cached official vendor design guidelines (`.auto-refine/guidelines/<platform>-<version>/`) inside the workspace-local `.auto-refine/` directory (gitignored via `.gitignore` in the target project, or kept outside VCS staging). Keeping frames and cached guidelines inside the target repository guarantees that subagents across Antigravity, Claude Code, and Codex can access staged `.png` frames without host-path sandbox rejections, while the parent orchestrator inlines verified cached `.md` guideline content directly into judge prompts.
+Store round recordings, logs, extracted frames, audited PNGs, locked source snapshots (`<session_dir>/source/`), internal session briefs (`<session_dir>/brief.json`), exploration state graphs and embedded edge behaviors (`<session_dir>/exploration_map.json`), and cached official vendor design guidelines (`.auto-refine/guidelines/<platform>-<version>/`) inside the workspace-local `.auto-refine/` directory (gitignored via `.gitignore` in the target project, or kept outside VCS staging). Keeping frames and cached guidelines inside the target repository guarantees that subagents across Antigravity, Claude Code, and Codex can access staged `.png` frames without host-path sandbox rejections, while the parent orchestrator inlines verified cached `.md` guideline content directly into judge prompts.
 
 ## Fields
 

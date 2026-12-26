@@ -713,7 +713,7 @@ class ReportAndHubContractTests(unittest.TestCase):
         sb = SessionBuilder(tmp)
         sdir = sb.paired_session("entry_collision")
         raw_map = {
-            "schema_version": 2,
+            "schema_version": 3,
             "entry_node_id": "entry",
             "nodes": [
                 {"id": "entry", "kind": "entry"},

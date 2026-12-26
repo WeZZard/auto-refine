@@ -62,7 +62,7 @@ class SessionPacingTests(unittest.TestCase):
                 "--duration-sec", "30",
             ),
         )
-        write_text(os.path.join(session_dir, "behaviors.json"), "{corrupted json")
+        write_text(os.path.join(session_dir, "exploration_map.json"), "{corrupted json")
 
         with self.assertRaises(SessionIntegrityError):
             evaluate_state(

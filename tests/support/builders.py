@@ -1,4 +1,4 @@
-"""In-process builders for sessions, behaviors, defects, v2 maps, and paired audits.
+"""In-process builders for sessions, embedded edge behaviors, defects, v3 maps, and paired audits.
 
 Builders call the real `_autorefine` APIs so each test only states what is special about it.
 """
@@ -10,11 +10,18 @@ import os
 from typing import Any
 
 from _autorefine.audit import prepare_pair_jobs, reconcile_two_judges
-from _autorefine.session import build_controller_parser
+from _autorefine.exploration_map import (
+    ExplorationMap,
+    init_exploration_map,
+    load_map,
+    record_app_observation,
+    upsert_behavior,
+    upsert_edge,
+    upsert_node,
+)
+from _autorefine.ledgers import init_defects_file, record_defect
 from _autorefine.primitives import save_json
-from _autorefine.ledgers import init_behaviors_file, init_defects_file, record_app_observation, record_defect, upsert_behavior
-from _autorefine.exploration_map import init_exploration_map, upsert_edge, upsert_node
-from _autorefine.session import bootstrap_session_state, init_config_payload, init_or_update_brief
+from _autorefine.session import bootstrap_session_state, build_controller_parser, init_config_payload, init_or_update_brief
 
 from tests.support.files import read_json, write_text
 from tests.support.media import make_png
@@ -47,7 +54,7 @@ class SessionBuilder:
         make_png(os.path.join(app, f"{edge_id}.png"), color="blue")
         return src, app
 
-    # -- brief and behaviors ---------------------------------------------------
+    # -- brief, exploration map, and embedded behaviors ------------------------
 
     def paired_session(
         self,
@@ -61,7 +68,7 @@ class SessionBuilder:
         destination_platform: str = "macOS",
         destination_version: str = "27",
     ) -> str:
-        """Create a session folder with `brief.json`, `behaviors.json`, and `defects.json`; return its path."""
+        """Create a session folder with `brief.json`, `exploration_map.json`, and `defects.json`; return its path."""
         session_dir = self.path(name)
         os.makedirs(session_dir, exist_ok=True)
         if source_paths is None:
@@ -78,17 +85,75 @@ class SessionBuilder:
             destination_platform=destination_platform,
             destination_version=destination_version,
         )
-        init_behaviors_file(os.path.join(session_dir, "behaviors.json"))
-        init_defects_file(os.path.join(session_dir, "defects.json"))
+        init_exploration_map(self.map_path(session_dir))
+        init_defects_file(self.defects_path(session_dir))
         return session_dir
 
     @staticmethod
-    def behaviors_path(session_dir: str) -> str:
-        return os.path.join(session_dir, "behaviors.json")
+    def map_path(session_dir: str) -> str:
+        return os.path.join(session_dir, "exploration_map.json")
 
     @staticmethod
     def defects_path(session_dir: str) -> str:
         return os.path.join(session_dir, "defects.json")
+
+    def ensure_edge(
+        self,
+        session_dir: str,
+        edge_id: str = "e1",
+        *,
+        environment: dict[str, Any] | None = None,
+        dataset_id: str | None = "standard",
+    ) -> str:
+        """Ensure `exploration_map.json` exists and contains a valid reachable edge `edge_id`."""
+        mpath = self.map_path(session_dir)
+        env = environment or {"appearance": "light", "window_size": "1280x800"}
+        if not os.path.isfile(mpath):
+            init_exploration_map(mpath)
+        data = load_map(mpath)
+        node_ids = {str(n.get("id")) for n in (data.get("nodes") or []) if isinstance(n, dict)}
+        edge_ids = {str(e.get("id")) for e in (data.get("edges") or []) if isinstance(e, dict)}
+        if edge_id in edge_ids:
+            return mpath
+        if "s0" not in node_ids:
+            upsert_node(
+                mpath,
+                node_id="s0",
+                screen="home",
+                title="Home",
+                environment=env,
+                dataset_id=dataset_id,
+            )
+            node_ids.add("s0")
+        if edge_id == "e0":
+            upsert_edge(mpath, edge_id="e0", kind="launch", from_node="entry", to_node="s0", status="pending")
+            return mpath
+        if not any(
+            isinstance(e, dict) and e.get("kind") == "launch" and e.get("to") == "s0"
+            for e in (data.get("edges") or [])
+        ):
+            launch_id = "e0" if "e0" not in edge_ids else f"launch_{edge_id}"
+            upsert_edge(mpath, edge_id=launch_id, kind="launch", from_node="entry", to_node="s0", status="passed")
+        target_node = "s1" if edge_id == "e1" else f"s_{edge_id}"
+        if target_node not in node_ids:
+            upsert_node(
+                mpath,
+                node_id=target_node,
+                screen="detail",
+                title=f"Detail ({edge_id})",
+                environment=env,
+                dataset_id=dataset_id,
+            )
+        upsert_edge(
+            mpath,
+            edge_id=edge_id,
+            kind="ui_action",
+            from_node="s0",
+            to_node=target_node,
+            action=f"Trigger {edge_id}",
+            status="pending",
+        )
+        return mpath
 
     def behavior(
         self,
@@ -104,14 +169,11 @@ class SessionBuilder:
         when: str = "You click the device.",
         then_source: str = "The panel opens.",
     ) -> dict[str, Any]:
-        if not os.path.isfile(self.behaviors_path(session_dir)):
-            init_behaviors_file(self.behaviors_path(session_dir))
+        mpath = self.ensure_edge(session_dir, edge_id, environment=environment, dataset_id=dataset_id)
         return upsert_behavior(
-            self.behaviors_path(session_dir),
+            mpath,
             behavior_id=behavior_id,
             edge_id=edge_id,
-            environment=environment or {"appearance": "light", "window_size": "1280x800"},
-            dataset_id=dataset_id,
             title=title,
             given=given,
             when=when,
@@ -131,7 +193,7 @@ class SessionBuilder:
         then_app: str = "The panel opens.",
     ) -> None:
         record_app_observation(
-            self.behaviors_path(session_dir),
+            self.map_path(session_dir),
             behavior_id=behavior_id,
             then_app=then_app,
             app_frames=frames,
@@ -171,15 +233,16 @@ class SessionBuilder:
             rev = self.evidence_revision(session_dir, behavior_id)
             if rev:
                 verdicts["evidence_revision"] = rev
-        return reconcile_two_judges(behaviors_path=self.behaviors_path(session_dir), behavior_id=behavior_id, **verdicts)
+        map_path = verdicts.pop("map_path", None) or self.map_path(session_dir)
+        return reconcile_two_judges(map_path=map_path, session_dir=session_dir, behavior_id=behavior_id, **verdicts)
 
     def _edge_of(self, session_dir: str, behavior_id: str) -> str:
-        for beh in read_json(self.behaviors_path(session_dir))["behaviors"]:
+        for beh in ExplorationMap.iter_behaviors(load_map(self.map_path(session_dir))):
             if beh["behavior_id"] == behavior_id:
                 return str(beh["edge_id"])
         raise KeyError(behavior_id)
 
-    # -- exploration map (v2) --------------------------------------------------
+    # -- exploration map (v3) --------------------------------------------------
 
     def exploration_map(self, map_path: str, *, with_launch: bool = True) -> str:
         init_exploration_map(map_path)

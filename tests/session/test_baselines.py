@@ -84,7 +84,8 @@ class BaselinesAndManifestTests(unittest.TestCase):
         self.assertEqual(manifest["baseline_ref"], ".auto-refine/baselines/app-macos.json")
         arts = manifest["artifacts"]
         self.assertEqual(arts["brief"], "brief.json")
-        self.assertEqual(arts["behaviors"], "behaviors.json")
+        self.assertEqual(arts["exploration_map"], "exploration_map.json")
+        self.assertNotIn("behaviors", arts)
         self.assertEqual(arts["defects"], "defects.json")
         self.assertEqual(arts["environment"], "source/environment.json")
         self.assertEqual(arts["data_schema"], "source/data_schema.json")

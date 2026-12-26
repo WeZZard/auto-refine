@@ -6,6 +6,7 @@ import json
 import os
 import unittest
 
+from _autorefine.exploration_map import ExplorationMap
 from tests.support.builders import SessionBuilder
 from tests.support.files import make_temp_dir, read_json
 from tests.support.processes import run_cli, run_cli_json
@@ -108,7 +109,7 @@ class PairAuditJobsCliTests(unittest.TestCase):
             "--judge2-note", "Verified in app_00.png.",
         )
         self.assertEqual(proc.returncode, 2)
-        beh_b = read_json(sb.behaviors_path(session_b))["behaviors"][0]
+        beh_b = ExplorationMap.iter_behaviors(read_json(sb.map_path(session_b)))[0]
         self.assertEqual(beh_b["status"], "pending")
 
     def test_reconcile_rejects_foreign_session_map_flag_without_mutating_behaviors(self) -> None:
@@ -135,4 +136,5 @@ class PairAuditJobsCliTests(unittest.TestCase):
             "--judge2-note", "Verified in app_00.png.",
         )
         self.assertEqual(proc.returncode, 2)
-        self.assertEqual(read_json(sb.behaviors_path(session_a))["behaviors"][0]["status"], "pending")
+        beh_a = ExplorationMap.iter_behaviors(read_json(sb.map_path(session_a)))[0]
+        self.assertEqual(beh_a["status"], "pending")

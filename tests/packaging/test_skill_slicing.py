@@ -142,7 +142,6 @@ class SkillSlicingTests(unittest.TestCase):
         clean_env = {"PATH": os.environ["PATH"]}
         group_to_module = {
             "session": "session",
-            "behaviors": "ledgers",
             "defects": "ledgers",
             "exploration-map": "exploration_map",
             "capture": "capture",

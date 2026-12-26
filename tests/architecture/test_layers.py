@@ -11,9 +11,9 @@ from tests.support.paths import AUTOREFINE_DIR, REPO_ROOT, SCRIPTS_DIR
 
 LAYER_RANK: dict[str, int] = {
     "primitives": 0,       # Shared file I/O, locking, hashing, time, slugs, image checks, and path boundaries.
-    "ledgers": 1,          # behaviors.json and defects.json ledgers and plain-language validation.
+    "ledgers": 1,          # defects.json ledger and plain-language behavior text validation.
     "work_queue": 1,       # Machine-local FIFO test queue and per-target merge queue.
-    "exploration_map": 2,  # exploration_map.json v2 single-root state graph and status guards.
+    "exploration_map": 2,  # exploration_map.json v3 single-root state graph, embedded behaviors, and status guards.
     "slicer": 2,           # RunManifestStore, capture integrity checks, decoded frame table, and slicing.
     "capture": 3,          # iOS/macOS probe builds, doctor diagnostics, recording, and workspace staging.
     "session": 3,          # Project config, brief, source locking, guidelines, capabilities, baselines, and pacing.

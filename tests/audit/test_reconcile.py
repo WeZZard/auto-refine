@@ -9,10 +9,14 @@ import unittest
 from unittest import mock
 
 from _autorefine.audit import PairedAuditCoordinator
-from _autorefine.ledgers import BehaviorLedger
+from _autorefine.exploration_map import ExplorationMap
 from _autorefine.session import evaluate_state, record_round_state
 from tests.support.builders import SessionBuilder, controller_args
 from tests.support.files import make_temp_dir, read_json, read_text, write_text
+
+
+def _first_beh(map_path: str) -> dict[str, object]:
+    return ExplorationMap.iter_behaviors(read_json(map_path))[0]
 
 
 class ReconcileTests(unittest.TestCase):
@@ -50,7 +54,7 @@ class ReconcileTests(unittest.TestCase):
                 judge2_note="Looks right.",
             )
 
-        beh = read_json(sb.behaviors_path(sdir))["behaviors"][0]
+        beh = _first_beh(sb.map_path(sdir))
         self.assertEqual(beh["status"], "pending")
 
     def test_split_verdict_reopens_behavior(self) -> None:
@@ -105,7 +109,7 @@ class ReconcileTests(unittest.TestCase):
         self.assertEqual(split["final_status"], "under_review")
         self.assertTrue(os.path.isfile(split["tiebreaker_prompt"]))
 
-        b_state = read_json(sb.behaviors_path(sdir))["behaviors"][0]
+        b_state = _first_beh(sb.map_path(sdir))
         self.assertNotEqual(b_state["status"], "implemented")
         ev = evaluate_state(read_json(boot["state_path"]), for_wave=True, session_dir=sdir)
         self.assertEqual(ev["action"], "continue")
@@ -138,7 +142,7 @@ class ReconcileTests(unittest.TestCase):
         )
         self.assertEqual(tb["action"], "recorded_after_tiebreaker")
         self.assertEqual(tb["final_status"], "unresolved")
-        beh = read_json(sb.behaviors_path(sdir))["behaviors"][0]
+        beh = _first_beh(sb.map_path(sdir))
         self.assertEqual(beh["status"], "unresolved")
 
     def test_second_tiebreaker_is_rejected(self) -> None:
@@ -209,7 +213,7 @@ class ReconcileTests(unittest.TestCase):
         )
         res = sb.reconcile(sdir, "b1", judge1_json=j1_payload, judge2_json=j2_payload)
         self.assertEqual(res["final_status"], "missing")
-        beh = read_json(sb.behaviors_path(sdir))["behaviors"][0]
+        beh = _first_beh(sb.map_path(sdir))
         self.assertEqual(len(beh.get("annotations") or []), 1)
         self.assertEqual(beh["annotations"][0]["label"], "Missing inspector")
 
@@ -233,7 +237,7 @@ class ReconcileTests(unittest.TestCase):
         res = sb.reconcile(sdir, "b1", judge1_json=mm_payload, judge2_json=mm_payload)
         self.assertEqual(res["action"], "recapture_required")
         self.assertEqual(res["final_status"], "pending")
-        beh = read_json(sb.behaviors_path(sdir))["behaviors"][0]
+        beh = _first_beh(sb.map_path(sdir))
         self.assertEqual(beh["status"], "pending")
         self.assertIsNone(beh["app_observation"])
 
@@ -254,7 +258,7 @@ class ReconcileTests(unittest.TestCase):
         coordinator_a = PairedAuditCoordinator(session_a, jobs_root=os.path.join(session_a, "pair_jobs"))
         with self.assertRaises(ValueError):
             coordinator_a.reconcile(
-                behaviors_path=sb.behaviors_path(session_b),
+                map_path=sb.map_path(session_b),
                 behavior_id="b1",
                 judge1_verdict="implemented",
                 judge1_note="Verified in app_00.png.",
@@ -262,7 +266,7 @@ class ReconcileTests(unittest.TestCase):
                 judge2_note="Verified in app_00.png.",
             )
 
-        beh_b = read_json(sb.behaviors_path(session_b))["behaviors"][0]
+        beh_b = _first_beh(sb.map_path(session_b))
         self.assertEqual(beh_b["status"], "pending")
 
     def test_reconcile_rejects_stale_plan_after_app_observation_updates(self) -> None:
@@ -286,7 +290,7 @@ class ReconcileTests(unittest.TestCase):
                 judge2_note="Verified in app_00.png.",
             )
 
-        beh = read_json(sb.behaviors_path(sdir))["behaviors"][0]
+        beh = _first_beh(sb.map_path(sdir))
         self.assertEqual(beh["status"], "pending")
 
     def test_record_app_observation_invalidates_existing_implemented_verdict(self) -> None:
@@ -307,7 +311,7 @@ class ReconcileTests(unittest.TestCase):
 
         new_frame = sb.png("app_new", "e1.png", color="red")
         sb.observation(sdir, "b1", frames=[new_frame], then_app="Panel disappeared in latest capture.")
-        beh = read_json(sb.behaviors_path(sdir))["behaviors"][0]
+        beh = _first_beh(sb.map_path(sdir))
         self.assertEqual(beh["status"], "pending")
         self.assertEqual(beh["judges"], [])
         self.assertNotIn("review_state", beh)
@@ -323,12 +327,12 @@ class ReconcileTests(unittest.TestCase):
 
         entered_record = threading.Event()
         release_record = threading.Event()
-        orig_record_verdict = BehaviorLedger.record_verdict
+        orig_record_verdict = ExplorationMap.record_verdict
 
-        def _delayed_record_verdict(ledger_self: BehaviorLedger, **kwargs: object) -> dict[str, object]:
+        def _delayed_record_verdict(map_self: ExplorationMap, **kwargs: object) -> dict[str, object]:
             entered_record.set()
             release_record.wait(timeout=2.0)
-            return orig_record_verdict(ledger_self, **kwargs)
+            return orig_record_verdict(map_self, **kwargs)
 
         writer_errors: list[BaseException] = []
 
@@ -342,7 +346,7 @@ class ReconcileTests(unittest.TestCase):
         t = threading.Thread(target=_competing_observer)
         t.start()
         try:
-            with mock.patch.object(BehaviorLedger, "record_verdict", autospec=True, side_effect=_delayed_record_verdict):
+            with mock.patch.object(ExplorationMap, "record_verdict", autospec=True, side_effect=_delayed_record_verdict):
                 timer = threading.Timer(0.15, release_record.set)
                 timer.start()
                 try:
@@ -361,7 +365,7 @@ class ReconcileTests(unittest.TestCase):
             t.join(timeout=3.0)
 
         self.assertEqual(writer_errors, [])
-        beh = read_json(sb.behaviors_path(sdir))["behaviors"][0]
+        beh = _first_beh(sb.map_path(sdir))
         self.assertEqual(beh["app_observation"]["then_app"], "Competing observation B.")
         self.assertEqual(beh["status"], "pending")
 
@@ -397,6 +401,8 @@ class ReconcileTests(unittest.TestCase):
             sb.reconcile(sdir, "b1", judge1_json=old_j1, judge2_json=old_j2)
 
     def test_reconcile_rejects_foreign_session_map_and_allows_idempotent_map_retry(self) -> None:
+        from _autorefine import exploration_map as map_mod
+
         tmp = make_temp_dir(self)
         sb = SessionBuilder(tmp)
         session_a = sb.paired_session("session_a")
@@ -417,8 +423,8 @@ class ReconcileTests(unittest.TestCase):
                 judge2_note="Verified in app_00.png.",
                 map_path=map_b,
             )
-        self.assertEqual(read_json(map_b)["edges"][0]["behavior_ids"], [])
-        self.assertEqual(read_json(sb.behaviors_path(session_a))["behaviors"][0]["status"], "pending")
+        self.assertEqual(read_json(map_b)["edges"][0]["behaviors"], [])
+        self.assertEqual(_first_beh(map_a)["status"], "pending")
 
         sb.reconcile(
             session_a,
@@ -429,10 +435,7 @@ class ReconcileTests(unittest.TestCase):
             judge2_note="Missing in app_00.png.",
             map_path=map_a,
         )
-        with mock.patch(
-            "_autorefine.audit.sync_edge_status_from_behaviors",
-            side_effect=OSError("transient map write failure"),
-        ):
+        with mock.patch.object(map_mod, "save_json", side_effect=OSError("transient map write failure")):
             with self.assertRaises(OSError):
                 sb.reconcile(
                     session_a,
@@ -520,7 +523,7 @@ class ReconcileTests(unittest.TestCase):
         map_path = os.path.join(sdir, "exploration_map.json")
         init_exploration_map(map_path)
         upsert_node(map_path, node_id="s1", screen="home")
-        upsert_edge(map_path, edge_id="e1", kind="launch", from_node="entry", to_node="s1", behavior_ids=["b1"], status="pending")
+        upsert_edge(map_path, edge_id="e1", kind="launch", from_node="entry", to_node="s1", status="pending")
         src_caps, app_caps = sb.capture_dirs("e1")
         sb.behavior(sdir, "b1", edge_id="e1", frames=[os.path.join(src_caps, "e1.png")])
         sb.judged_ready(sdir, "b1", src_caps, app_caps)
@@ -536,13 +539,14 @@ class ReconcileTests(unittest.TestCase):
         self.assertEqual(read_json(map_path)["edges"][0]["status"], "passed")
         self.assertTrue(validate_map(map_path)["valid"])
 
-        # Recording a changed observation resets b1 -> pending; sibling map edge must downgrade so map stays valid.
+        # Recording a changed observation resets b1 -> pending; owning map edge must downgrade so map stays valid.
         sb.observation(sdir, "b1", frames=[os.path.join(app_caps, "e1.png")], then_app="Updated observation after fix.")
         self.assertEqual(read_json(map_path)["edges"][0]["status"], "pending")
         diag = validate_map(map_path)
         self.assertTrue(diag["valid"], f"Map invalid after observation change: {diag['errors']}")
 
     def test_capture_mismatch_retry_succeeds_idempotently_after_transient_map_failure(self) -> None:
+        from _autorefine import exploration_map as map_mod
         from _autorefine.exploration_map import init_exploration_map, upsert_edge, upsert_node
 
         tmp = make_temp_dir(self)
@@ -551,15 +555,12 @@ class ReconcileTests(unittest.TestCase):
         map_path = os.path.join(sdir, "exploration_map.json")
         init_exploration_map(map_path)
         upsert_node(map_path, node_id="s1", screen="home")
-        upsert_edge(map_path, edge_id="e1", kind="launch", from_node="entry", to_node="s1", behavior_ids=["b1"], status="pending")
+        upsert_edge(map_path, edge_id="e1", kind="launch", from_node="entry", to_node="s1", status="pending")
         src_caps, app_caps = sb.capture_dirs("e1")
         sb.behavior(sdir, "b1", edge_id="e1", frames=[os.path.join(src_caps, "e1.png")])
         sb.judged_ready(sdir, "b1", src_caps, app_caps)
 
-        with mock.patch(
-            "_autorefine.audit.sync_edge_status_from_behaviors",
-            side_effect=OSError("transient map sync error"),
-        ):
+        with mock.patch.object(map_mod, "save_json", side_effect=OSError("transient map write error")):
             with self.assertRaises(OSError):
                 sb.reconcile(
                     sdir,
@@ -571,7 +572,7 @@ class ReconcileTests(unittest.TestCase):
                     map_path=map_path,
                 )
 
-        # Retrying the exact same capture_mismatch reconcile must succeed idempotently despite cleared app_observation.
+        # Retrying the exact same capture_mismatch reconcile must succeed, and a second replay is also idempotent.
         retried = sb.reconcile(
             sdir,
             "b1",
@@ -583,9 +584,20 @@ class ReconcileTests(unittest.TestCase):
         )
         self.assertEqual(retried["action"], "recapture_required")
         self.assertEqual(retried["final_status"], "pending")
+        replayed = sb.reconcile(
+            sdir,
+            "b1",
+            judge1_verdict="capture_mismatch",
+            judge1_note="Wrong window in app_00.png.",
+            judge2_verdict="capture_mismatch",
+            judge2_note="Wrong window in app_00.png.",
+            map_path=map_path,
+        )
+        self.assertEqual(replayed["action"], "recapture_required")
+        self.assertEqual(replayed["final_status"], "pending")
 
     def test_reconcile_freezes_primary_verdicts_blocks_overwrite_and_clears_review_on_manual_override(self) -> None:
-        from _autorefine.ledgers import record_behavior_verdict
+        from _autorefine.exploration_map import record_behavior_verdict
 
         tmp = make_temp_dir(self)
         sb = SessionBuilder(tmp)
@@ -638,7 +650,7 @@ class ReconcileTests(unittest.TestCase):
 
         # 3. Direct manual override to missing invalidates prior review metadata so replaying old votes is rejected.
         record_behavior_verdict(
-            os.path.join(sdir2, "behaviors.json"),
+            sb.map_path(sdir2),
             behavior_id="b1",
             status="missing",
             verdict_note="Manual regression override.",
@@ -709,7 +721,7 @@ class ReconcileTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "duplicate"):
             sb.reconcile(sdir, "b1", judge1_json=dup_verdicts, judge2_json=dup_verdicts, evidence_revision=None)
 
-        # Explicit nonexistent map inside session dir must fail before mutating behaviors.json.
+        # Explicit nonexistent map inside session dir must fail before mutating exploration_map.json.
         missing_map = os.path.join(sdir, "does_not_exist_map.json")
         with self.assertRaises((FileNotFoundError, ValueError)):
             sb.reconcile(
@@ -721,7 +733,7 @@ class ReconcileTests(unittest.TestCase):
                 judge2_note="Verified in app_00.png.",
                 map_path=missing_map,
             )
-        self.assertEqual(read_json(os.path.join(sdir, "behaviors.json"))["behaviors"][0]["status"], "pending")
+        self.assertEqual(_first_beh(sb.map_path(sdir))["status"], "pending")
 
     def test_judge_bundle_is_immutable_across_observation_change_and_reconcile_rejects_live_brief_edits(self) -> None:
         from _autorefine.session import init_or_update_brief
@@ -758,8 +770,8 @@ class ReconcileTests(unittest.TestCase):
             )
 
     def test_cross_store_map_invalidation_recovers_on_retry_and_invalid_explicit_map_is_rejected(self) -> None:
+        from _autorefine import exploration_map as map_mod
         from _autorefine.exploration_map import init_exploration_map, upsert_edge, upsert_node
-        from _autorefine import ledgers
 
         tmp = make_temp_dir(self)
         sb = SessionBuilder(tmp)
@@ -767,7 +779,7 @@ class ReconcileTests(unittest.TestCase):
         map_path = os.path.join(sdir, "exploration_map.json")
         init_exploration_map(map_path)
         upsert_node(map_path, node_id="s1", screen="home")
-        upsert_edge(map_path, edge_id="e1", kind="launch", from_node="entry", to_node="s1", behavior_ids=["b1"], status="pending")
+        upsert_edge(map_path, edge_id="e1", kind="launch", from_node="entry", to_node="s1", status="pending")
         src_caps, app_caps = sb.capture_dirs("e1")
         sb.behavior(sdir, "b1", edge_id="e1", frames=[os.path.join(src_caps, "e1.png")])
         sb.judged_ready(sdir, "b1", src_caps, app_caps)
@@ -779,8 +791,8 @@ class ReconcileTests(unittest.TestCase):
         )
         self.assertEqual(read_json(map_path)["edges"][0]["status"], "passed")
 
-        # H-06: Simulate map save failure during observation update; retrying identical observation must repair map!
-        real_save = ledgers.save_json
+        # Single-file atomic save failure leaves previous state untouched; retrying atomically updates observation and edge.
+        real_save = map_mod.save_json
         failed_map = {"done": False}
 
         def _fail_first_map_save(path: str, payload: object) -> None:
@@ -789,28 +801,28 @@ class ReconcileTests(unittest.TestCase):
                 raise OSError("simulated map save failure")
             real_save(path, payload)
 
-        with mock.patch.object(ledgers, "save_json", side_effect=_fail_first_map_save):
+        with mock.patch.object(map_mod, "save_json", side_effect=_fail_first_map_save):
             with self.assertRaises(OSError):
                 sb.observation(sdir, "b1", frames=[os.path.join(app_caps, "e1.png")], then_app="New observation.")
         self.assertTrue(failed_map["done"])
         self.assertEqual(read_json(map_path)["edges"][0]["status"], "passed")
 
-        # Retrying identical observation must self-heal the passed edge to pending.
         sb.observation(sdir, "b1", frames=[os.path.join(app_caps, "e1.png")], then_app="New observation.")
         self.assertEqual(read_json(map_path)["edges"][0]["status"], "pending")
 
-        # M-01: Structurally invalid explicit map (has edge_id e1 but invalid/missing nodes) must be rejected before mutation.
+        # M-01: Structurally invalid map (has edge e1 with behavior b1 but references missing_node) must be rejected before mutation.
         sdir_bad = sb.paired_session("session_bad_map")
         sb.behavior(sdir_bad, "b1", edge_id="e1", frames=[os.path.join(src_caps, "e1.png")])
         sb.judged_ready(sdir_bad, "b1", src_caps, app_caps)
         bad_map = os.path.join(sdir_bad, "exploration_map.json")
+        orig_beh = read_json(bad_map)["edges"][-1]["behaviors"][0]
         with open(bad_map, "w", encoding="utf-8") as fh:
             json.dump(
                 {
-                    "schema_version": 2,
+                    "schema_version": 3,
                     "entry_node_id": "entry",
                     "nodes": [{"id": "entry", "kind": "entry"}],
-                    "edges": [{"id": "e1", "kind": "launch", "from": "entry", "to": "missing_node", "status": "pending"}],
+                    "edges": [{"id": "e1", "kind": "launch", "from": "entry", "to": "missing_node", "status": "pending", "behaviors": [orig_beh]}],
                 },
                 fh,
             )
@@ -821,10 +833,10 @@ class ReconcileTests(unittest.TestCase):
                 judge2_verdict="implemented", judge2_note="Verified app_00.png.",
                 map_path=bad_map,
             )
-        self.assertEqual(read_json(os.path.join(sdir_bad, "behaviors.json"))["behaviors"][0]["status"], "pending")
+        self.assertEqual(_first_beh(bad_map)["status"], "pending")
 
     def test_pre_vote_manual_override_invalidates_plan_and_tiebreaker_rejects_rewritten_primary_notes(self) -> None:
-        from _autorefine.ledgers import record_behavior_verdict
+        from _autorefine.exploration_map import record_behavior_verdict
 
         tmp = make_temp_dir(self)
         sb = SessionBuilder(tmp)
@@ -836,7 +848,7 @@ class ReconcileTests(unittest.TestCase):
 
         # H-07: Manual override BEFORE any judge votes arrive must invalidate the outstanding prepared plan.
         record_behavior_verdict(
-            os.path.join(sdir, "behaviors.json"),
+            sb.map_path(sdir),
             behavior_id="b1",
             status="missing",
             verdict_note="Human marked missing before judges returned.",
@@ -867,9 +879,11 @@ class ReconcileTests(unittest.TestCase):
             )
 
     def test_audit_verifies_staged_bundle_binds_timing_labels_live_captures_behavior_moves_manual_overrides_and_map_lock(self) -> None:
-        from _autorefine import ledgers
-        from _autorefine.exploration_map import init_exploration_map, upsert_edge, upsert_node, validate_map
-        from _autorefine.ledgers import record_behavior_verdict, upsert_behavior
+        from _autorefine import exploration_map as map_mod
+        from _autorefine.exploration_map import (
+            delete_edge, init_exploration_map, record_behavior_verdict, upsert_behavior, upsert_edge, upsert_node,
+            validate_map,
+        )
         from _autorefine.session import init_or_update_brief
 
         tmp = make_temp_dir(self)
@@ -901,7 +915,7 @@ class ReconcileTests(unittest.TestCase):
         self.assertNotEqual(rev_1, rev_500, "Changing frame timing label did not change evidence_revision")
 
         # 2. H-05: mutating live app capture bytes without re-prepare must reject reconcile,
-        #    and replay after brief edit must NOT promote an un-synced map edge to passed.
+        #    and replay after brief edit must reject reconcile.
         sb.png("timed_app", "e1", "t_500ms.png", color="red")
         with self.assertRaises(ValueError):
             sb.reconcile(
@@ -915,7 +929,7 @@ class ReconcileTests(unittest.TestCase):
         map_rep = os.path.join(sdir_rep, "exploration_map.json")
         init_exploration_map(map_rep)
         upsert_node(map_rep, node_id="s1", screen="home")
-        upsert_edge(map_rep, edge_id="e1", kind="launch", from_node="entry", to_node="s1", behavior_ids=["b1"], status="pending")
+        upsert_edge(map_rep, edge_id="e1", kind="launch", from_node="entry", to_node="s1", status="pending")
         src_r, app_r = sb.capture_dirs("e1")
         sb.behavior(sdir_rep, "b1", edge_id="e1", frames=[os.path.join(src_r, "e1.png")])
         plan_r = sb.judged_ready(sdir_rep, "b1", src_r, app_r)
@@ -935,15 +949,14 @@ class ReconcileTests(unittest.TestCase):
                 evidence_revision=rev_r,
                 map_path=map_rep,
             )
-        self.assertEqual(read_json(map_rep)["edges"][0]["status"], "pending")
 
-        # 3. H-06: moving an implemented behavior from passed edge e1 -> e2 with transient map save failure heals on retry.
+        # 3. H-06: moving an implemented behavior from passed edge e1 -> e2 downgrades e1 and keeps map valid.
         sdir_mv = sb.paired_session("s_move")
         map_mv = os.path.join(sdir_mv, "exploration_map.json")
         init_exploration_map(map_mv)
         upsert_node(map_mv, node_id="s1", screen="home")
         upsert_node(map_mv, node_id="s2", screen="detail")
-        upsert_edge(map_mv, edge_id="e1", kind="launch", from_node="entry", to_node="s1", behavior_ids=["b1"], status="pending")
+        upsert_edge(map_mv, edge_id="e1", kind="launch", from_node="entry", to_node="s1", status="pending")
         upsert_edge(map_mv, edge_id="e2", kind="ui_action", from_node="s1", to_node="s2", action="Open", status="pending")
         sb.behavior(sdir_mv, "b1", edge_id="e1", frames=[os.path.join(src_r, "e1.png")])
         sb.judged_ready(sdir_mv, "b1", src_r, app_r)
@@ -954,7 +967,7 @@ class ReconcileTests(unittest.TestCase):
             map_path=map_mv,
         )
         self.assertEqual(read_json(map_mv)["edges"][0]["status"], "passed")
-        real_save = ledgers.save_json
+        real_save = map_mod.save_json
         fail_mv = {"done": False}
 
         def _fail_first_move_map(path: str, payload: object) -> None:
@@ -963,19 +976,22 @@ class ReconcileTests(unittest.TestCase):
                 raise OSError("transient map fail on move")
             real_save(path, payload)
 
-        with mock.patch.object(ledgers, "save_json", side_effect=_fail_first_move_map):
+        with mock.patch.object(map_mod, "save_json", side_effect=_fail_first_move_map):
             with self.assertRaises(OSError):
                 upsert_behavior(
-                    os.path.join(sdir_mv, "behaviors.json"),
+                    map_mv,
                     behavior_id="b1", edge_id="e2", title="Moved", given="On home", when="Tap",
                     then_source="Opens detail.", source_frames=[os.path.join(src_r, "e1.png")],
                 )
         upsert_behavior(
-            os.path.join(sdir_mv, "behaviors.json"),
+            map_mv,
             behavior_id="b1", edge_id="e2", title="Moved", given="On home", when="Tap",
             then_source="Opens detail.", source_frames=[os.path.join(src_r, "e1.png")],
         )
         self.assertTrue(validate_map(map_mv)["valid"], f"Map invalid after retried move: {validate_map(map_mv)['errors']}")
+        self.assertEqual(read_json(map_mv)["edges"][0]["status"], "pending")
+        self.assertEqual(read_json(map_mv)["edges"][0]["behaviors"], [])
+        self.assertEqual([b["behavior_id"] for b in read_json(map_mv)["edges"][1]["behaviors"]], ["b1"])
 
         # 4. H-07: manual override with explicit review_state={} AND re-prepare with unchanged evidence must not be overwritten.
         sdir_ov = sb.paired_session("s_override_reprep")
@@ -983,7 +999,7 @@ class ReconcileTests(unittest.TestCase):
         plan_ov1 = sb.judged_ready(sdir_ov, "b1", src_r, app_r)
         rev_ov1 = plan_ov1["jobs"][0]["evidence_revisions"]["b1"]
         record_behavior_verdict(
-            os.path.join(sdir_ov, "behaviors.json"),
+            sb.map_path(sdir_ov),
             behavior_id="b1", status="missing", verdict_note="Manual override with empty review_state.",
             review_state={},
         )
@@ -1004,22 +1020,22 @@ class ReconcileTests(unittest.TestCase):
                 evidence_revision=rev_ov2,
             )
 
-        # 5. M-01: if map edge is deleted before sync, reconcile must fail without leaving behavior implemented on missing edge.
+        # 5. M-01: if owning edge is deleted before reconcile, reconcile must fail cleanly.
         sdir_m1 = sb.paired_session("s_map_del")
         map_m1 = os.path.join(sdir_m1, "exploration_map.json")
         init_exploration_map(map_m1)
         upsert_node(map_m1, node_id="s1", screen="home")
-        upsert_edge(map_m1, edge_id="e1", kind="launch", from_node="entry", to_node="s1", behavior_ids=["b1"], status="pending")
+        upsert_edge(map_m1, edge_id="e1", kind="launch", from_node="entry", to_node="s1", status="pending")
         sb.behavior(sdir_m1, "b1", edge_id="e1", frames=[os.path.join(src_r, "e1.png")])
         sb.judged_ready(sdir_m1, "b1", src_r, app_r)
-        with mock.patch("_autorefine.audit.sync_edge_status_from_behaviors", return_value=None):
-            with self.assertRaises(ValueError):
-                sb.reconcile(
-                    sdir_m1, "b1",
-                    judge1_verdict="implemented", judge1_note="Verified app_00.png.",
-                    judge2_verdict="implemented", judge2_note="Verified app_00.png.",
-                    map_path=map_m1,
-                )
+        delete_edge(map_m1, "e1", prune_orphan_nodes=True)
+        with self.assertRaises(KeyError):
+            sb.reconcile(
+                sdir_m1, "b1",
+                judge1_verdict="implemented", judge1_note="Verified app_00.png.",
+                judge2_verdict="implemented", judge2_note="Verified app_00.png.",
+                map_path=map_m1,
+            )
 
     def test_bundle_relocation_complete_evidence_revalidation_save_map_locking_and_no_finalize_deadlock(self) -> None:
         import shutil
@@ -1067,7 +1083,7 @@ class ReconcileTests(unittest.TestCase):
             mp = os.path.join(sd, "exploration_map.json")
             init_exploration_map(mp)
             upsert_node(mp, node_id="s1", screen="home")
-            upsert_edge(mp, edge_id="e1", kind="launch", from_node="entry", to_node="s1", behavior_ids=["b1"], status="pending")
+            upsert_edge(mp, edge_id="e1", kind="launch", from_node="entry", to_node="s1", status="pending")
             sc = sb.path(f"{name}_src")
             ac = sb.path(f"{name}_app")
             os.makedirs(os.path.join(sc, "e1"), exist_ok=True)
@@ -1118,7 +1134,7 @@ class ReconcileTests(unittest.TestCase):
                 evidence_revision=rev_tm, map_path=mp_tm,
             )
 
-        # (d) Replay with --map after replacing source frame bytes must fail and NOT promote edge to passed.
+        # (d) Replay after replacing source frame bytes must fail.
         sd_rp, mp_rp, sc_rp, _ac_rp, rev_rp = _setup_ready("ev_replay_src")
         sb.reconcile(
             sd_rp, "b1",
@@ -1134,7 +1150,6 @@ class ReconcileTests(unittest.TestCase):
                 judge2_verdict="implemented", judge2_note="Verified app_00.png.",
                 evidence_revision=rev_rp, map_path=mp_rp,
             )
-        self.assertEqual(read_json(mp_rp)["edges"][0]["status"], "pending")
 
         # (e) Updating edge.source_capture on live exploration_map.json after prepare must fail reconcile.
         sd_ec, mp_ec, _sc_ec, _ac_ec, rev_ec = _setup_ready("ev_edge_src_cap")
@@ -1190,7 +1205,7 @@ class ReconcileTests(unittest.TestCase):
         mp = os.path.join(sd, "exploration_map.json")
         init_exploration_map(mp)
         upsert_node(mp, node_id="s1", screen="home")
-        upsert_edge(mp, edge_id="e1", kind="launch", from_node="entry", to_node="s1", behavior_ids=["b1"], status="pending")
+        upsert_edge(mp, edge_id="e1", kind="launch", from_node="entry", to_node="s1", status="pending")
         sc, ac = sb.capture_dirs("e1")
         sb.behavior(sd, "b1", edge_id="e1", frames=[os.path.join(sc, "e1.png")])
         plan = sb.judged_ready(sd, "b1", sc, ac)
@@ -1225,27 +1240,21 @@ class ReconcileTests(unittest.TestCase):
         self.assertEqual(replayed["action"], "rejudge_once")
         self.assertTrue(os.path.isfile(replayed["tiebreaker_prompt"]), "Replay returned a missing tiebreaker prompt path")
 
-    def test_concurrent_manual_verdict_and_reconcile_on_custom_ledger_never_deadlock(self) -> None:
-        import shutil
+    def test_concurrent_manual_verdict_and_reconcile_on_exploration_map_never_deadlock(self) -> None:
         import threading
         from _autorefine.audit import PairedAuditCoordinator
-        from _autorefine.exploration_map import init_exploration_map, upsert_edge, upsert_node
-        from _autorefine.ledgers import BehaviorLedger
+        from _autorefine.exploration_map import ExplorationMap, init_exploration_map, upsert_edge, upsert_node
 
         sb = SessionBuilder(make_temp_dir(self))
-        sd = sb.paired_session("s_custom_ledger_lock")
+        sd = sb.paired_session("s_map_lock")
         mp = os.path.join(sd, "exploration_map.json")
         init_exploration_map(mp)
         upsert_node(mp, node_id="s1", screen="home")
-        upsert_edge(mp, edge_id="e1", kind="launch", from_node="entry", to_node="s1", behavior_ids=["b1"], status="pending")
+        upsert_edge(mp, edge_id="e1", kind="launch", from_node="entry", to_node="s1", status="pending")
         sc, ac = sb.capture_dirs("e1")
         sb.behavior(sd, "b1", edge_id="e1", frames=[os.path.join(sc, "e1.png")])
         plan = sb.judged_ready(sd, "b1", sc, ac)
         rev = plan["jobs"][0]["evidence_revisions"]["b1"]
-
-        # Copy ledger to z.json (sorts AFTER exploration_map.json) and run manual verdict + reconcile concurrently.
-        z_ledger = os.path.join(sd, "z.json")
-        shutil.copy2(os.path.join(sd, "behaviors.json"), z_ledger)
 
         errors: list[BaseException] = []
         barrier = threading.Barrier(2)
@@ -1254,7 +1263,7 @@ class ReconcileTests(unittest.TestCase):
             try:
                 barrier.wait(timeout=2.0)
                 for _ in range(10):
-                    BehaviorLedger(z_ledger).record_verdict(behavior_id="b1", status="pending", verdict_note="reset")
+                    ExplorationMap(mp).record_verdict(behavior_id="b1", status="pending", verdict_note="reset")
             except BaseException as exc:
                 errors.append(exc)
 
@@ -1264,10 +1273,10 @@ class ReconcileTests(unittest.TestCase):
                 for _ in range(10):
                     try:
                         PairedAuditCoordinator(sd).reconcile(
-                            behaviors_path=z_ledger, behavior_id="b1",
+                            map_path=mp, behavior_id="b1",
                             judge1_verdict="implemented", judge1_note="Verified app_00.png.",
                             judge2_verdict="implemented", judge2_note="Verified app_00.png.",
-                            evidence_revision=rev, map_path=mp,
+                            evidence_revision=rev,
                         )
                     except ValueError:
                         pass
@@ -1280,5 +1289,5 @@ class ReconcileTests(unittest.TestCase):
         t2.start()
         t1.join(timeout=5.0)
         t2.join(timeout=5.0)
-        self.assertFalse(t1.is_alive() or t2.is_alive(), "Deadlock between manual verdict and reconcile on z.json")
+        self.assertFalse(t1.is_alive() or t2.is_alive(), "Deadlock between manual verdict and reconcile")
         self.assertEqual(errors, [])

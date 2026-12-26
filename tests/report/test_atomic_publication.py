@@ -212,8 +212,7 @@ class ReportAtomicPublicationTests(unittest.TestCase):
     def test_finalize_session_freezes_clock_preflights_baseline_and_preserves_state_on_error(self) -> None:
         import datetime as dt
         from _autorefine import report as report_mod, session as session_mod
-        from _autorefine.exploration_map import init_exploration_map, upsert_edge, upsert_node
-        from _autorefine.ledgers import record_behavior_verdict
+        from _autorefine.exploration_map import init_exploration_map, record_behavior_verdict, upsert_edge, upsert_node
         from _autorefine.session import record_round_state, resolve_baseline_path
         from tests.support.builders import controller_args
 
@@ -240,13 +239,13 @@ class ReportAtomicPublicationTests(unittest.TestCase):
         upsert_node(map_path, node_id="s0", screen="home")
         upsert_edge(
             map_path, edge_id="e0", kind="launch", from_node="entry", to_node="s0",
-            behavior_ids=["b1"], status="passed",
+            status="pending",
             initial_capture=shared_img, final_capture=shared_img,
         )
         sb.behavior(sdir, "b1", frames=[shared_img], edge_id="e0")
         sb.observation(sdir, "b1", frames=[shared_img], then_app="Works.")
         record_behavior_verdict(
-            os.path.join(sdir, "behaviors.json"),
+            map_path,
             behavior_id="b1", status="implemented",
             judges=[{"judge": "judge_1", "verdict": "implemented"}, {"judge": "judge_2", "verdict": "implemented"}],
             _internal_verified_reconcile=True,

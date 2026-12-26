@@ -41,8 +41,6 @@ from _autorefine.primitives import (
 from _autorefine.ledgers import (
     load_defects,
     normalize_annotations,
-    summarize_behaviors,
-    summarize_behaviors_data,
     summarize_defects,
 )
 from _autorefine.exploration_map import (
@@ -50,6 +48,8 @@ from _autorefine.exploration_map import (
     ExplorationMap,
     extract_capture_settled_frame,
     load_map,
+    summarize_behaviors,
+    summarize_behaviors_data,
     summarize_map,
     validate_map,
 )
@@ -944,25 +944,20 @@ class ReportBuilder:
     def package_source_context(
         cls, *, session_dir: str, packaged_paths: list[dict[str, Any]],
         repo_root: str, app_name: str = "App", include_raw_instructions: bool = False,
-        brief: dict[str, Any] | None = None, behaviors_doc: dict[str, Any] | None = None,
+        brief: dict[str, Any] | None = None, map_doc: dict[str, Any] | None = None,
         state_doc: dict[str, Any] | None = None, defects_list: list[dict[str, Any]] | None = None,
         divergences: list[dict[str, Any]] | None = None, now_override: str | None = None,
         use_snapshot: bool = False,
     ) -> dict[str, Any] | None:
         """Package observed behaviors, instructions, guidelines, and committed baseline divergences."""
-        brief_path, behaviors_path = os.path.join(session_dir, "brief.json"), os.path.join(session_dir, "behaviors.json")
+        brief_path = os.path.join(session_dir, "brief.json")
+        map_path = os.path.join(session_dir, "exploration_map.json")
         if brief is None and not use_snapshot:
             brief = load_json(brief_path) if os.path.isfile(brief_path) else None
-        if use_snapshot:
-            beh_summary = summarize_behaviors_data(behaviors_doc) if behaviors_doc is not None else None
-            beh_items = list(behaviors_doc.get("behaviors") or []) if behaviors_doc is not None else []
-        else:
-            beh_summary = summarize_behaviors(behaviors_path)
-            beh_items = (
-                list(behaviors_doc.get("behaviors") or [])
-                if behaviors_doc is not None
-                else list(_load_optional_json(behaviors_path).get("behaviors") or [])
-            )
+        if map_doc is None and not use_snapshot and os.path.isfile(map_path):
+            map_doc = load_map(map_path)
+        beh_summary = summarize_behaviors_data(map_doc) if map_doc is not None else None
+        beh_items = ExplorationMap.iter_behaviors(map_doc) if map_doc is not None else []
         if divergences is None:
             divergences = cls._load_baseline_divergences(session_dir, brief, repo_root)
 
@@ -994,7 +989,7 @@ class ReportBuilder:
         if use_snapshot:
             comp_res = SessionPacer.evaluate_completion(
                 session_dir, now_override=now_override, state_doc=state_doc, brief_doc=brief,
-                behaviors_doc=behaviors_doc, defects_list=defects_list, use_snapshot=True,
+                map_doc=map_doc, defects_list=defects_list, use_snapshot=True,
             )
         else:
             comp_res = evaluate_session_completion(session_dir, now_override=now_override)
@@ -1365,23 +1360,14 @@ class ReportBuilder:
         raw_map = load_map(self.map_path)
         brief_path = os.path.join(self.session_dir, "brief.json")
         state_path = os.path.join(self.session_dir, "state.json")
-        behaviors_path = os.path.join(self.session_dir, "behaviors.json")
         defects_path = os.path.join(self.session_dir, "defects.json")
 
         brief_doc = load_json(brief_path) if os.path.isfile(brief_path) else None
         state_doc = _load_optional_json(state_path)
-        behaviors_doc = load_json(behaviors_path) if os.path.isfile(behaviors_path) else None
-        beh_index: dict[str, dict[str, Any]] | None = None
-        if behaviors_doc is not None:
-            beh_index = {
-                str(b.get("behavior_id") or ""): b
-                for b in (behaviors_doc.get("behaviors") or [])
-                if isinstance(b, dict) and b.get("behavior_id")
-            }
         defects_list = load_defects(defects_path) if os.path.isfile(defects_path) else None
         baseline_divergences = self._load_baseline_divergences(self.session_dir, brief_doc, self.repo_root)
 
-        diag = ExplorationMap.validate_data(raw_map, behaviors_index=beh_index, defects_list=defects_list)
+        diag = ExplorationMap.validate_data(raw_map, defects_list=defects_list)
         if not diag["valid"]:
             raise ValueError("Invalid exploration_map.json (single-root validation failed): " + "; ".join(diag["errors"]))
 
@@ -1403,7 +1389,7 @@ class ReportBuilder:
             source_context = self.package_source_context(
                 session_dir=self.session_dir, packaged_paths=packaged_paths,
                 repo_root=self.repo_root, app_name=app_name, include_raw_instructions=self.include_raw_instructions,
-                brief=brief_doc, behaviors_doc=behaviors_doc, state_doc=state_doc, defects_list=defects_list,
+                brief=brief_doc, map_doc=raw_map, state_doc=state_doc, defects_list=defects_list,
                 divergences=baseline_divergences, now_override=self.now_override,
                 use_snapshot=True,
             )
@@ -2582,7 +2568,6 @@ def finalize_session(state_path: str, *, now: str | None, serve: bool, host: str
     session_id, runs_root = os.path.basename(session_dir), os.path.dirname(session_dir)
     map_path = os.path.join(session_dir, "exploration_map.json")
     brief_path = os.path.join(session_dir, "brief.json")
-    behaviors_path = os.path.join(session_dir, "behaviors.json")
     defects_path = os.path.join(session_dir, "defects.json")
     effective_now = now if now is not None else utc_now_iso()
 
@@ -2602,7 +2587,8 @@ def finalize_session(state_path: str, *, now: str | None, serve: bool, host: str
         staged_report = builder.stage()
         map_summary = summarize_map(map_path)
 
-    behavior_summary = summarize_behaviors(behaviors_path) if os.path.isfile(behaviors_path) else None
+    raw_beh_summary = summarize_behaviors(map_path) if os.path.isfile(map_path) else None
+    behavior_summary = raw_beh_summary if (isinstance(raw_beh_summary, dict) and raw_beh_summary.get("total", 0) > 0) else None
     defect_summary = summarize_defects(defects_path) if os.path.isfile(defects_path) else None
 
     # Validate and prepare baseline before publishing report or marking state.json finalized.

@@ -8,7 +8,6 @@ from tests.support.processes import run_cli
 
 COMMAND_GROUPS = (
     ("session",),
-    ("behaviors",),
     ("defects",),
     ("exploration-map",),
     ("capture",),

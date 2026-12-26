@@ -155,7 +155,6 @@ class PrototypeConversionWorkflowTests(unittest.TestCase):
             "--map", map_path, "--edge-id", "e1", "--kind", "ui_action", "--from-node", "s0", "--to-node", "s1",
             "--action", "Click MacBook-Air",
             "--surface-json", '{"kind":"responder_chain","target":"selectDevice:"}',
-            "--behavior-ids", "panel_slides_in",
             "--status", "pending",
         )
         run_cli_json(
@@ -163,7 +162,6 @@ class PrototypeConversionWorkflowTests(unittest.TestCase):
             "--map", map_path, "--edge-id", "e2", "--kind", "ui_action", "--from-node", "s1", "--to-node", "s0",
             "--action", "Press Escape",
             "--surface-json", '{"kind":"keyboard","target":"Escape"}',
-            "--behavior-ids", "sheet_closes_esc",
             "--status", "pending",
         )
 
@@ -178,9 +176,8 @@ class PrototypeConversionWorkflowTests(unittest.TestCase):
         shutil.copy2(green_png, os.path.join(app_caps, "e1", "settled.png"))
         shutil.copy2(green_png, os.path.join(app_caps, "e2.png"))
 
-        run_cli_json("autorefine.py", "behaviors", "init", "--session-dir", session_dir)
         run_cli_json(
-            "autorefine.py", "behaviors", "upsert",
+            "autorefine.py", "exploration-map", "upsert-behavior",
             "--session-dir", session_dir, "--behavior-id", "bad_selector", "--edge-id", "e1",
             "--title", "Open panel", "--given", "Canvas is visible.", "--when", "Click device.",
             "--then-source", "Element .floating-inspector slides in.",
@@ -188,10 +185,8 @@ class PrototypeConversionWorkflowTests(unittest.TestCase):
             expect_rc=2,
         )
         run_cli_json(
-            "autorefine.py", "behaviors", "upsert",
+            "autorefine.py", "exploration-map", "upsert-behavior",
             "--session-dir", session_dir, "--behavior-id", "panel_slides_in", "--edge-id", "e1",
-            "--environment-json", '{"appearance":"light","window_size":"1280x800","network":"online"}',
-            "--dataset-id", "standard_devices",
             "--title", "Details panel slides in smoothly",
             "--given", "The Devices canvas is visible.",
             "--when", "You click the MacBook-Air device.",
@@ -200,10 +195,8 @@ class PrototypeConversionWorkflowTests(unittest.TestCase):
             "--source-frames", green_png,
         )
         run_cli_json(
-            "autorefine.py", "behaviors", "upsert",
+            "autorefine.py", "exploration-map", "upsert-behavior",
             "--session-dir", session_dir, "--behavior-id", "sheet_closes_esc", "--edge-id", "e2",
-            "--environment-json", '{"appearance":"light","window_size":"1280x800","network":"online"}',
-            "--dataset-id", "standard_devices",
             "--title", "Add Device sheet dismisses on Escape",
             "--given", "The Add Device sheet is open.",
             "--when", "You press Escape.",
@@ -230,12 +223,12 @@ class PrototypeConversionWorkflowTests(unittest.TestCase):
         self.assertIsNone(prep_obs["jobs"][0]["judge_1_prompt"])
 
         run_cli_json(
-            "autorefine.py", "behaviors", "record-app-observation",
+            "autorefine.py", "exploration-map", "record-app-observation",
             "--session-dir", session_dir, "--behavior-id", "panel_slides_in",
             "--then-app", "The details panel slides in from the right edge over 280 ms.", "--app-frames", green_png,
         )
         run_cli_json(
-            "autorefine.py", "behaviors", "record-app-observation",
+            "autorefine.py", "exploration-map", "record-app-observation",
             "--session-dir", session_dir, "--behavior-id", "sheet_closes_esc",
             "--then-app", "The Add Device sheet slides and fades out smoothly on Escape.", "--app-frames", green_png,
         )
@@ -349,9 +342,17 @@ class PrototypeConversionWorkflowTests(unittest.TestCase):
         self.assertTrue(second_boot["incremental_scope"]["source_changed"])
         self.assertEqual(len(second_boot["incremental_scope"]["divergences"]), 1)
 
-        run_cli_json("autorefine.py", "behaviors", "init", "--session-dir", second_session_dir)
         run_cli_json(
-            "autorefine.py", "behaviors", "upsert",
+            "autorefine.py", "exploration-map", "upsert-node",
+            "--session-dir", second_session_dir, "--node-id", "s0", "--screen", "devices_canvas", "--title", "Devices",
+        )
+        run_cli_json(
+            "autorefine.py", "exploration-map", "upsert-edge",
+            "--session-dir", second_session_dir, "--edge-id", "e1", "--kind", "launch",
+            "--from-node", "entry", "--to-node", "s0", "--status", "pending",
+        )
+        run_cli_json(
+            "autorefine.py", "exploration-map", "upsert-behavior",
             "--session-dir", second_session_dir, "--behavior-id", "panel_v3_delta", "--edge-id", "e1",
             "--title", "Updated v3 header", "--given", "Devices canvas open.", "--when", "App opens.",
             "--then-source", "Displays Devices v3 header.", "--source-frames", green_png,

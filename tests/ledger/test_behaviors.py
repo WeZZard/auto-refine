@@ -1,58 +1,61 @@
-"""Unit tests for v2 behavior ledger persistence, provenance, and verdict guards in _autorefine.ledger."""
+"""Unit tests for embedded edge behavior persistence, provenance, and verdict guards in _autorefine.exploration_map."""
 
 from __future__ import annotations
 
 import os
 import unittest
 
-from _autorefine.ledgers import (
-    init_behaviors_file,
+from _autorefine.exploration_map import (
+    ExplorationMap,
+    init_exploration_map,
     record_app_observation,
     record_behavior_verdict,
     upsert_behavior,
+    upsert_edge,
+    upsert_node,
 )
-from _autorefine.ledgers import BehaviorLedger, DefectLedger
+from _autorefine.ledgers import DefectLedger
 
 from tests.support.builders import SessionBuilder
 from tests.support.files import make_temp_dir, read_json
 from tests.support.media import make_png
 
 
-class BehaviorLedgerTests(unittest.TestCase):
+class EmbeddedBehaviorTests(unittest.TestCase):
     def setUp(self) -> None:
         tmp = make_temp_dir(self)
         self.builder = SessionBuilder(tmp)
         self.session_dir = self.builder.path("session")
-        self.behaviors_path = self.builder.behaviors_path(self.session_dir)
+        self.map_path = self.builder.map_path(self.session_dir)
 
     def test_cli_cannot_set_implemented_directly(self) -> None:
         frame = self.builder.png("frame.png")
         self.builder.behavior(self.session_dir, "b1", frames=[frame])
 
         with self.assertRaises(ValueError):
-            record_behavior_verdict(self.behaviors_path, behavior_id="b1", status="implemented")
+            record_behavior_verdict(self.map_path, behavior_id="b1", status="implemented")
 
-        stored = read_json(self.behaviors_path)
-        self.assertEqual(stored["behaviors"][0]["status"], "pending")
+        stored = ExplorationMap.iter_behaviors(read_json(self.map_path))
+        self.assertEqual(stored[0]["status"], "pending")
 
-    def test_init_behaviors_keeps_existing_behaviors(self) -> None:
+    def test_init_exploration_map_keeps_existing_behaviors(self) -> None:
         frame = self.builder.png("frame.png")
-        init_behaviors_file(self.behaviors_path)
+        init_exploration_map(self.map_path)
         self.builder.behavior(self.session_dir, "b1", frames=[frame], edge_id="e1")
 
-        init_behaviors_file(self.behaviors_path)
+        init_exploration_map(self.map_path)
 
-        stored = read_json(self.behaviors_path)
-        self.assertEqual(len(stored["behaviors"]), 1)
-        self.assertEqual(stored["behaviors"][0]["behavior_id"], "b1")
-        self.assertEqual(stored["behaviors"][0]["edge_id"], "e1")
+        stored = ExplorationMap.iter_behaviors(read_json(self.map_path))
+        self.assertEqual(len(stored), 1)
+        self.assertEqual(stored[0]["behavior_id"], "b1")
+        self.assertEqual(stored[0]["edge_id"], "e1")
 
-    def test_upsert_behavior_requires_source_frames(self) -> None:
-        init_behaviors_file(self.behaviors_path)
+    def test_upsert_behavior_requires_source_frames_when_edge_has_no_source_capture(self) -> None:
+        self.builder.ensure_edge(self.session_dir, "e1")
 
         with self.assertRaises(ValueError):
             upsert_behavior(
-                self.behaviors_path,
+                self.map_path,
                 behavior_id="b_no_ev",
                 edge_id="e1",
                 title="No frames",
@@ -64,11 +67,11 @@ class BehaviorLedgerTests(unittest.TestCase):
 
     def test_upsert_behavior_rejects_css_selector_in_motion_summary(self) -> None:
         frame = self.builder.png("frame.png")
-        init_behaviors_file(self.behaviors_path)
+        self.builder.ensure_edge(self.session_dir, "e1")
 
         with self.assertRaises(ValueError):
             upsert_behavior(
-                self.behaviors_path,
+                self.map_path,
                 behavior_id="b_motion_leak",
                 edge_id="e1",
                 title="Open panel",
@@ -79,16 +82,19 @@ class BehaviorLedgerTests(unittest.TestCase):
                 source_frames=[frame],
             )
 
-    def test_upsert_behavior_allows_quoted_visible_text(self) -> None:
+    def test_upsert_behavior_allows_quoted_visible_text_and_inherits_node_context(self) -> None:
         frame = self.builder.png("frame.png")
-        init_behaviors_file(self.behaviors_path)
-
-        entry = upsert_behavior(
-            self.behaviors_path,
-            behavior_id="b_channel",
-            edge_id="e1",
+        self.builder.ensure_edge(
+            self.session_dir,
+            "e1",
             environment={"appearance": "dark"},
             dataset_id="standard_devices",
+        )
+
+        entry = upsert_behavior(
+            self.map_path,
+            behavior_id="b_channel",
+            edge_id="e1",
             title="Select channel",
             given="Sidebar is visible.",
             when='You click the "#general" channel row.',
@@ -105,9 +111,9 @@ class BehaviorLedgerTests(unittest.TestCase):
         first = self.builder.behavior(self.session_dir, "b_img", frames=[src_frame])
         first_fp = first["source_evidence"]["fingerprint"]
 
-        record_app_observation(self.behaviors_path, behavior_id="b_img", then_app="Green panel shown.", app_frames=[app_frame])
+        record_app_observation(self.map_path, behavior_id="b_img", then_app="Green panel shown.", app_frames=[app_frame])
         record_behavior_verdict(
-            self.behaviors_path,
+            self.map_path,
             behavior_id="b_img",
             status="implemented",
             verdict_note="Verified in app_00.png.",
@@ -122,7 +128,7 @@ class BehaviorLedgerTests(unittest.TestCase):
         self.assertIsNone(updated["app_observation"])
         self.assertEqual(updated["judges"], [])
 
-    def test_ledger_instances_stay_bound_to_initial_directory_after_chdir(self) -> None:
+    def test_map_and_defect_instances_stay_bound_to_initial_directory_after_chdir(self) -> None:
         dir_a = self.builder.path("session_a")
         dir_b = self.builder.path("session_b")
         os.makedirs(dir_a, exist_ok=True)
@@ -133,13 +139,15 @@ class BehaviorLedgerTests(unittest.TestCase):
         self.addCleanup(os.chdir, orig_cwd)
         os.chdir(dir_a)
 
-        beh_ledger = BehaviorLedger("behaviors.json")
+        emap = ExplorationMap("exploration_map.json")
         def_ledger = DefectLedger("defects.json")
-        beh_ledger.init()
+        emap.init()
+        emap.upsert_node(node_id="s0", screen="home")
+        emap.upsert_edge(edge_id="e1", kind="launch", from_node="entry", to_node="s0")
         def_ledger.init()
 
         os.chdir(dir_b)
-        beh_ledger.upsert(
+        emap.upsert_behavior(
             behavior_id="b_chdir",
             edge_id="e1",
             title="Stays bound",
@@ -148,7 +156,7 @@ class BehaviorLedgerTests(unittest.TestCase):
             then_source="Banner appears.",
             source_frames=["frame.png"],
         )
-        beh_ledger.record_app_observation(
+        emap.record_app_observation(
             behavior_id="b_chdir",
             then_app="Banner appears.",
             app_frames=["frame.png"],
@@ -156,7 +164,8 @@ class BehaviorLedgerTests(unittest.TestCase):
         def_ledger.record(defect_id="d_chdir", title="Button clips")
 
         self.assertEqual(os.listdir(dir_b), [])
-        self.assertEqual(read_json(os.path.join(dir_a, "behaviors.json"))["behaviors"][0]["behavior_id"], "b_chdir")
+        stored_behs = ExplorationMap.iter_behaviors(read_json(os.path.join(dir_a, "exploration_map.json")))
+        self.assertEqual(stored_behs[0]["behavior_id"], "b_chdir")
         self.assertEqual(read_json(os.path.join(dir_a, "defects.json"))["defects"][0]["defect_id"], "d_chdir")
 
     def test_relative_evidence_frames_resolve_against_session_anchor_over_cwd_collision(self) -> None:
@@ -174,9 +183,11 @@ class BehaviorLedgerTests(unittest.TestCase):
         self.addCleanup(os.chdir, orig_cwd)
         os.chdir(dir_cwd)
 
-        ledger = BehaviorLedger(os.path.join(dir_session, "behaviors.json"))
-        ledger.init()
-        entry = ledger.upsert(
+        emap = ExplorationMap(os.path.join(dir_session, "exploration_map.json"))
+        emap.init()
+        emap.upsert_node(node_id="s0", screen="home")
+        emap.upsert_edge(edge_id="e1", kind="launch", from_node="entry", to_node="s0")
+        entry = emap.upsert_behavior(
             behavior_id="b_anchor",
             edge_id="e1",
             title="Anchor precedence",
@@ -186,7 +197,7 @@ class BehaviorLedgerTests(unittest.TestCase):
             source_frames=["frame.png"],
         )
         self.assertEqual(entry["source_evidence"]["frame_sha256s"], [sha256_file(session_frame)])
-        obs = ledger.record_app_observation(
+        obs = emap.record_app_observation(
             behavior_id="b_anchor",
             then_app="Banner appears.",
             app_frames=["frame.png"],

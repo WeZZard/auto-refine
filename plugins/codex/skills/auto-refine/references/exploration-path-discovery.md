@@ -14,12 +14,12 @@
 - Use any surface to locate a target, but **always execute through real user input via `ui-capture`**—never `AXPress` or direct state injection.
 - Record every explored state and transition in `exploration_map.json` from the permanent virtual `entry` node using `launch`, `ui_action`, `environment_change`, and `dataset_change` edges.
 
-## 3. Managing `<session_dir>/exploration_map.json` (v2 Single-Root State Graph)
+## 3. Managing `<session_dir>/exploration_map.json` (v3 Single-Root State Graph & Embedded Edge Behaviors)
 
 Initialize the map once per session (automatically seeded with the permanent virtual `{"id": "entry", "kind": "entry"}` node, which has no screen, no environment, and no dataset):
 
 ```bash
-python3 "$SKILL_SCRIPTS/autorefine.py" exploration-map init --map "$session_dir/exploration_map.json"
+python3 "$SKILL_SCRIPTS/autorefine.py" exploration-map init --session-dir "$session_dir"
 ```
 
 ### Graph Ontology (`nodes[]` + `edges[]`)
@@ -31,49 +31,49 @@ python3 "$SKILL_SCRIPTS/autorefine.py" exploration-map init --map "$session_dir/
   - `ui_action`: `state -> state` (click, tap, drag, keyboard shortcut, or responder-chain action; record `action` and `surface: {"kind": "...", "target": "..."}`).
   - `environment_change`: `state -> state` (mid-flow appearance switch, window resize, rotation, or network change; record `delta: {...}`).
   - `dataset_change`: `state -> state` (mid-flow dataset swap or child scenario dataset; record `dataset_id`).
-- **Captures & linkage:** Attach `source_capture`, `initial_capture`, and `final_capture` directly on each edge (`record-capture`), link `behavior_ids[]` to `behaviors.json`, and store defects separately in `<session_dir>/defects.json` referencing `node_ids[]`, `edge_ids[]`, and `behavior_ids[]`.
+- **Captures & embedded behaviors:** Attach `source_capture`, `initial_capture`, and `final_capture` directly on each edge (`record-capture`), store any observed `Given / When / Then` behaviors directly in `edge.behaviors[]` (`upsert-behavior`, `record-app-observation`, `record-verdict`), and store defects separately in `<session_dir>/defects.json` referencing `node_ids[]`, `edge_ids[]`, and `behavior_ids[]`.
 
 ```bash
 python3 "$SKILL_SCRIPTS/autorefine.py" exploration-map upsert-node \
-  --map "$session_dir/exploration_map.json" \
+  --session-dir "$session_dir" \
   --node-id "s0" --screen "devices_canvas" --title "Devices" \
   --environment-json '{"appearance":"light","window_size":"1280x800","network":"online"}' \
   --dataset-id "standard_devices"
 
 python3 "$SKILL_SCRIPTS/autorefine.py" exploration-map upsert-node \
-  --map "$session_dir/exploration_map.json" \
+  --session-dir "$session_dir" \
   --node-id "s1" --screen "detail_panel" --title "Device Detail" \
   --environment-json '{"appearance":"light","window_size":"1280x800","network":"online"}' \
   --dataset-id "standard_devices"
 
 python3 "$SKILL_SCRIPTS/autorefine.py" exploration-map upsert-node \
-  --map "$session_dir/exploration_map.json" \
+  --session-dir "$session_dir" \
   --node-id "s2" --screen "detail_panel" --title "Device Detail (Dark Compact)" \
   --environment-json '{"appearance":"dark","window_size":"760x800","network":"online"}' \
   --dataset-id "standard_devices"
 
 python3 "$SKILL_SCRIPTS/autorefine.py" exploration-map upsert-edge \
-  --map "$session_dir/exploration_map.json" \
+  --session-dir "$session_dir" \
   --edge-id "e0" --kind launch --from-node "entry" --to-node "s0" \
-  --behavior-ids "devices_list_loads" --status pending
+  --status pending
 
 python3 "$SKILL_SCRIPTS/autorefine.py" exploration-map upsert-edge \
-  --map "$session_dir/exploration_map.json" \
+  --session-dir "$session_dir" \
   --edge-id "e1" --kind ui_action --from-node "s0" --to-node "s1" \
   --action "Select MacBook-Air" \
   --surface-json '{"kind":"responder_chain","target":"selectDevice:"}' \
-  --behavior-ids "device_panel_open" --status pending
+  --status pending
 
 python3 "$SKILL_SCRIPTS/autorefine.py" exploration-map upsert-edge \
-  --map "$session_dir/exploration_map.json" \
+  --session-dir "$session_dir" \
   --edge-id "e2" --kind environment_change --from-node "s1" --to-node "s2" \
   --delta-json '{"appearance":"dark","window_size":"760x800"}' \
-  --behavior-ids "detail_adapts_dark_compact" --status pending
+  --status pending
 ```
 
-Validate single-root reachability from `entry` and inspect summary coverage at any time:
+Validate single-root reachability from `entry` and inspect unified graph, behavior, and defect coverage at any time:
 
 ```bash
-python3 "$SKILL_SCRIPTS/autorefine.py" exploration-map validate --map "$session_dir/exploration_map.json"
-python3 "$SKILL_SCRIPTS/autorefine.py" exploration-map summary --map "$session_dir/exploration_map.json"
+python3 "$SKILL_SCRIPTS/autorefine.py" exploration-map validate --session-dir "$session_dir"
+python3 "$SKILL_SCRIPTS/autorefine.py" exploration-map summary --session-dir "$session_dir"
 ```

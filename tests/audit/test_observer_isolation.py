@@ -6,7 +6,7 @@ import json
 import os
 import unittest
 
-from _autorefine.ledgers import record_app_observation
+from _autorefine.exploration_map import record_app_observation
 from tests.support.builders import SessionBuilder
 from tests.support.files import make_temp_dir, read_json, read_text, write_json
 from tests.support.media import make_png
@@ -213,11 +213,12 @@ class ObserverIsolationTests(unittest.TestCase):
         sb.behavior(sdir, "b1", edge_id="e1", frames=[os.path.join(src_caps, "e1.png")])
 
         with self.assertRaisesRegex(ValueError, "at least one verified image"):
-            record_app_observation(sb.behaviors_path(sdir), behavior_id="b1", then_app="Panel opens.", app_frames=[])
+            record_app_observation(sb.map_path(sdir), behavior_id="b1", then_app="Panel opens.", app_frames=[])
 
-        beh_payload = read_json(sb.behaviors_path(sdir))
-        beh_payload["behaviors"][0]["app_observation"] = {"then_app": "Forged frameless observation.", "frames": []}
-        write_json(sb.behaviors_path(sdir), beh_payload)
+        map_payload = read_json(sb.map_path(sdir))
+        target_edge = next(e for e in map_payload["edges"] if e["id"] == "e1")
+        target_edge["behaviors"][0]["app_observation"] = {"then_app": "Forged frameless observation.", "frames": []}
+        write_json(sb.map_path(sdir), map_payload)
 
         plan = sb.prepare(sdir, src_caps, app_caps)
         self.assertEqual(plan["jobs"][0]["phase"], "awaiting_app_observation")

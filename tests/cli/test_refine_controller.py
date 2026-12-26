@@ -84,7 +84,7 @@ class RefineControllerCliTests(unittest.TestCase):
             "--status", "pass",
             "--duration-sec", "30",
         )
-        write_text(os.path.join(session_dir, "behaviors.json"), "{corrupted json")
+        write_text(os.path.join(session_dir, "exploration_map.json"), "{corrupted json")
 
         proc = run_cli("autorefine.py", "session", "check", "--session-dir", session_dir, "--for-wave")
         self.assertNotEqual(proc.returncode, 10)

@@ -1,6 +1,6 @@
 # Offline Before / After Comparison Report (`autorefine.py report build` & `autorefine.py defects`)
 
-Every `auto-refine` session produces a **100% offline, self-contained comparison deliverable** under `<session_dir>/report/` built from `exploration_map.json`, `behaviors.json`, `defects.json`, `brief.json`, and committed baseline divergences.
+Every `auto-refine` session produces a **100% offline, self-contained comparison deliverable** under `<session_dir>/report/` built from `exploration_map.json`, `defects.json`, `brief.json`, and committed baseline divergences.
 
 ## 1. Evidence Capture Contract (During Optimization)
 
@@ -71,7 +71,7 @@ python3 "$SKILL_SCRIPTS/autorefine.py" report build --session-dir "$session_dir"
 Outputs under `<session_dir>/report/` (staged into an immutable generation directory `report/generations/<gen_id>/` and committed atomically via a pure JSON pointer `report/current.json` with zero symlinks, so any mid-build failure leaves the previously published report and its media completely intact):
 
 - `current.json`: atomic JSON pointer naming the active `generation_id`, `generation_dir`, `index_html`, `summary_md`, `manifest_json`, `media_dir`, `stats`, and `published_at`.
-- `generations/<gen_id>/index.html`: 100% offline interactive report projecting `exploration_map.json` v2 state nodes onto screens, packaging all `defects.json` screenshots/clips and annotations, and rendering `behaviors.json` checklists and committed baseline divergences.
+- `generations/<gen_id>/index.html`: 100% offline interactive report projecting `exploration_map.json` v3 state nodes onto screens, packaging all `defects.json` screenshots/clips and annotations, and rendering embedded edge behavior checklists and committed baseline divergences.
 - `generations/<gen_id>/summary.md`: concise Markdown summary with relative links into `media/`.
 - `generations/<gen_id>/media/`: self-contained immutable copy of all packaged screenshots and stitched H.264 clips for that generation.
 - `index.html` and `.auto-refine/latest-report.html`: offline relative HTML redirects pointing to the active generation's `index.html`.

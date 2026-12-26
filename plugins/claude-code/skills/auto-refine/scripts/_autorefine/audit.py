@@ -20,15 +20,14 @@ from _autorefine.primitives import (
     assert_within_real_root,
     load_json,
     locked_file,
-    locked_files,
     normalize_case_id,
     save_json,
     sha256_bytes,
     sha256_file,
     slug_variants,
 )
-from _autorefine.ledgers import BehaviorLedger, normalize_annotations
-from _autorefine.exploration_map import ExplorationMap, extract_capture_frames, load_map, sync_edge_status_from_behaviors
+from _autorefine.ledgers import normalize_annotations
+from _autorefine.exploration_map import ExplorationMap, extract_capture_frames, load_map
 from _autorefine.session import evaluate_state
 
 ADAPTER_RUNTIME_PATH = os.path.abspath(os.path.join(os.path.dirname(__file__), "adapter_runtime.json"))
@@ -686,7 +685,7 @@ class PairedAuditCoordinator:
             staged_app: list[str] = list(obs_staged_app)
             phase, tiebreaker_body = "awaiting_app_observation", ""
 
-            behaviors_path = os.path.join(self.session_dir, "behaviors.json")
+            map_path = os.path.join(self.session_dir, "exploration_map.json")
             evidence_revisions: dict[str, str] = {}
             current_app_hash_set = set(app_frame_hashes)
             all_observed = all(
@@ -701,7 +700,7 @@ class PairedAuditCoordinator:
                 staged_source = [os.path.join(final_frames_dir, os.path.basename(p)) for p in tmp_staged_src]
                 staged_app = [os.path.join(final_frames_dir, os.path.basename(p)) for p in tmp_staged_app]
                 for beh in beh_list:
-                    rev = self.compute_evidence_revision(behaviors_path, beh, attempt_token)
+                    rev = self.compute_evidence_revision(map_path, beh, attempt_token)
                     if rev:
                         evidence_revisions[str(beh["behavior_id"])] = rev
                 beh_lines = [
@@ -829,12 +828,13 @@ class PairedAuditCoordinator:
 
         effective_read_tool = AuditPromptBuilder.resolve_default_read_tool(read_tool_name)
         brief_path = os.path.join(self.session_dir, "brief.json")
-        behaviors_path = os.path.join(self.session_dir, "behaviors.json")
         map_path = os.path.join(self.session_dir, "exploration_map.json")
 
         brief = load_json(brief_path) if os.path.isfile(brief_path) else {}
-        behaviors_doc = load_json(behaviors_path) if os.path.isfile(behaviors_path) else {"behaviors": []}
-        raw_edges = load_map(map_path).get("edges") or [] if os.path.isfile(map_path) else []
+        if not os.path.isfile(map_path):
+            raise FileNotFoundError(f"exploration_map.json not found at {map_path}")
+        map_doc = load_map(map_path)
+        raw_edges = map_doc.get("edges") or []
         edges_by_id = {str(e["id"]): e for e in raw_edges if isinstance(e, dict) and e.get("id")}
 
         source, destination = brief.get("source") or {}, brief.get("destination") or {}
@@ -848,9 +848,9 @@ class PairedAuditCoordinator:
                 "record the user's request via autorefine.py session init-brief --instruction before preparing judge prompts."
             )
 
-        all_behaviors = [beh for beh in (behaviors_doc.get("behaviors") or []) if isinstance(beh, dict)]
+        all_behaviors = ExplorationMap.iter_behaviors(map_doc)
         if not all_behaviors:
-            raise ValueError(f"No behaviors recorded in {behaviors_path}; record source behaviors first.")
+            raise ValueError(f"No behaviors recorded in {map_path}; record edge behaviors first.")
 
         active_behaviors = [
             beh for beh in all_behaviors if include_implemented or str(beh.get("status") or "pending") != "implemented"
@@ -895,7 +895,7 @@ class PairedAuditCoordinator:
             os.path.join(self.jobs_root, "internal_plan.json"),
             {
                 "session_dir": os.path.realpath(self.session_dir),
-                "behaviors_path": os.path.realpath(behaviors_path),
+                "map_path": os.path.realpath(map_path),
                 "brief_context_digest": brief_context_digest,
                 "jobs_root": self.jobs_root,
                 "regression_pass": regression_pass,
@@ -988,15 +988,15 @@ class PairedAuditCoordinator:
 
     @classmethod
     def compute_evidence_revision(
-        cls, behaviors_path: str, beh: dict[str, Any], attempt_token: str
+        cls, map_path: str, beh: dict[str, Any], attempt_token: str
     ) -> str | None:
-        """Compute deterministic revision digest binding a prepared judge plan to one session, behavior, and observation."""
+        """Compute deterministic revision digest binding a prepared judge plan to one session, map, and observation."""
         app_obs = beh.get("app_observation")
         if not isinstance(app_obs, dict) or not str(app_obs.get("then_app") or "").strip():
             return None
         source_ev = beh.get("source_evidence") or {}
         payload = {
-            "behaviors_path": os.path.realpath(behaviors_path),
+            "map_path": os.path.realpath(map_path),
             "behavior_id": str(beh.get("behavior_id") or ""),
             "behavior_revision": int(beh.get("behavior_revision") or 0),
             "edge_id": str(beh.get("edge_id") or ""),
@@ -1014,31 +1014,6 @@ class PairedAuditCoordinator:
             "attempt_token": str(attempt_token),
         }
         return sha256_bytes(json.dumps(payload, sort_keys=True).encode("utf-8"))
-
-    @classmethod
-    def _record_and_sync(
-        cls, *, ledger: BehaviorLedger, map_path: str | None, behavior_id: str, status: str, note_text: str,
-        judges_log: list[dict[str, str]], review_state: dict[str, Any],
-        annotations: list[dict[str, Any]] | None = None, clear_app_obs: bool = False,
-    ) -> None:
-        prev_ledger_bytes: bytes | None = None
-        if map_path and os.path.isfile(ledger.path):
-            with open(ledger.path, "rb") as fh:
-                prev_ledger_bytes = fh.read()
-        updated = ledger.record_verdict(
-            behavior_id=behavior_id, status=status, verdict_note=note_text, judges=judges_log,
-            annotations=annotations, review_state=review_state, clear_app_observation=clear_app_obs,
-            _internal_verified_reconcile=True,
-        )
-        if map_path and os.path.isfile(map_path) and updated.get("edge_id"):
-            synced = sync_edge_status_from_behaviors(map_path, ledger.path, str(updated["edge_id"]))
-            if synced is None:
-                if prev_ledger_bytes is not None:
-                    with open(ledger.path, "wb") as fh:
-                        fh.write(prev_ledger_bytes)
-                raise ValueError(
-                    f"Cannot reconcile '{behavior_id}': edge '{updated['edge_id']}' no longer exists in exploration map '{map_path}'."
-                )
 
     @classmethod
     def _validate_submitted_revision(
@@ -1070,7 +1045,7 @@ class PairedAuditCoordinator:
                 f"(expected '{expected_revision}'); re-run judges on the active prepared prompts."
             )
 
-    def _validate_map_path(self, map_path: str | None, behavior_id: str, edge_id: str | None = None) -> str | None:
+    def _validate_map_path(self, map_path: str | None, behavior_id: str) -> str | None:
         if map_path is None:
             return None
         real_session = os.path.realpath(self.session_dir)
@@ -1086,21 +1061,8 @@ class PairedAuditCoordinator:
             )
         if not os.path.isfile(resolved):
             raise FileNotFoundError(
-                f"Cannot reconcile '{behavior_id}': explicit exploration map does not exist at '{map_path}'."
+                f"Cannot reconcile '{behavior_id}': exploration map does not exist at '{map_path}'."
             )
-        if edge_id:
-            with locked_file(resolved):
-                raw_map = load_map(resolved)
-                diag = ExplorationMap.validate_data(raw_map)
-                if not diag["valid"]:
-                    raise ValueError(
-                        f"Cannot reconcile '{behavior_id}': explicit exploration map '{map_path}' is invalid: "
-                        + "; ".join(diag["errors"])
-                    )
-                if not any(isinstance(e, dict) and str(e.get("id") or "") == edge_id for e in (raw_map.get("edges") or [])):
-                    raise ValueError(
-                        f"Cannot reconcile '{behavior_id}': edge '{edge_id}' does not exist in explicit exploration map '{map_path}'."
-                    )
         return resolved
 
     def _verify_live_brief_and_captures(
@@ -1215,21 +1177,21 @@ class PairedAuditCoordinator:
                     )
 
     def _validate_plan_binding(
-        self, plan_doc: dict[str, Any], behaviors_abs: str, behavior_id: str, target_beh: dict[str, Any],
-        *, require_live_observation: bool = True, live_map_path: str | None = None,
+        self, plan_doc: dict[str, Any], map_abs: str, behavior_id: str, target_beh: dict[str, Any],
+        *, require_live_observation: bool = True,
     ) -> dict[str, Any]:
         plan_session = str(plan_doc.get("session_dir") or "").strip()
-        plan_behaviors = str(plan_doc.get("behaviors_path") or "").strip()
+        plan_map = str(plan_doc.get("map_path") or "").strip()
         if not plan_session or os.path.realpath(plan_session) != os.path.realpath(self.session_dir):
             raise ValueError(
                 f"Cannot reconcile '{behavior_id}': prepared plan belongs to session '{plan_session}' "
                 f"rather than '{self.session_dir}'."
             )
-        expected_behaviors = plan_behaviors or os.path.join(plan_session, "behaviors.json")
-        if os.path.realpath(behaviors_abs) != os.path.realpath(expected_behaviors):
+        expected_map = plan_map or os.path.join(plan_session, "exploration_map.json")
+        if os.path.realpath(map_abs) != os.path.realpath(expected_map):
             raise ValueError(
-                f"Cannot reconcile '{behavior_id}': behaviors ledger '{behaviors_abs}' does not match "
-                f"prepared session ledger '{expected_behaviors}'."
+                f"Cannot reconcile '{behavior_id}': exploration map '{map_abs}' does not match "
+                f"prepared session map '{expected_map}'."
             )
 
         job_meta = (plan_doc.get("behaviors") or {}).get(behavior_id)
@@ -1246,17 +1208,17 @@ class PairedAuditCoordinator:
             if not isinstance(app_obs, dict) or not str(app_obs.get("then_app") or "").strip():
                 raise ValueError(f"Cannot reconcile '{behavior_id}': blind app observation is missing.")
 
-            self._verify_live_brief_and_captures(plan_doc, job_meta, behavior_id, live_map_path=live_map_path)
+            self._verify_live_brief_and_captures(plan_doc, job_meta, behavior_id, live_map_path=map_abs)
 
             manual_ov = target_beh.get("manual_override")
-            if isinstance(manual_ov, dict) and manual_ov.get("observation_fingerprint") == BehaviorLedger.observation_fingerprint(target_beh):
+            if isinstance(manual_ov, dict) and manual_ov.get("observation_fingerprint") == ExplorationMap.observation_fingerprint(target_beh):
                 raise ValueError(
                     f"Cannot reconcile '{behavior_id}': behavior was manually overridden for the current observation; "
                     "record a fresh blind app observation and re-run prepare before re-judging."
                 )
 
             attempt_token = str(job_meta["attempt_token"])
-            live_revision = self.compute_evidence_revision(behaviors_abs, target_beh, attempt_token)
+            live_revision = self.compute_evidence_revision(map_abs, target_beh, attempt_token)
             expected_revision = job_meta.get("evidence_revision")
             if not expected_revision or live_revision != expected_revision:
                 raise ValueError(
@@ -1276,19 +1238,16 @@ class PairedAuditCoordinator:
         return sha256_bytes(json.dumps(payload, sort_keys=True).encode("utf-8"))
 
     def reconcile(
-        self, *, behaviors_path: str, behavior_id: str, judge1_verdict: str | None = None,
+        self, *, behavior_id: str, map_path: str | None = None, judge1_verdict: str | None = None,
         judge2_verdict: str | None = None, judge1_note: str = "", judge2_note: str = "",
         judge1_json: str | None = None, judge2_json: str | None = None,
         tiebreaker_verdict: str | None = None, tiebreaker_note: str = "",
         tiebreaker_json: str | None = None, evidence_revision: str | None = None,
-        map_path: str | None = None,
     ) -> dict[str, Any]:
         """Fail-closed reconciliation of two independent blind judge verdicts for `behavior_id`."""
-        behaviors_abs = os.path.abspath(behaviors_path)
-        if not os.path.isfile(behaviors_abs):
-            raise FileNotFoundError(f"behaviors.json not found at {behaviors_path}")
-
-        resolved_map_path = self._validate_map_path(map_path, behavior_id)
+        target_map_arg = map_path or os.path.join(self.session_dir, "exploration_map.json")
+        resolved_map_path = self._validate_map_path(target_map_arg, behavior_id)
+        assert resolved_map_path is not None
 
         parsed_j1 = self._parse_structured_judge_entry(judge1_json, behavior_id, "Judge #1")
         eff_j1_v, eff_j1_n, anns_1 = (
@@ -1318,7 +1277,7 @@ class PairedAuditCoordinator:
                 f"Cannot reconcile '{behavior_id}': no prepared pair_audit_jobs plan found at '{internal_plan_path}'."
             )
 
-        # Reject incompatible session/ledger identity BEFORE acquiring multi-file transaction locks.
+        # Reject incompatible session/map identity BEFORE acquiring the map transaction lock.
         pre_plan_doc = load_json(internal_plan_path)
         pre_session = str(pre_plan_doc.get("session_dir") or "").strip()
         if not pre_session or os.path.realpath(pre_session) != os.path.realpath(self.session_dir):
@@ -1326,33 +1285,34 @@ class PairedAuditCoordinator:
                 f"Cannot reconcile '{behavior_id}': prepared plan belongs to session '{pre_session}' "
                 f"rather than '{self.session_dir}'."
             )
-        pre_expected_behaviors = str(pre_plan_doc.get("behaviors_path") or "").strip() or os.path.join(
-            pre_session, "behaviors.json"
+        pre_expected_map = str(pre_plan_doc.get("map_path") or "").strip() or os.path.join(
+            pre_session, "exploration_map.json"
         )
-        if os.path.realpath(behaviors_abs) != os.path.realpath(pre_expected_behaviors):
+        if os.path.realpath(resolved_map_path) != os.path.realpath(pre_expected_map):
             raise ValueError(
-                f"Cannot reconcile '{behavior_id}': behaviors ledger '{behaviors_abs}' does not match "
-                f"prepared session ledger '{pre_expected_behaviors}'."
+                f"Cannot reconcile '{behavior_id}': exploration map '{resolved_map_path}' does not match "
+                f"prepared session map '{pre_expected_map}'."
             )
 
-        ledger = BehaviorLedger(behaviors_abs)
-        lock_targets = [behaviors_abs] + ([resolved_map_path] if resolved_map_path is not None else [])
-        with locked_files(*lock_targets):
-
+        emap = ExplorationMap(resolved_map_path)
+        with locked_file(resolved_map_path):
             plan_doc = load_json(internal_plan_path)
-            all_behaviors = load_json(behaviors_abs).get("behaviors") or []
+            raw_map = emap.load()
+            diag = ExplorationMap.validate_data(raw_map)
+            if not diag["valid"]:
+                raise ValueError(
+                    f"Cannot reconcile '{behavior_id}': exploration map '{resolved_map_path}' is invalid: "
+                    + "; ".join(diag["errors"])
+                )
+            all_behaviors = ExplorationMap.iter_behaviors(raw_map)
             target_beh = next(
-                (beh for beh in all_behaviors if isinstance(beh, dict) and beh.get("behavior_id") == behavior_id), None
+                (beh for beh in all_behaviors if beh.get("behavior_id") == behavior_id), None
             )
             if target_beh is None:
-                raise KeyError(f"Unknown behavior_id '{behavior_id}' in {behaviors_path}")
-
-            # Validate explicit map contains the target behavior's edge BEFORE mutating the ledger.
-            if resolved_map_path is not None:
-                self._validate_map_path(map_path, behavior_id, edge_id=str(target_beh.get("edge_id") or "") or None)
+                raise KeyError(f"Unknown behavior_id '{behavior_id}' in {resolved_map_path}")
 
             job_meta = self._validate_plan_binding(
-                plan_doc, behaviors_abs, behavior_id, target_beh, require_live_observation=False
+                plan_doc, resolved_map_path, behavior_id, target_beh, require_live_observation=False
             )
             attempt_token = str(job_meta["attempt_token"])
             expected_revision = str(job_meta.get("evidence_revision") or "")
@@ -1423,21 +1383,14 @@ class PairedAuditCoordinator:
                             )
                         os.makedirs(os.path.dirname(replay_tb_path), exist_ok=True)
                         _write_text(replay_tb_path, tb_body)
-                if resolved_map_path and target_beh.get("edge_id"):
-                    self._verify_live_brief_and_captures(
-                        plan_doc, job_meta, behavior_id, live_map_path=resolved_map_path
-                    )
-                    synced = sync_edge_status_from_behaviors(resolved_map_path, behaviors_abs, str(target_beh["edge_id"]))
-                    if synced is None:
-                        raise ValueError(
-                            f"Cannot reconcile '{behavior_id}': edge '{target_beh['edge_id']}' no longer exists in exploration map '{resolved_map_path}'."
-                        )
+                self._verify_live_brief_and_captures(
+                    plan_doc, job_meta, behavior_id, live_map_path=resolved_map_path
+                )
                 return dict(prev_review["committed_response"])
 
             # Non-replay path: enforce live observation and revision match before applying state transition.
             self._validate_plan_binding(
-                plan_doc, behaviors_abs, behavior_id, target_beh,
-                require_live_observation=True, live_map_path=resolved_map_path,
+                plan_doc, resolved_map_path, behavior_id, target_beh, require_live_observation=True
             )
 
             judge_job_dir = str(
@@ -1471,16 +1424,15 @@ class PairedAuditCoordinator:
                 if tb_body:
                     _write_text(tb_prompt_path, tb_body)
 
-            self._record_and_sync(
-                ledger=ledger,
-                map_path=resolved_map_path,
+            emap.record_verdict(
                 behavior_id=behavior_id,
                 status=decision["final_status"],
-                note_text=decision["note_text"],
-                judges_log=decision["judges_log"],
-                review_state=decision["review_state"],
+                verdict_note=decision["note_text"],
+                judges=decision["judges_log"],
                 annotations=decision["annotations"],
-                clear_app_obs=decision["clear_app_obs"],
+                review_state=decision["review_state"],
+                clear_app_observation=decision["clear_app_obs"],
+                _internal_verified_reconcile=True,
             )
             return decision["response"]
 
@@ -1720,17 +1672,18 @@ def prepare_pair_jobs(
 
 
 def reconcile_two_judges(
-    *, behaviors_path: str, behavior_id: str, judge1_verdict: str | None = None, judge2_verdict: str | None = None,
+    *, map_path: str, behavior_id: str, session_dir: str | None = None,
+    judge1_verdict: str | None = None, judge2_verdict: str | None = None,
     judge1_note: str = "", judge2_note: str = "", judge1_json: str | None = None, judge2_json: str | None = None,
     tiebreaker_verdict: str | None = None, tiebreaker_note: str = "", tiebreaker_json: str | None = None,
-    evidence_revision: str | None = None, map_path: str | None = None, jobs_root: str | None = None,
+    evidence_revision: str | None = None, jobs_root: str | None = None,
 ) -> dict[str, Any]:
-    session_dir = os.path.dirname(os.path.abspath(behaviors_path))
-    return PairedAuditCoordinator(session_dir, jobs_root=jobs_root).reconcile(
-        behaviors_path=behaviors_path, behavior_id=behavior_id, judge1_verdict=judge1_verdict,
+    resolved_session_dir = os.path.abspath(session_dir) if session_dir else os.path.dirname(os.path.abspath(map_path))
+    return PairedAuditCoordinator(resolved_session_dir, jobs_root=jobs_root).reconcile(
+        map_path=map_path, behavior_id=behavior_id, judge1_verdict=judge1_verdict,
         judge2_verdict=judge2_verdict, judge1_note=judge1_note, judge2_note=judge2_note, judge1_json=judge1_json,
         judge2_json=judge2_json, tiebreaker_verdict=tiebreaker_verdict, tiebreaker_note=tiebreaker_note,
-        tiebreaker_json=tiebreaker_json, evidence_revision=evidence_revision, map_path=map_path,
+        tiebreaker_json=tiebreaker_json, evidence_revision=evidence_revision,
     )
 
 # ---------------------------------------------------------------------------
@@ -1753,18 +1706,17 @@ def cmd_prepare(args: argparse.Namespace) -> int:
 
 
 def cmd_reconcile(args: argparse.Namespace) -> int:
-    if args.session_dir and args.behaviors:
-        beh_dir = os.path.dirname(os.path.abspath(args.behaviors))
-        if os.path.realpath(beh_dir) != os.path.realpath(args.session_dir):
+    if args.session_dir and args.map:
+        map_dir = os.path.dirname(os.path.abspath(args.map))
+        if os.path.realpath(map_dir) != os.path.realpath(args.session_dir):
             raise ValueError(
-                f"--behaviors '{args.behaviors}' does not belong to --session-dir '{args.session_dir}'."
+                f"--map '{args.map}' does not belong to --session-dir '{args.session_dir}'."
             )
-    session_dir = args.session_dir or (os.path.dirname(os.path.abspath(args.behaviors)) if args.behaviors else ".")
-    behaviors_path = args.behaviors or os.path.join(session_dir, "behaviors.json")
-    default_map = os.path.join(session_dir, "exploration_map.json")
-    map_path = args.map if args.map is not None else (default_map if os.path.isfile(default_map) else None)
+    session_dir = args.session_dir or (os.path.dirname(os.path.abspath(args.map)) if args.map else ".")
+    map_path = args.map or os.path.join(session_dir, "exploration_map.json")
     res = reconcile_two_judges(
-        behaviors_path=behaviors_path,
+        map_path=map_path,
+        session_dir=session_dir,
         behavior_id=args.behavior_id,
         judge1_verdict=args.judge1_verdict,
         judge2_verdict=args.judge2_verdict,
@@ -1776,7 +1728,6 @@ def cmd_reconcile(args: argparse.Namespace) -> int:
         tiebreaker_note=args.tiebreaker_note,
         tiebreaker_json=args.tiebreaker_json,
         evidence_revision=args.evidence_revision,
-        map_path=map_path,
         jobs_root=args.jobs_dir,
     )
     print(json.dumps(res, indent=2))
@@ -1814,7 +1765,6 @@ def build_audit_parser() -> argparse.ArgumentParser:
         help="Reconcile Judge 1 and Judge 2 verdicts (exit 11 on split re-judge, exit 14 on capture_mismatch).",
     )
     p_rec.add_argument("--session-dir", default=None)
-    p_rec.add_argument("--behaviors", default=None)
     p_rec.add_argument("--map", default=None)
     p_rec.add_argument("--jobs-dir", default=None)
     p_rec.add_argument("--behavior-id", required=True)
