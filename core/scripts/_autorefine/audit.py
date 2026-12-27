@@ -3,14 +3,12 @@
 from __future__ import annotations
 
 import argparse
-import errno
 import glob
 import hashlib
 import json
 import os
 import re
 import shutil
-import stat
 import sys
 import tempfile
 from typing import Any
@@ -517,17 +515,19 @@ class PairedAuditCoordinator:
             return from_edge
         return FrameStager.collect_capture_dir_frames(source_captures_dir, edge_id)
 
-    @classmethod
-    def compute_brief_context_digest(cls, brief: dict[str, Any]) -> str:
-        """Compute deterministic digest of all judge-relevant brief context (instructions, guidelines, refs, labels)."""
-        source = brief.get("source") if isinstance(brief.get("source"), dict) else {}
-        destination = brief.get("destination") if isinstance(brief.get("destination"), dict) else {}
-        quotes = [
+    @staticmethod
+    def _quotes(brief: dict[str, Any]) -> list[str]:
+        return [
             str(item.get("quote")) for item in (brief.get("instructions") or [])
             if isinstance(item, dict) and str(item.get("quote") or "").strip()
         ]
+
+    @staticmethod
+    def _prompt_context(
+        brief: dict[str, Any], source: dict[str, Any], destination: dict[str, Any], quotes: list[str],
+    ) -> dict[str, str]:
         source_kind = str(source.get("kind") or "prototype")
-        payload = {
+        return {
             "source_kind": source_kind,
             "source_label": "prototype" if source_kind == "prototype" else "source product",
             "app_label": str(destination.get("name") or destination.get("target") or "app"),
@@ -535,7 +535,35 @@ class PairedAuditCoordinator:
             "guidelines_txt": AuditPromptBuilder.format_guidelines_block(brief),
             "named_refs_txt": AuditPromptBuilder.format_named_refs_block(brief),
         }
+
+    @classmethod
+    def compute_brief_context_digest(cls, brief: dict[str, Any]) -> str:
+        """Re-read and verify cached guidelines whenever checking the brief against a plan."""
+        source = brief.get("source") if isinstance(brief.get("source"), dict) else {}
+        destination = brief.get("destination") if isinstance(brief.get("destination"), dict) else {}
+        payload = cls._prompt_context(brief, source, destination, cls._quotes(brief))
         return sha256_bytes(json.dumps(payload, sort_keys=True).encode("utf-8"))
+
+    @staticmethod
+    def _behavior_evidence(beh: dict[str, Any]) -> dict[str, Any]:
+        """Build the fields shared by the job token and each behavior's evidence revision."""
+        source = beh.get("source_evidence") or {}
+        observation = beh.get("app_observation") or {}
+        return {
+            "behavior_id": str(beh.get("behavior_id") or ""),
+            "edge_id": str(beh.get("edge_id") or ""),
+            "behavior_revision": int(beh.get("behavior_revision") or 0),
+            "title": str(beh.get("title") or ""),
+            "given": str(beh.get("given") or ""),
+            "when": str(beh.get("when") or ""),
+            "then_source": str(beh.get("then_source") or ""),
+            "environment": dict(beh["environment"]) if isinstance(beh.get("environment"), dict) else {},
+            "dataset_id": beh.get("dataset_id"),
+            "motion_summary": str(source.get("motion_summary") or ""),
+            "source_frame_sha256s": [str(h) for h in (source.get("frame_sha256s") or [])],
+            "then_app": str(observation.get("then_app") or ""),
+            "app_frame_sha256s": [str(h) for h in (observation.get("frame_sha256s") or [])],
+        }
 
     _RESERVED_NON_MAP_FILES = frozenset({
         "state.json", "brief.json", "behaviors.json", "defects.json", "manifest.json",
@@ -646,36 +674,13 @@ class PairedAuditCoordinator:
             )
 
             # One canonical content-addressed bundle digest governing BOTH judge_job_dir and verdict revisions.
+            staged_src_pairs = [[lbl, h] for (lbl, _), h in zip(src_raw, src_frame_hashes)]
+            staged_app_pairs = [[lbl, h] for (lbl, _), h in zip(app_raw, app_frame_hashes)]
             bundle_payload = {
-                "source_kind": prompt_shared["source_kind"],
-                "source_label": prompt_shared["source_label"],
-                "app_label": prompt_shared["app_label"],
-                "instructions_txt": prompt_shared["instructions_txt"],
-                "guidelines_txt": prompt_shared["guidelines_txt"],
-                "named_refs_txt": prompt_shared["named_refs_txt"],
-                "notes_txt": notes_txt,
-                "read_tool": effective_read_tool,
-                "src_frames": [[lbl, h] for (lbl, _), h in zip(src_raw, src_frame_hashes)],
-                "app_frames": [[lbl, h] for (lbl, _), h in zip(app_raw, app_frame_hashes)],
+                **prompt_shared, "notes_txt": notes_txt, "read_tool": effective_read_tool,
+                "src_frames": staged_src_pairs, "app_frames": staged_app_pairs,
                 "app_capture_generation": list(app_capture_gen) if app_capture_gen is not None else None,
-                "behaviors": [
-                    {
-                        "behavior_id": str(b.get("behavior_id") or ""),
-                        "edge_id": str(b.get("edge_id") or ""),
-                        "behavior_revision": int(b.get("behavior_revision") or 0),
-                        "title": str(b.get("title") or ""),
-                        "given": str(b.get("given") or ""),
-                        "when": str(b.get("when") or ""),
-                        "then_source": str(b.get("then_source") or ""),
-                        "environment": dict(b.get("environment") or {}) if isinstance(b.get("environment"), dict) else {},
-                        "dataset_id": b.get("dataset_id"),
-                        "motion_summary": str((b.get("source_evidence") or {}).get("motion_summary") or ""),
-                        "source_frame_sha256s": [str(h) for h in ((b.get("source_evidence") or {}).get("frame_sha256s") or [])],
-                        "then_app": str(((b.get("app_observation") or {}).get("then_app")) or ""),
-                        "app_frame_sha256s": [str(h) for h in (((b.get("app_observation") or {}).get("frame_sha256s")) or [])],
-                    }
-                    for b in beh_list
-                ],
+                "behaviors": [self._behavior_evidence(beh) for beh in beh_list],
             }
             attempt_token = sha256_bytes(json.dumps(bundle_payload, sort_keys=True).encode("utf-8"))
             judge_job_dir = os.path.join(judges_root, f"{job_id}_{attempt_token[:12]}")
@@ -792,8 +797,6 @@ class PairedAuditCoordinator:
             "source_frames": staged_source, "app_frames": staged_app, "observe_app_prompt": obs_prompt_path,
             "judge_1_prompt": judge_prompts[1], "judge_2_prompt": judge_prompts[2],
         }
-        staged_src_pairs = [[lbl, h] for (lbl, _), h in zip(src_raw, src_frame_hashes)]
-        staged_app_pairs = [[lbl, h] for (lbl, _), h in zip(app_raw, app_frame_hashes)]
         internal_entries = {
             str(beh["behavior_id"]): {
                 "job_id": job_id,
@@ -838,10 +841,7 @@ class PairedAuditCoordinator:
         edges_by_id = {str(e["id"]): e for e in raw_edges if isinstance(e, dict) and e.get("id")}
 
         source, destination = brief.get("source") or {}, brief.get("destination") or {}
-        quotes = [
-            str(item.get("quote")) for item in (brief.get("instructions") or [])
-            if isinstance(item, dict) and str(item.get("quote") or "").strip()
-        ]
+        quotes = self._quotes(brief)
         if not bool(source.get("self_reference", False)) and not quotes:
             raise ValueError(
                 "Paired session brief.json contains zero verbatim user instructions; "
@@ -864,15 +864,7 @@ class PairedAuditCoordinator:
         os.makedirs(observer_root, exist_ok=True)
         os.makedirs(judges_root, exist_ok=True)
 
-        source_kind = str(source.get("kind") or "prototype")
-        prompt_shared = {
-            "source_kind": source_kind,
-            "source_label": "prototype" if source_kind == "prototype" else "source product",
-            "app_label": str(destination.get("name") or destination.get("target") or "app"),
-            "instructions_txt": json.dumps(quotes, indent=2),
-            "guidelines_txt": AuditPromptBuilder.format_guidelines_block(brief),
-            "named_refs_txt": AuditPromptBuilder.format_named_refs_block(brief),
-        }
+        prompt_shared = self._prompt_context(brief, source, destination, quotes)
 
         grouped: dict[str, list[dict[str, Any]]] = {}
         for beh in active_behaviors:
@@ -994,23 +986,11 @@ class PairedAuditCoordinator:
         app_obs = beh.get("app_observation")
         if not isinstance(app_obs, dict) or not str(app_obs.get("then_app") or "").strip():
             return None
-        source_ev = beh.get("source_evidence") or {}
         payload = {
+            **cls._behavior_evidence(beh),
             "map_path": os.path.realpath(map_path),
-            "behavior_id": str(beh.get("behavior_id") or ""),
-            "behavior_revision": int(beh.get("behavior_revision") or 0),
-            "edge_id": str(beh.get("edge_id") or ""),
-            "environment": dict(beh.get("environment") or {}) if isinstance(beh.get("environment"), dict) else {},
-            "dataset_id": beh.get("dataset_id"),
-            "title": str(beh.get("title") or ""),
-            "given": str(beh.get("given") or ""),
-            "when": str(beh.get("when") or ""),
-            "then_source": str(beh.get("then_source") or ""),
-            "motion_summary": str(source_ev.get("motion_summary") or ""),
-            "source_frame_sha256s": [str(h) for h in (source_ev.get("frame_sha256s") or [])],
-            "source_fingerprint": str(source_ev.get("fingerprint") or ""),
-            "then_app": str(app_obs.get("then_app") or "").strip(),
-            "app_frame_sha256s": [str(h) for h in (app_obs.get("frame_sha256s") or [])],
+            "source_fingerprint": str((beh.get("source_evidence") or {}).get("fingerprint") or ""),
+            "then_app": str(app_obs["then_app"]).strip(),
             "attempt_token": str(attempt_token),
         }
         return sha256_bytes(json.dumps(payload, sort_keys=True).encode("utf-8"))
@@ -1065,6 +1045,28 @@ class PairedAuditCoordinator:
             )
         return resolved
 
+    @staticmethod
+    def _verify_live_frames(
+        behavior_id: str, side: str, frames: list[tuple[str, str]], expected_frames: Any, expected_hashes: Any,
+    ) -> None:
+        if not frames:
+            raise ValueError(
+                f"Cannot reconcile '{behavior_id}': prepared {side} frames are no longer present; "
+                "re-run autorefine.py audit prepare."
+            )
+        if isinstance(expected_frames, list):
+            changed = [[label, sha256_file(path)] for label, path in frames] != expected_frames
+            detail = "files or timing labels"
+        else:
+            # Older plans store only the ordered frame hashes.
+            changed = [sha256_file(path) for _, path in frames] != expected_hashes
+            detail = "files"
+        if changed:
+            raise ValueError(
+                f"Cannot reconcile '{behavior_id}': live {side} capture {detail} changed after prepare; "
+                "re-run autorefine.py audit prepare."
+            )
+
     def _verify_live_brief_and_captures(
         self, plan_doc: dict[str, Any], job_meta: dict[str, Any], behavior_id: str,
         *, live_map_path: str | None = None,
@@ -1101,24 +1103,7 @@ class PairedAuditCoordinator:
                     "re-run autorefine.py audit prepare."
                 )
             live_src_raw = self._resolve_source_frames(src_edge_obj, edge_id, str(src_caps_dir))
-            if not live_src_raw:
-                raise ValueError(
-                    f"Cannot reconcile '{behavior_id}': prepared source frames are no longer present; "
-                    "re-run autorefine.py audit prepare."
-                )
-            if isinstance(expected_src_frames, list):
-                live_src_pairs = [[lbl, sha256_file(p)] for lbl, p in live_src_raw]
-                if live_src_pairs != expected_src_frames:
-                    raise ValueError(
-                        f"Cannot reconcile '{behavior_id}': live source capture files or timing labels changed after prepare; "
-                        "re-run autorefine.py audit prepare."
-                    )
-            elif isinstance(expected_src_hashes, list):
-                if [sha256_file(p) for _, p in live_src_raw] != expected_src_hashes:
-                    raise ValueError(
-                        f"Cannot reconcile '{behavior_id}': live source capture files changed after prepare; "
-                        "re-run autorefine.py audit prepare."
-                    )
+            self._verify_live_frames(behavior_id, "source", live_src_raw, expected_src_frames, expected_src_hashes)
 
         expected_app_frames = job_meta.get("staged_app_frames")
         expected_app_hashes = job_meta.get("staged_app_hashes")
@@ -1127,59 +1112,27 @@ class PairedAuditCoordinator:
         if edge_id and (app_caps_dir or app_run_dir) and (isinstance(expected_app_frames, list) or isinstance(expected_app_hashes, list)):
             expected_gen = job_meta.get("app_capture_generation")
             native_cid = job_meta.get("app_native_case_id")
-            if app_caps_dir:
-                if not os.path.isdir(str(app_caps_dir)):
-                    raise ValueError(
-                        f"Cannot reconcile '{behavior_id}': app capture directory '{app_caps_dir}' no longer exists; "
-                        "re-run autorefine.py audit prepare."
-                    )
-                if isinstance(expected_gen, list) and native_cid:
-                    live_gen = list(RunManifestStore(str(app_caps_dir)).get_case_state(str(native_cid)))
-                    if live_gen != expected_gen:
-                        raise ValueError(
-                            f"Cannot reconcile '{behavior_id}': app capture generation changed after prepare; "
-                            "re-run autorefine.py audit prepare."
-                        )
-                live_app_raw = FrameStager.collect_capture_dir_frames(str(app_caps_dir), edge_id)
-            else:
-                assert app_run_dir is not None
-                if not os.path.isdir(str(app_run_dir)):
-                    raise ValueError(
-                        f"Cannot reconcile '{behavior_id}': app run directory '{app_run_dir}' no longer exists; "
-                        "re-run autorefine.py audit prepare."
-                    )
-                if isinstance(expected_gen, list) and native_cid:
-                    live_gen = list(RunManifestStore(str(app_run_dir)).get_case_state(str(native_cid)))
-                    if live_gen != expected_gen:
-                        raise ValueError(
-                            f"Cannot reconcile '{behavior_id}': app capture generation changed after prepare; "
-                            "re-run autorefine.py audit prepare."
-                        )
-                live_app_raw, _ = FrameStager.collect_native_run_frames(str(app_run_dir), edge_id)
-
-            if not live_app_raw:
+            root = str(app_caps_dir or app_run_dir)
+            if not os.path.isdir(root):
+                kind = "capture" if app_caps_dir else "run"
                 raise ValueError(
-                    f"Cannot reconcile '{behavior_id}': prepared app frames are no longer present; "
+                    f"Cannot reconcile '{behavior_id}': app {kind} directory '{root}' no longer exists; "
                     "re-run autorefine.py audit prepare."
                 )
-            if isinstance(expected_app_frames, list):
-                live_app_pairs = [[lbl, sha256_file(p)] for lbl, p in live_app_raw]
-                if live_app_pairs != expected_app_frames:
+            if isinstance(expected_gen, list) and native_cid:
+                live_gen = list(RunManifestStore(root).get_case_state(str(native_cid)))
+                if live_gen != expected_gen:
                     raise ValueError(
-                        f"Cannot reconcile '{behavior_id}': live app capture files or timing labels changed after prepare; "
+                        f"Cannot reconcile '{behavior_id}': app capture generation changed after prepare; "
                         "re-run autorefine.py audit prepare."
                     )
-            elif isinstance(expected_app_hashes, list):
-                if [sha256_file(p) for _, p in live_app_raw] != expected_app_hashes:
-                    raise ValueError(
-                        f"Cannot reconcile '{behavior_id}': live app capture files changed after prepare; "
-                        "re-run autorefine.py audit prepare."
-                    )
+            if app_caps_dir:
+                live_app_raw = FrameStager.collect_capture_dir_frames(root, edge_id)
+            else:
+                live_app_raw, _ = FrameStager.collect_native_run_frames(root, edge_id)
+            self._verify_live_frames(behavior_id, "app", live_app_raw, expected_app_frames, expected_app_hashes)
 
-    def _validate_plan_binding(
-        self, plan_doc: dict[str, Any], map_abs: str, behavior_id: str, target_beh: dict[str, Any],
-        *, require_live_observation: bool = True,
-    ) -> dict[str, Any]:
+    def _validate_plan_paths(self, plan_doc: dict[str, Any], map_abs: str, behavior_id: str) -> None:
         plan_session = str(plan_doc.get("session_dir") or "").strip()
         plan_map = str(plan_doc.get("map_path") or "").strip()
         if not plan_session or os.path.realpath(plan_session) != os.path.realpath(self.session_dir):
@@ -1194,6 +1147,8 @@ class PairedAuditCoordinator:
                 f"prepared session map '{expected_map}'."
             )
 
+    def _prepared_job(self, plan_doc: dict[str, Any], map_abs: str, behavior_id: str) -> dict[str, Any]:
+        self._validate_plan_paths(plan_doc, map_abs, behavior_id)
         job_meta = (plan_doc.get("behaviors") or {}).get(behavior_id)
         if not isinstance(job_meta, dict):
             raise ValueError(f"Cannot reconcile '{behavior_id}': behavior was not staged in the active pair_audit_jobs plan.")
@@ -1203,29 +1158,35 @@ class PairedAuditCoordinator:
                 "(record blind app observation first, then re-run autorefine.py audit prepare)."
             )
 
-        if require_live_observation:
-            app_obs = target_beh.get("app_observation")
-            if not isinstance(app_obs, dict) or not str(app_obs.get("then_app") or "").strip():
-                raise ValueError(f"Cannot reconcile '{behavior_id}': blind app observation is missing.")
-
-            self._verify_live_brief_and_captures(plan_doc, job_meta, behavior_id, live_map_path=map_abs)
-
-            manual_ov = target_beh.get("manual_override")
-            if isinstance(manual_ov, dict) and manual_ov.get("observation_fingerprint") == ExplorationMap.observation_fingerprint(target_beh):
-                raise ValueError(
-                    f"Cannot reconcile '{behavior_id}': behavior was manually overridden for the current observation; "
-                    "record a fresh blind app observation and re-run prepare before re-judging."
-                )
-
-            attempt_token = str(job_meta["attempt_token"])
-            live_revision = self.compute_evidence_revision(map_abs, target_beh, attempt_token)
-            expected_revision = job_meta.get("evidence_revision")
-            if not expected_revision or live_revision != expected_revision:
-                raise ValueError(
-                    f"Cannot reconcile '{behavior_id}': prepared plan is stale relative to current "
-                    "behavior or blind app observation; re-run autorefine.py audit prepare."
-                )
         return job_meta
+
+    def _validate_live_evidence(
+        self, plan_doc: dict[str, Any], map_abs: str, behavior_id: str,
+        target_beh: dict[str, Any], job_meta: dict[str, Any],
+    ) -> None:
+        # Resolve the paths again before a new verdict in case a link has moved.
+        self._validate_plan_paths(plan_doc, map_abs, behavior_id)
+        app_obs = target_beh.get("app_observation")
+        if not isinstance(app_obs, dict) or not str(app_obs.get("then_app") or "").strip():
+            raise ValueError(f"Cannot reconcile '{behavior_id}': blind app observation is missing.")
+
+        self._verify_live_brief_and_captures(plan_doc, job_meta, behavior_id, live_map_path=map_abs)
+
+        manual_ov = target_beh.get("manual_override")
+        if isinstance(manual_ov, dict) and manual_ov.get("observation_fingerprint") == ExplorationMap.observation_fingerprint(target_beh):
+            raise ValueError(
+                f"Cannot reconcile '{behavior_id}': behavior was manually overridden for the current observation; "
+                "record a fresh blind app observation and re-run prepare before re-judging."
+            )
+
+        attempt_token = str(job_meta["attempt_token"])
+        live_revision = self.compute_evidence_revision(map_abs, target_beh, attempt_token)
+        expected_revision = job_meta.get("evidence_revision")
+        if not expected_revision or live_revision != expected_revision:
+            raise ValueError(
+                f"Cannot reconcile '{behavior_id}': prepared plan is stale relative to current "
+                "behavior or blind app observation; re-run autorefine.py audit prepare."
+            )
 
     @staticmethod
     def _reconcile_request_fingerprint(
@@ -1278,21 +1239,7 @@ class PairedAuditCoordinator:
             )
 
         # Reject incompatible session/map identity BEFORE acquiring the map transaction lock.
-        pre_plan_doc = load_json(internal_plan_path)
-        pre_session = str(pre_plan_doc.get("session_dir") or "").strip()
-        if not pre_session or os.path.realpath(pre_session) != os.path.realpath(self.session_dir):
-            raise ValueError(
-                f"Cannot reconcile '{behavior_id}': prepared plan belongs to session '{pre_session}' "
-                f"rather than '{self.session_dir}'."
-            )
-        pre_expected_map = str(pre_plan_doc.get("map_path") or "").strip() or os.path.join(
-            pre_session, "exploration_map.json"
-        )
-        if os.path.realpath(resolved_map_path) != os.path.realpath(pre_expected_map):
-            raise ValueError(
-                f"Cannot reconcile '{behavior_id}': exploration map '{resolved_map_path}' does not match "
-                f"prepared session map '{pre_expected_map}'."
-            )
+        self._validate_plan_paths(load_json(internal_plan_path), resolved_map_path, behavior_id)
 
         emap = ExplorationMap(resolved_map_path)
         with locked_file(resolved_map_path):
@@ -1311,35 +1258,19 @@ class PairedAuditCoordinator:
             if target_beh is None:
                 raise KeyError(f"Unknown behavior_id '{behavior_id}' in {resolved_map_path}")
 
-            job_meta = self._validate_plan_binding(
-                plan_doc, resolved_map_path, behavior_id, target_beh, require_live_observation=False
-            )
+            job_meta = self._prepared_job(plan_doc, resolved_map_path, behavior_id)
             attempt_token = str(job_meta["attempt_token"])
             expected_revision = str(job_meta.get("evidence_revision") or "")
             if not expected_revision:
                 raise ValueError(f"Cannot reconcile '{behavior_id}': prepared plan is missing evidence_revision.")
 
-            self._validate_submitted_revision(
-                judge_label="Judge #1",
-                behavior_id=behavior_id,
-                expected_revision=expected_revision,
-                parsed_entry=parsed_j1,
-                explicit_revision=evidence_revision,
-            )
-            self._validate_submitted_revision(
-                judge_label="Judge #2",
-                behavior_id=behavior_id,
-                expected_revision=expected_revision,
-                parsed_entry=parsed_j2,
-                explicit_revision=evidence_revision,
-            )
+            submissions = [("Judge #1", parsed_j1), ("Judge #2", parsed_j2)]
             if eff_tb_v is not None:
+                submissions.append(("Tiebreaker Judge", parsed_tb))
+            for label, entry in submissions:
                 self._validate_submitted_revision(
-                    judge_label="Tiebreaker Judge",
-                    behavior_id=behavior_id,
-                    expected_revision=expected_revision,
-                    parsed_entry=parsed_tb,
-                    explicit_revision=evidence_revision,
+                    judge_label=label, behavior_id=behavior_id, expected_revision=expected_revision,
+                    parsed_entry=entry, explicit_revision=evidence_revision,
                 )
 
             prev_review = dict(target_beh.get("review_state") or {})
@@ -1389,9 +1320,7 @@ class PairedAuditCoordinator:
                 return dict(prev_review["committed_response"])
 
             # Non-replay path: enforce live observation and revision match before applying state transition.
-            self._validate_plan_binding(
-                plan_doc, resolved_map_path, behavior_id, target_beh, require_live_observation=True
-            )
+            self._validate_live_evidence(plan_doc, resolved_map_path, behavior_id, target_beh, job_meta)
 
             judge_job_dir = str(
                 job_meta.get("judge_job_dir") or os.path.join(self.jobs_root, "judges", job_meta["job_id"])
@@ -1500,6 +1429,45 @@ class VerdictEvaluator:
             and prev_review.get("evidence_revision") == evidence_revision
         )
 
+        def recapture(note: str) -> dict[str, Any]:
+            return {
+                "final_status": "pending",
+                "note_text": note,
+                "judges_log": judges_log,
+                "review_state": {
+                    "attempt_token": attempt_token, "evidence_revision": evidence_revision,
+                    "state": "recapture_required", "tiebreaker_used": False,
+                },
+                "annotations": [],
+                "clear_app_obs": True,
+                "write_tiebreaker_prompt": False,
+                "response": {
+                    "behavior_id": behavior_id, "agreed": v1 == v2, "action": "recapture_required",
+                    "final_status": "pending", "verdict_note": note, "judges": judges_log,
+                },
+            }
+
+        def recorded(
+            status: str, note: str, annotations: list[dict[str, Any]], *, tiebreaker: bool,
+        ) -> dict[str, Any]:
+            return {
+                "final_status": status,
+                "note_text": note,
+                "judges_log": judges_log,
+                "review_state": {
+                    "attempt_token": attempt_token, "evidence_revision": evidence_revision,
+                    "state": "final", "tiebreaker_used": tiebreaker,
+                },
+                "annotations": annotations,
+                "clear_app_obs": False,
+                "write_tiebreaker_prompt": False,
+                "response": {
+                    "behavior_id": behavior_id, "agreed": not tiebreaker,
+                    "action": "recorded_after_tiebreaker" if tiebreaker else "recorded",
+                    "final_status": status, "verdict_note": note, "annotations": annotations, "judges": judges_log,
+                },
+            }
+
         if tiebreaker_verdict is None:
             if same_review_context and prev_review.get("state") == "final":
                 raise ValueError(
@@ -1527,22 +1495,7 @@ class VerdictEvaluator:
                 )
             if v1 == "capture_mismatch" or v2 == "capture_mismatch":
                 mismatch_note = n1 if v1 == "capture_mismatch" else n2
-                return {
-                    "final_status": "pending",
-                    "note_text": mismatch_note,
-                    "judges_log": judges_log,
-                    "review_state": {
-                        "attempt_token": attempt_token, "evidence_revision": evidence_revision,
-                        "state": "recapture_required", "tiebreaker_used": False,
-                    },
-                    "annotations": [],
-                    "clear_app_obs": True,
-                    "write_tiebreaker_prompt": False,
-                    "response": {
-                        "behavior_id": behavior_id, "agreed": v1 == v2, "action": "recapture_required",
-                        "final_status": "pending", "verdict_note": mismatch_note, "judges": judges_log,
-                    },
-                }
+                return recapture(mismatch_note)
             if v1 != v2:
                 return {
                     "final_status": "under_review",
@@ -1565,22 +1518,7 @@ class VerdictEvaluator:
                 }
 
             resolved_anns = judge1_annotations or judge2_annotations
-            return {
-                "final_status": v1,
-                "note_text": n1,
-                "judges_log": judges_log,
-                "review_state": {
-                    "attempt_token": attempt_token, "evidence_revision": evidence_revision,
-                    "state": "final", "tiebreaker_used": False,
-                },
-                "annotations": resolved_anns,
-                "clear_app_obs": False,
-                "write_tiebreaker_prompt": False,
-                "response": {
-                    "behavior_id": behavior_id, "agreed": True, "action": "recorded",
-                    "final_status": v1, "verdict_note": n1, "annotations": resolved_anns, "judges": judges_log,
-                },
-            }
+            return recorded(v1, n1, resolved_anns, tiebreaker=False)
 
         if not same_review_context or prev_review.get("state") != "awaiting_tiebreaker":
             raise ValueError(
@@ -1608,22 +1546,7 @@ class VerdictEvaluator:
         nt = cls.validate_judge_note(tiebreaker_note, "Tiebreaker Judge")
         judges_log.append({"judge_id": "judge_tiebreaker", "verdict": vt, "note": nt})
         if vt == "capture_mismatch":
-            return {
-                "final_status": "pending",
-                "note_text": nt,
-                "judges_log": judges_log,
-                "review_state": {
-                    "attempt_token": attempt_token, "evidence_revision": evidence_revision,
-                    "state": "recapture_required", "tiebreaker_used": False,
-                },
-                "annotations": [],
-                "clear_app_obs": True,
-                "write_tiebreaker_prompt": False,
-                "response": {
-                    "behavior_id": behavior_id, "agreed": v1 == v2, "action": "recapture_required",
-                    "final_status": "pending", "verdict_note": nt, "judges": judges_log,
-                },
-            }
+            return recapture(nt)
 
         votes = [v1, v2, vt]
         if votes.count("implemented") >= 2:
@@ -1633,22 +1556,7 @@ class VerdictEvaluator:
         else:
             final_status = "unresolved"
         resolved_anns = tiebreaker_annotations or (judge1_annotations if v1 == final_status else judge2_annotations)
-        return {
-            "final_status": final_status,
-            "note_text": nt,
-            "judges_log": judges_log,
-            "review_state": {
-                "attempt_token": attempt_token, "evidence_revision": evidence_revision,
-                "state": "final", "tiebreaker_used": True,
-            },
-            "annotations": resolved_anns,
-            "clear_app_obs": False,
-            "write_tiebreaker_prompt": False,
-            "response": {
-                "behavior_id": behavior_id, "agreed": False, "action": "recorded_after_tiebreaker",
-                "final_status": final_status, "verdict_note": nt, "annotations": resolved_anns, "judges": judges_log,
-            },
-        }
+        return recorded(final_status, nt, resolved_anns, tiebreaker=True)
 
 
 # ---------------------------------------------------------------------------

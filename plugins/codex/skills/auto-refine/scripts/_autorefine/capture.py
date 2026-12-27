@@ -2250,6 +2250,62 @@ def build_macos_probe_cli_main(argv: list[str] | None = None) -> int:
     return 0
 
 
+def _add_init_session(sub: Any, *, task_help: str, device_help: str) -> None:
+    p_init = sub.add_parser("init-session", help="Initialize or advance a session directory to run-N.")
+    p_init.add_argument("--runs-root", default=os.path.join(".auto-refine", "runs"))
+    p_init.add_argument("--session-dir", default=None, help="Existing session dir to allocate next run-N in.")
+    p_init.add_argument("--project-config", default=None, help="Optional path to .auto-refine/config.json.")
+    p_init.add_argument("--task", required=True, help=task_help)
+    p_init.add_argument("--product", default=None, help="Product or target name (defaults from .auto-refine/config.json).")
+    p_init.add_argument("--platform", default=None, help="Target platform (defaults from .auto-refine/config.json).")
+    p_init.add_argument("--tz", default="UTC", help="Timezone for session ID timestamp (default: UTC).")
+    p_init.add_argument("--device", default="", help=device_help)
+
+
+def _init_capture_session(parser: argparse.ArgumentParser, args: argparse.Namespace, *, platform: str) -> int:
+    config = load_project_config_defaults(args.project_config)
+    product = args.product or config.get("app_name")
+    target = args.platform or config.get("platform")
+    devices = config.get("target_devices")
+    default_device = "pilot-macos27" if platform == "macos" else ""
+    device = args.device or (str(devices[0]) if isinstance(devices, list) and devices else default_device)
+    if platform == "macos":
+        target = target or "macos"
+        if not product:
+            parser.error("init-session requires --product (or app_name in .auto-refine/config.json).")
+    elif not product or not target:
+        parser.error("init-session requires --product and --platform (or .auto-refine/config.json defaults).")
+
+    try:
+        manifest = init_session_and_run(
+            runs_root=args.runs_root, task=args.task, product=str(product), platform=str(target),
+            tz_name=args.tz, session_dir=args.session_dir, device=device,
+        )
+    except (RuntimeError, ValueError, FileNotFoundError) as exc:
+        print(f"Error ({type(exc).__name__}): {exc}", file=sys.stderr)
+        return 2
+    print(json.dumps(manifest, indent=2))
+    return 0
+
+
+def _queue_record_command(
+    parser: argparse.ArgumentParser, args: argparse.Namespace, argv: list[str] | None, *, platform: str,
+) -> list[str]:
+    command = list(args.command)
+    if command and command[0] == "--":
+        command = command[1:]
+    if not command:
+        kind = "test" if platform == "ios" else "target"
+        parser.error(f"record-case requires a {kind} command after `--`.")
+    raw = sys.argv[1:] if argv is None else argv
+    ensure_queued(
+        label=f"record_{platform}_probe record-case {args.case_id}",
+        argv=["capture", platform, *raw],
+        script_path=os.path.join(SCRIPTS_DIR, "autorefine.py"),
+    )
+    return command
+
+
 def ios_cli_main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="autorefine.py capture ios",
@@ -2270,15 +2326,9 @@ def ios_cli_main(argv: list[str] | None = None) -> int:
         help="Require at least one matching Simulator device to already be in the Booted state.",
     )
 
-    p_init = sub.add_parser("init-session", help="Initialize or advance a session directory to run-N.")
-    p_init.add_argument("--runs-root", default=os.path.join(".auto-refine", "runs"))
-    p_init.add_argument("--session-dir", default=None, help="Existing session dir to allocate next run-N in.")
-    p_init.add_argument("--project-config", default=None, help="Optional path to .auto-refine/config.json.")
-    p_init.add_argument("--task", required=True, help="Task name slug source (e.g. sheet-polish).")
-    p_init.add_argument("--product", default=None, help="Product or target name (defaults from .auto-refine/config.json).")
-    p_init.add_argument("--platform", default=None, help="Target platform (defaults from .auto-refine/config.json).")
-    p_init.add_argument("--tz", default="UTC", help="Timezone for session ID timestamp (default: UTC).")
-    p_init.add_argument("--device", default="", help="Optional device name or UDID metadata.")
+    _add_init_session(
+        sub, task_help="Task name slug source (e.g. sheet-polish).", device_help="Optional device name or UDID metadata.",
+    )
 
     p_rec = sub.add_parser("record-case", help="Record one iOS Simulator test case into run-N/cases/<case_id>/ .")
     p_rec.add_argument("--run-dir", required=True, help="Target run-N directory path.")
@@ -2312,45 +2362,10 @@ def ios_cli_main(argv: list[str] | None = None) -> int:
         return code
 
     if args.cmd == "init-session":
-        proj_cfg = load_project_config_defaults(args.project_config)
-        product = args.product or proj_cfg.get("app_name")
-        platform = args.platform or proj_cfg.get("platform")
-        device = args.device
-        if not device:
-            td = proj_cfg.get("target_devices")
-            if isinstance(td, list) and td:
-                device = str(td[0])
-        if not product or not platform:
-            parser.error("init-session requires --product and --platform (or .auto-refine/config.json defaults).")
-        try:
-            manifest = init_session_and_run(
-                runs_root=args.runs_root,
-                task=args.task,
-                product=str(product),
-                platform=str(platform),
-                tz_name=args.tz,
-                session_dir=args.session_dir,
-                device=device,
-            )
-        except (RuntimeError, ValueError, FileNotFoundError) as exc:
-            print(f"Error ({type(exc).__name__}): {exc}", file=sys.stderr)
-            return 2
-        print(json.dumps(manifest, indent=2))
-        return 0
+        return _init_capture_session(parser, args, platform="ios")
 
     if args.cmd == "record-case":
-        cmd = list(args.command)
-        if cmd and cmd[0] == "--":
-            cmd = cmd[1:]
-        if not cmd:
-            parser.error("record-case requires a test command after `--`.")
-        cli_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "autorefine.py"))
-        raw_sub_argv = list(sys.argv[1:] if argv is None else argv)
-        ensure_queued(
-            label=f"record_ios_probe record-case {args.case_id}",
-            argv=["capture", "ios", *raw_sub_argv],
-            script_path=cli_path,
-        )
+        cmd = _queue_record_command(parser, args, argv, platform="ios")
         res = record_ios_case(
             run_dir=args.run_dir,
             case_id=args.case_id,
@@ -2375,15 +2390,7 @@ def build_macos_cli_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    p_init = sub.add_parser("init-session", help="Initialize or advance a session directory to run-N.")
-    p_init.add_argument("--runs-root", default=os.path.join(".auto-refine", "runs"))
-    p_init.add_argument("--session-dir", default=None, help="Existing session dir to allocate next run-N in.")
-    p_init.add_argument("--project-config", default=None, help="Optional path to .auto-refine/config.json.")
-    p_init.add_argument("--task", required=True, help="Task name slug source.")
-    p_init.add_argument("--product", default=None, help="Product or target name (defaults from .auto-refine/config.json).")
-    p_init.add_argument("--platform", default=None, help="Target platform (defaults from .auto-refine/config.json).")
-    p_init.add_argument("--tz", default="UTC", help="Timezone for session ID timestamp (default: UTC).")
-    p_init.add_argument("--device", default="", help="Optional host/VM device label.")
+    _add_init_session(sub, task_help="Task name slug source.", device_help="Optional host/VM device label.")
 
     p_rec = sub.add_parser("record-case", help="Record one macOS UI case into run-N/cases/<case_id>/.")
     p_rec.add_argument("--run-dir", required=True, help="Target run-N directory path.")
@@ -2475,28 +2482,8 @@ def macos_cli_main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.cmd == "init-session":
-        proj_cfg = load_project_config_defaults(args.project_config)
-        product = args.product or proj_cfg.get("app_name")
-        platform = args.platform or proj_cfg.get("platform") or "macos"
-        td = proj_cfg.get("target_devices")
-        device = args.device or (str(td[0]) if isinstance(td, list) and td else "pilot-macos27")
-        if not product:
-            parser.error("init-session requires --product (or app_name in .auto-refine/config.json).")
-        try:
-            manifest = init_session_and_run(
-                runs_root=args.runs_root,
-                task=args.task,
-                product=str(product),
-                platform=str(platform),
-                tz_name=args.tz,
-                session_dir=args.session_dir,
-                device=device,
-            )
-        except (RuntimeError, ValueError, FileNotFoundError) as exc:
-            print(f"Error ({type(exc).__name__}): {exc}", file=sys.stderr)
-            return 2
-        print(json.dumps(manifest, indent=2))
-        return 0
+        return _init_capture_session(parser, args, platform="macos")
+
     if args.cmd == "doctor":
         report = run_doctor(
             recorder_app=args.recorder_app,
@@ -2580,18 +2567,7 @@ def macos_cli_main(argv: list[str] | None = None) -> int:
         print(json.dumps(out, indent=2))
         return 0
     if args.cmd == "record-case":
-        cmd = list(args.command)
-        if cmd and cmd[0] == "--":
-            cmd = cmd[1:]
-        if not cmd:
-            parser.error("record-case requires a target command after `--`.")
-        cli_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "autorefine.py"))
-        raw_sub_argv = list(sys.argv[1:] if argv is None else argv)
-        ensure_queued(
-            label=f"record_macos_probe record-case {args.case_id}",
-            argv=["capture", "macos", *raw_sub_argv],
-            script_path=cli_path,
-        )
+        cmd = _queue_record_command(parser, args, argv, platform="macos")
         res = record_macos_case(
             run_dir=args.run_dir,
             case_id=args.case_id,

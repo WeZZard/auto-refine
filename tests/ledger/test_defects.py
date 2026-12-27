@@ -6,7 +6,7 @@ import unittest
 
 from _autorefine.ledgers import init_defects_file, load_defects, record_defect, summarize_defects
 
-from tests.support.files import make_temp_dir
+from tests.support.files import make_temp_dir, read_json, write_json
 from tests.support.builders import SessionBuilder
 
 
@@ -15,6 +15,20 @@ class DefectsLedgerTests(unittest.TestCase):
         tmp = make_temp_dir(self)
         self.builder = SessionBuilder(tmp)
         self.defects_path = self.builder.path("session", "defects.json")
+
+    def test_reinitializing_preserves_defects_creation_date_and_schema_version(self) -> None:
+        record_defect(self.defects_path, defect_id="toolbar_clip", title="Toolbar clips")
+        saved = read_json(self.defects_path)
+        saved["created_at"] = "2024-01-02T03:04:05Z"
+        saved["schema_version"] = 7
+        write_json(self.defects_path, saved)
+
+        result = init_defects_file(self.defects_path)
+
+        stored = read_json(self.defects_path)
+        for field in ("defects", "created_at", "schema_version"):
+            self.assertEqual(result[field], saved[field])
+            self.assertEqual(stored[field], saved[field])
 
     def test_record_open_and_fix_preserves_before_evidence(self) -> None:
         init_defects_file(self.defects_path)

@@ -227,75 +227,39 @@ def build_into(target_root: str) -> None:
 
     skill_specs: dict[str, dict[str, Any]] = dict(manifest.get("skills") or {})
 
-    # 1. Antigravity plugin
-    agy_adapter = read_json(os.path.join(CORE_DIR, "adapters", "antigravity.json"))
-    agy_root = os.path.join(target_root, "plugins", "antigravity")
-    write_json(
-        os.path.join(agy_root, ".antigravity-plugin", "plugin.json"),
+    attribution = {key: meta[key] for key in ("author", "homepage", "repository", "license", "keywords")}
+    common = {key: meta[key] for key in ("name", "version", "description")} | attribution
+
+    def build_host(platform: str, plugin_dir: str, plugin: dict[str, Any], assets: tuple[str, ...]) -> None:
+        root = os.path.join(target_root, "plugins", platform)
+        adapter = read_json(os.path.join(CORE_DIR, "adapters", f"{platform}.json"))
+        write_json(os.path.join(root, plugin_dir, "plugin.json"), plugin)
+        for dest in assets:
+            src = os.path.join(assets_dir, os.path.basename(dest))
+            copy_file_normalized(src, os.path.join(root, dest), executable=False)
+        for name, spec in skill_specs.items():
+            _populate_sliced_skill(
+                skill_name=name, spec=spec, skill_dir=os.path.join(root, "skills", name), adapter=adapter, meta=meta,
+            )
+
+    build_host(
+        "antigravity", ".antigravity-plugin",
         {
             "name": meta["name"],
             "displayName": meta["displayName"],
             "version": meta["version"],
             "description": meta["description"],
             "logo": "assets/logo.svg",
-            "author": meta["author"],
-            "homepage": meta["homepage"],
-            "repository": meta["repository"],
-            "license": meta["license"],
-            "keywords": meta["keywords"],
+            **attribution,
             "suggestedPrompts": meta["suggestedPrompts"],
         },
+        ("assets/logo.svg",),
     )
-    copy_file_normalized(os.path.join(assets_dir, "logo.svg"), os.path.join(agy_root, "assets", "logo.svg"), executable=False)
-    for sk_name, sk_spec in skill_specs.items():
-        _populate_sliced_skill(
-            skill_name=sk_name,
-            spec=sk_spec,
-            skill_dir=os.path.join(agy_root, "skills", sk_name),
-            adapter=agy_adapter,
-            meta=meta,
-        )
-
-    # 2. Claude Code plugin
-    cc_adapter = read_json(os.path.join(CORE_DIR, "adapters", "claude-code.json"))
-    cc_root = os.path.join(target_root, "plugins", "claude-code")
-    write_json(
-        os.path.join(cc_root, ".claude-plugin", "plugin.json"),
+    build_host("claude-code", ".claude-plugin", common, (".claude-plugin/icon.png",))
+    build_host(
+        "codex", ".codex-plugin",
         {
-            "name": meta["name"],
-            "version": meta["version"],
-            "description": meta["description"],
-            "author": meta["author"],
-            "homepage": meta["homepage"],
-            "repository": meta["repository"],
-            "license": meta["license"],
-            "keywords": meta["keywords"],
-        },
-    )
-    copy_file_normalized(os.path.join(assets_dir, "icon.png"), os.path.join(cc_root, ".claude-plugin", "icon.png"), executable=False)
-    for sk_name, sk_spec in skill_specs.items():
-        _populate_sliced_skill(
-            skill_name=sk_name,
-            spec=sk_spec,
-            skill_dir=os.path.join(cc_root, "skills", sk_name),
-            adapter=cc_adapter,
-            meta=meta,
-        )
-
-    # 3. OpenAI Codex plugin
-    codex_adapter = read_json(os.path.join(CORE_DIR, "adapters", "codex.json"))
-    codex_root = os.path.join(target_root, "plugins", "codex")
-    write_json(
-        os.path.join(codex_root, ".codex-plugin", "plugin.json"),
-        {
-            "name": meta["name"],
-            "version": meta["version"],
-            "description": meta["description"],
-            "author": meta["author"],
-            "homepage": meta["homepage"],
-            "repository": meta["repository"],
-            "license": meta["license"],
-            "keywords": meta["keywords"],
+            **common,
             "skills": "./skills/",
             "interface": {
                 "displayName": meta["displayName"],
@@ -311,20 +275,10 @@ def build_into(target_root: str) -> None:
                 "logo": "./assets/icon.png",
             },
         },
+        ("assets/icon.png", "assets/logo.svg"),
     )
-    copy_file_normalized(os.path.join(assets_dir, "icon.png"), os.path.join(codex_root, "assets", "icon.png"), executable=False)
-    copy_file_normalized(os.path.join(assets_dir, "logo.svg"), os.path.join(codex_root, "assets", "logo.svg"), executable=False)
 
-    for sk_name, sk_spec in skill_specs.items():
-        _populate_sliced_skill(
-            skill_name=sk_name,
-            spec=sk_spec,
-            skill_dir=os.path.join(codex_root, "skills", sk_name),
-            adapter=codex_adapter,
-            meta=meta,
-        )
-
-    # 4. Root Marketplace manifests
+    # Root marketplace manifests
     write_json(
         os.path.join(target_root, ".claude-plugin", "marketplace.json"),
         {

@@ -357,26 +357,32 @@
     return !isMobileLayout();
   }
 
-  const _allRoundsInit = Array.isArray(MODEL.rounds) ? MODEL.rounds : [];
+  // Report data stays fixed while the reader changes filters and selection.
+  const pathById = Object.fromEntries((MODEL.paths || []).map(p => [p.path_id, p]));
+  const reportDefects = (MODEL.paths || []).flatMap(p =>
+    (p.defects || []).map(d => ({ ...d, path_title: p.title }))
+  );
+  const allRounds = Array.isArray(MODEL.rounds) ? MODEL.rounds : [];
   const _defaultRoundFilter = (MODEL.stats && Number(MODEL.stats.rounds_refined || 0) > 0) ? 'refined' : 'all';
-  const _initVisibleRounds = _allRoundsInit.filter(r => _defaultRoundFilter === 'all' || r.refined);
-  let _initMode = _allRoundsInit.length > 0 ? 'round' : 'exploration_path';
+  const refinedRounds = allRounds.filter(r => r.refined);
+  const _initVisibleRounds = _defaultRoundFilter === 'all' ? allRounds : refinedRounds;
+  let _initMode = allRounds.length > 0 ? 'round' : 'exploration_path';
   let _initRoundId = _initVisibleRounds.length > 0
     ? _initVisibleRounds[0].round_id
-    : (_allRoundsInit.length > 0 ? _allRoundsInit[0].round_id : null);
+    : (allRounds.length > 0 ? allRounds[0].round_id : null);
   try {
     const _params = new URLSearchParams(window.location.search || '');
     const _qMode = (_params.get('mode') || '').trim().toLowerCase();
     if (_qMode === 'path' || _qMode === 'exploration_path') _initMode = 'exploration_path';
     else if (_qMode === 'issues' || _qMode === 'all_issues') _initMode = 'all_issues';
-    else if (_qMode === 'round' && _allRoundsInit.length > 0) _initMode = 'round';
+    else if (_qMode === 'round' && allRounds.length > 0) _initMode = 'round';
     const _qRound = (_params.get('round') || '').trim();
-    if (_qRound && _allRoundsInit.some(r => r.round_id === _qRound)) {
+    if (_qRound && allRounds.some(r => r.round_id === _qRound)) {
       _initRoundId = _qRound;
       _initMode = 'round';
     }
   } catch (_e) {}
-  const _initRoundObj = _allRoundsInit.find(r => r.round_id === _initRoundId) || null;
+  const _initRoundObj = allRounds.find(r => r.round_id === _initRoundId) || null;
   const _effectiveRoundFilter = (_initRoundObj && !_initRoundObj.refined) ? 'all' : _defaultRoundFilter;
 
   const state = {
@@ -412,14 +418,6 @@
     return `${d.path_id}::${d.defect_id}`;
   }
 
-  function allDefectsFlat() {
-    const out = [];
-    (MODEL.paths || []).forEach(p => {
-      (p.defects || []).forEach(d => out.push({ ...d, path_title: p.title }));
-    });
-    return out;
-  }
-
   function filteredDefects() {
     const catFilter = document.getElementById('filter-category').value;
     const stFilter = document.getElementById('filter-status').value;
@@ -427,7 +425,7 @@
     const roundFilterVal = roundSelectEl ? roundSelectEl.value : 'all';
     const pathFilter = document.getElementById('filter-path').value;
     const query = document.getElementById('filter-search').value.trim().toLowerCase();
-    return allDefectsFlat().filter(d => {
+    return reportDefects.filter(d => {
       if (catFilter !== 'all' && d.category !== catFilter) return false;
       if (stFilter !== 'all' && d.status !== stFilter) return false;
       if (roundFilterVal !== 'all' && String(d.round_id || '') !== roundFilterVal) return false;
@@ -441,11 +439,7 @@
   }
 
   function visibleRounds() {
-    const all = Array.isArray(MODEL.rounds) ? MODEL.rounds : [];
-    if (state.roundFilter === 'refined') {
-      return all.filter(r => Boolean(r.refined));
-    }
-    return all;
+    return state.roundFilter === 'refined' ? refinedRounds : allRounds;
   }
 
   function formatDurationSec(sec) {
@@ -2211,28 +2205,26 @@
   }
 
   function stepNavigation(delta) {
+    function nextItem(items, selected, keyOf) {
+      if (!items.length) return null;
+      const index = items.findIndex(item => keyOf(item) === selected);
+      const next = Math.max(0, Math.min(items.length - 1, Math.max(0, index) + delta));
+      return next === index ? null : items[next];
+    }
+
     if (state.mode === 'round') {
-      const list = visibleRounds();
-      if (list.length === 0) return;
-      const curIdx = Math.max(0, list.findIndex(r => r.round_id === state.selectedRoundId));
-      const nextIdx = Math.max(0, Math.min(list.length - 1, curIdx + delta));
-      if (nextIdx === curIdx && list[curIdx].round_id === state.selectedRoundId) return;
-      state.selectedRoundId = list[nextIdx].round_id;
-      if (list[nextIdx].primary_path_id) state.selectedPathId = list[nextIdx].primary_path_id;
+      const round = nextItem(visibleRounds(), state.selectedRoundId, r => r.round_id);
+      if (!round) return;
+      state.selectedRoundId = round.round_id;
+      if (round.primary_path_id) state.selectedPathId = round.primary_path_id;
     } else if (state.mode === 'exploration_path') {
-      const paths = MODEL.paths || [];
-      if (paths.length === 0) return;
-      const curIdx = Math.max(0, paths.findIndex(p => p.path_id === state.selectedPathId));
-      const nextIdx = Math.max(0, Math.min(paths.length - 1, curIdx + delta));
-      if (nextIdx === curIdx && paths[curIdx].path_id === state.selectedPathId) return;
-      state.selectedPathId = paths[nextIdx].path_id;
+      const path = nextItem(MODEL.paths || [], state.selectedPathId, p => p.path_id);
+      if (!path) return;
+      state.selectedPathId = path.path_id;
     } else {
-      const list = filteredDefects();
-      if (list.length === 0) return;
-      const curIdx = Math.max(0, list.findIndex(d => issueKeyOf(d) === state.selectedIssueKey));
-      const nextIdx = Math.max(0, Math.min(list.length - 1, curIdx + delta));
-      if (nextIdx === curIdx && issueKeyOf(list[curIdx]) === state.selectedIssueKey) return;
-      state.selectedIssueKey = issueKeyOf(list[nextIdx]);
+      const issue = nextItem(filteredDefects(), state.selectedIssueKey, issueKeyOf);
+      if (!issue) return;
+      state.selectedIssueKey = issueKeyOf(issue);
     }
     if (state.mapMode === 'fullscreen') setMapMode(isDesktop() ? 'pip' : 'hidden');
     renderApp();
@@ -2240,13 +2232,29 @@
     scrollReviewToTop();
   }
 
+  function showReviewSelection() {
+    if (state.mapMode === 'fullscreen') setMapMode(isDesktop() ? 'pip' : 'hidden');
+    renderApp();
+    scrollReviewToTop();
+  }
+
+  function bindSidebarSelection(id, attribute, select) {
+    const list = document.getElementById(id);
+    if (!list) return;
+    list.addEventListener('click', event => {
+      const button = event.target.closest('[' + attribute + ']');
+      if (!button || !list.contains(button)) return;
+      select(button.getAttribute(attribute));
+      closeDrawer();
+      showReviewSelection();
+    });
+  }
+
   function renderSidebarLists() {
-    const allRounds = MODEL.rounds || [];
-    const refinedTotal = allRounds.filter(r => r.refined).length;
     const chipRefined = document.getElementById('round-filter-refined');
     const chipAll = document.getElementById('round-filter-all');
     if (chipRefined) {
-      chipRefined.textContent = `Refined (${refinedTotal})`;
+      chipRefined.textContent = `Refined (${refinedRounds.length})`;
       chipRefined.classList.toggle('active', state.roundFilter === 'refined');
     }
     if (chipAll) {
@@ -2277,7 +2285,6 @@
         if (!roundsVis.some(r => r.round_id === state.selectedRoundId)) {
           state.selectedRoundId = roundsVis[0].round_id;
         }
-        const pathById = Object.fromEntries((MODEL.paths || []).map(p => [p.path_id, p]));
         roundEl.innerHTML = roundsVis.map(r => {
           const isAct = r.round_id === state.selectedRoundId;
           const pObj = r.primary_path_id ? pathById[r.primary_path_id] : null;
@@ -2300,18 +2307,6 @@
             </button>
           `;
         }).join('');
-        roundEl.querySelectorAll('[data-select-round]').forEach(btn => {
-          btn.addEventListener('click', () => {
-            const rid = btn.getAttribute('data-select-round');
-            state.selectedRoundId = rid;
-            const rObj = roundsVis.find(item => item.round_id === rid);
-            if (rObj && rObj.primary_path_id) state.selectedPathId = rObj.primary_path_id;
-            closeDrawer();
-            if (state.mapMode === 'fullscreen') setMapMode(isDesktop() ? 'pip' : 'hidden');
-            renderApp();
-            scrollReviewToTop();
-          });
-        });
       }
     }
     const paths = MODEL.paths || [];
@@ -2333,15 +2328,6 @@
           </button>
         `;
       }).join('');
-      pathEl.querySelectorAll('[data-select-path]').forEach(btn => {
-        btn.addEventListener('click', () => {
-          state.selectedPathId = btn.getAttribute('data-select-path');
-          closeDrawer();
-          if (state.mapMode === 'fullscreen') setMapMode(isDesktop() ? 'pip' : 'hidden');
-          renderApp();
-          scrollReviewToTop();
-        });
-      });
     }
 
     const issues = filteredDefects();
@@ -2366,15 +2352,6 @@
           </button>
         `;
       }).join('');
-      issueNavEl.querySelectorAll('[data-select-issue]').forEach(btn => {
-        btn.addEventListener('click', () => {
-          state.selectedIssueKey = btn.getAttribute('data-select-issue');
-          closeDrawer();
-          if (state.mapMode === 'fullscreen') setMapMode(isDesktop() ? 'pip' : 'hidden');
-          renderApp();
-          scrollReviewToTop();
-        });
-      });
     }
   }
 
@@ -2471,11 +2448,7 @@
     document.getElementById('top-prev-btn').addEventListener('click', () => stepNavigation(-1));
     document.getElementById('top-next-btn').addEventListener('click', () => stepNavigation(1));
     document.getElementById('top-steps-btn').addEventListener('click', toggleDesktopSteps);
-    document.getElementById('top-map-btn').addEventListener('click', () => {
-      if (state.mapMode === 'hidden') setMapMode(isDesktop() ? 'pip' : 'fullscreen');
-      else if (state.mapMode === 'fullscreen') setMapMode(isDesktop() ? 'pip' : 'hidden');
-      else setMapMode('hidden');
-    });
+    document.getElementById('top-map-btn').addEventListener('click', toggleMap);
     updateTopMapButtonLabel();
     updateStepsControlsUi();
 
@@ -2485,6 +2458,25 @@
     dockPrev.disabled = !canPrev;
     dockNext.disabled = !canNext;
     dockText.textContent = total > 0 ? `${idx + 1}/${total} · ${label}` : label;
+  }
+
+  function renderEntranceOverview(p) {
+    const before = p?.baseline?.frame_rel;
+    const after = p?.final?.frame_rel;
+    if (!before && !after) return '';
+    const key = `overview-${p.path_id}`;
+    const media = p.entrance_changed && before && after
+      ? renderImageComparisonHtml(
+          key, before, after, 'Entrance Before (Baseline)', 'Entrance After (Final)',
+          p.entrance_annotations || [], p.baseline.frame_size, p.final.frame_size
+        )
+      : renderSingleEntranceHtml(key, after || before);
+    return `
+      <div>
+        <div class="section-heading">Entrance Overview</div>
+        ${media}
+      </div>
+    `;
   }
 
   function renderReviewStage() {
@@ -2521,31 +2513,8 @@
       const topLabel = p ? `${r.label} · ${p.title}` : r.label;
       renderStageTopbarAndDock(curIdx, roundsVis.length, topLabel);
 
-      let entranceSectionHtml = '';
-      if (p) {
-        const baseFrame = p.baseline ? p.baseline.frame_rel : null;
-        const finFrame = p.final ? p.final.frame_rel : null;
-        const baseSize = p.baseline ? p.baseline.frame_size : null;
-        const finSize = p.final ? p.final.frame_size : null;
-        if (p.entrance_changed && baseFrame && finFrame) {
-          entranceSectionHtml = `
-            <div>
-              <div class="section-heading">Entrance Overview</div>
-              ${renderImageComparisonHtml(`overview-${p.path_id}`, baseFrame, finFrame, 'Entrance Before (Baseline)', 'Entrance After (Final)', p.entrance_annotations || [], baseSize, finSize)}
-            </div>
-          `;
-        } else if (finFrame || baseFrame) {
-          entranceSectionHtml = `
-            <div>
-              <div class="section-heading">Entrance Overview</div>
-              ${renderSingleEntranceHtml(`overview-${p.path_id}`, finFrame || baseFrame, finFrame ? finSize : baseSize)}
-            </div>
-          `;
-        }
-      }
-
       const keySet = new Set(r.defect_keys || []);
-      const roundDefects = allDefectsFlat().filter(d => keySet.has(issueKeyOf(d)) || d.round_id === r.round_id);
+      const roundDefects = reportDefects.filter(d => keySet.has(issueKeyOf(d)) || d.round_id === r.round_id);
       const multiPathRound = (r.path_ids || []).length > 1;
       const defectsHtml = roundDefects.length > 0
         ? roundDefects.map(d => renderDefectCardHtml(d, multiPathRound, false)).join('')
@@ -2571,7 +2540,7 @@
             </div>
           </div>
 
-          ${entranceSectionHtml}
+          ${renderEntranceOverview(p)}
 
           <div>
             <div class="section-heading">Fixed Issues (${roundDefects.length})</div>
@@ -2594,27 +2563,6 @@
       state.selectedPathId = p.path_id;
       renderStageTopbarAndDock(Math.max(0, curIdx), paths.length, p.title);
 
-      const baseFrame = p.baseline ? p.baseline.frame_rel : null;
-      const finFrame = p.final ? p.final.frame_rel : null;
-      const baseSize = p.baseline ? p.baseline.frame_size : null;
-      const finSize = p.final ? p.final.frame_size : null;
-      let entranceSectionHtml = '';
-      if (p.entrance_changed && baseFrame && finFrame) {
-        entranceSectionHtml = `
-          <div>
-            <div class="section-heading">Entrance Overview</div>
-            ${renderImageComparisonHtml(`overview-${p.path_id}`, baseFrame, finFrame, 'Entrance Before (Baseline)', 'Entrance After (Final)', p.entrance_annotations || [], baseSize, finSize)}
-          </div>
-        `;
-      } else if (finFrame || baseFrame) {
-        entranceSectionHtml = `
-          <div>
-            <div class="section-heading">Entrance Overview</div>
-            ${renderSingleEntranceHtml(`overview-${p.path_id}`, finFrame || baseFrame, finFrame ? finSize : baseSize)}
-          </div>
-        `;
-      }
-
       const defectsHtml = (p.defects || []).length > 0
         ? p.defects.map(d => renderDefectCardHtml({ ...d, path_title: p.title }, false)).join('')
         : '<div class="muted">No defects found on this exploration path.</div>';
@@ -2635,7 +2583,7 @@
             </div>
           </div>
 
-          ${entranceSectionHtml}
+          ${renderEntranceOverview(p)}
 
           <div>
             <div class="section-heading">Fixed Issues (${(p.defects || []).length})</div>
@@ -2685,27 +2633,21 @@
     }
   }
 
+  const modeTabs = [
+    ['round', 'round'], ['path', 'exploration_path'], ['issues', 'all_issues']
+  ].map(([id, mode]) => ({
+    mode,
+    button: document.getElementById(`mode-${id}-btn`),
+    section: document.getElementById(`nav-${id}-section`)
+  }));
+
   function syncModeTabs() {
-    const roundBtn = document.getElementById('mode-round-btn');
-    const pathBtn = document.getElementById('mode-path-btn');
-    const issueBtn = document.getElementById('mode-issues-btn');
-    const roundNav = document.getElementById('nav-round-section');
-    const pathNav = document.getElementById('nav-path-section');
-    const issueNav = document.getElementById('nav-issues-section');
-    const isRound = state.mode === 'round';
-    const isPath = state.mode === 'exploration_path';
-    const isIssue = state.mode === 'all_issues';
-    if (roundBtn) {
-      roundBtn.classList.toggle('active', isRound);
-      roundBtn.setAttribute('aria-selected', isRound ? 'true' : 'false');
+    for (const {mode, button, section} of modeTabs) {
+      const active = state.mode === mode;
+      button.classList.toggle('active', active);
+      button.setAttribute('aria-selected', String(active));
+      if (section) section.classList.toggle('hidden', !active);
     }
-    pathBtn.classList.toggle('active', isPath);
-    pathBtn.setAttribute('aria-selected', isPath ? 'true' : 'false');
-    issueBtn.classList.toggle('active', isIssue);
-    issueBtn.setAttribute('aria-selected', isIssue ? 'true' : 'false');
-    if (roundNav) roundNav.classList.toggle('hidden', !isRound);
-    pathNav.classList.toggle('hidden', !isPath);
-    issueNav.classList.toggle('hidden', !isIssue);
   }
 
   function renderApp() {
@@ -2715,41 +2657,35 @@
     if (state.mapMode !== 'hidden') renderExplorationMap();
   }
 
-  document.getElementById('mode-round-btn').addEventListener('click', () => {
-    state.mode = 'round';
-    if (state.mapMode === 'fullscreen') setMapMode(isDesktop() ? 'pip' : 'hidden');
-    renderApp();
-    scrollReviewToTop();
-  });
-  document.getElementById('round-filter-refined').addEventListener('click', () => {
-    state.roundFilter = 'refined';
-    renderApp();
-    scrollReviewToTop();
-  });
-  document.getElementById('round-filter-all').addEventListener('click', () => {
-    state.roundFilter = 'all';
-    renderApp();
-    scrollReviewToTop();
-  });
-
-  document.getElementById('mode-path-btn').addEventListener('click', () => {
-    state.mode = 'exploration_path';
-    if (state.mapMode === 'fullscreen') setMapMode(isDesktop() ? 'pip' : 'hidden');
-    renderApp();
-    scrollReviewToTop();
-  });
-  document.getElementById('mode-issues-btn').addEventListener('click', () => {
-    state.mode = 'all_issues';
-    if (state.mapMode === 'fullscreen') setMapMode(isDesktop() ? 'pip' : 'hidden');
-    renderApp();
-    scrollReviewToTop();
-  });
-
-  document.getElementById('nav-map-btn').addEventListener('click', () => {
+  function toggleMap() {
     if (state.mapMode === 'hidden') setMapMode(isDesktop() ? 'pip' : 'fullscreen');
     else if (state.mapMode === 'fullscreen') setMapMode(isDesktop() ? 'pip' : 'hidden');
     else setMapMode('hidden');
+  }
+
+  bindSidebarSelection('round-sidebar', 'data-select-round', id => {
+    state.selectedRoundId = id;
+    const round = visibleRounds().find(r => r.round_id === id);
+    if (round && round.primary_path_id) state.selectedPathId = round.primary_path_id;
   });
+  bindSidebarSelection('path-sidebar', 'data-select-path', id => { state.selectedPathId = id; });
+  bindSidebarSelection('issues-nav-list', 'data-select-issue', key => { state.selectedIssueKey = key; });
+
+  for (const {mode, button} of modeTabs) {
+    button.addEventListener('click', () => {
+      state.mode = mode;
+      showReviewSelection();
+    });
+  }
+  for (const filter of ['refined', 'all']) {
+    document.getElementById('round-filter-' + filter).addEventListener('click', () => {
+      state.roundFilter = filter;
+      renderApp();
+      scrollReviewToTop();
+    });
+  }
+
+  document.getElementById('nav-map-btn').addEventListener('click', toggleMap);
   document.getElementById('map-expand-btn').addEventListener('click', () => setMapMode('fullscreen'));
   document.getElementById('map-pip-btn').addEventListener('click', () => setMapMode('pip'));
   document.getElementById('map-hide-btn').addEventListener('click', () => setMapMode('hidden'));

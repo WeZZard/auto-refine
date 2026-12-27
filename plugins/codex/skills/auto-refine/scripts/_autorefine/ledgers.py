@@ -36,45 +36,6 @@ VALID_ANNOTATION_SOURCES = ("audit", "diff")
 # ---------------------------------------------------------------------------
 
 
-def _init_ledger_file(
-    path: str, items_key: str, schema_version: int, *, force_reset: bool = False, overwrite_version: bool = False,
-) -> dict[str, Any]:
-    now = utc_now_iso()
-    if os.path.isfile(path) and not force_reset:
-        existing = load_json(path)
-        if not isinstance(existing.get(items_key), list):
-            raise ValueError(f"Malformed '{items_key}' field in {path}")
-        if overwrite_version:
-            existing["schema_version"] = schema_version
-        else:
-            existing["schema_version"] = existing.get("schema_version", schema_version)
-        existing.setdefault("created_at", now)
-        existing["updated_at"] = now
-        save_json(path, existing)
-        return existing
-
-    payload: dict[str, Any] = {"schema_version": schema_version, "created_at": now, "updated_at": now, items_key: []}
-    save_json(path, payload)
-    return payload
-
-
-def _load_or_init_ledger(
-    path: str, items_key: str, schema_version: int, *, overwrite_version: bool = False,
-) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    if os.path.isfile(path):
-        data = load_json(path)
-    else:
-        data = _init_ledger_file(path, items_key, schema_version, overwrite_version=overwrite_version)
-    return data, data.setdefault(items_key, [])
-
-
-def _find_entry(items: list[Any], id_key: str, item_id: str) -> dict[str, Any] | None:
-    for item in items:
-        if isinstance(item, dict) and item.get(id_key) == item_id:
-            return item
-    return None
-
-
 def _clean_slug_list(values: list[str] | None, field_name: str) -> list[str]:
     out: list[str] = []
     for raw in values or []:
@@ -229,7 +190,18 @@ class DefectLedger:
     def init(self, *, force_reset: bool = False) -> dict[str, Any]:
         """Initialize `<session_dir>/defects.json` (idempotent unless `force_reset=True`)."""
         with locked_file(self.path):
-            return _init_ledger_file(self.path, "defects", DEFECTS_SCHEMA_VERSION, force_reset=force_reset)
+            now = utc_now_iso()
+            if os.path.isfile(self.path) and not force_reset:
+                data = load_json(self.path)
+                if not isinstance(data.get("defects"), list):
+                    raise ValueError(f"Malformed 'defects' field in {self.path}")
+                data.setdefault("schema_version", DEFECTS_SCHEMA_VERSION)
+                data.setdefault("created_at", now)
+                data["updated_at"] = now
+            else:
+                data = {"schema_version": DEFECTS_SCHEMA_VERSION, "created_at": now, "updated_at": now, "defects": []}
+            save_json(self.path, data)
+            return data
 
     def record(
         self, *, defect_id: str, title: str | None = None, category: str | None = None, severity: str | None = None,
@@ -257,8 +229,9 @@ class DefectLedger:
                 raise ValueError(f"Invalid {field_name} '{value}'; expected one of {allowed}")
 
         with locked_file(self.path):
-            data, defects = _load_or_init_ledger(self.path, "defects", DEFECTS_SCHEMA_VERSION)
-            existing = _find_entry(defects, "defect_id", did)
+            data = load_json(self.path) if os.path.isfile(self.path) else self.init()
+            defects = data.setdefault("defects", [])
+            existing = next((d for d in defects if isinstance(d, dict) and d.get("defect_id") == did), None)
             now = utc_now_iso()
 
             if existing is None:

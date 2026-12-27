@@ -188,7 +188,7 @@ class SessionBrief:
     def _resolve_source(
         cls, prev_source: dict[str, Any], *, source_kind: str | None,
         source_paths: list[str] | None, self_reference: bool | None,
-    ) -> dict[str, Any]:
+    ) -> tuple[dict[str, Any], bool]:
         resolved_paths = _normalize_paths(source_paths) if source_paths is not None else list(prev_source.get("paths") or [])
 
         if source_kind is not None:
@@ -216,21 +216,16 @@ class SessionBrief:
             if not is_self:
                 source["paths"] = resolved_paths
 
-        prev_sel = (
-            prev_source.get("kind"),
-            bool(prev_source.get("self_reference", False)),
-            tuple(prev_source.get("paths") or []) if not prev_source.get("self_reference", False) else (),
-        )
-        new_sel = (
-            source.get("kind"),
-            bool(source.get("self_reference", False)),
-            tuple(source.get("paths") or []) if not source.get("self_reference", False) else (),
-        )
-        if prev_source and prev_sel == new_sel:
+        def selection(value: dict[str, Any]) -> tuple[Any, bool, tuple[str, ...]]:
+            is_self = bool(value.get("self_reference", False))
+            return value.get("kind"), is_self, () if is_self else tuple(value.get("paths") or [])
+
+        changed = selection(prev_source) != selection(source)
+        if prev_source and not changed:
             for lock_key in _LOCK_KEYS:
                 if lock_key in prev_source:
                     source[lock_key] = prev_source[lock_key]
-        return source
+        return source, changed
 
     @classmethod
     def _resolve_destination(
@@ -285,7 +280,7 @@ class SessionBrief:
             prev_source = dict(existing.get("source") or {})
             prev_cap_sig = self._capability_input_signature(existing) if existing else None
 
-            source = self._resolve_source(
+            source, source_changed = self._resolve_source(
                 prev_source, source_kind=source_kind, source_paths=source_paths, self_reference=self_reference,
             )
 
@@ -327,17 +322,7 @@ class SessionBrief:
 
             # Invalidate stale source/lock_manifest.json BEFORE committing a changed brief selection so an
             # invalidation I/O failure can never leave brief.json pointing to B while lock_manifest.json still serves A.
-            prev_sel = (
-                prev_source.get("kind"),
-                bool(prev_source.get("self_reference", False)),
-                tuple(prev_source.get("paths") or []) if not prev_source.get("self_reference", False) else (),
-            )
-            new_sel = (
-                source.get("kind"),
-                bool(source.get("self_reference", False)),
-                tuple(source.get("paths") or []) if not source.get("self_reference", False) else (),
-            )
-            if existing and prev_sel != new_sel and os.path.isfile(lock_manifest_path):
+            if existing and source_changed and os.path.isfile(lock_manifest_path):
                 save_json(
                     lock_manifest_path,
                     {
@@ -1862,6 +1847,29 @@ class SessionPacer:
                 pass
         return default_sec
 
+    @staticmethod
+    def _check_capture_capabilities(brief: dict[str, Any] | None) -> None:
+        caps = brief.get("capabilities") if isinstance(brief, dict) else None
+        if isinstance(caps, dict) and caps.get("ready") is False:
+            reasons = "; ".join(str(r) for r in (caps.get("reasons") or [])) or "capability check failed"
+            raise SessionIntegrityError(f"Capture capability gate failed: {reasons}")
+
+    @staticmethod
+    def _artifact_summary(
+        brief: dict[str, Any] | None, beh_summary: dict[str, Any] | None, def_summary: dict[str, Any] | None,
+        map_edge_summary: dict[str, int] | None = None,
+    ) -> dict[str, Any]:
+        source = (brief or {}).get("source") or {}
+        is_paired = bool(brief and not source.get("self_reference", False) and source.get("kind") == "prototype")
+        return {
+            "brief": brief,
+            "is_paired": is_paired,
+            "beh_summary": beh_summary,
+            "def_summary": def_summary,
+            "has_source_tracking": bool(is_paired or (beh_summary and beh_summary.get("total", 0) > 0)),
+            "map_edge_summary": map_edge_summary,
+        }
+
     @classmethod
     def inspect_artifacts(cls, session_dir: str) -> dict[str, Any]:
         """Inspect `brief.json`, `defects.json`, and `exploration_map.json` v3 (including embedded behaviors)."""
@@ -1869,11 +1877,7 @@ class SessionPacer:
 
         brief_path = os.path.join(s_abs, "brief.json")
         brief = _load_checked_json(brief_path, "brief.json") if os.path.isfile(brief_path) else None
-        if isinstance(brief, dict):
-            caps = brief.get("capabilities")
-            if isinstance(caps, dict) and caps.get("ready") is False:
-                reasons = "; ".join(str(r) for r in (caps.get("reasons") or [])) or "capability check failed"
-                raise SessionIntegrityError(f"Capture capability gate failed: {reasons}")
+        cls._check_capture_capabilities(brief)
 
         def_path = os.path.join(s_abs, "defects.json")
         def_summary = _load_checked_json(def_path, "defects.json", summarize_defects) if os.path.isfile(def_path) else None
@@ -1895,16 +1899,7 @@ class SessionPacer:
                 "pending_or_active": sum(1 for e in edges if e.get("status") in ("pending", "in_progress")),
             }
 
-        source = (brief or {}).get("source") or {}
-        is_paired = bool(brief and not source.get("self_reference", False) and source.get("kind") == "prototype")
-        return {
-            "brief": brief,
-            "is_paired": is_paired,
-            "beh_summary": beh_summary,
-            "def_summary": def_summary,
-            "has_source_tracking": bool(is_paired or (beh_summary and beh_summary.get("total", 0) > 0)),
-            "map_edge_summary": map_edge_summary,
-        }
+        return cls._artifact_summary(brief, beh_summary, def_summary, map_edge_summary)
 
     def _evaluate_budget(
         self, *, mode: str, target_rounds: int | None, passed_rounds: int, wave_size: int,
@@ -1953,23 +1948,10 @@ class SessionPacer:
         cls, *, brief: dict[str, Any] | None, map_doc: dict[str, Any] | None, defects_list: list[dict[str, Any]] | None
     ) -> dict[str, Any]:
         """Derive artifact summary strictly from already-snapshotted in-memory documents."""
-        if isinstance(brief, dict):
-            caps = brief.get("capabilities")
-            if isinstance(caps, dict) and caps.get("ready") is False:
-                reasons = "; ".join(str(r) for r in (caps.get("reasons") or [])) or "capability check failed"
-                raise SessionIntegrityError(f"Capture capability gate failed: {reasons}")
+        cls._check_capture_capabilities(brief)
         beh_summary = summarize_behaviors_data(map_doc) if map_doc is not None else None
         def_summary = summarize_defects_data(defects_list) if defects_list is not None else None
-        source = (brief or {}).get("source") or {}
-        is_paired = bool(brief and not source.get("self_reference", False) and source.get("kind") == "prototype")
-        return {
-            "brief": brief,
-            "is_paired": is_paired,
-            "beh_summary": beh_summary,
-            "def_summary": def_summary,
-            "has_source_tracking": bool(is_paired or (beh_summary and beh_summary.get("total", 0) > 0)),
-            "map_edge_summary": None,
-        }
+        return cls._artifact_summary(brief, beh_summary, def_summary)
 
     def _apply_completion_gate(
         self, *, action: str, reason: str, recommended_wave_size: int, mode: str, wave_size: int,
@@ -2105,29 +2087,25 @@ class SessionPacer:
         """Evaluate session completion status for report rendering and finalizers."""
         s_abs = os.path.abspath(session_dir)
         if use_snapshot:
-            preloaded = cls.inspect_artifacts_from_snapshot(
+            artifacts = cls.inspect_artifacts_from_snapshot(
                 brief=brief_doc, map_doc=map_doc, defects_list=defects_list
             )
-            if state_doc:
-                ev = cls(state_doc, session_dir=s_abs).evaluate(
-                    now_override=now_override, for_wave=True, preloaded_artifacts=preloaded
-                )
-                status = ev.get("completion_status") or ("complete" if ev["action"] == "wrap_up" else "in_progress")
-                return {"completion_status": status, "evaluation": ev}
-            beh, df = preloaded["beh_summary"], preloaded["def_summary"]
-            if preloaded["is_paired"] and (not beh or beh.get("total", 0) == 0):
-                return {"completion_status": "in_progress", "evaluation": None}
-            if (beh and beh.get("total", 0) > 0 and not beh["all_implemented"]) or (df and int(df.get("open_count") or 0) > 0):
-                return {"completion_status": "incomplete", "evaluation": None}
-            return {"completion_status": "complete", "evaluation": None}
+            # A report without a state file passes an empty snapshot.
+            state = state_doc or None
+        else:
+            state_path = os.path.join(s_abs, "state.json")
+            state = load_json(state_path) if os.path.isfile(state_path) else None
+            artifacts = None
 
-        state_path = os.path.join(s_abs, "state.json")
-        if os.path.isfile(state_path):
-            ev = cls(load_json(state_path), session_dir=s_abs).evaluate(now_override=now_override, for_wave=True)
+        if state is not None:
+            ev = cls(state, session_dir=s_abs).evaluate(
+                now_override=now_override, for_wave=True, preloaded_artifacts=artifacts,
+            )
             status = ev.get("completion_status") or ("complete" if ev["action"] == "wrap_up" else "in_progress")
             return {"completion_status": status, "evaluation": ev}
 
-        artifacts = cls.inspect_artifacts(s_abs)
+        if artifacts is None:
+            artifacts = cls.inspect_artifacts(s_abs)
         beh, df = artifacts["beh_summary"], artifacts["def_summary"]
         if artifacts["is_paired"] and (not beh or beh.get("total", 0) == 0):
             return {"completion_status": "in_progress", "evaluation": None}

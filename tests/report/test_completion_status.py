@@ -12,6 +12,43 @@ from tests.support.files import make_temp_dir, read_text, write_text
 
 
 class ReportCompletionStatusTests(unittest.TestCase):
+    def test_snapshot_completion_ignores_changed_or_invalid_live_session_files(self) -> None:
+        from _autorefine.report import package_source_context
+        from tests.support.files import read_json, write_json
+
+        tmp = make_temp_dir(self)
+        sb = SessionBuilder(tmp)
+        sdir = sb.paired_session()
+        brief_path = os.path.join(sdir, "brief.json")
+        state_path = os.path.join(sdir, "state.json")
+        report = dict(session_dir=sdir, repo_root=tmp, packaged_paths=[], now_override="2026-12-21T12:05:00Z")
+        brief = read_json(brief_path)
+        behavior = {"behavior_id": "b1", "status": "implemented"}
+        active = {"mode": "rounds", "target_rounds": 1}
+        expired = {"mode": "until", "cutoff": "2026-12-21T12:00:00Z"}
+
+        def snapshot_status(state: dict, defects: list[dict]) -> str:
+            context = package_source_context(
+                **report, use_snapshot=True, brief=brief, state_doc=state, defects_list=defects,
+                map_doc={"edges": [{"id": "e0", "behaviors": [behavior]}]}, divergences=[],
+            )
+            return context["completion_status"]
+
+        defect = sb.defect(sdir, "d1", title="Clipped toolbar", status="open")
+        write_json(state_path, expired)
+        self.assertEqual(package_source_context(**report)["completion_status"], "incomplete")
+        self.assertEqual(snapshot_status(expired, []), "complete")
+
+        write_json(state_path, active)
+        self.assertEqual(package_source_context(**report)["completion_status"], "in_progress")
+        self.assertEqual(snapshot_status({}, []), "complete")
+
+        for path in (state_path, brief_path, sb.map_path(sdir), sb.defects_path(sdir)):
+            write_text(path, "{")
+        self.assertEqual(snapshot_status(active, []), "in_progress")
+        self.assertEqual(snapshot_status(expired, [defect]), "incomplete")
+        self.assertEqual(snapshot_status({}, []), "complete")
+
     def test_session_without_behaviors_is_not_complete(self) -> None:
         tmp = make_temp_dir(self)
         sb = SessionBuilder(tmp)

@@ -6,13 +6,61 @@ import os
 import unittest
 
 from _autorefine.exploration_map import record_edge_capture
-from _autorefine.report import build_report
+from _autorefine.report import build_report, inject_source_html
 from _autorefine.session import record_baseline_divergence, resolve_baseline_path
 from tests.support.builders import SessionBuilder
 from tests.support.files import make_temp_dir, read_text
 
 
 class ReportSourceAlignmentTests(unittest.TestCase):
+    def test_paired_report_embeds_the_full_behavior_checklist_once(self) -> None:
+        sb = SessionBuilder(make_temp_dir(self))
+        private_quote = "Follow the private launch notes."
+        sdir = sb.paired_session(instructions=[private_quote], destination_name="your daybook")
+        frames = [sb.png("frame.png")]
+        launch = sb.behavior(
+            sdir, "launch", frames=frames, edge_id="e0", title="Today at launch",
+            given="The app is closed.", when="You open the app.", then_source="Today is selected.",
+        )
+        sb.observation(sdir, "launch", frames=frames, then_app="Yesterday is selected.")
+        panel = sb.behavior(sdir, "panel", frames=frames)
+        sb.observation(sdir, "panel", frames=frames, then_app="The panel stays closed.")
+
+        rep = build_report(session_dir=sdir)
+        html_txt = read_text(rep["index_html"])
+        md_txt = read_text(rep["summary_md"])
+        self.assertIn("Behavior Checklist", html_txt)
+        self.assertIn("Observed in Prototype", md_txt)
+        self.assertIn("Observed in Daybook", md_txt)
+        self.assertNotIn(private_quote, html_txt)
+        self.assertNotIn(private_quote, md_txt)
+        for behavior in (launch, panel):
+            for field in ("title", "given", "when", "then_source"):
+                self.assertIn(behavior[field], html_txt)
+                self.assertIn(behavior[field], md_txt)
+
+        # Pending items also appear in the summary. Only the full checklist includes app observations.
+        for observation in ("Yesterday is selected.", "The panel stays closed."):
+            with self.subTest(observation=observation):
+                self.assertIn(observation, md_txt)
+                self.assertEqual(html_txt.count(observation), 1)
+
+    def test_standalone_fragment_includes_the_checklist_without_a_report_model(self) -> None:
+        fragment = '<div id="stage-review-content"><div class="detail-panel"></div></div>'
+        context = {
+            "source_label": "source_artifact preview",
+            "app_label": "destination_app demo",
+            "behaviors": [{"title": "Preview markup", "then_source": "The closing tag </script> appears."}],
+        }
+        html_txt = inject_source_html(fragment, {"source_context": context})
+        self.assertIn(fragment, html_txt)
+        self.assertIn("Behavior Checklist", html_txt)
+        self.assertIn("Prototype preview", html_txt)
+        self.assertIn("App demo", html_txt)
+        self.assertIn("Preview markup", html_txt)
+        self.assertIn("The closing tag", html_txt)
+        self.assertNotIn("The closing tag </script>", html_txt)
+
     def test_report_shows_source_capture_defect_and_baseline_divergences(self) -> None:
         tmp = make_temp_dir(self)
         sb = SessionBuilder(tmp)

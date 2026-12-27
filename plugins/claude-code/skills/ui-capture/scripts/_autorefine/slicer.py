@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import bisect
-from dataclasses import dataclass
 import json
 import math
 import os
@@ -13,7 +12,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from typing import Any, Iterator, Mapping, Sequence
+from typing import Any, Mapping, Sequence
 
 from _autorefine.primitives import link_or_copy_file, load_json, locked_file, normalize_case_id, save_json, slugify, utc_now_iso
 from _autorefine.work_queue import ensure_queued
@@ -1006,17 +1005,10 @@ class CaseSlicer:
             })
         return discovered
 
-    def _extract_settled_grid_frames(
-        self, video_path: str, out_dir: str, frame_table: list[dict[str, Any]], indices: list[int],
-        target_fps: float, *, skip_extract: bool = False, coded_pool: dict[int, str] | None = None,
+    def _plan_settled_frames(
+        self, out_dir: str, frame_table: list[dict[str, Any]], indices: list[int], target_fps: float,
     ) -> list[dict[str, Any]]:
-        if not skip_extract:
-            if os.path.exists(out_dir):
-                for fn in os.listdir(out_dir):
-                    if fn.endswith(".png"):
-                        os.remove(os.path.join(out_dir, fn))
-            os.makedirs(out_dir, exist_ok=True)
-
+        """Keep the first decoded frame in each grid slot and record its final path."""
         seen_grid: set[int] = set()
         results: list[dict[str, Any]] = []
         for idx in sorted(set(indices)):
@@ -1028,14 +1020,6 @@ class CaseSlicer:
 
             filename = f"frame_{grid_n:05d}.png"
             dst = os.path.join(out_dir, filename)
-            if not skip_extract:
-                if coded_pool is not None and idx in coded_pool:
-                    link_or_copy_file(coded_pool[idx], dst)
-                else:
-                    tmp_dir = os.path.join(out_dir, f"_tmp_{idx}")
-                    os.replace(VideoFrameTable.extract_frame_slice(video_path, tmp_dir, idx, idx)[0], dst)
-                    os.rmdir(tmp_dir)
-
             results.append({
                 "path": dst, "rel_path": os.path.relpath(dst, self.run_dir).replace(os.sep, "/"),
                 "filename": filename, "frame_index": grid_n, "coded_index": idx,
@@ -1172,51 +1156,35 @@ class CaseSlicer:
         settled_indices = self.pick_settled_indices(
             table.rows, window_ranges, probe_init_pts, window_pts_ranges, pts_list=table.pts_list
         )
-        needed_coded = {int(e["coded_index"]) for _dir, seg in planned_segments for e in seg if "coded_index" in e}
-        needed_coded.update(int(idx) for idx in settled_indices)
+        # Keep the decoder selection unchanged even when timestamps share a visual slot.
+        needed_coded = {int(f["coded_index"]) for _, frames in planned_segments for f in frames if "coded_index" in f}
+        needed_coded.update(settled_indices)
 
+        if settled_indices:
+            vis_dir = os.path.join(case_slices_root, "visual")
+            vis_meta = self._plan_settled_frames(vis_dir, table.rows, settled_indices, target_fps)
+            planned_segments.append((vis_dir, vis_meta))
+            case_items.append({
+                "item_id": f"{case_id}:visual_settled", "case_id": case_id, "check_type": "visual_check",
+                "target_fps": target_fps, "frame_count": len(vis_meta), "frames": vis_meta,
+            })
         if skip_extract:
-            if settled_indices:
-                vis_dir = os.path.join(case_slices_root, "visual")
-                vis_meta = self._extract_settled_grid_frames(
-                    video_path, vis_dir, table.rows, settled_indices, target_fps, skip_extract=True, coded_pool=None,
-                )
-                case_items.append({
-                    "item_id": f"{case_id}:visual_settled", "case_id": case_id, "check_type": "visual_check",
-                    "target_fps": target_fps, "frame_count": len(vis_meta), "frames": vis_meta,
-                })
             return case_items, filtered_micro
 
+        # Decode once and materialize both kinds of segment away from the published slices.
         slices_parent = os.path.join(self.run_dir, "slices")
         os.makedirs(slices_parent, exist_ok=True)
         stage_dir = tempfile.mkdtemp(prefix=f".stage_{case_id}_", dir=slices_parent)
         pool_dir = os.path.join(stage_dir, "_coded_pool")
-        coded_pool: dict[int, str] | None = None
         try:
             if needed_coded:
                 coded_pool = VideoFrameTable.extract_coded_frame_set(video_path, pool_dir, needed_coded)
-                for final_slice_dir, seg_frames in planned_segments:
-                    staged_slice_dir = os.path.join(stage_dir, os.path.basename(final_slice_dir))
-                    _reset_dir(staged_slice_dir)
-                    for entry in seg_frames:
-                        staged_frame = os.path.join(staged_slice_dir, str(entry["filename"]))
-                        link_or_copy_file(coded_pool[int(entry["coded_index"])], staged_frame)
-
-            if settled_indices:
-                staged_vis_dir = os.path.join(stage_dir, "visual")
-                final_vis_dir = os.path.join(case_slices_root, "visual")
-                vis_meta = self._extract_settled_grid_frames(
-                    video_path, staged_vis_dir, table.rows, settled_indices, target_fps,
-                    skip_extract=False, coded_pool=coded_pool,
-                )
-                for entry in vis_meta:
-                    final_dst = os.path.join(final_vis_dir, str(entry["filename"]))
-                    entry["path"] = final_dst
-                    entry["rel_path"] = os.path.relpath(final_dst, self.run_dir).replace(os.sep, "/")
-                case_items.append({
-                    "item_id": f"{case_id}:visual_settled", "case_id": case_id, "check_type": "visual_check",
-                    "target_fps": target_fps, "frame_count": len(vis_meta), "frames": vis_meta,
-                })
+                for final_dir, frames in planned_segments:
+                    staged_dir = os.path.join(stage_dir, os.path.basename(final_dir))
+                    _reset_dir(staged_dir)
+                    for frame in frames:
+                        dst = os.path.join(staged_dir, str(frame["filename"]))
+                        link_or_copy_file(coded_pool[int(frame["coded_index"])], dst)
 
             if os.path.exists(pool_dir):
                 shutil.rmtree(pool_dir, ignore_errors=True)

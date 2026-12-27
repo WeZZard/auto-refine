@@ -24,7 +24,8 @@ import urllib.parse
 import urllib.request
 import uuid
 import zlib
-from contextlib import suppress
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
 from typing import Any
 
 from _autorefine.primitives import (
@@ -187,15 +188,16 @@ def escape_markdown_cell(raw: Any) -> str:
     return "<br>".join(part.strip() for part in text.split("\n")).replace("|", "\\|")
 
 
-def _atomic_copy_file(src_path: str, dst_path: str) -> None:
-    """Copy `src_path` to a sibling temp file and atomically replace `dst_path`."""
+@contextmanager
+def _atomic_media_file(dst_path: str, suffix: str) -> Iterator[str]:
+    """Publish a completed copy or encode with a single rename in the destination directory."""
     dst_abs = os.path.abspath(dst_path)
     dst_dir = os.path.dirname(dst_abs)
     os.makedirs(dst_dir, exist_ok=True)
-    fd, tmp_path = tempfile.mkstemp(dir=dst_dir, prefix=f".{os.path.basename(dst_abs)}.", suffix=".tmp")
+    fd, tmp_path = tempfile.mkstemp(dir=dst_dir, prefix=f".{os.path.basename(dst_abs)}.", suffix=suffix)
     os.close(fd)
     try:
-        shutil.copy2(src_path, tmp_path)
+        yield tmp_path
         os.replace(tmp_path, dst_abs)
     except BaseException:
         with suppress(OSError):
@@ -203,20 +205,14 @@ def _atomic_copy_file(src_path: str, dst_path: str) -> None:
         raise
 
 
-def _atomic_ffmpeg_write(dst_video: str, build_cmd: Any) -> str:
-    """Run `ffmpeg` into a sibling temp MP4 and atomically replace `dst_video` on success."""
-    dst_abs = os.path.abspath(dst_video)
-    dst_dir = os.path.dirname(dst_abs)
-    os.makedirs(dst_dir, exist_ok=True)
-    fd, tmp_out = tempfile.mkstemp(dir=dst_dir, prefix=f".{os.path.basename(dst_abs)}.", suffix=".mp4")
-    os.close(fd)
-    try:
-        subprocess.check_call(build_cmd(tmp_out))
-        os.replace(tmp_out, dst_abs)
-    except BaseException:
-        with suppress(OSError):
-            os.unlink(tmp_out)
-        raise
+def _atomic_copy_file(src_path: str, dst_path: str) -> None:
+    with _atomic_media_file(dst_path, ".tmp") as tmp_path:
+        shutil.copy2(src_path, tmp_path)
+
+
+def _atomic_ffmpeg_write(dst_video: str, cmd: list[str]) -> str:
+    with _atomic_media_file(dst_video, ".mp4") as tmp_path:
+        subprocess.check_call([*cmd, tmp_path])
     return dst_video
 
 
@@ -319,7 +315,7 @@ class MediaPackager:
             "-an", "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
             "-c:v", "libx264", "-pix_fmt", "yuv420p", "-movflags", "+faststart",
         ])
-        return _atomic_ffmpeg_write(dst_video, lambda tmp_out: [*cmd_prefix, tmp_out])
+        return _atomic_ffmpeg_write(dst_video, cmd_prefix)
 
     @classmethod
     def stitch_side_by_side(cls, before_mp4: str, after_mp4: str, compare_mp4: str, gap_px: int = 8) -> str:
@@ -342,11 +338,11 @@ class MediaPackager:
         )
         return _atomic_ffmpeg_write(
             compare_mp4,
-            lambda tmp_out: [
+            [
                 "ffmpeg", "-y", "-v", "error", "-i", before_mp4, "-i", after_mp4,
                 "-filter_complex", filter_complex, "-map", "[outv]", "-an", "-r", "30",
                 "-video_track_timescale", "30000", "-c:v", "libx264", "-profile:v", "high",
-                "-level:v", "4.2", "-pix_fmt", "yuv420p", "-movflags", "+faststart", tmp_out,
+                "-level:v", "4.2", "-pix_fmt", "yuv420p", "-movflags", "+faststart",
             ],
         )
 
@@ -394,7 +390,7 @@ class MediaPackager:
     def _package_media_side(
         self, meta_obj: dict[str, Any], dst_dir: str, stem: str,
         *, frame_key: str, transcode: bool, include_case_id: bool = False,
-    ) -> tuple[dict[str, Any], str | None, str | None]:
+    ) -> tuple[dict[str, Any], str | None]:
         src_frame = self._resolve_pinned(meta_obj.get(frame_key))
         frame_dst = self.copy_image_asset(src_frame, dst_dir, stem)
 
@@ -423,12 +419,20 @@ class MediaPackager:
         if include_case_id:
             side["case_id"] = str(meta_obj.get("case_id") or "")
             side["recorded_at"] = str(meta_obj.get("recorded_at") or "")
-        return (side, frame_dst, vid_dst)
+        return side, vid_dst
+
+    def package_source_reference(self, frame: str, note: Any, dst_dir: str) -> dict[str, str] | None:
+        if not frame:
+            return None
+        src = self._resolve_pinned(frame)
+        copied = self.copy_image_asset(src, dst_dir, "source_reference", require_real=True)
+        rel = _rel_path(copied, self.out_dir)
+        return {"frame_rel": rel, "note": str(note or "")} if rel else None
 
     def package_snapshot(self, snapshot: dict[str, Any] | None, dst_dir: str, stem: str) -> dict[str, Any] | None:
         if not snapshot:
             return None
-        side, _, _ = self._package_media_side(
+        side, _ = self._package_media_side(
             snapshot, dst_dir, stem, frame_key="overview_frame",
             transcode=bool(self.stitch_videos and shutil.which("ffmpeg")), include_case_id=True,
         )
@@ -440,10 +444,10 @@ class MediaPackager:
         transcode_motion = bool(
             self.stitch_videos and shutil.which("ffmpeg") and shutil.which("ffprobe") and defect.get("category") == "motion"
         )
-        before_side, b_frame_dst, b_vid_dst = self._package_media_side(
+        before_side, b_vid_dst = self._package_media_side(
             defect.get("before") or {}, dst_dir, "before", frame_key="frame", transcode=transcode_motion
         )
-        after_side, a_frame_dst, a_vid_dst = self._package_media_side(
+        after_side, a_vid_dst = self._package_media_side(
             defect.get("after") or {}, dst_dir, "after", frame_key="frame", transcode=transcode_motion
         )
 
@@ -460,14 +464,9 @@ class MediaPackager:
             else []
         )
 
-        src_ref_pkg: dict[str, str] | None = None
-        raw_src_frame = str(defect.get("source_frame") or "").strip()
-        if raw_src_frame:
-            src_abs = self._resolve_pinned(raw_src_frame)
-            copied_src = self.copy_image_asset(src_abs, dst_dir, "source_reference", require_real=True)
-            src_rel = _rel_path(copied_src, self.out_dir)
-            if src_rel:
-                src_ref_pkg = {"frame_rel": src_rel, "note": str(defect.get("source_note") or "")}
+        src_ref_pkg = self.package_source_reference(
+            str(defect.get("source_frame") or "").strip(), defect.get("source_note"), dst_dir
+        )
 
         out: dict[str, Any] = {
             "defect_id": defect_id, "path_id": path_id, "scene_screen": str(defect.get("scene_screen") or ""),
@@ -494,170 +493,77 @@ class GraphTopologyBuilder:
     VIRTUAL_ROOT_SCREEN_ID = "__ar_virtual_entry__"
 
     @classmethod
-    def _collect_topology(cls, screens: list[dict[str, Any]], paths: list[dict[str, Any]]) -> dict[str, Any]:
-        screen_meta: dict[str, dict[str, Any]] = {}
-        appearance_order: list[str] = []
-
-        def ensure_screen(sid: str, title: str | None = None) -> None:
-            if not sid:
-                return
-            if sid not in screen_meta:
-                screen_meta[sid] = {"screen_id": sid, "title": title or sid}
-                appearance_order.append(sid)
-            elif title and screen_meta[sid]["title"] == sid:
-                screen_meta[sid]["title"] = title
-
-        for screen in screens:
-            ensure_screen(str(screen.get("screen_id") or ""), str(screen.get("title") or screen.get("screen_id") or ""))
-
-        defect_counts: dict[str, int] = {}
-        topo_map: dict[tuple[str, str], dict[str, Any]] = {}
-        topo_order: list[tuple[str, str]] = []
-        self_loop_map: dict[str, dict[str, Any]] = {}
-
-        for path_obj in paths:
-            pid = str(path_obj.get("path_id") or "")
-            entry = str(path_obj.get("entry_screen") or "")
-            focus = str(path_obj.get("focus_screen") or "")
-            ensure_screen(entry)
-            ensure_screen(focus)
-
-            steps = path_obj.get("steps") or []
-            transitions = (
-                [
-                    (
-                        str(step.get("from_screen") or ""),
-                        str(step.get("to_screen") or ""),
-                        str(step.get("action") or step.get("accessibility_target") or "navigate"),
-                    )
-                    for step in steps
-                ]
-                if steps
-                else ([(entry, focus, str(path_obj.get("title") or "navigate"))] if (entry and focus) else [])
-            )
-            for u, v, act in transitions:
-                ensure_screen(u)
-                ensure_screen(v)
-                if not u or not v:
-                    continue
-                if u == v:
-                    bucket = self_loop_map.setdefault(u, {"from": u, "to": u, "path_ids": [], "actions": []})
-                else:
-                    if (u, v) not in topo_order:
-                        topo_order.append((u, v))
-                    bucket = topo_map.setdefault(
-                        (u, v), {"from": u, "to": v, "edge_kind": "transition", "path_ids": [], "actions": []}
-                    )
-                if pid and pid not in bucket["path_ids"]:
-                    bucket["path_ids"].append(pid)
-                if act and act not in bucket["actions"]:
-                    bucket["actions"].append(act)
-
-            for defect in path_obj.get("defects") or []:
-                sc = str(defect.get("scene_screen") or "").strip()
-                if sc in screen_meta:
-                    target_sc = sc
-                elif focus in screen_meta:
-                    target_sc = focus
-                else:
-                    target_sc = entry
-                if target_sc in screen_meta:
-                    defect_counts[target_sc] = defect_counts.get(target_sc, 0) + 1
-
-        return {
-            "screen_meta": screen_meta, "appearance_order": appearance_order, "defect_counts": defect_counts,
-            "topo_map": topo_map, "topo_order": topo_order, "self_loop_map": self_loop_map,
-        }
-
-    @classmethod
-    def _ranked_path_ids(cls, screen_id: str, paths: list[dict[str, Any]]) -> list[str]:
-        candidates: list[tuple[tuple[int, int, int, int, int], str]] = []
-        for p_idx, path_obj in enumerate(paths):
-            pid = str(path_obj.get("path_id") or "")
-            if not pid:
-                continue
-            entry, focus = str(path_obj.get("entry_screen") or ""), str(path_obj.get("focus_screen") or "")
-            steps = list(path_obj.get("steps") or [])
-            touches = any(
-                str(st.get("from_screen") or "") == screen_id or str(st.get("to_screen") or "") == screen_id
-                for st in steps
-            )
-            has_def = any(
-                (str(d.get("scene_screen") or "").strip() or (focus or entry)) == screen_id
-                for d in (path_obj.get("defects") or [])
-            )
-            if entry == screen_id or focus == screen_id or touches or has_def:
-                last_to = str(steps[-1].get("to_screen") or "") if steps else ""
-                rank = (
-                    0 if has_def else 1, 0 if focus == screen_id else 1,
-                    0 if last_to == screen_id else 1, 0 if entry == screen_id else 1, p_idx,
-                )
-                candidates.append((rank, pid))
-        return [pid for _, pid in sorted(candidates, key=lambda item: item[0])]
-
-    @classmethod
     def build_topology(
         cls, screens: list[dict[str, Any]], paths: list[dict[str, Any]], root_screen: str | None = None
     ) -> dict[str, Any]:
-        """Build screen-level graph topology consumed by vendored `@dagrejs/dagre` in `report.js`."""
-        topo = cls._collect_topology(screens, paths)
-        screen_meta, appearance_order = topo["screen_meta"], topo["appearance_order"]
-        if not appearance_order:
-            return {"root_screen": "", "node_w": cls.NODE_W, "node_h": cls.NODE_H, "nodes": [], "edges": []}
+        """Index each path against its screens, preserving first appearance and stable navigation priority."""
+        titles: dict[str, str] = {}
+        defect_counts: dict[str, int] = {}
+        candidates: dict[str, list[tuple[tuple[bool, bool, bool, bool, int], str]]] = {}
+        transitions: dict[tuple[str, str], dict[str, Any]] = {}
+        loops: dict[str, dict[str, Any]] = {}
 
-        resolved_root = str(root_screen or "").strip()
-        if resolved_root in screen_meta:
-            effective_root = resolved_root
-        elif paths and str(paths[0].get("entry_screen") or "") in screen_meta:
-            effective_root = str(paths[0]["entry_screen"])
-        else:
-            effective_root = appearance_order[0]
+        def ensure_screen(sid: str, title: str = "") -> None:
+            if sid and titles.get(sid, sid) == sid:
+                titles[sid] = title or sid
 
-        topo_map, topo_order = topo["topo_map"], topo["topo_order"]
-        defect_counts = topo["defect_counts"]
-        nodes_out = [
+        for item in screens:
+            ensure_screen(str(item.get("screen_id") or ""), str(item.get("title") or ""))
+
+        for index, path in enumerate(paths):
+            pid = str(path.get("path_id") or "")
+            entry = str(path.get("entry_screen") or "")
+            focus = str(path.get("focus_screen") or "")
+            ensure_screen(entry)
+            ensure_screen(focus)
+            touched = {entry, focus}
+            steps = path.get("steps") or []
+            last_to = str(steps[-1].get("to_screen") or "") if steps else ""
+            for step in steps or [{"from_screen": entry, "to_screen": focus, "action": path.get("title")}]:
+                u, v = str(step.get("from_screen") or ""), str(step.get("to_screen") or "")
+                ensure_screen(u)
+                ensure_screen(v)
+                touched.update((u, v))
+                if not u or not v:
+                    continue
+                edge = {
+                    "from": u, "to": v, "edge_kind": "self_loop" if u == v else "transition",
+                    "path_ids": {}, "action": str(step.get("action") or step.get("accessibility_target") or "navigate"),
+                }
+                bucket = loops.setdefault(u, edge) if u == v else transitions.setdefault((u, v), edge)
+                if pid:
+                    bucket["path_ids"][pid] = None
+
+            affected: set[str] = set()
+            for defect in path.get("defects") or []:
+                scene = str(defect.get("scene_screen") or "").strip()
+                affected.add(scene or focus or entry)
+                target = scene if scene in titles else (focus if focus in titles else entry)
+                if target in titles:
+                    defect_counts[target] = defect_counts.get(target, 0) + 1
+
+            if pid:
+                for sid in touched | affected:
+                    rank = (sid not in affected, sid != focus, sid != last_to, sid != entry, index)
+                    candidates.setdefault(sid, []).append((rank, pid))
+
+        root = str(root_screen or "").strip()
+        if root not in titles:
+            first_entry = str(paths[0].get("entry_screen") or "") if paths else ""
+            root = first_entry if first_entry in titles else next(iter(titles), "")
+        nodes = [
             {
-                "screen_id": sid,
-                "title": str(screen_meta[sid]["title"] or sid),
-                "w": cls.NODE_W,
-                "h": cls.NODE_H,
-                "is_root": sid == effective_root,
-                "defect_count": defect_counts.get(sid, 0),
-                "path_ids": cls._ranked_path_ids(sid, paths),
+                "screen_id": sid, "title": title, "w": cls.NODE_W, "h": cls.NODE_H,
+                "is_root": sid == root, "defect_count": defect_counts.get(sid, 0),
+                "path_ids": [pid for _, pid in sorted(candidates.get(sid, []))],
             }
-            for sid in appearance_order
+            for sid, title in titles.items()
         ]
-
-        edges_out: list[dict[str, Any]] = []
-        for pair in topo_order:
-            info = topo_map[pair]
-            edges_out.append({
-                "from": str(info["from"]),
-                "to": str(info["to"]),
-                "edge_kind": str(info.get("edge_kind") or "transition"),
-                "path_ids": list(info["path_ids"]),
-                "action": info["actions"][0] if info["actions"] else "navigate",
-            })
-
-        for u in appearance_order:
-            loop = topo["self_loop_map"].get(u)
-            if not loop:
-                continue
-            edges_out.append({
-                "from": u,
-                "to": u,
-                "edge_kind": "self_loop",
-                "path_ids": list(loop["path_ids"]),
-                "action": loop["actions"][0] if loop["actions"] else "inspect",
-            })
-
-        return {
-            "root_screen": effective_root,
-            "node_w": cls.NODE_W,
-            "node_h": cls.NODE_H,
-            "nodes": nodes_out,
-            "edges": edges_out,
-        }
+        # Normal transitions follow path order, then self-loops follow screen order.
+        edges = list(transitions.values()) + [loops[sid] for sid in titles if sid in loops]
+        for edge in edges:
+            edge["path_ids"] = list(edge["path_ids"])
+        return {"root_screen": root, "node_w": cls.NODE_W, "node_h": cls.NODE_H, "nodes": nodes, "edges": edges}
 
 
 class ReportBuilder:
@@ -1080,19 +986,26 @@ class ReportBuilder:
     @classmethod
     def inject_source_html(cls, html_text: str, model: dict[str, Any]) -> str:
         """Inject static `source_alignment.{css,js}` + sanitized `source_context` JSON when present."""
-        ctx = model.get("source_context")
+        return cls._add_source_ui(html_text, model.get("source_context"), embedded=False)
+
+    @staticmethod
+    def _add_source_ui(html_text: str, ctx: Any, *, embedded: bool) -> str:
         if not isinstance(ctx, dict):
             return html_text
-        sanitized_ctx = {
-            **ctx,
+        labels = {
             "source_label": sanitize_display_label(ctx.get("source_label"), "Prototype"),
             "app_label": sanitize_display_label(ctx.get("app_label"), "App"),
         }
-        ctx_json = json.dumps(sanitized_ctx).replace("</", "<\\/")
+        # Generated pages already contain the checklist. Standalone HTML fragments need a full copy.
+        if embedded:
+            ctx_js = "{...MODEL.source_context, ..." + json.dumps(labels) + "}"
+        else:
+            ctx_js = json.dumps({**ctx, **labels})
+        ctx_js = ctx_js.replace("</", "<\\/")
         css, js = _read_template("source_alignment.css"), _read_template("source_alignment.js")
         snippet = (
             f'\n<style id="ar-source-context-style">\n{css}\n</style>\n'
-            f'<script id="ar-source-context-script">\nwindow.__AUTO_REFINE_SOURCE_CTX__ = {ctx_json};\n{js}\n</script>\n'
+            f'<script id="ar-source-context-script">\nwindow.__AUTO_REFINE_SOURCE_CTX__ = {ctx_js};\n{js}\n</script>\n'
         )
         return html_text.replace("</body>", snippet + "</body>", 1) if "</body>" in html_text else html_text + snippet
 
@@ -1321,14 +1234,10 @@ class ReportBuilder:
             fin_pkg = packager.package_snapshot(self._capture_to_snapshot(edge.get("final_capture")), path_media_dir, "final")
             pkg_defects = [packager.package_defect(d, eid) for d in defects_by_edge.get(eid, [])]
 
-            src_ref_pkg: dict[str, str] | None = None
-            src_snap = self._capture_to_snapshot(edge.get("source_capture"))
-            if src_snap and src_snap.get("overview_frame"):
-                src_abs = packager._resolve_pinned(str(src_snap["overview_frame"]))
-                copied_src = MediaPackager.copy_image_asset(src_abs, path_media_dir, "source_reference", require_real=True)
-                src_rel = _rel_path(copied_src, target_out_dir)
-                if src_rel:
-                    src_ref_pkg = {"frame_rel": src_rel, "note": str(src_snap.get("note") or "")}
+            src_snap = self._capture_to_snapshot(edge.get("source_capture")) or {}
+            src_ref_pkg = packager.package_source_reference(
+                str(src_snap.get("overview_frame") or ""), src_snap.get("note"), path_media_dir
+            )
 
             base_file = os.path.join(target_out_dir, base_pkg["frame_rel"]) if (base_pkg and base_pkg.get("frame_rel")) else None
             fin_file = os.path.join(target_out_dir, fin_pkg["frame_rel"]) if (fin_pkg and fin_pkg.get("frame_rel")) else None
@@ -1429,7 +1338,7 @@ class ReportBuilder:
             manifest_path = os.path.join(gen_dir, "manifest.json")
             media_dir = os.path.join(gen_dir, "media")
 
-            html_output = self.inject_source_html(self.render_offline_html(model), model)
+            html_output = self._add_source_ui(self.render_offline_html(model), source_context, embedded=True)
             summary_output = self.render_summary_markdown(model)
             manifest_payload = {
                 "session_id": model["session_id"],

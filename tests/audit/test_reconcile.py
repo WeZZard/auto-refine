@@ -241,6 +241,30 @@ class ReconcileTests(unittest.TestCase):
         self.assertEqual(beh["status"], "pending")
         self.assertIsNone(beh["app_observation"])
 
+    def test_tiebreaker_capture_mismatch_retains_all_votes_and_requires_a_new_observation(self) -> None:
+        sb = SessionBuilder(make_temp_dir(self))
+        sdir = sb.paired_session()
+        src_caps, app_caps = sb.capture_dirs()
+        sb.behavior(sdir, "b1", frames=[os.path.join(src_caps, "e1.png")])
+        sb.judged_ready(sdir, "b1", src_caps, app_caps)
+        primary = {
+            "judge1_verdict": "implemented", "judge1_note": "Panel appears in app_00.",
+            "judge2_verdict": "missing", "judge2_note": "Panel missing in app_00.",
+        }
+        sb.reconcile(sdir, "b1", **primary)
+        result = sb.reconcile(
+            sdir, "b1", **primary, tiebreaker_verdict="capture_mismatch",
+            tiebreaker_note="The wrong window was captured in app_00.",
+        )
+        self.assertEqual(result["action"], "recapture_required")
+        self.assertFalse(result["agreed"])
+        self.assertEqual([j["verdict"] for j in result["judges"]], ["implemented", "missing", "capture_mismatch"])
+        behavior = _first_beh(sb.map_path(sdir))
+        self.assertEqual(behavior["status"], "pending")
+        self.assertIsNone(behavior["app_observation"])
+        self.assertEqual(behavior["annotations"], [])
+        self.assertEqual(behavior["review_state"]["state"], "recapture_required")
+
     def test_reconcile_rejects_prepared_plan_belonging_to_different_session(self) -> None:
         tmp = make_temp_dir(self)
         sb = SessionBuilder(tmp)

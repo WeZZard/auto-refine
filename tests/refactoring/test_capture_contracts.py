@@ -210,6 +210,45 @@ class CaptureSubsystemContractTests(unittest.TestCase):
         self.assertTrue(updated_case["inputs_check_passed"])
         self.assertTrue(updated_case["integrity_verified"])
 
+    def test_preview_matches_export_for_settled_frames_between_transitions(self) -> None:
+        run_dir = os.path.join(make_temp_dir(self), "run-1")
+        case_dir = os.path.join(run_dir, "cases", "panel")
+        make_mp4(os.path.join(case_dir, "video.mp4"), "color=c=blue:s=160x120:r=10:d=2")
+        write_json(
+            os.path.join(case_dir, "recording_meta.json"),
+            {"target_fps": 15, "record_start_media_time": 10.0},
+        )
+        write_jsonl(
+            os.path.join(case_dir, "probe.jsonl"),
+            [
+                {"type": "probe_init", "media_time": 10.0},
+                {"type": "window_end", "window_id": 1, "start_media_time": 10.8, "end_media_time": 11.0},
+                {"type": "window_end", "window_id": 2, "start_media_time": 11.4, "end_media_time": 11.6},
+            ],
+        )
+
+        preview = prepare_audit_jobs(run_dir, skip_extract=True)
+        preview_jobs = read_json(preview["audit_plan_path"])["jobs"]
+        self.assertFalse(os.path.exists(os.path.join(run_dir, "slices")))
+
+        exported = prepare_audit_jobs(run_dir)
+        jobs = read_json(exported["audit_plan_path"])["jobs"]
+        self.assertEqual(jobs, preview_jobs)
+        items = [item for job in jobs for item in job["items"]]
+        (visual,) = [item for item in items if item["check_type"] == "visual_check"]
+
+        # Before the first transition, halfway through the idle gap, and at the final window end.
+        self.assertEqual(
+            [(f["coded_index"], f["pts_sec"], f["frame_index"], f["filename"]) for f in visual["frames"]],
+            [(7, 0.7, 10, "frame_00010.png"), (12, 1.2, 18, "frame_00018.png"), (16, 1.6, 24, "frame_00024.png")],
+        )
+        for frame in visual["frames"]:
+            self.assertEqual(frame["rel_path"], "slices/panel/visual/" + frame["filename"])
+        for item in items:
+            for frame in item["frames"]:
+                self.assertEqual(frame["path"], os.path.join(run_dir, frame["rel_path"]))
+                self.assertTrue(os.path.isfile(frame["path"]), frame["path"])
+
     def test_rebase_rewrites_scheduler_emitted_plan_after_directory_move(self) -> None:
         tmp = make_temp_dir(self)
         guest_run = os.path.join(tmp, "guest", "s1", "run-1")

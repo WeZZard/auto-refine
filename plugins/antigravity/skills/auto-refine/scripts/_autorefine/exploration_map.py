@@ -88,6 +88,20 @@ def _open_defects_by_edge(defects_list: list[dict[str, Any]] | None) -> dict[str
     return by_edge
 
 
+def _node_index(data: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    return {str(n["id"]): n for n in (data.get("nodes") or []) if isinstance(n, dict) and n.get("id")}
+
+
+def _invalidate_behavior_review(behavior: dict[str, Any]) -> None:
+    """Invalidate the prior review while letting the caller choose which observation to keep."""
+    behavior.update({
+        "status": "pending", "behavior_revision": int(behavior.get("behavior_revision") or 0) + 1,
+        "verdict_note": "", "judges": [], "annotations": [],
+    })
+    behavior.pop("review_state", None)
+    behavior.pop("manual_override", None)
+
+
 def _node_context_for_edge(node_map: dict[str, dict[str, Any]], edge: dict[str, Any]) -> tuple[dict[str, Any], str | None]:
     to_node = node_map.get(str(edge.get("to") or ""))
     from_node = node_map.get(str(edge.get("from") or ""))
@@ -234,11 +248,7 @@ class ExplorationMap:
         """Flatten embedded edge behaviors with derived `edge_id`, `environment`, and `dataset_id`."""
         if not isinstance(data, dict):
             return []
-        node_map = {
-            str(n.get("id")): n
-            for n in (data.get("nodes") or [])
-            if isinstance(n, dict) and n.get("id")
-        }
+        node_map = _node_index(data)
         out: list[dict[str, Any]] = []
         edges = data.get("edges")
         if edges is None:
@@ -703,11 +713,7 @@ class ExplorationMap:
         with locked_file(self.path):
             data = self.load()
             target_edge = self.find_edge(data, eid)
-            node_map = {
-                str(n.get("id")): n
-                for n in (data.get("nodes") or [])
-                if isinstance(n, dict) and n.get("id")
-            }
+            node_map = _node_index(data)
             env_dict, ds_id = _node_context_for_edge(node_map, target_edge)
 
             raw_frames = source_frames if source_frames else CaptureRef.extract_frames(target_edge.get("source_capture"))
@@ -733,17 +739,10 @@ class ExplorationMap:
             }
 
             now = utc_now_iso()
-            existing_edge: dict[str, Any] | None = None
-            entry: dict[str, Any] | None = None
-            for edge in data.get("edges") or []:
-                if not isinstance(edge, dict):
-                    continue
-                for beh in edge.get("behaviors") or []:
-                    if isinstance(beh, dict) and beh.get("behavior_id") == bid:
-                        existing_edge, entry = edge, beh
-                        break
-                if entry is not None:
-                    break
+            try:
+                existing_edge, entry = self.find_behavior(data, bid)
+            except KeyError:
+                existing_edge = entry = None
 
             moved_from_edge: dict[str, Any] | None = None
             if entry is None:
@@ -776,13 +775,8 @@ class ExplorationMap:
                     moved_from_edge = existing_edge
 
                 if (prev_fp and prev_fp != computed_fp) or prev_content != new_content:
-                    entry.update({
-                        "status": "pending",
-                        "behavior_revision": int(entry.get("behavior_revision") or 0) + 1,
-                        "app_observation": None, "judges": [], "annotations": [], "verdict_note": "",
-                    })
-                    entry.pop("review_state", None)
-                    entry.pop("manual_override", None)
+                    _invalidate_behavior_review(entry)
+                    entry["app_observation"] = None
 
             entry.update({
                 "title": clean_title, "given": clean_given, "when": clean_when,
@@ -812,11 +806,7 @@ class ExplorationMap:
         with locked_file(self.path):
             data = self.load()
             edge, item = self.find_behavior(data, bid)
-            node_map = {
-                str(n.get("id")): n
-                for n in (data.get("nodes") or [])
-                if isinstance(n, dict) and n.get("id")
-            }
+            node_map = _node_index(data)
             prev_obs = item.get("app_observation")
             observation_changed = (
                 not isinstance(prev_obs, dict)
@@ -829,13 +819,7 @@ class ExplorationMap:
                 "observer_id": observer_id.strip() or "blind-app-observer", "observed_at": now,
             }
             if observation_changed:
-                item["status"] = "pending"
-                item["behavior_revision"] = int(item.get("behavior_revision") or 0) + 1
-                item["verdict_note"] = ""
-                item["judges"] = []
-                item["annotations"] = []
-                item.pop("review_state", None)
-                item.pop("manual_override", None)
+                _invalidate_behavior_review(item)
             item["updated_at"] = now
 
             open_defects = _open_defects_by_edge(_load_session_defects(self.path))
@@ -862,11 +846,7 @@ class ExplorationMap:
         with locked_file(self.path):
             data = self.load()
             edge, item = self.find_behavior(data, bid)
-            node_map = {
-                str(n.get("id")): n
-                for n in (data.get("nodes") or [])
-                if isinstance(n, dict) and n.get("id")
-            }
+            node_map = _node_index(data)
             now = utc_now_iso()
             item["status"] = normalized_status
             item["verdict_note"] = verdict_note.strip()

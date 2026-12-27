@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import stat
@@ -9,7 +10,7 @@ import unittest
 from unittest import mock
 
 from _autorefine import capture as capture_probe
-from tests.support.files import make_temp_dir, read_text, write_text
+from tests.support.files import make_temp_dir, read_text, write_json, write_text
 from tests.support.processes import run_cli, run_cli_json
 
 
@@ -64,6 +65,36 @@ class ProbeSubsystemContractTests(unittest.TestCase):
         )
         self.assertEqual(mac_first["run_index"], 1)
         self.assertEqual(mac_first["platform"], "macos")
+
+    def test_init_session_uses_project_settings_and_platform_device_defaults(self) -> None:
+        tmp = make_temp_dir(self)
+        for platform, config, device in (
+            ("ios", {"app_name": "DemoApp", "platform": "ios"}, ""),
+            ("macos", {"app_name": "MacDemo"}, "pilot-macos27"),
+        ):
+            with self.subTest(platform=platform):
+                config_path = write_json(os.path.join(tmp, f"{platform}.json"), config)
+                manifest = run_cli_json(
+                    "autorefine.py", "capture", platform, "init-session",
+                    "--runs-root", tmp, "--task", "sheet-open", "--project-config", config_path,
+                )
+                self.assertEqual(manifest["product"], config["app_name"])
+                self.assertEqual(manifest["platform"], platform)
+                self.assertEqual(manifest["device"], device)
+
+    def test_empty_record_case_command_is_rejected_before_queueing(self) -> None:
+        run_dir = make_temp_dir(self)
+        for platform in ("ios", "macos"):
+            with (
+                self.subTest(platform=platform),
+                mock.patch.object(capture_probe, "ensure_queued", side_effect=AssertionError("queued empty command")),
+                mock.patch.object(capture_probe, f"record_{platform}_case", side_effect=AssertionError("started recording")),
+                mock.patch("sys.stderr", new_callable=io.StringIO) as stderr,
+            ):
+                with self.assertRaises(SystemExit) as error:
+                    capture_probe.cli_main([platform, "record-case", "--run-dir", run_dir, "--case-id", "c1", "--"])
+                self.assertEqual(error.exception.code, 2)
+                self.assertIn("command after", stderr.getvalue())
 
     def test_macos_env_config_persists_isolated_targets_and_vm_decline(self) -> None:
         tmp = make_temp_dir(self)
