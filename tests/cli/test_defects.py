@@ -11,6 +11,26 @@ from tests.support.processes import run_cli_json
 
 
 class DefectsCliTests(unittest.TestCase):
+    def test_record_preserves_omitted_lists_and_clears_explicitly_empty_values(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            record = ("autorefine.py", "defects", "record", "--session-dir", tmp, "--defect-id", "clip")
+            run_cli_json(
+                *record, "--title", "Toolbar clips", "--edge-ids", "e1, e2",
+                "--what-changed-json", '["Reduce spacing"]', "--what-changed", "Wrap labels",
+                "--before-annotations-json", '[{"label":"Clipped"}]',
+            )
+            edited = run_cli_json(*record, "--severity", "high")
+            self.assertEqual(edited["edge_ids"], ["e1", "e2"])
+            self.assertEqual(edited["what_changed"], ["Reduce spacing", "Wrap labels"])
+            self.assertEqual(edited["before"]["annotations"][0]["label"], "Clipped")
+
+            cleared = run_cli_json(
+                *record, "--edge-ids", "", "--what-changed-json", "[]", "--before-annotations-json", "[]",
+            )
+            self.assertEqual(cleared["edge_ids"], [])
+            self.assertEqual(cleared["what_changed"], [])
+            self.assertEqual(cleared["before"]["annotations"], [])
+
     def test_record_list_and_summarize(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             sdir = os.path.join(tmp, "session")

@@ -1147,6 +1147,16 @@ class BaselineStore:
 
         return _finalize_repos(), standalone
 
+    @staticmethod
+    def can_reuse_behavior_review(scope: dict[str, Any]) -> bool:
+        """A completed baseline can cover an unchanged source with no pending behaviors."""
+        return bool(
+            scope["has_baseline"]
+            and scope.get("baseline_completed")
+            and not scope["source_changed"]
+            and not any(item.get("kind") == "behavior" for item in scope["pending_items"])
+        )
+
     def compute_incremental_scope(self, brief: dict[str, Any]) -> dict[str, Any]:
         """Compare current source and destination state against committed baseline via path-scoped `git diff`."""
         if not os.path.isfile(self.path):
@@ -1988,14 +1998,7 @@ class SessionPacer:
             if allow_zero and proj and tgt and plat:
                 b_path = resolve_baseline_path(proj, tgt, plat)
                 inc = compute_incremental_scope(b_path, brief_obj)
-                has_pending_beh = any(item.get("kind") == "behavior" for item in inc["pending_items"])
-                if not (
-                    inc["has_baseline"]
-                    and inc.get("baseline_completed")
-                    and not inc["source_changed"]
-                    and not has_pending_beh
-                ):
-                    allow_zero = False
+                allow_zero = BaselineStore.can_reuse_behavior_review(inc)
         open_defects = int((df or {}).get("open_count") or 0)
         has_source = bool(artifacts["has_source_tracking"])
 
@@ -2225,13 +2228,7 @@ class SessionController:
 
             baseline_path = resolve_baseline_path(project_path, target_name, platform)
             inc_scope = compute_incremental_scope(baseline_path, brief_obj)
-            has_pending_beh = any(item.get("kind") == "behavior" for item in inc_scope["pending_items"])
-            if (
-                inc_scope["has_baseline"]
-                and inc_scope.get("baseline_completed")
-                and not inc_scope["source_changed"]
-                and not has_pending_beh
-            ):
+            if BaselineStore.can_reuse_behavior_review(inc_scope):
                 src_block = brief_obj.get("source") or {}
                 state["incremental_zero_behavior_delta"] = True
                 state["incremental_zero_behavior_qualifying"] = {

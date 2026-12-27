@@ -27,6 +27,8 @@ Each `(task-name, product-name, platform)` tuple runs in its own isolated `auto-
 
 ## 2. Synchronized Clock & Probe Events
 
+Keep the bundled `probes/` directory together when copying the native sources. The iOS and macOS probes import shared headers from its root. Editing either header triggers a rebuild on the next probe build. A standalone custom source can still be built on its own.
+
 - **Non-destructive preflight, authoritative manifest store, and normalized `case_id` identity**:
   - Both `autorefine.py capture ios record-case` and `autorefine.py capture macos record-case` complete non-destructive preflight validation—including rejecting empty or missing explicit `--probe-dylib` paths as well as verifying automatic probe compilation—before clearing prior `cases/<case_id>/` artifacts.
   - All writes and reads of `run_manifest.json` flow through `RunManifestStore`, which normalizes `case_id` values (preserving numeric `0` as `"0"`), replaces duplicate canonical entries with a fresh monotonic `capture_generation`, clears stale verification flags on re-recording, preserves integrity failures monotonically within the same capture, and rejects fractional, non-finite, or duplicate manifest entries fail-closed.

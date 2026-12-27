@@ -57,6 +57,65 @@ class ReconcileTests(unittest.TestCase):
         beh = _first_beh(sb.map_path(sdir))
         self.assertEqual(beh["status"], "pending")
 
+    def test_shared_edge_waits_for_all_observations_then_reconciles_each_behavior_independently(self) -> None:
+        sb = SessionBuilder(make_temp_dir(self))
+        sdir = sb.paired_session()
+        src, app = sb.capture_dirs()
+        frame = os.path.join(src, "e1.png")
+        sb.behavior(sdir, "panel", frames=[frame])
+        sb.behavior(
+            sdir, "focus", frames=[frame], title="Search gains focus", then_source="The search field gains focus."
+        )
+
+        sb.observation(sdir, "panel", frames=[os.path.join(app, "e1.png")])
+        (waiting,) = sb.prepare(sdir, src, app)["jobs"]
+        self.assertEqual(waiting["phase"], "awaiting_app_observation")
+        self.assertEqual(waiting["observer_trigger_map"], {"obs_01": "panel", "obs_02": "focus"})
+        self.assertIsNone(waiting["judge_1_prompt"])
+
+        sb.observation(sdir, "focus", frames=waiting["app_frames"], then_app="The search field stays unfocused.")
+        (job,) = sb.prepare(sdir, src, app)["jobs"]
+        revisions = job["evidence_revisions"]
+        self.assertNotEqual(revisions["panel"], revisions["focus"])
+        votes = [
+            {"behavior_id": "panel", "evidence_revision": revisions["panel"],
+             "verdict": "implemented", "note": "The panel opens in app_00."},
+            {"behavior_id": "focus", "evidence_revision": revisions["focus"],
+             "verdict": "missing", "note": "The field lacks focus in app_00."},
+        ]
+        for behavior_id in ("focus", "panel"):
+            sb.reconcile(
+                sdir, behavior_id,
+                judge1_json=json.dumps({"verdicts": votes}), judge2_json=json.dumps({"verdicts": votes[::-1]}),
+            )
+
+        behaviors = ExplorationMap.iter_behaviors(read_json(sb.map_path(sdir)))
+        statuses = {b["behavior_id"]: b["status"] for b in behaviors}
+        self.assertEqual(statuses, {"panel": "implemented", "focus": "missing"})
+
+    def test_reconcile_checks_prepared_source_frames_after_original_edge_is_removed(self) -> None:
+        sb = SessionBuilder(make_temp_dir(self))
+        sdir = sb.paired_session()
+        src, app = sb.capture_dirs("e2")
+        sb.png("app", "e1.png", color="blue")
+        frame = sb.png("session", "source", "settled.png")
+        sb.behavior(sdir, "panel", frames=[frame])
+        emap = ExplorationMap(sb.map_path(sdir))
+        emap.record_edge_capture(edge_id="e1", slot="source_capture", capture={"frames": ["source/settled.png"]})
+        sb.judged_ready(sdir, "panel", src, app)
+
+        sb.behavior(sdir, "panel", edge_id="e2", frames=[os.path.join(src, "e2.png")])
+        sb.observation(sdir, "panel", frames=[os.path.join(app, "e2.png")])
+        emap.delete_edge("e1", prune_orphan_nodes=True)
+        sb.png("session", "source", "settled.png", color="red")
+        with self.assertRaisesRegex(ValueError, "live source capture .* changed"):
+            sb.reconcile(
+                sdir, "panel",
+                judge1_verdict="implemented", judge1_note="Verified app_00.",
+                judge2_verdict="implemented", judge2_note="Verified app_00.",
+            )
+        self.assertEqual(_first_beh(sb.map_path(sdir))["status"], "pending")
+
     def test_split_verdict_reopens_behavior(self) -> None:
         tmp = make_temp_dir(self)
         sb = SessionBuilder(tmp)

@@ -396,7 +396,6 @@
     selectedIssueKey: null,
     compareModes: {},
     annStates: {},
-    theme: null,
     drawerOpen: false,
     stepsDrawerOpen: false,
     stepsOverlay: false,
@@ -449,19 +448,6 @@
     const mins = Math.floor(n / 60);
     const rem = Math.round(n % 60);
     return rem > 0 ? `${mins}m ${rem}s` : `${mins}m`;
-  }
-
-  function effectiveTheme() {
-    const explicit = document.documentElement.getAttribute('data-theme');
-    if (explicit === 'dark' || explicit === 'light') return explicit;
-    return (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) ? 'dark' : 'light';
-  }
-
-  function themeIconSvg(theme) {
-    if (theme === 'dark') {
-      return '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>';
-    }
-    return '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>';
   }
 
   function infoIconSvg() {
@@ -534,22 +520,6 @@
     if (source === 'diff') st.diff = !st.diff;
     else st.audit = !st.audit;
     syncAnnotationScope(key);
-  }
-
-  function syncThemeIcons() {
-    const icon = themeIconSvg(effectiveTheme());
-    ['theme-toggle', 'mobile-theme-toggle'].forEach(id => {
-      const el = document.getElementById(id);
-      if (el) el.innerHTML = icon;
-    });
-  }
-
-  function toggleTheme() {
-    const next = effectiveTheme() === 'dark' ? 'light' : 'dark';
-    document.documentElement.setAttribute('data-theme', next);
-    state.theme = next;
-    try { localStorage.setItem('auto-refine-theme', next); } catch (_e) {}
-    syncThemeIcons();
   }
 
   const infoModal = document.getElementById('info-modal');
@@ -1070,7 +1040,7 @@
         </div>
         <div style="display:flex; gap:6px;">
           <button id="info-btn" class="btn icon-btn" type="button" aria-label="Session info" title="Session info">${infoIconSvg()}</button>
-          <button id="theme-toggle" class="btn icon-btn" type="button" aria-label="Toggle theme" title="Toggle theme">${themeIconSvg(effectiveTheme())}</button>
+          <button id="theme-toggle" class="btn icon-btn" type="button" aria-label="Toggle theme" title="Toggle theme"></button>
         </div>
       </div>
       <div class="sidebar-summary">${roundsPrefix}${s.paths_passed}/${s.paths_total} paths &middot; ${s.defects_fixed}/${s.defects_total} fixed (${pct}%)</div>
@@ -1087,15 +1057,13 @@
       </div>
       <div class="mobile-topbar-actions">
         <button id="mobile-info-btn" class="btn icon-btn" type="button" aria-label="Session info">${infoIconSvg()}</button>
-        <button id="mobile-theme-toggle" class="btn icon-btn" type="button" aria-label="Toggle theme">${themeIconSvg(effectiveTheme())}</button>
+        <button id="mobile-theme-toggle" class="btn icon-btn" type="button" aria-label="Toggle theme"></button>
         <button id="mobile-steps-btn" class="btn icon-btn" type="button" aria-label="Exploration steps" title="Exploration steps">${stepsIconSvg()}</button>
       </div>
     `;
 
     document.getElementById('info-btn').addEventListener('click', openInfoModal);
     document.getElementById('mobile-info-btn').addEventListener('click', openInfoModal);
-    document.getElementById('theme-toggle').addEventListener('click', toggleTheme);
-    document.getElementById('mobile-theme-toggle').addEventListener('click', toggleTheme);
     document.getElementById('mobile-steps-btn').addEventListener('click', () => {
       if (state.stepsDrawerOpen) closeStepsDrawer();
       else openStepsDrawer();
@@ -2777,13 +2745,6 @@
     renderReviewStage();
   });
 
-  try {
-    const savedTheme = localStorage.getItem('auto-refine-theme');
-    if (savedTheme === 'light' || savedTheme === 'dark') {
-      document.documentElement.setAttribute('data-theme', savedTheme);
-      state.theme = savedTheme;
-    }
-  } catch (_e) {}
   wireMapViewport();
   wireLightboxViewport();
   wireOverlayScrollContainment();

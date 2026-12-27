@@ -1063,9 +1063,15 @@ class CaseSlicer:
         items: list[dict[str, Any]] = []
         filtered_micro = 0
 
-        for w in parsed["windows"]:
+        signals_by_window: dict[int, list[dict[str, Any]]] = {}
+        for index, w in enumerate(parsed["windows"]):
             wid = int(w["window_id"])
-            win_signals = [sc for sc in parsed["signal_changes"] if int(sc.get("window_id", -1)) == wid]
+            # As before, validate the first window before reading any signal IDs.
+            if index == 0:
+                for signal in parsed["signal_changes"]:
+                    signal_id = int(signal.get("window_id", -1))
+                    signals_by_window.setdefault(signal_id, []).append(signal)
+            win_signals = signals_by_window.get(wid, [])
             if filter_micro_update_windows and self.is_micro_update_only_window(w, win_signals, min_update_window_sec):
                 filtered_micro += 1
                 continue

@@ -5,16 +5,50 @@ from __future__ import annotations
 import io
 import json
 import os
+import plistlib
 import stat
 import unittest
 from unittest import mock
 
 from _autorefine import capture as capture_probe
-from tests.support.files import make_temp_dir, read_text, write_json, write_text
+from tests.support.files import make_temp_dir, read_text, write_bytes, write_json, write_text
 from tests.support.processes import run_cli, run_cli_json
 
 
 class ProbeSubsystemContractTests(unittest.TestCase):
+    def test_simulator_display_profile_matches_device_and_requires_usable_capabilities(self) -> None:
+        tmp = make_temp_dir(self)
+        # Serve fixture JSON for xcrun simctl list <devices|devicetypes> -j.
+        stub = write_text(os.path.join(tmp, "xcrun"), '#!/bin/sh\nexec /bin/cat "$SIMULATOR_DEVICE_SET/$3.json"\n')
+        os.chmod(stub, 0o700)
+        write_json(os.path.join(tmp, "devices.json"), {"devices": {"iOS": [
+            {"udid": "ABC", "state": "Shutdown", "deviceTypeIdentifier": "other"},
+            {"udid": "DEF", "state": "Booted", "deviceTypeIdentifier": "phone"},
+        ]}})
+        write_json(os.path.join(tmp, "devicetypes.json"), {
+            "devicetypes": [{"identifier": "phone", "bundlePath": tmp, "name": "Demo Phone"}],
+        })
+        screen = {
+            "main-screen-width": 1000, "main-screen-height": 2000,
+            "main-screen-pitch": 400, "main-screen-scale": 2,
+        }
+        capabilities = os.path.join(tmp, "Contents", "Resources", "capabilities.plist")
+        write_bytes(capabilities, plistlib.dumps({"capabilities": {"ScreenDimensionsCapability": screen}}))
+
+        with mock.patch.dict(os.environ, {"PATH": tmp, "HOME": tmp, "SIMULATOR_DEVICE_SET": tmp}):
+            profile = capture_probe.resolve_simulator_display_profile("booted")
+            self.assertIsNotNone(profile)
+            self.assertEqual(profile["device_name"], "Demo Phone")
+            self.assertEqual(profile["form_factor"], "phone")
+            self.assertEqual(profile["physical_width_mm"], 63.5)
+            self.assertEqual(profile["physical_height_mm"], 127.0)
+            self.assertEqual(capture_probe.resolve_simulator_display_profile("def"), profile)
+            self.assertIsNone(capture_probe.resolve_simulator_display_profile("ABC"))
+            self.assertIsNone(capture_probe.resolve_simulator_display_profile("missing"))
+
+            os.remove(capabilities)
+            self.assertIsNone(capture_probe.resolve_simulator_display_profile("booted"))
+
     def test_ios_and_macos_init_session_allocate_sequential_runs(self) -> None:
         tmp = make_temp_dir(self)
         runs_root = os.path.join(tmp, "runs")

@@ -10,7 +10,7 @@ import sys
 from typing import Any
 
 from _autorefine.primitives import (
-    is_real_image_file, load_json, locked_file, save_json, sha256_file,
+    is_real_image_file, load_json, locked_file, parse_json_argument, save_json, sha256_file, split_optional_csv,
     utc_now_iso, validate_image_reference, validate_slug,
 )
 
@@ -394,28 +394,6 @@ def _resolve_defects_path(args: argparse.Namespace) -> str:
     return os.path.abspath(os.path.join(args.session_dir, "defects.json"))
 
 
-def _def_parse_json_list(raw: str | None, flag_name: str) -> list[Any] | None:
-    if raw is None:
-        return None
-    stripped = raw.strip()
-    if not stripped:
-        return []
-    if os.path.isfile(stripped):
-        with open(stripped, "r", encoding="utf-8") as fh:
-            parsed = json.load(fh)
-    else:
-        parsed = json.loads(stripped)
-    if not isinstance(parsed, list):
-        raise ValueError(f"{flag_name} must decode to a JSON array.")
-    return parsed
-
-
-def _def_split_csv(raw: str | None) -> list[str] | None:
-    if raw is None:
-        return None
-    return [x.strip() for x in raw.split(",") if x.strip()]
-
-
 def _def_cmd_init(args: argparse.Namespace) -> int:
     path = _resolve_defects_path(args)
     payload = init_defects_file(path, force_reset=args.force_reset)
@@ -425,7 +403,7 @@ def _def_cmd_init(args: argparse.Namespace) -> int:
 
 def _def_cmd_record(args: argparse.Namespace) -> int:
     path = _resolve_defects_path(args)
-    wc_json = _def_parse_json_list(args.what_changed_json, "--what-changed-json")
+    wc_json = parse_json_argument(args.what_changed_json, "--what-changed-json", list)
     wc_items = (
         list(wc_json or []) + list(args.what_changed or [])
         if (wc_json is not None or args.what_changed is not None)
@@ -438,9 +416,9 @@ def _def_cmd_record(args: argparse.Namespace) -> int:
         category=args.category,
         severity=args.severity,
         status=args.status,
-        node_ids=_def_split_csv(args.node_ids),
-        edge_ids=_def_split_csv(args.edge_ids),
-        behavior_ids=_def_split_csv(args.behavior_ids),
+        node_ids=split_optional_csv(args.node_ids),
+        edge_ids=split_optional_csv(args.edge_ids),
+        behavior_ids=split_optional_csv(args.behavior_ids),
         source_frame=args.source_frame,
         source_note=args.source_note,
         before_frame=args.before_frame,
@@ -449,18 +427,18 @@ def _def_cmd_record(args: argparse.Namespace) -> int:
         before_end=args.before_end,
         before_run=args.before_run,
         before_note=args.before_note,
-        before_annotations=_def_parse_json_list(args.before_annotations_json, "--before-annotations-json"),
+        before_annotations=parse_json_argument(args.before_annotations_json, "--before-annotations-json", list),
         after_frame=args.after_frame,
         after_video=args.after_video,
         after_start=args.after_start,
         after_end=args.after_end,
         after_run=args.after_run,
         after_note=args.after_note,
-        after_annotations=_def_parse_json_list(args.after_annotations_json, "--after-annotations-json"),
-        annotations=_def_parse_json_list(args.annotations_json, "--annotations-json"),
+        after_annotations=parse_json_argument(args.after_annotations_json, "--after-annotations-json", list),
+        annotations=parse_json_argument(args.annotations_json, "--annotations-json", list),
         what_changed=wc_items,
         fix_summary=args.fix_summary,
-        changed_files=_def_split_csv(args.changed_files),
+        changed_files=split_optional_csv(args.changed_files),
         round_id=args.round_id,
         wave=args.wave,
         overwrite_before=args.overwrite_before,

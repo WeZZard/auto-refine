@@ -16,10 +16,58 @@ from _autorefine.session import record_baseline_divergence, resolve_baseline_pat
 from tests.support.builders import SessionBuilder
 from tests.support.files import make_temp_dir, read_json, read_text, write_json, write_text
 from tests.support.media import make_solid_mp4
-from tests.support.processes import run_cli, run_cli_json
+from tests.support.processes import command_env, run_cli, run_cli_json
 
 
 class ReportAndHubContractTests(unittest.TestCase):
+    def test_offline_theme_toggle_syncs_across_viewports_and_survives_reload(self) -> None:
+        tmp = make_temp_dir(self)
+        report = build_report(SessionBuilder(tmp).paired_session())["index_html"]
+        hub = write_text(os.path.join(tmp, "hub.html"), report_builder_mod.SessionDiscovery(tmp).render_html())
+        script = r"""
+        const assert = require("node:assert/strict");
+        const {pathToFileURL} = require("node:url");
+        const {chromium} = require("playwright");
+        (async () => {
+          const browser = await chromium.launch({executablePath: process.env.PLAYWRIGHT_EXECUTABLE_PATH});
+          try {
+            for (const file of process.argv.slice(1)) {
+              const page = await browser.newPage({offline: true, colorScheme: "light"});
+              page.setDefaultTimeout(3000);
+              await page.goto(pathToFileURL(file).href);
+              const toggle = page.getByRole("button", {name: "Toggle theme"});
+              const icon = toggle.locator("svg");
+              const theme = () => page.evaluate(() => getComputedStyle(document.documentElement).colorScheme);
+              const lightIcon = await icon.innerHTML();
+              await toggle.click();
+              const darkIcon = await icon.innerHTML();
+              assert.notEqual(darkIcon, lightIcon, file);
+              await page.setViewportSize({width: 390, height: 840});
+              assert.equal(await icon.innerHTML(), darkIcon, file);
+              await page.reload();
+              assert.equal(await theme(), "dark", file);
+              await toggle.click();
+              await page.setViewportSize({width: 1280, height: 800});
+              assert.equal(await icon.innerHTML(), lightIcon, file);
+              await page.reload();
+              assert.equal(await theme(), "light", file);
+
+              await page.addInitScript(() => Object.defineProperty(window, "localStorage", {
+                get() { throw new DOMException("Storage blocked", "SecurityError"); }
+              }));
+              await page.reload();
+              await toggle.click();
+              assert.equal(await theme(), "dark", file);
+            }
+          } finally { await browser.close(); }
+        })();
+        """
+        env = command_env()
+        proc = subprocess.run(["node", "-e", script, hub, report], env=env, capture_output=True, text=True, timeout=30)
+        if not env.get("PLAYWRIGHT_EXECUTABLE_PATH") and "Executable doesn't exist" in proc.stderr:
+            self.skipTest("Playwright Chromium is unavailable")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
     def test_build_report_and_serve_reports_http_range_and_lifecycle(self) -> None:
         tmp = make_temp_dir(self)
         sb = SessionBuilder(tmp)

@@ -241,6 +241,29 @@ class BaselinesAndManifestTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             bank_baseline(sdir1, read_json(brief1_path), completed=True)
 
+    def test_zero_behavior_completion_requires_the_baseline_to_remain_complete(self) -> None:
+        from _autorefine.session import evaluate_session_completion, record_round_state
+        from tests.support.builders import controller_args
+
+        cfg = self.sb.project()
+        prototype = write_text(self.sb.path("index.html"), "<h1>Home</h1>")
+        args = ("--mode", "rounds", "--rounds", "1", "--source-path", prototype, "--source-kind", "prototype")
+        seed = self.sb.bootstrap(cfg, *args, task="seed")
+        brief = read_json(seed["brief_path"])
+        bank_baseline(seed["session_dir"], brief, completed=True)
+
+        review = self.sb.bootstrap(cfg, *args, task="review")
+        state = review["state_path"]
+        record_round_state(
+            state, controller_args("record-round", "--state", state, "--round-id", "r1", "--status", "pass"),
+        )
+        self.assertEqual(evaluate_session_completion(review["session_dir"])["completion_status"], "complete")
+
+        bank_baseline(seed["session_dir"], brief, completed=False)
+        result = evaluate_session_completion(review["session_dir"])
+        self.assertEqual(result["completion_status"], "in_progress")
+        self.assertEqual(result["evaluation"]["reason"], "behaviors_not_recorded_yet")
+
     def test_relocking_reordered_sources_revokes_cached_zero_behavior_completion_exemption(self) -> None:
         from _autorefine.session import SourceLocker, evaluate_session_completion, record_round_state
         from tests.support.builders import controller_args

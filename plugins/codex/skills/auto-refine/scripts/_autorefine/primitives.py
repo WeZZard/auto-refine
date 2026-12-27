@@ -40,6 +40,30 @@ def load_json(path: str) -> dict[str, Any]:
     return data
 
 
+def parse_json_argument[T: (list, dict)](raw: str | None, flag_name: str, kind: type[T]) -> T | None:
+    """Accept inline JSON or a file. An omitted value leaves the field untouched."""
+    if raw is None:
+        return None
+    value = raw.strip()
+    if not value:
+        return kind()
+    if os.path.isfile(value):
+        with open(value, "r", encoding="utf-8") as fh:
+            parsed = json.load(fh)
+    else:
+        parsed = json.loads(value)
+    if not isinstance(parsed, kind):
+        expected = "array" if kind is list else "object"
+        raise ValueError(f"{flag_name} must decode to a JSON {expected}.")
+    return parsed
+
+
+def split_optional_csv(raw: str | None) -> list[str] | None:
+    if raw is None:
+        return None
+    return [item.strip() for item in raw.split(",") if item.strip()]
+
+
 def atomic_write_bytes(path: str, data: bytes) -> str:
     """Atomically write raw bytes using a unique sibling temporary file and `os.replace`."""
     abs_path = _ensure_parent_dir(path)

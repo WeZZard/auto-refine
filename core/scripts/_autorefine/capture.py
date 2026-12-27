@@ -94,8 +94,6 @@ VM_IMAGE_CAPTURE_BEHAVIOR_NOTICE = (
 )
 
 _SEMVER_RE = re.compile(r"^[vV]?(\d+(?:\.\d+)*)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$")
-_STDLIB_SUBPROCESS_RUN = subprocess.run
-_STDLIB_CHECK_OUTPUT = subprocess.check_output
 _VALID_MACOS_EXECUTION_MODES = ("local", "isolated-vm", "physical-mac")
 _IOS_CLEAN_ENV_PREFIXES = (
     "AUTOREFINE_", "SIMCTL_CHILD_DYLD_INSERT_LIBRARIES", "SIMCTL_CHILD_AUTO_REFINE_", "TEST_RUNNER_AUTO_REFINE_",
@@ -359,8 +357,15 @@ class ProbeToolchain:
         cls, *, src: str, out_path: str | None, cache_subdir: str, dylib_name: str,
         sdk: str, arch: str, deployment_target: str, min_flag: str, frameworks: tuple[str, ...], force: bool,
     ) -> dict[str, Any]:
-        src_hash = sha256_file(src)
+        with open(src, "rb") as fh:
+            source = fh.read()
+        src_hash = sha256_bytes(source)
         cache_key = f"{sdk}:{arch}:{deployment_target}:{src_hash}"
+        # Both probes import shared headers directly. Standalone overrides need only their own hash.
+        for name in re.findall(rb'^#import "(\.\./[\w.-]+\.h)"', source, re.MULTILINE):
+            header = os.path.join(os.path.dirname(src), os.fsdecode(name))
+            if os.path.isfile(header):
+                cache_key += f":{sha256_file(header)}"
         if out_path is not None:
             resolved_out = os.path.abspath(out_path)
         else:
@@ -568,32 +573,25 @@ class IosProbeRunner:
             min_flag=min_flag, frameworks=("Foundation", "UIKit", "QuartzCore", "CoreGraphics"), force=force,
         )
 
-    @classmethod
-    def _query_simctl_json(cls, cmd: list[str], target_udid: str, *, _bypass_run_mock: bool = False) -> str:
-        if subprocess.check_output is not _STDLIB_CHECK_OUTPUT:
-            return subprocess.check_output(cmd, text=True, stderr=subprocess.DEVNULL, timeout=5)
-        if not _bypass_run_mock and subprocess.run is not _STDLIB_SUBPROCESS_RUN:
-            res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=5, check=True)
-            return res.stdout
+    @staticmethod
+    def _query_simctl_json(resource: str, target_udid: str) -> dict[str, Any]:
         device_dir = os.path.expanduser(f"~/Library/Developer/CoreSimulator/Devices/{target_udid}")
         if target_udid.lower() != "booted" and "SIMULATOR_DEVICE_SET" not in os.environ and not os.path.isdir(device_dir):
             raise FileNotFoundError(target_udid)
-        res = _STDLIB_SUBPROCESS_RUN(
-            cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=5, check=True
+        output = subprocess.check_output(
+            ["xcrun", "simctl", "list", resource, "-j"], text=True, stderr=subprocess.DEVNULL, timeout=5,
         )
-        return res.stdout
+        return json.loads(output)
 
     @classmethod
     def resolve_display_profile(cls, udid: str, *, _bypass_run_mock: bool = False) -> dict[str, Any] | None:
-        """Resolve physical screen dimensions and PPI from CoreSimulator capabilities."""
+        """Read screen dimensions and PPI. The private keyword is accepted for older callers."""
         target_udid = str(udid or "").strip()
         if not target_udid:
             return None
 
         try:
-            devices_payload = json.loads(
-                cls._query_simctl_json(["xcrun", "simctl", "list", "devices", "-j"], target_udid, _bypass_run_mock=_bypass_run_mock)
-            )
+            devices_payload = cls._query_simctl_json("devices", target_udid)
             devices_by_runtime = devices_payload.get("devices") or {}
         except (OSError, subprocess.SubprocessError, ValueError):
             return None
@@ -617,9 +615,7 @@ class IosProbeRunner:
             return None
 
         try:
-            dt_payload = json.loads(
-                cls._query_simctl_json(["xcrun", "simctl", "list", "devicetypes", "-j"], target_udid, _bypass_run_mock=_bypass_run_mock)
-            )
+            dt_payload = cls._query_simctl_json("devicetypes", target_udid)
             devicetypes = dt_payload.get("devicetypes") or []
         except (OSError, subprocess.SubprocessError, ValueError):
             return None
@@ -910,7 +906,7 @@ class IosProbeRunner:
             "udid": self.udid, "t_request_media_time": t_request_media_time,
             "record_start_media_time": record_start_media_time, "t_stop_media_time": t_stop_media_time,
         }
-        display_profile = resolve_simulator_display_profile(self.udid, _bypass_run_mock=True)
+        display_profile = resolve_simulator_display_profile(self.udid)
         if display_profile is not None:
             meta_fields["device_display"] = display_profile
 

@@ -10,8 +10,10 @@ import sys
 from collections import deque
 from typing import Any
 
-from _autorefine.primitives import load_json, locked_file, save_json, sha256_text, utc_now_iso, validate_slug
-from _autorefine.ledgers import PlainTextValidator, load_defects, summarize_defects, validate_and_hash_frames
+from _autorefine.primitives import (
+    load_json, locked_file, parse_json_argument, save_json, sha256_text, split_optional_csv, utc_now_iso, validate_slug,
+)
+from _autorefine.ledgers import PlainTextValidator, load_defects, summarize_defects_data, validate_and_hash_frames
 
 MAP_SCHEMA_VERSION = 3
 ENTRY_NODE_ID = "entry"
@@ -70,12 +72,6 @@ def _validate_slug_unique(item: Any, field: str, seen: Any, dup_label: str, erro
         errors.append(f"Duplicate {dup_label} '{slug_id}' in {dup_label.split()[0]}s[].")
         return None
     return slug_id
-
-
-def _load_session_defects(map_path: str, defects_path: str | None = None) -> list[dict[str, Any]]:
-    session_dir = os.path.dirname(os.path.abspath(map_path))
-    resolved_def_path = defects_path or os.path.join(session_dir, "defects.json")
-    return load_defects(resolved_def_path) if os.path.isfile(resolved_def_path) else []
 
 
 def _open_defects_by_edge(defects_list: list[dict[str, Any]] | None) -> dict[str, list[str]]:
@@ -336,12 +332,11 @@ class ExplorationMap:
     @classmethod
     def _validate_nodes(
         cls, nodes_raw: Any, errors: list[str],
-    ) -> tuple[list[str], dict[str, dict[str, Any]], set[str], bool]:
+    ) -> tuple[dict[str, dict[str, Any]], set[str], bool]:
         if not isinstance(nodes_raw, list):
             errors.append("'nodes' must be a list.")
-            return [], {}, set(), False
+            return {}, set(), False
 
-        node_ids: list[str] = []
         node_map: dict[str, dict[str, Any]] = {}
         screens: set[str] = set()
         has_entry = False
@@ -372,12 +367,11 @@ class ExplorationMap:
                 if node.get("dataset_id") is not None and not isinstance(node.get("dataset_id"), str):
                     errors.append(f"Node '{nid}': 'dataset_id' must be a string or null.")
 
-            node_ids.append(nid)
             node_map[nid] = node
 
         if not has_entry:
             errors.append(f"Missing permanent virtual entry node {{'id': '{ENTRY_NODE_ID}', 'kind': 'entry'}}.")
-        return node_ids, node_map, screens, has_entry
+        return node_map, screens, has_entry
 
     @classmethod
     def _validate_edges(
@@ -468,11 +462,11 @@ class ExplorationMap:
         if entry_id != ENTRY_NODE_ID:
             errors.append(f"Expected entry_node_id={ENTRY_NODE_ID!r}, got {entry_id!r}.")
 
-        node_ids, node_map, screens, has_entry = cls._validate_nodes(data.get("nodes"), errors)
+        node_map, screens, has_entry = cls._validate_nodes(data.get("nodes"), errors)
         edge_ids = cls._validate_edges(data.get("edges"), node_map, defects_list, errors)
 
         reachable = cls.reachable_from_entry(data) if has_entry else set()
-        state_node_ids = [nid for nid in node_ids if nid != ENTRY_NODE_ID]
+        state_node_ids = [nid for nid in node_map if nid != ENTRY_NODE_ID]
         unreachable_nodes = [nid for nid in state_node_ids if nid not in reachable]
         if unreachable_nodes:
             errors.append(f"Unreachable state nodes from '{ENTRY_NODE_ID}': {unreachable_nodes}.")
@@ -484,6 +478,11 @@ class ExplorationMap:
             "reachable_count": len(reachable - {ENTRY_NODE_ID}), "unreachable_nodes": unreachable_nodes,
             "errors": dedup_errors,
         }
+
+    def _load_defects(self, path: str | None = None) -> list[dict[str, Any]] | None:
+        """Keep a missing ledger distinct from an empty one in map summaries."""
+        path = path or os.path.join(self.session_dir, "defects.json")
+        return load_defects(path) if os.path.isfile(path) else None
 
     def load(self) -> dict[str, Any]:
         """Load an `exploration_map.json` file from disk."""
@@ -660,7 +659,7 @@ class ExplorationMap:
             edge = self.find_edge(candidate, edge_id)
             edge["status"] = status
             if status == "passed":
-                defects = _load_session_defects(self.path)
+                defects = self._load_defects()
                 diag = self.validate_data(candidate, defects_list=defects)
                 edge_errs = [err for err in diag["errors"] if f"Edge '{edge_id}'" in err]
                 if edge_errs:
@@ -783,7 +782,7 @@ class ExplorationMap:
                 "then_source": clean_then, "source_evidence": evidence, "updated_at": now,
             })
 
-            open_defects = _open_defects_by_edge(_load_session_defects(self.path))
+            open_defects = _open_defects_by_edge(self._load_defects())
             self._reconcile_edge_status(target_edge, open_defects, promote=False)
             if moved_from_edge is not None:
                 self._reconcile_edge_status(moved_from_edge, open_defects, promote=False, behavior_removed=True)
@@ -822,7 +821,7 @@ class ExplorationMap:
                 _invalidate_behavior_review(item)
             item["updated_at"] = now
 
-            open_defects = _open_defects_by_edge(_load_session_defects(self.path))
+            open_defects = _open_defects_by_edge(self._load_defects())
             self._reconcile_edge_status(edge, open_defects, promote=False)
             self.save(data)
             return _enrich_behavior(item, edge, node_map)
@@ -888,7 +887,7 @@ class ExplorationMap:
                 item.pop("manual_override", None)
 
             item["updated_at"] = now
-            open_defects = _open_defects_by_edge(_load_session_defects(self.path))
+            open_defects = _open_defects_by_edge(self._load_defects())
             self._reconcile_edge_status(edge, open_defects, promote=_internal_verified_reconcile)
             self.save(data)
             return _enrich_behavior(item, edge, node_map)
@@ -954,13 +953,14 @@ class ExplorationMap:
 
     def validate(self, *, defects_path: str | None = None) -> dict[str, Any]:
         """Load and validate an `exploration_map.json` v3 file alongside sibling `defects.json`."""
-        defects = _load_session_defects(self.path, defects_path=defects_path)
+        defects = self._load_defects(defects_path)
         return self.validate_data(self.load(), defects_list=defects)
 
     def summarize(self) -> dict[str, Any]:
         """Compute node, screen, edge, behavior, and defect coverage summary for `exploration_map.json` v3."""
         data = self.load()
-        diag = self.validate()
+        defects = self._load_defects()
+        diag = self.validate_data(data, defects_list=defects)
         nodes = [n for n in (data.get("nodes") or []) if isinstance(n, dict) and n.get("id") != ENTRY_NODE_ID]
         edges = [e for e in (data.get("edges") or []) if isinstance(e, dict)]
         screens = sorted({str(n.get("screen") or "") for n in nodes if n.get("screen")})
@@ -986,9 +986,8 @@ class ExplorationMap:
             "edges_by_status": edges_by_status, "edges_by_kind": edges_by_kind, "next_pending_edge": next_pending_edge,
             "behaviors": beh_summary,
         }
-        defects_path = os.path.join(self.session_dir, "defects.json")
-        if os.path.isfile(defects_path):
-            defect_summary = summarize_defects(defects_path)
+        if defects is not None:
+            defect_summary = summarize_defects_data(defects)
             out["defect_count"] = defect_summary["total"]
             out["defects_by_status"] = defect_summary["by_status"]
             out["defects_by_category"] = defect_summary["by_category"]
@@ -1118,34 +1117,12 @@ def _add_map_location_args(subparser: argparse.ArgumentParser) -> None:
     subparser.add_argument("--map", default=None, help="Explicit path to exploration_map.json (overrides --session-dir).")
 
 
-def _parse_json_object(raw: str | None, flag_name: str) -> dict[str, Any] | None:
-    if raw is None:
-        return None
-    stripped = raw.strip()
-    if not stripped:
-        return {}
-    if os.path.isfile(stripped):
-        with open(stripped, "r", encoding="utf-8") as fh:
-            parsed = json.load(fh)
-    else:
-        parsed = json.loads(stripped)
-    if not isinstance(parsed, dict):
-        raise ValueError(f"{flag_name} must decode to a JSON object.")
-    return parsed
-
-
 def _parse_capture_arg(raw_path: str | None, raw_json: str | None, *, default: Any = None) -> Any:
     if raw_json is not None:
-        return _parse_json_object(raw_json, "--capture-json")
+        return parse_json_argument(raw_json, "--capture-json", dict)
     if raw_path is not None:
         return raw_path.strip() or None
     return default
-
-
-def _split_csv(raw: str | None) -> list[str] | None:
-    if raw is None:
-        return None
-    return [x.strip() for x in raw.split(",") if x.strip()]
 
 
 def build_exploration_map_parser() -> argparse.ArgumentParser:
@@ -1253,7 +1230,7 @@ def cli_main(argv: list[str] | None = None) -> int:
                 node_id=args.node_id,
                 screen=args.screen,
                 title=args.title,
-                environment=_parse_json_object(args.environment_json, "--environment-json"),
+                environment=parse_json_argument(args.environment_json, "--environment-json", dict),
                 dataset_id=args.dataset_id,
             )
         elif args.command == "delete-node":
@@ -1266,8 +1243,8 @@ def cli_main(argv: list[str] | None = None) -> int:
                 from_node=args.from_node,
                 to_node=args.to_node,
                 action=args.action,
-                surface=_parse_json_object(args.surface_json, "--surface-json"),
-                delta=_parse_json_object(args.delta_json, "--delta-json"),
+                surface=parse_json_argument(args.surface_json, "--surface-json", dict),
+                delta=parse_json_argument(args.delta_json, "--delta-json", dict),
                 dataset_id=args.dataset_id,
                 status=args.status,
                 source_capture=_parse_capture_arg(args.source_capture, args.source_capture_json, default=_UNSET),
@@ -1292,7 +1269,7 @@ def cli_main(argv: list[str] | None = None) -> int:
                 given=args.given,
                 when=args.when,
                 then_source=args.then_source,
-                source_frames=_split_csv(args.source_frames),
+                source_frames=split_optional_csv(args.source_frames),
                 motion_summary=args.motion_summary,
                 source_fingerprint=args.source_fingerprint,
             )
@@ -1301,7 +1278,7 @@ def cli_main(argv: list[str] | None = None) -> int:
                 map_path,
                 behavior_id=args.behavior_id,
                 then_app=args.then_app,
-                app_frames=_split_csv(args.app_frames),
+                app_frames=split_optional_csv(args.app_frames),
                 observer_id=args.observer_id,
             )
         elif args.command == "record-verdict":

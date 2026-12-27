@@ -23,7 +23,8 @@ def _find_playwright_node_path() -> str:
 PLAYWRIGHT_NODE_PATH = _find_playwright_node_path()
 
 
-def _env() -> dict[str, str]:
+def command_env() -> dict[str, str]:
+    """Let subprocesses resolve Playwright from the local npm cache."""
     env = os.environ.copy()
     if PLAYWRIGHT_NODE_PATH:
         existing = env.get("NODE_PATH", "")
@@ -36,7 +37,7 @@ def run_python(script_path: str, *args: str, cwd: str | None = None) -> subproce
     return subprocess.run(
         [sys.executable, script_path, *args],
         cwd=cwd,
-        env=_env(),
+        env=command_env(),
         capture_output=True,
         text=True,
         check=False,
@@ -64,7 +65,7 @@ def run_web_capture(*args: str, cwd: str | None = None) -> subprocess.CompletedP
     return subprocess.run(
         ["node", WEB_CAPTURE_MJS, *args],
         cwd=cwd,
-        env=_env(),
+        env=command_env(),
         capture_output=True,
         text=True,
         check=False,

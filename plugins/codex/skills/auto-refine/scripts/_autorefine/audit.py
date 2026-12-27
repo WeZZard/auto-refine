@@ -807,7 +807,8 @@ class PairedAuditCoordinator:
                 "judge_job_dir": judge_job_dir,
                 "tiebreaker_prompt_body": tiebreaker_body,
                 "source_captures_dir": os.path.abspath(source_captures_dir),
-                "source_edge_obj": dict(edge_obj) if isinstance(edge_obj, dict) else {},
+                # Older readers need this fallback if the live edge disappears, but never its sibling behaviors.
+                "source_edge_obj": {"source_capture": edge_obj.get("source_capture")},
                 "app_run_dir": os.path.abspath(app_run_dir) if app_run_dir else None,
                 "app_captures_dir": os.path.abspath(app_captures_dir) if app_captures_dir else None,
                 "app_native_case_id": app_native_case_id,

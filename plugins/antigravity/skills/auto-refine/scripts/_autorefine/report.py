@@ -135,6 +135,11 @@ def _read_template(name: str) -> str:
         return fh.read()
 
 
+def _page_script(name: str) -> str:
+    """Bind shared theme controls after the page has created its buttons."""
+    return _read_template(name) + "\n" + _read_template("theme.js")
+
+
 def _load_json_safe(path: str) -> dict[str, Any]:
     if not os.path.isfile(path):
         return {}
@@ -1137,7 +1142,7 @@ class ReportBuilder:
                 "{{TITLE_ESCAPED}}": html.escape(f"{app_title} — Before / After Comparison Report"),
                 "/*__REPORT_CSS__*/": _read_template("report.css"),
                 "/*__DAGRE_JS__*/": dagre_js,
-                "/*__REPORT_JS__*/": _read_template("report.js"),
+                "/*__REPORT_JS__*/": _page_script("report.js"),
                 "{{PAYLOAD_JSON}}": payload_json,
             },
         )
@@ -1771,7 +1776,7 @@ class SessionDiscovery:
             _read_template("hub.html"),
             {
                 "/*__HUB_CSS__*/": _read_template("hub.css"),
-                "/*__HUB_JS__*/": _read_template("hub.js"),
+                "/*__HUB_JS__*/": _page_script("hub.js"),
                 "{{HERO_META_HTML}}": "".join(hero_parts),
                 "{{LATEST_CTA}}": '<a class="btn" href="/latest">Latest Session &rarr;</a>' if run_list else "",
                 "{{SEARCH_BAR_MARKUP}}": search_bar,

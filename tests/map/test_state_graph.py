@@ -107,6 +107,29 @@ class ExplorationStateGraphTests(unittest.TestCase):
         self.assertEqual(summary["edges_by_kind"]["environment_change"], 1)
         self.assertEqual(summary["edges_by_kind"]["dataset_change"], 1)
 
+    def test_summary_distinguishes_empty_and_missing_ledgers_and_flags_conflicting_defects(self) -> None:
+        self.sb.exploration_map(self.map_path)
+        defects_path = self.sb.defects_path(self.sdir)
+        empty = summarize_map(self.map_path)
+        self.assertTrue(empty["valid"])
+        self.assertEqual(empty["defect_count"], 0)
+        self.assertEqual(empty["defects_by_status"]["open"], 0)
+        self.assertEqual(empty["defects_by_category"]["motion"], 0)
+
+        os.remove(defects_path)
+        absent = summarize_map(self.map_path)
+        self.assertTrue(absent["valid"])
+        for key in ("defect_count", "defects_by_status", "defects_by_category"):
+            self.assertNotIn(key, absent)
+
+        record_defect(defects_path, defect_id="d1", title="Launch flickers", category="motion", edge_ids=["e0"])
+        conflict = summarize_map(self.map_path)
+        self.assertFalse(conflict["valid"])
+        self.assertTrue(any("e0" in error for error in conflict["validation_errors"]))
+        self.assertEqual(conflict["defect_count"], 1)
+        self.assertEqual(conflict["defects_by_status"]["open"], 1)
+        self.assertEqual(conflict["defects_by_category"]["motion"], 1)
+
     def test_open_defect_blocks_edge_passed_status(self) -> None:
         init_exploration_map(self.map_path)
         upsert_node(self.map_path, node_id="s0", screen="home")
