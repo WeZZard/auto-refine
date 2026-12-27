@@ -882,11 +882,11 @@
       syncBackdrop();
     }
   }
-  function updateStepsControlsUi() {
+  function updateStepsControlsUi(ctx = null) {
     const topBtn = document.getElementById('top-steps-btn');
     const closeBtn = document.getElementById('steps-close-btn');
     if (topBtn) {
-      const p = activeStepsContext().path;
+      const p = (ctx || activeStepsContext()).path;
       const cnt = (p && p.steps) ? p.steps.length : 0;
       if (state.stepsOverlay) topBtn.textContent = cnt > 0 ? `Steps (${cnt})` : 'Steps';
       else topBtn.textContent = 'Hide Steps';
@@ -2218,7 +2218,7 @@
     });
   }
 
-  function renderSidebarLists() {
+  function renderSidebarLists(issues = filteredDefects()) {
     const chipRefined = document.getElementById('round-filter-refined');
     const chipAll = document.getElementById('round-filter-all');
     if (chipRefined) {
@@ -2298,7 +2298,6 @@
       }).join('');
     }
 
-    const issues = filteredDefects();
     const issueNavEl = document.getElementById('issues-nav-list');
     if (issues.length === 0) {
       issueNavEl.innerHTML = '<div class="muted" style="padding:8px;">No issues match the current filters.</div>';
@@ -2323,7 +2322,7 @@
     }
   }
 
-  function activeStepsContext() {
+  function activeStepsContext(issues) {
     const paths = MODEL.paths || [];
     if (state.mode === 'round') {
       const roundsVis = visibleRounds();
@@ -2345,19 +2344,18 @@
       const p = paths.find(item => item.path_id === state.selectedPathId) || paths[0] || null;
       return { path: p, highlightStep: null, highlightSteps: new Set(), fromIssuesMode: false };
     }
-    const issues = filteredDefects();
-    const activeDefect = issues.find(d => issueKeyOf(d) === state.selectedIssueKey) || issues[0] || null;
+    const matches = issues || filteredDefects();
+    const activeDefect = matches.find(d => issueKeyOf(d) === state.selectedIssueKey) || matches[0] || null;
     if (!activeDefect) return { path: null, highlightStep: null, highlightSteps: new Set(), fromIssuesMode: true };
     const parentPath = paths.find(item => item.path_id === activeDefect.path_id) || null;
     const hi = activeDefect.step_index != null ? Number(activeDefect.step_index) : null;
     return { path: parentPath, highlightStep: hi, highlightSteps: hi !== null ? new Set([hi]) : new Set(), fromIssuesMode: true };
   }
 
-  function renderStepsPanel() {
+  function renderStepsPanel(ctx) {
     const subEl = document.getElementById('steps-panel-subtitle');
     const bodyEl = document.getElementById('steps-panel-body');
     if (!bodyEl) return;
-    const ctx = activeStepsContext();
     const p = ctx.path;
     if (subEl) {
       if (!p) subEl.textContent = 'No active path';
@@ -2368,7 +2366,6 @@
     }
     if (!p || !(p.steps || []).length) {
       bodyEl.innerHTML = '<div class="muted">No exploration steps recorded.</div>';
-      updateStepsControlsUi();
       return;
     }
     const listHtml = p.steps.map((st, idx) => {
@@ -2393,7 +2390,6 @@
       `;
     }).join('');
     bodyEl.innerHTML = `<ol class="steps-panel-list">${listHtml}</ol>`;
-    updateStepsControlsUi();
   }
 
   function renderStageTopbarAndDock(idx, total, label) {
@@ -2418,7 +2414,6 @@
     document.getElementById('top-steps-btn').addEventListener('click', toggleDesktopSteps);
     document.getElementById('top-map-btn').addEventListener('click', toggleMap);
     updateTopMapButtonLabel();
-    updateStepsControlsUi();
 
     const dockPrev = document.getElementById('dock-prev');
     const dockNext = document.getElementById('dock-next');
@@ -2447,7 +2442,15 @@
     `;
   }
 
-  function renderReviewStage() {
+  function renderReviewStage(issues) {
+    if (!issues && state.mode === 'all_issues') issues = filteredDefects();
+    renderReviewContent(issues);
+    const steps = activeStepsContext(issues);
+    renderStepsPanel(steps);
+    updateStepsControlsUi(steps);
+  }
+
+  function renderReviewContent(issues) {
     const contentEl = document.getElementById('stage-review-content');
     if (state.mode === 'round') {
       const roundsVis = visibleRounds();
@@ -2466,7 +2469,6 @@
             renderApp();
           });
         }
-        renderStepsPanel();
         return;
       }
       let curIdx = roundsVis.findIndex(r => r.round_id === state.selectedRoundId);
@@ -2517,7 +2519,6 @@
         </div>
       `;
       wireInteractiveControls(contentEl);
-      renderStepsPanel();
     } else if (state.mode === 'exploration_path') {
       const paths = MODEL.paths || [];
       const curIdx = paths.findIndex(p => p.path_id === state.selectedPathId);
@@ -2525,7 +2526,6 @@
       if (!p) {
         renderStageTopbarAndDock(0, 0, 'No Exploration Paths');
         contentEl.innerHTML = '<div class="empty-state">No exploration paths recorded yet.</div>';
-        renderStepsPanel();
         return;
       }
       state.selectedPathId = p.path_id;
@@ -2560,9 +2560,7 @@
         </div>
       `;
       wireInteractiveControls(contentEl);
-      renderStepsPanel();
     } else {
-      const issues = filteredDefects();
       if (issues.length === 0) {
         renderStageTopbarAndDock(0, 0, 'No Matching Issues');
         contentEl.innerHTML = `
@@ -2584,7 +2582,6 @@
             renderApp();
           });
         }
-        renderStepsPanel();
         return;
       }
       let curIdx = issues.findIndex(d => issueKeyOf(d) === state.selectedIssueKey);
@@ -2597,7 +2594,6 @@
       renderStageTopbarAndDock(curIdx, issues.length, d.title);
       contentEl.innerHTML = `<div class="detail-panel">${renderDefectCardHtml(d, true)}</div>`;
       wireInteractiveControls(contentEl);
-      renderStepsPanel();
     }
   }
 
@@ -2618,10 +2614,15 @@
     }
   }
 
+  function renderListsAndReview() {
+    const issues = filteredDefects();
+    renderSidebarLists(issues);
+    renderReviewStage(issues);
+  }
+
   function renderApp() {
     syncModeTabs();
-    renderSidebarLists();
-    renderReviewStage();
+    renderListsAndReview();
     if (state.mapMode !== 'hidden') renderExplorationMap();
   }
 
@@ -2736,14 +2737,10 @@
     if (!el) return;
     el.addEventListener('change', () => {
       state.selectedIssueKey = null;
-      renderSidebarLists();
-      renderReviewStage();
+      renderListsAndReview();
     });
   });
-  document.getElementById('filter-search').addEventListener('input', () => {
-    renderSidebarLists();
-    renderReviewStage();
-  });
+  document.getElementById('filter-search').addEventListener('input', renderListsAndReview);
 
   wireMapViewport();
   wireLightboxViewport();

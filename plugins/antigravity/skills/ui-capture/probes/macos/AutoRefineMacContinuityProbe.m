@@ -1093,24 +1093,7 @@ static void hooked_popoverClose(id self, SEL _cmd) {
 }
 
 - (void)runActionForKey:(NSString *)event object:(id)anObject arguments:(NSDictionary *)dict {
-    double txDur = [CATransaction disableActions] ? 0.0 : [CATransaction animationDuration];
-    double customDur = 0.0;
-    if ([_wrappedAction respondsToSelector:@selector(duration)]) {
-        double d = [_wrappedAction duration];
-        if (!isinf(d) && d > 0.0 && d < 1e6) {
-            customDur = d;
-        }
-    }
-    double dur = MAX(txDur, customDur);
-    if (dur > 0.0 && (![anObject isKindOfClass:[CALayer class]] || isLayerEffectivelyVisible((CALayer *)anObject))) {
-        os_unfair_lock_lock(&gProbeLock);
-        double nowMedia = CACurrentMediaTime();
-        [gTrackedCAActions addObject:@(nowMedia + dur + 0.08)];
-        os_unfair_lock_unlock(&gProbeLock);
-
-        ProbeScanResult scan = scanActiveWindowsMainThread();
-        recordActivityEvent(@"ca_action", scan, YES, NO);
-    }
+    recordCustomAction(_wrappedAction, anObject);
     [(id<CAAction>)_wrappedAction runActionForKey:event object:anObject arguments:dict];
 }
 @end
@@ -1121,22 +1104,7 @@ static id<CAAction> hooked_layerActionForKey(id self, SEL _cmd, NSString *event)
         act = ((id<CAAction> (*)(id, SEL, NSString *))gOrigLayerActionForKey)(self, _cmd, event);
     }
     id actObj = (id)act;
-    if (!actObj || actObj == [NSNull null] || [actObj isKindOfClass:[CAAnimation class]] || [actObj isKindOfClass:[AutoRefineMacCAActionProxy class]]) {
-        return act;
-    }
-    if (![actObj respondsToSelector:@selector(runActionForKey:object:arguments:)]) {
-        return act;
-    }
-    const char *img = class_getImageName(object_getClass(actObj));
-    if (img) {
-        if (strstr(img, "/System/Library/") || strstr(img, "/usr/lib/") ||
-            strstr(img, "/AppKit") || strstr(img, "/QuartzCore") || strstr(img, "/SwiftUI")) {
-            return act;
-        }
-    }
-    if (!isLayerEffectivelyVisible((CALayer *)self)) {
-        return act;
-    }
+    if (!shouldWrapLayerAction(actObj, [AutoRefineMacCAActionProxy class], "/AppKit", (CALayer *)self)) return act;
     return [[AutoRefineMacCAActionProxy alloc] initWithWrappedAction:actObj];
 }
 

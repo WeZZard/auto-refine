@@ -34,12 +34,7 @@ import sys
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Iterator
-
-if __name__ == "__main__":
-    _scripts_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-    if _scripts_root not in sys.path:
-        sys.path.insert(0, _scripts_root)
+from typing import Any, BinaryIO, Iterator
 
 TEST_QUEUE = "test"
 DEFAULT_TIMEOUTS = {"test": 3600.0, "merge": 1800.0}
@@ -84,103 +79,6 @@ CREATE TABLE IF NOT EXISTS queue_meta (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
-"""
-
-# Minimal process-group watchdog executed in an intermediate child process:
-# - Launches the user command in its own new session/process group (`start_new_session=True`).
-# - Reports `child_pgid` back to the worker over `report_fd`.
-# - Monitors `death_fd` (anonymous pipe write-end held by Worker): EOF (worker SIGKILL or
-#   worker-initiated cancel/timeout close) triggers immediate SIGTERM -> SIGKILL of the
-#   entire user process group and waits until every descendant exits.
-_WATCHDOG_SCRIPT = """
-import contextlib, errno, os, select, signal, subprocess, sys, time
-
-death_fd = int(sys.argv[1])
-report_fd = int(sys.argv[2])
-grace_sec = float(sys.argv[3])
-cmd = sys.argv[4:]
-
-def pgid_alive(pgid):
-    if pgid <= 0:
-        return False
-    try:
-        os.killpg(pgid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-
-def terminate_pgid(proc, pgid):
-    with contextlib.suppress(ProcessLookupError, PermissionError):
-        os.killpg(pgid, signal.SIGTERM)
-    deadline = time.monotonic() + grace_sec
-    while time.monotonic() < deadline and (proc.poll() is None or pgid_alive(pgid)):
-        time.sleep(0.02)
-    if proc.poll() is None or pgid_alive(pgid):
-        with contextlib.suppress(ProcessLookupError, PermissionError):
-            os.killpg(pgid, signal.SIGKILL)
-        kill_deadline = time.monotonic() + 1.0
-        while time.monotonic() < kill_deadline and (proc.poll() is None or pgid_alive(pgid)):
-            time.sleep(0.02)
-    with contextlib.suppress(subprocess.TimeoutExpired):
-        proc.wait(timeout=0.5)
-
-def _ignore_in_watchdog(_signum, _frame):
-    pass
-
-# Use a Python handler (not SIG_IGN) so POSIX exec() resets SIGTERM/SIGINT to SIG_DFL in the child command.
-signal.signal(signal.SIGTERM, _ignore_in_watchdog)
-signal.signal(signal.SIGINT, _ignore_in_watchdog)
-
-try:
-    proc = subprocess.Popen(
-        cmd,
-        stdin=subprocess.DEVNULL,
-        stdout=sys.stdout,
-        stderr=sys.stderr,
-        start_new_session=True,
-        close_fds=True,
-    )
-except OSError as exc:
-    sys.stderr.write(f"[work-queue] failed to start command: {exc}\\n")
-    sys.stderr.flush()
-    with contextlib.suppress(OSError):
-        os.write(report_fd, b"0\\n")
-        os.close(report_fd)
-    with contextlib.suppress(OSError):
-        os.close(death_fd)
-    raise SystemExit(127)
-
-pgid = proc.pid
-with contextlib.suppress(OSError):
-    os.write(report_fd, f"{pgid}\\n".encode("ascii"))
-    os.close(report_fd)
-
-terminated = False
-code = None
-while True:
-    if code is None:
-        code = proc.poll()
-    if code is not None and not pgid_alive(pgid):
-        break
-    try:
-        readable, _, _ = select.select([death_fd], [], [], 0.02)
-    except (OSError, ValueError):
-        readable = [death_fd]
-    if readable:
-        try:
-            data = os.read(death_fd, 16)
-        except OSError:
-            data = b""
-        if not data or b"T" in data:
-            terminated = True
-            terminate_pgid(proc, pgid)
-            break
-
-with contextlib.suppress(OSError):
-    os.close(death_fd)
-raise SystemExit(130 if terminated else (code if code is not None else 1))
 """
 
 
@@ -242,17 +140,22 @@ def _terminate_verified_pgid(pgid: int, expected_start_id: str, *, grace_sec: fl
         if expected_start_id and live_start and live_start != expected_start_id:
             # PID was reused by an unrelated process; refuse to signal it.
             return
-    with contextlib.suppress(ProcessLookupError, PermissionError):
-        os.killpg(pgid, signal.SIGTERM)
-    deadline = time.monotonic() + grace_sec
-    while time.monotonic() < deadline and _pgid_alive(pgid):
-        time.sleep(0.02)
-    if _pgid_alive(pgid):
+    _terminate_group(pgid, grace_sec)
+
+
+def _terminate_group(pgid: int, grace_sec: float, *, child: subprocess.Popen[Any] | None = None) -> None:
+    """Stop the whole group, reaping its leader when this process is its parent."""
+    def alive() -> bool:
+        return (child is not None and child.poll() is None) or _pgid_alive(pgid)
+
+    for sig, delay in ((signal.SIGTERM, grace_sec), (signal.SIGKILL, 1.0)):
         with contextlib.suppress(ProcessLookupError, PermissionError):
-            os.killpg(pgid, signal.SIGKILL)
-        kill_deadline = time.monotonic() + 1.0
-        while time.monotonic() < kill_deadline and _pgid_alive(pgid):
+            os.killpg(pgid, sig)
+        deadline = time.monotonic() + delay
+        while time.monotonic() < deadline and alive():
             time.sleep(0.02)
+        if not alive():
+            return
 
 
 def _close_fd(fd_ref: list[int | None]) -> None:
@@ -721,6 +624,57 @@ class QueueStore:
 # ---------------------------------------------------------------------------
 
 
+class ProcessGroupWatchdog:
+    """Run separately so closing the worker pipe also stops orphaned descendants."""
+
+    def __init__(self, death_fd: int, report_fd: int, grace_sec: float) -> None:
+        self.death_fd = death_fd
+        self.report_fd = report_fd
+        self.grace_sec = grace_sec
+
+    @staticmethod
+    def _ignore_signal(_signum: int, _frame: Any) -> None:
+        # A Python handler resets to the default on exec. SIG_IGN would also affect the command.
+        pass
+
+    def _report_group(self, pgid: int) -> None:
+        with contextlib.suppress(OSError):
+            os.write(self.report_fd, f"{pgid}\n".encode("ascii"))
+        os.close(self.report_fd)
+
+    def _cancel_requested(self) -> bool:
+        try:
+            readable, _, _ = select.select([self.death_fd], [], [], 0.02)
+            if not readable:
+                return False
+            data = os.read(self.death_fd, 16)
+            return not data or b"T" in data
+        except (OSError, ValueError):
+            return True
+
+    def run(self, command: list[str]) -> int:
+        signal.signal(signal.SIGTERM, self._ignore_signal)
+        signal.signal(signal.SIGINT, self._ignore_signal)
+        try:
+            try:
+                child = subprocess.Popen(command, stdin=subprocess.DEVNULL, start_new_session=True)
+            except OSError as exc:
+                note_stderr(f"failed to start command: {exc}")
+                self._report_group(0)
+                return 127
+
+            self._report_group(child.pid)
+            while child.poll() is None or _pgid_alive(child.pid):
+                if self._cancel_requested():
+                    _terminate_group(child.pid, self.grace_sec, child=child)
+                    with contextlib.suppress(subprocess.TimeoutExpired):
+                        child.wait(timeout=0.5)
+                    return EXIT_CANCELLED
+            return child.returncode
+        finally:
+            os.close(self.death_fd)
+
+
 class QueueWorker:
     """Single-writer per-queue worker that owns execution, cancellation, and crash recovery."""
 
@@ -791,7 +745,9 @@ class QueueWorker:
             with contextlib.suppress(OSError):
                 conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
 
-    def _execute_item(self, item: dict[str, Any], srv: socket.socket) -> tuple[str, int]:
+    def _execute_item(
+        self, item: dict[str, Any], srv: socket.socket, watchdog_source: BinaryIO
+    ) -> tuple[str, int]:
         """Run one claimed item under the pipe-EOF process-group watchdog inside the single event loop."""
         seq = int(item["seq"])
         timeout = float(item.get("timeout_sec") or 0.0)
@@ -821,15 +777,16 @@ class QueueWorker:
         try:
             with open(log_path, "ab") as log_fh:
                 try:
+                    watchdog_source.seek(0)
                     watchdog = subprocess.Popen(
                         [
-                            sys.executable, "-c", _WATCHDOG_SCRIPT,
+                            sys.executable, "-I", "-", "_watchdog",
                             str(death_r_raw), str(report_w_raw), str(TERM_GRACE_SEC),
                             *item["command"],
                         ],
                         cwd=item["cwd"],
                         env=env,
-                        stdin=subprocess.DEVNULL,
+                        stdin=watchdog_source,
                         stdout=log_fh,
                         stderr=subprocess.STDOUT,
                         pass_fds=(death_r_raw, report_w_raw),
@@ -908,6 +865,12 @@ class QueueWorker:
 
     def serve(self) -> int:
         """Acquire exclusive worker lease, recover any stranded items, and drain the queue until empty."""
+        # Keep this module open while draining the single-slot queue. A plugin update
+        # can replace its directory between jobs. Each watchdog reads the same file.
+        with open(__file__, "rb", buffering=0) as watchdog_source:
+            return self._drain(watchdog_source)
+
+    def _drain(self, watchdog_source: BinaryIO) -> int:
         if not self.lease.try_acquire():
             return 0
 
@@ -937,7 +900,7 @@ class QueueWorker:
                 seq = int(item["seq"])
                 committed = False
                 try:
-                    state, code = self._execute_item(item, srv)
+                    state, code = self._execute_item(item, srv, watchdog_source)
                     self.store.commit_terminal(seq, state=state, exit_code=code)
                     committed = True
                 finally:
@@ -1237,6 +1200,8 @@ class WorkQueueRunner:
     @classmethod
     def main(cls, argv: list[str] | None = None) -> int:
         args = sys.argv[1:] if argv is None else argv
+        if args[:1] == ["_watchdog"] and len(args) >= 5:
+            return ProcessGroupWatchdog(int(args[1]), int(args[2]), float(args[3])).run(args[4:])
         if args[:1] == ["_worker"] and len(args) == 2 and args[1].strip():
             return QueueWorker(args[1].strip()).serve()
         note_stderr(f"invalid internal work-queue arguments: {args!r}")

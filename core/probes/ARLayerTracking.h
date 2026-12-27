@@ -215,3 +215,44 @@ static void swizzleMethod(Class cls, SEL sel, IMP newImp, IMP *outOrig) {
     *outOrig = method_getImplementation(m);
     method_setImplementation(m, newImp);
 }
+
+static void recordCustomAction(id action, id anObject) {
+    double txDur = [CATransaction disableActions] ? 0.0 : [CATransaction animationDuration];
+    double customDur = 0.0;
+    if ([action respondsToSelector:@selector(duration)]) {
+        double d = [action duration];
+        if (!isinf(d) && d > 0.0 && d < 1e6) {
+            customDur = d;
+        }
+    }
+    double dur = MAX(txDur, customDur);
+    if (dur > 0.0 && (![anObject isKindOfClass:[CALayer class]] || isLayerEffectivelyVisible((CALayer *)anObject))) {
+        os_unfair_lock_lock(&gProbeLock);
+        double nowMedia = CACurrentMediaTime();
+        [gTrackedCAActions addObject:@(nowMedia + dur + 0.08)];
+        os_unfair_lock_unlock(&gProbeLock);
+
+        ProbeScanResult scan = scanActiveLayersMainThread();
+        recordActivityEvent(@"ca_action", scan, YES, NO);
+    }
+}
+
+static BOOL shouldWrapLayerAction(id actObj, Class proxyClass, const char *framework, CALayer *layer) {
+    if (!actObj || actObj == [NSNull null] || [actObj isKindOfClass:[CAAnimation class]] || [actObj isKindOfClass:proxyClass]) {
+        return NO;
+    }
+    if (![actObj respondsToSelector:@selector(runActionForKey:object:arguments:)]) {
+        return NO;
+    }
+    const char *img = class_getImageName(object_getClass(actObj));
+    if (img) {
+        if (strstr(img, "/System/Library/") || strstr(img, "/usr/lib/") ||
+            strstr(img, framework) || strstr(img, "/QuartzCore") || strstr(img, "/SwiftUI")) {
+            return NO;
+        }
+    }
+    if (!isLayerEffectivelyVisible(layer)) {
+        return NO;
+    }
+    return YES;
+}

@@ -26,6 +26,8 @@ import uuid
 import zlib
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
+from dataclasses import dataclass
+from functools import cached_property
 from typing import Any
 
 from _autorefine.primitives import (
@@ -49,7 +51,6 @@ from _autorefine.exploration_map import (
     ExplorationMap,
     extract_capture_settled_frame,
     load_map,
-    summarize_behaviors,
     summarize_behaviors_data,
     summarize_map,
     validate_map,
@@ -133,6 +134,10 @@ def _is_generation_safe_to_remove(current_json_path: str, gen_id: str) -> bool:
 def _read_template(name: str) -> str:
     with open(os.path.join(TEMPLATES_DIR, name), "r", encoding="utf-8") as fh:
         return fh.read()
+
+
+def _page_style(name: str) -> str:
+    return _read_template("theme.css") + "\n" + _read_template(name)
 
 
 def _page_script(name: str) -> str:
@@ -226,6 +231,27 @@ def _atomic_ffmpeg_write(dst_video: str, cmd: list[str]) -> str:
 # ---------------------------------------------------------------------------
 
 
+@dataclass(frozen=True)
+class _Clip:
+    """Reuse a successful probe only for this packaged file in the current build."""
+
+    path: str
+
+    @cached_property
+    def stream(self) -> dict[str, Any]:
+        return MediaPackager.probe_video_stream(self.path)
+
+    def dimensions(self) -> list[int] | None:
+        if not os.path.isfile(self.path) or not shutil.which("ffprobe"):
+            return None
+        try:
+            info = self.stream
+        except (OSError, subprocess.SubprocessError, ValueError):
+            return None
+        width, height = int(info.get("width") or 0), int(info.get("height") or 0)
+        return [width, height] if width > 0 and height > 0 else None
+
+
 class MediaPackager:
     """Resolves, atomically copies, transcodes, stitches, and diffs report media assets."""
 
@@ -293,14 +319,7 @@ class MediaPackager:
 
     @classmethod
     def safe_video_dimensions(cls, video_path: str | None) -> list[int] | None:
-        if not video_path or not os.path.isfile(video_path) or not shutil.which("ffprobe"):
-            return None
-        try:
-            info = cls.probe_video_stream(video_path)
-        except (OSError, subprocess.SubprocessError, ValueError):
-            return None
-        w, h = int(info.get("width") or 0), int(info.get("height") or 0)
-        return [w, h] if (w > 0 and h > 0) else None
+        return _Clip(video_path).dimensions() if video_path else None
 
     @classmethod
     def trim_or_transcode_clip(
@@ -325,8 +344,17 @@ class MediaPackager:
     @classmethod
     def stitch_side_by_side(cls, before_mp4: str, after_mp4: str, compare_mp4: str, gap_px: int = 8) -> str:
         """Create a synchronized side-by-side comparison MP4 using scale + pad + hstack."""
-        info_b, info_a = cls.probe_video_stream(before_mp4), cls.probe_video_stream(after_mp4)
-        target_h = max(2, min(720, max(info_b["height"], info_a["height"], 2)) & ~1)
+        return cls._stitch_clips(_Clip(before_mp4), _Clip(after_mp4), compare_mp4, gap_px)
+
+    @staticmethod
+    def _target_height(before_height: int, after_height: int) -> int:
+        """Keep both the encoder and annotation layout on the same even pixel height."""
+        return max(2, min(720, max(before_height, after_height))) & ~1
+
+    @classmethod
+    def _stitch_clips(cls, before: _Clip, after: _Clip, compare_mp4: str, gap_px: int = 8) -> str:
+        info_b, info_a = before.stream, after.stream
+        target_h = cls._target_height(info_b["height"], info_a["height"])
         dur_b, dur_a = max(0.0, float(info_b["duration"])), max(0.0, float(info_a["duration"]))
 
         left_chain, right_chain = f"[0:v]fps=30,scale=-2:{target_h}", f"[1:v]fps=30,scale=-2:{target_h}"
@@ -344,7 +372,7 @@ class MediaPackager:
         return _atomic_ffmpeg_write(
             compare_mp4,
             [
-                "ffmpeg", "-y", "-v", "error", "-i", before_mp4, "-i", after_mp4,
+                "ffmpeg", "-y", "-v", "error", "-i", before.path, "-i", after.path,
                 "-filter_complex", filter_complex, "-map", "[outv]", "-an", "-r", "30",
                 "-video_track_timescale", "30000", "-c:v", "libx264", "-profile:v", "high",
                 "-level:v", "4.2", "-pix_fmt", "yuv420p", "-movflags", "+faststart",
@@ -356,8 +384,12 @@ class MediaPackager:
         cls, before_mp4: str, after_mp4: str, gap_px: int = 8
     ) -> dict[str, float] | None:
         """Compute exact normalized [0..1] Before/After pane offsets and widths for `compare.mp4`."""
+        return cls._layout_for_clips(_Clip(before_mp4), _Clip(after_mp4), gap_px)
+
+    @classmethod
+    def _layout_for_clips(cls, before: _Clip, after: _Clip, gap_px: int = 8) -> dict[str, float] | None:
         try:
-            info_b, info_a = cls.probe_video_stream(before_mp4), cls.probe_video_stream(after_mp4)
+            info_b, info_a = before.stream, after.stream
         except (OSError, subprocess.SubprocessError, ValueError):
             return None
 
@@ -366,7 +398,7 @@ class MediaPackager:
         if min(bw, bh, aw, ah) <= 0:
             return None
 
-        target_h = max(2, min(720, max(bh, ah, 2)) & ~1)
+        target_h = cls._target_height(bh, ah)
         left_w = max(2, int(round((target_h * bw / bh) / 2.0)) * 2)
         right_w = max(2, int(round((target_h * aw / ah) / 2.0)) * 2)
         total_w = float(left_w + gap_px + right_w)
@@ -395,7 +427,7 @@ class MediaPackager:
     def _package_media_side(
         self, meta_obj: dict[str, Any], dst_dir: str, stem: str,
         *, frame_key: str, transcode: bool, include_case_id: bool = False,
-    ) -> tuple[dict[str, Any], str | None]:
+    ) -> tuple[dict[str, Any], _Clip | None]:
         src_frame = self._resolve_pinned(meta_obj.get(frame_key))
         frame_dst = self.copy_image_asset(src_frame, dst_dir, stem)
 
@@ -413,18 +445,19 @@ class MediaPackager:
                 vid_dst = dst_mp4
 
         frame_dim = probe_image_dimensions(frame_dst) if frame_dst else None
+        clip = _Clip(vid_dst) if vid_dst else None
         side: dict[str, Any] = {
             "frame_rel": _rel_path(frame_dst, self.out_dir),
             "frame_size": [frame_dim[0], frame_dim[1]] if frame_dim else None,
             "video_rel": _rel_path(vid_dst, self.out_dir),
-            "video_size": self.safe_video_dimensions(vid_dst),
+            "video_size": clip.dimensions() if clip else None,
             "note": str(meta_obj.get("note") or ""),
             "run_dir": str(meta_obj.get("run_dir") or ""),
         }
         if include_case_id:
             side["case_id"] = str(meta_obj.get("case_id") or "")
             side["recorded_at"] = str(meta_obj.get("recorded_at") or "")
-        return side, vid_dst
+        return side, clip
 
     def package_source_reference(self, frame: str, note: Any, dst_dir: str) -> dict[str, str] | None:
         if not frame:
@@ -449,18 +482,18 @@ class MediaPackager:
         transcode_motion = bool(
             self.stitch_videos and shutil.which("ffmpeg") and shutil.which("ffprobe") and defect.get("category") == "motion"
         )
-        before_side, b_vid_dst = self._package_media_side(
+        before_side, before_clip = self._package_media_side(
             defect.get("before") or {}, dst_dir, "before", frame_key="frame", transcode=transcode_motion
         )
-        after_side, a_vid_dst = self._package_media_side(
+        after_side, after_clip = self._package_media_side(
             defect.get("after") or {}, dst_dir, "after", frame_key="frame", transcode=transcode_motion
         )
 
         cmp_vid_dst: str | None = None
         cmp_vid_layout: dict[str, float] | None = None
-        if transcode_motion and b_vid_dst and a_vid_dst:
-            cmp_vid_dst = self.stitch_side_by_side(b_vid_dst, a_vid_dst, os.path.join(dst_dir, "compare.mp4"))
-            cmp_vid_layout = self.compute_stitched_video_layout(b_vid_dst, a_vid_dst)
+        if transcode_motion and before_clip and after_clip:
+            cmp_vid_dst = self._stitch_clips(before_clip, after_clip, os.path.join(dst_dir, "compare.mp4"))
+            cmp_vid_layout = self._layout_for_clips(before_clip, after_clip)
 
         raw_anns = defect.get("annotations")
         audit_anns = (
@@ -1140,7 +1173,7 @@ class ReportBuilder:
             _read_template("report.html"),
             {
                 "{{TITLE_ESCAPED}}": html.escape(f"{app_title} — Before / After Comparison Report"),
-                "/*__REPORT_CSS__*/": _read_template("report.css"),
+                "/*__REPORT_CSS__*/": _page_style("report.css"),
                 "/*__DAGRE_JS__*/": dagre_js,
                 "/*__REPORT_JS__*/": _page_script("report.js"),
                 "{{PAYLOAD_JSON}}": payload_json,
@@ -1775,7 +1808,7 @@ class SessionDiscovery:
         return _single_pass_replace(
             _read_template("hub.html"),
             {
-                "/*__HUB_CSS__*/": _read_template("hub.css"),
+                "/*__HUB_CSS__*/": _page_style("hub.css"),
                 "/*__HUB_JS__*/": _page_script("hub.js"),
                 "{{HERO_META_HTML}}": "".join(hero_parts),
                 "{{LATEST_CTA}}": '<a class="btn" href="/latest">Latest Session &rarr;</a>' if run_list else "",
@@ -2501,7 +2534,7 @@ def finalize_session(state_path: str, *, now: str | None, serve: bool, host: str
         staged_report = builder.stage()
         map_summary = summarize_map(map_path)
 
-    raw_beh_summary = summarize_behaviors(map_path) if os.path.isfile(map_path) else None
+    raw_beh_summary = (map_summary or {}).get("behaviors")
     behavior_summary = raw_beh_summary if (isinstance(raw_beh_summary, dict) and raw_beh_summary.get("total", 0) > 0) else None
     defect_summary = summarize_defects(defects_path) if os.path.isfile(defects_path) else None
 

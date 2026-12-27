@@ -10,9 +10,11 @@ from unittest import mock
 
 from _autorefine.audit import PairedAuditCoordinator
 from _autorefine.exploration_map import ExplorationMap
+from _autorefine.primitives import load_json
 from _autorefine.session import evaluate_state, record_round_state
+from _autorefine.slicer import RunManifestStore
 from tests.support.builders import SessionBuilder, controller_args
-from tests.support.files import make_temp_dir, read_json, read_text, write_text
+from tests.support.files import make_temp_dir, read_json, read_text, write_json, write_text
 
 
 def _first_beh(map_path: str) -> dict[str, object]:
@@ -20,6 +22,73 @@ def _first_beh(map_path: str) -> dict[str, object]:
 
 
 class ReconcileTests(unittest.TestCase):
+    def test_only_rerecording_the_prepared_native_case_invalidates_its_verdict(self) -> None:
+        sb = SessionBuilder(make_temp_dir(self))
+        sdir = sb.paired_session()
+        sb.behavior(sdir, "panel", frames=[sb.png("src", "e1.png")])
+        frame = sb.png("run-1", "slices", "panel-open", "visual", "frame_00000.png", color="blue")
+        meta = write_json(sb.path("run-1", "cases", "panel-open", "recording_meta.json"), {"target_fps": 30})
+        sb.observation(sdir, "panel", frames=[frame])
+        store = RunManifestStore(sb.path("run-1"))
+
+        def record_panel() -> None:
+            store.record_case({"case_id": "panel-open", "raw_case_id": "e1", "exit_code": 0})
+            store.record_integrity_check("panel-open", check_key="inputs_check_passed")
+
+        record_panel()
+        replace_on_next_read = False
+        load = RunManifestStore.load
+
+        def read_recording_metadata(path: str) -> dict:
+            nonlocal replace_on_next_read
+            data = load_json(path)
+            if path == meta:
+                replace_on_next_read = True
+            return data
+
+        def load_then_rerecord(run: RunManifestStore, **kwargs) -> dict:
+            nonlocal replace_on_next_read
+            snapshot = load(run, **kwargs)
+            if replace_on_next_read and run.path == store.path:
+                # A second verified recording has identical frame bytes. The plan must
+                # retain the generation of the case it just verified.
+                replace_on_next_read = False
+                record_panel()
+            return snapshot
+
+        with (
+            mock.patch("_autorefine.audit.load_json", side_effect=read_recording_metadata),
+            mock.patch.object(RunManifestStore, "load", load_then_rerecord),
+        ):
+            sb.prepare(sdir, sb.path("src"), store.run_dir)
+        self.assertEqual(store.get_case_state("panel-open"), (True, 2))
+        votes = dict(
+            judge1_verdict="implemented", judge1_note="Verified app_00.",
+            judge2_verdict="implemented", judge2_note="Verified app_00.",
+        )
+        with self.assertRaisesRegex(ValueError, "capture generation changed"):
+            sb.reconcile(sdir, "panel", **votes)
+        self.assertEqual(_first_beh(sb.map_path(sdir))["status"], "pending")
+
+        def rerecord_during_live_check(path: str) -> dict:
+            data = load_json(path)
+            if path == meta:
+                record_panel()
+            return data
+
+        sb.prepare(sdir, sb.path("src"), store.run_dir)
+        with (
+            mock.patch("_autorefine.audit.load_json", side_effect=rerecord_during_live_check),
+            self.assertRaisesRegex(ValueError, r"(?i)(capture|recording).*changed"),
+        ):
+            sb.reconcile(sdir, "panel", **votes)
+        self.assertEqual(_first_beh(sb.map_path(sdir))["status"], "pending")
+
+        sb.prepare(sdir, sb.path("src"), store.run_dir)
+        store.record_case({"case_id": "other"})
+        sb.reconcile(sdir, "panel", **votes)
+        self.assertEqual(_first_beh(sb.map_path(sdir))["status"], "implemented")
+
     def test_reconcile_requires_job_observation_and_evidence(self) -> None:
         tmp = make_temp_dir(self)
         sb = SessionBuilder(tmp)

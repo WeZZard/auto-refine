@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import os
 import unittest
+from unittest import mock
 
 from _autorefine.audit import collect_native_run_frames, prepare_pair_jobs
-from _autorefine.slicer import prepare_audit_jobs
-from _autorefine.slicer import is_failed_manifest_case
+from _autorefine.primitives import load_json
+from _autorefine.slicer import RunManifestStore, is_failed_manifest_case, prepare_audit_jobs
 from _autorefine.session import record_round_state
 from tests.support.builders import SessionBuilder, controller_args
 from tests.support.files import make_temp_dir, read_json, write_bytes, write_json, write_jsonl, write_text
@@ -15,6 +16,34 @@ from tests.support.media import make_png
 
 
 class JobPlanningTests(unittest.TestCase):
+    def test_native_case_must_keep_its_verified_generation_while_frames_are_collected(self) -> None:
+        sb = SessionBuilder(make_temp_dir(self))
+        sdir = sb.paired_session()
+        sb.behavior(sdir, "panel", frames=[sb.png("src", "e1.png")])
+        store = RunManifestStore(sb.path("run-1"))
+        sb.png("run-1", "slices", "e1", "visual", "frame_00000.png", color="blue")
+        meta = write_json(sb.path("run-1", "cases", "e1", "recording_meta.json"), {"target_fps": 30})
+
+        def rerecord_during_collection(path: str) -> dict:
+            data = load_json(path)
+            if path == meta:
+                self.assertTrue(store.invalidate_case_for_rerecording("e1"))
+                if reverified:
+                    self.assertTrue(store.record_integrity_check("e1", check_key="inputs_check_passed"))
+            return data
+
+        changed = r"(?i)(capture|recording).*changed|changed.*(capture|recording)"
+        for option in ("app_run_dir", "app_captures_dir"):
+            for reverified, reason in ((False, "failed capture case"), (True, changed)):
+                with self.subTest(option=option, reverified=reverified):
+                    store.record_case({"case_id": "e1", "exit_code": 0})
+                    store.record_integrity_check("e1", check_key="inputs_check_passed")
+                    with (
+                        mock.patch("_autorefine.audit.load_json", side_effect=rerecord_during_collection),
+                        self.assertRaisesRegex(ValueError, reason),
+                    ):
+                        prepare_pair_jobs(session_dir=sdir, source_captures_dir=sb.path("src"), **{option: store.run_dir})
+
     def test_native_hyphenated_case_ids_resolve_app_frames(self) -> None:
         tmp = make_temp_dir(self)
         sb = SessionBuilder(tmp)
@@ -57,6 +86,20 @@ class JobPlanningTests(unittest.TestCase):
         )
         plan = prepare_pair_jobs(session_dir=sdir, source_captures_dir=src_caps, app_run_dir=run_dir)
         self.assertEqual(plan["jobs"][0]["app_frame_count"], 2)
+
+    def test_native_planning_rejects_a_raw_case_id_that_names_another_recording(self) -> None:
+        sb = SessionBuilder(make_temp_dir(self))
+        sdir = sb.paired_session()
+        sb.behavior(sdir, "panel", edge_id="panel_open", frames=[sb.png("src", "panel_open.png")])
+        sb.png("run-1", "slices", "panel-open", "visual", "frame_00000.png", color="blue")
+        sb.png("run-1", "slices", "panel_open", "visual", "frame_00000.png", color="red")
+        cases = [
+            {"case_id": "panel-open", "raw_case_id": "panel_open", "exit_code": 0, "integrity_verified": True},
+            {"case_id": "panel_open", "exit_code": 0, "integrity_verified": True},
+        ]
+        write_json(sb.path("run-1", "run_manifest.json"), {"session_id": "s1", "run_index": 1, "cases": cases})
+        with self.assertRaisesRegex(ValueError, "(?i)ambiguous"):
+            prepare_pair_jobs(session_dir=sdir, source_captures_dir=sb.path("src"), app_run_dir=sb.path("run-1"))
 
     def test_multi_edge_capture_selects_matching_edge_folder(self) -> None:
         tmp = make_temp_dir(self)
@@ -252,6 +295,8 @@ class JobPlanningTests(unittest.TestCase):
             os.path.join(run_dir, "run_manifest.json"),
             {"session_id": "s1", "run_index": 1, "cases": [{"case_id": "e1", "exit_code": 0}]},
         )
+        # Reject the case before attempting to parse even its recording metadata.
+        write_text(os.path.join(run_dir, "cases", "e1", "recording_meta.json"), "invalid JSON")
         with self.assertRaisesRegex(ValueError, "Refusing to audit unverified capture case"):
             prepare_pair_jobs(session_dir=sdir, source_captures_dir=src_caps, app_run_dir=run_dir)
 

@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import os
 import unittest
+from unittest import mock
 
-from _autorefine.exploration_map import upsert_edge, upsert_node
+from _autorefine.exploration_map import summarize_map, upsert_edge, upsert_node
 from _autorefine.session import record_round_state
 from _autorefine.report import InvalidMapError, finalize_session
 
@@ -49,6 +50,7 @@ class FinalizeWorkflowTests(unittest.TestCase):
             port=0,
         )
         self.assertEqual(summary["completion_status"], "complete")
+        self.assertNotIn("behavior_summary", summary)
         self.assertIsNotNone(summary["report"])
         self.assertTrue(os.path.isfile(summary["report"]["index_html"]))
         self.assertIsNone(summary["server"])
@@ -56,6 +58,21 @@ class FinalizeWorkflowTests(unittest.TestCase):
         self.assertTrue(os.path.isfile(summary["baseline"]["baseline_path"]))
         manifest = read_json(os.path.join(boot["session_dir"], "manifest.json"))
         self.assertEqual(manifest["artifacts"]["report"], "report/current.json")
+
+    def test_finalize_reports_behavior_totals_from_the_same_exploration_snapshot(self) -> None:
+        boot = self.builder.bootstrap(self.builder.project(), "--mode", "rounds", "--rounds", "1")
+        frame = self.builder.png("source.png")
+        self.builder.behavior(boot["session_dir"], "initial", frames=[frame])
+
+        def summarize_then_edit(path: str) -> dict:
+            snapshot = summarize_map(path)
+            self.builder.behavior(boot["session_dir"], "later", frames=[frame])
+            return snapshot
+
+        with mock.patch("_autorefine.report.summarize_map", side_effect=summarize_then_edit):
+            summary = finalize_session(boot["state_path"], now=None, serve=False, host="127.0.0.1", port=0)
+        self.assertEqual(summary["behavior_summary"]["total"], 1)
+        self.assertEqual(summary["behavior_summary"], summary["exploration_summary"]["behaviors"])
 
     def test_finalize_raises_invalid_map_error_when_map_is_invalid(self) -> None:
         config_path = self.builder.project()

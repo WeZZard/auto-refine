@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -26,7 +27,7 @@ from _autorefine.work_queue import (
     submit,
     wait,
 )
-from tests.support.files import make_temp_dir
+from tests.support.files import make_temp_dir, read_text
 from tests.support.paths import SCRIPTS_DIR
 
 
@@ -43,6 +44,34 @@ def _wait_for_file(path: str, timeout: float = 5.0) -> str:
 
 
 class WorkQueueProcessBoundaryTests(unittest.TestCase):
+    def test_worker_runs_waiting_job_after_plugin_directory_moves(self) -> None:
+        tmp = make_temp_dir(self)
+        plugin = os.path.join(tmp, "plugin")
+        shutil.copytree(SCRIPTS_DIR, plugin, ignore=shutil.ignore_patterns("__pycache__", "node_modules"))
+        project = os.path.join(tmp, "project")
+        os.mkdir(project)
+
+        with mock.patch.dict(os.environ, {ENV_ROOT: os.path.join(tmp, "queues")}):
+            # Queue both jobs before starting the worker so the move happens between launches.
+            store = QueueStore(TEST_QUEUE)
+            first = store.enqueue(
+                [sys.executable, "-c", "import os; os.rename('plugin', 'retired')"],
+                cwd=tmp, timeout_sec=5.0, label="move plugin", submitter_pid=os.getpid(),
+            )
+            second = store.enqueue(
+                [sys.executable, "-c", "import os; print(os.getcwd()); raise SystemExit(17)"],
+                cwd=project, timeout_sec=5.0, label="report cwd", submitter_pid=os.getpid(),
+            )
+            subprocess.run(
+                [sys.executable, os.path.join(plugin, "autorefine.py"), "work-queue", "_worker", TEST_QUEUE],
+                cwd=tmp, check=True, timeout=10.0,
+            )
+
+            self.assertEqual(status(None, first["id"], False)["exit_code"], 0)
+            result = status(None, second["id"], False)
+            self.assertEqual((result["state"], result["exit_code"]), ("done", 17))
+            self.assertEqual(read_text(result["log"]).strip(), os.path.realpath(project))
+
     def test_fifo_slot_waits_for_background_descendants_before_starting_next_item(self) -> None:
         tmp = make_temp_dir(self)
         qroot = os.path.join(tmp, "queues")

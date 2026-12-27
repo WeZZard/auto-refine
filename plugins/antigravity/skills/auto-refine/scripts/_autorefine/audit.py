@@ -74,6 +74,111 @@ def _write_text(path: str, content: str) -> None:
 # ---------------------------------------------------------------------------
 
 
+class _NativeCapture:
+    """Keep a single verified case and its generation together while staging its frames."""
+
+    def __init__(self, run_dir: str, scenario_id: str, pair_id: str | None = None) -> None:
+        self.store = RunManifestStore(run_dir)
+        self.scenario_id = scenario_id
+        self.pair_id = pair_id
+        self.case_id, self.state = self._verified_case()
+
+    def _verified_case(self) -> tuple[str | None, tuple[bool, int | None] | None]:
+        if not os.path.isfile(self.store.path):
+            return None, None
+        manifest = self.store.load()
+        item = self.store.resolve_case(manifest, self.scenario_id)
+        if self.pair_id is not None:
+            # When both names are supplied, keep the first matching case in manifest order.
+            candidates = (item, self.store.resolve_case(manifest, self.pair_id))
+            item = next((c for c in manifest.get("cases") or [] if c and c in candidates), None)
+        if item is None:
+            return None, None
+        cid = normalize_case_id(item.get("case_id"))
+        if cid != self.scenario_id:
+            # An alias and the directory name saved in the plan must both be unambiguous.
+            self.store.resolve_case(manifest, cid)
+        if is_failed_manifest_case(item):
+            reason = item.get("failure_reason") or item.get("status") or item.get("exit_code")
+            raise ValueError(f"Refusing to audit failed capture case '{cid}' (reason: {reason}).")
+        if item.get("integrity_verified") is not True:
+            raise ValueError(
+                f"Refusing to audit unverified capture case '{cid}' "
+                "(run autorefine.py capture check-inputs and check-stale first)."
+            )
+        return cid, self.store.case_state_from(item)
+
+    def verify_unchanged(self) -> None:
+        if self._verified_case() != (self.case_id, self.state):
+            raise ValueError(
+                f"Native capture generation changed while reading frames for '{self.case_id}'. "
+                "Re-run autorefine.py audit prepare."
+            )
+
+    @staticmethod
+    def _read_first_test_input_sec(events_path: str, rec_start: float) -> float | None:
+        if not os.path.isfile(events_path):
+            return None
+        with open(events_path, "r", encoding="utf-8") as fh:
+            for line in fh:
+                raw = line.strip()
+                if not raw:
+                    continue
+                try:
+                    event = json.loads(raw)
+                except ValueError:
+                    continue
+                if str(event.get("phase") or "test") == "test" and "t" in event and rec_start > 0.0:
+                    return max(0.0, float(event["t"]) - rec_start)
+        return None
+
+    def frames(
+        self, pre_input_ms: int = 80, max_window_ms: int | None = None,
+    ) -> tuple[list[tuple[str, str]], list[str]]:
+        run_abs, resolved_cid = self.store.run_dir, self.case_id
+        notes: list[str] = []
+        if not resolved_cid:
+            return [], notes
+
+        case_dir = os.path.join(run_abs, "cases", resolved_cid)
+        rec_start, target_fps = 0.0, 60.0
+        meta_path = os.path.join(case_dir, "recording_meta.json")
+        if os.path.isfile(meta_path):
+            meta = load_json(meta_path)
+            rec_start = float(meta.get("record_start_media_time") or 0.0)
+            target_fps = float(meta.get("target_fps") or 60.0)
+            if meta.get("recorder") == "native-sck":
+                notes.append("The macOS screen recorder emits frames when screen contents change, up to 60 fps.")
+
+        input_video_sec = self._read_first_test_input_sec(os.path.join(case_dir, "input_events.jsonl"), rec_start)
+
+        frame_candidates: dict[int, str] = {}
+        slices_case = os.path.join(run_abs, "slices", resolved_cid)
+        if os.path.isdir(slices_case):
+            for png_path in sorted(glob.glob(os.path.join(slices_case, "*", "frame_*.png"))):
+                match = re.search(r"frame_(\d+)\.png$", png_path)
+                if match:
+                    frame_candidates.setdefault(int(match.group(1)), png_path)
+        if not frame_candidates:
+            return ([], notes)
+
+        ordered = sorted(frame_candidates)
+        out: list[tuple[str, str]] = []
+        for idx in ordered:
+            pts_sec = idx / target_fps
+            if input_video_sec is not None:
+                offset_ms = round((pts_sec - input_video_sec) * 1000.0)
+                before_window = offset_ms < -abs(pre_input_ms) and idx != ordered[0]
+                after_window = max_window_ms is not None and offset_ms > max_window_ms and idx != ordered[-1]
+                if before_window or after_window:
+                    continue
+                label = f"{offset_ms:+d}ms"
+            else:
+                label = f"{round(pts_sec * 1000.0)}ms"
+            out.append((label, frame_candidates[idx]))
+        return (out, notes)
+
+
 class FrameStager:
     """Collects verified native/capture frames and stages them with opaque neutral filenames."""
 
@@ -107,97 +212,18 @@ class FrameStager:
         return [(_label_for_frame(path), path) for path in candidates]
 
     @classmethod
-    def _resolve_native_case_id(cls, run_abs: str, scenario_id: str, pair_id: str | None = None) -> str | None:
-        manifest_path = os.path.join(run_abs, "run_manifest.json")
-        if not os.path.isfile(manifest_path):
-            return None
-
-        cand_set = set(slug_variants(pair_id) + slug_variants(scenario_id))
-        manifest = RunManifestStore(run_abs).load(strict_unique=True)
-        for item in manifest.get("cases") or []:
-            if not isinstance(item, dict):
-                continue
-            cid = normalize_case_id(item.get("case_id"))
-            raw_cid = normalize_case_id(item.get("raw_case_id"))
-            if not (set(slug_variants(cid) + slug_variants(raw_cid)) & cand_set):
-                continue
-            if is_failed_manifest_case(item):
-                reason = item.get("failure_reason") or item.get("status") or item.get("exit_code")
-                raise ValueError(f"Refusing to audit failed capture case '{cid}' (reason: {reason}).")
-            if item.get("integrity_verified") is not True:
-                raise ValueError(
-                    f"Refusing to audit unverified capture case '{cid}' "
-                    "(run autorefine.py capture check-inputs and check-stale first)."
-                )
-            return cid
-        return None
-
-    @classmethod
-    def _read_first_test_input_sec(cls, events_path: str, rec_start: float) -> float | None:
-        if not os.path.isfile(events_path):
-            return None
-        with open(events_path, "r", encoding="utf-8") as fh:
-            for line in fh:
-                raw = line.strip()
-                if not raw:
-                    continue
-                try:
-                    event = json.loads(raw)
-                except ValueError:
-                    continue
-                if str(event.get("phase") or "test") == "test" and "t" in event and rec_start > 0.0:
-                    return max(0.0, float(event["t"]) - rec_start)
-        return None
-
-    @classmethod
     def collect_native_run_frames(
         cls, run_dir: str, scenario_id: str, pair_id: str | None = None,
         pre_input_ms: int = 80, max_window_ms: int | None = None,
     ) -> tuple[list[tuple[str, str]], list[str]]:
         """Collect timed sliced frames from a native `ui-capture` `run-<N>/` directory."""
-        run_abs = os.path.abspath(run_dir)
-        notes: list[str] = []
-        resolved_cid = cls._resolve_native_case_id(run_abs, scenario_id, pair_id=pair_id)
-        if not resolved_cid:
-            return ([], notes)
+        return _NativeCapture(run_dir, scenario_id, pair_id).frames(pre_input_ms, max_window_ms)
 
-        case_dir = os.path.join(run_abs, "cases", resolved_cid)
-        rec_start, target_fps = 0.0, 60.0
-        meta_path = os.path.join(case_dir, "recording_meta.json")
-        if os.path.isfile(meta_path):
-            meta = load_json(meta_path)
-            rec_start = float(meta.get("record_start_media_time") or 0.0)
-            target_fps = float(meta.get("target_fps") or 60.0)
-            if meta.get("recorder") == "native-sck":
-                notes.append("The macOS screen recorder emits frames when screen contents change, up to 60 fps.")
-
-        input_video_sec = cls._read_first_test_input_sec(os.path.join(case_dir, "input_events.jsonl"), rec_start)
-
-        frame_candidates: dict[int, str] = {}
-        slices_case = os.path.join(run_abs, "slices", resolved_cid)
-        if os.path.isdir(slices_case):
-            for png_path in sorted(glob.glob(os.path.join(slices_case, "*", "frame_*.png"))):
-                match = re.search(r"frame_(\d+)\.png$", png_path)
-                if match:
-                    frame_candidates.setdefault(int(match.group(1)), png_path)
-        if not frame_candidates:
-            return ([], notes)
-
-        ordered = sorted(frame_candidates)
-        out: list[tuple[str, str]] = []
-        for idx in ordered:
-            pts_sec = idx / target_fps
-            if input_video_sec is not None:
-                offset_ms = round((pts_sec - input_video_sec) * 1000.0)
-                before_window = offset_ms < -abs(pre_input_ms) and idx != ordered[0]
-                after_window = max_window_ms is not None and offset_ms > max_window_ms and idx != ordered[-1]
-                if before_window or after_window:
-                    continue
-                label = f"{offset_ms:+d}ms"
-            else:
-                label = f"{round(pts_sec * 1000.0)}ms"
-            out.append((label, frame_candidates[idx]))
-        return (out, notes)
+    @staticmethod
+    def is_native_run(root: str) -> bool:
+        return os.path.isfile(os.path.join(root, "run_manifest.json")) or (
+            os.path.isdir(os.path.join(root, "cases")) and os.path.isdir(os.path.join(root, "slices"))
+        )
 
     @classmethod
     def collect_capture_dir_frames(
@@ -205,12 +231,14 @@ class FrameStager:
     ) -> list[tuple[str, str]]:
         """Locate frames in `<root>/<scenario>/<input>/`, `<root>/<scenario>.png`, or a native `run-<N>/`."""
         root = os.path.abspath(capture_root)
-        has_native_layout = os.path.isfile(os.path.join(root, "run_manifest.json")) or (
-            os.path.isdir(os.path.join(root, "cases")) and os.path.isdir(os.path.join(root, "slices"))
-        )
-        if has_native_layout:
+        if cls.is_native_run(root):
             return cls.collect_native_run_frames(root, scenario_id, pair_id=input_id)[0]
+        return cls.collect_folder_frames(root, scenario_id, input_id)
 
+    @classmethod
+    def collect_folder_frames(
+        cls, root: str, scenario_id: str, input_id: str | None = None,
+    ) -> list[tuple[str, str]]:
         sc_variants, in_variants = slug_variants(scenario_id), slug_variants(input_id)
         if in_variants:
             candidate_dirs = [os.path.join(root, sc, inp) for sc in sc_variants for inp in in_variants]
@@ -610,21 +638,17 @@ class PairedAuditCoordinator:
         if not src_raw:
             raise ValueError(f"Zero source frames found for edge '{edge_id}' under '{source_captures_dir}'.")
 
+        app_root = app_captures_dir or app_run_dir
+        assert app_root is not None
+        native = None
         capture_notes: list[str] = []
-        app_capture_gen: tuple[bool, int | None] | None = None
-        app_native_case_id: str | None = None
-        if app_captures_dir:
-            app_raw = FrameStager.collect_capture_dir_frames(app_captures_dir, edge_id)
-            if os.path.isfile(os.path.join(app_captures_dir, "run_manifest.json")):
-                app_native_case_id = FrameStager._resolve_native_case_id(os.path.abspath(app_captures_dir), edge_id)
-                if app_native_case_id is not None:
-                    app_capture_gen = RunManifestStore(os.path.abspath(app_captures_dir)).get_case_state(app_native_case_id)
+        if app_captures_dir and not FrameStager.is_native_run(app_root):
+            app_raw = FrameStager.collect_folder_frames(os.path.abspath(app_root), edge_id)
         else:
-            assert app_run_dir is not None
-            app_raw, capture_notes = FrameStager.collect_native_run_frames(app_run_dir, edge_id)
-            app_native_case_id = FrameStager._resolve_native_case_id(os.path.abspath(app_run_dir), edge_id)
-            if app_native_case_id is not None:
-                app_capture_gen = RunManifestStore(os.path.abspath(app_run_dir)).get_case_state(app_native_case_id)
+            native = _NativeCapture(app_root, edge_id)
+            app_raw, notes = native.frames()
+            if not app_captures_dir:
+                capture_notes = notes
         if not app_raw:
             raise ValueError(f"Zero verified app frames found for edge '{edge_id}'.")
 
@@ -638,6 +662,10 @@ class PairedAuditCoordinator:
             tmp_staged_app = FrameStager.stage_frames(
                 app_raw, stage_frames_dir, "app", neutral_labels=True, copy_if_missing=False
             )
+            if native is not None:
+                native.verify_unchanged()
+            app_native_case_id = native.case_id if native else None
+            app_capture_gen = native.state if native else None
             src_frame_hashes = [sha256_file(p) for p in tmp_staged_src]
             app_frame_hashes = [sha256_file(p) for p in tmp_staged_app]
 
@@ -647,9 +675,10 @@ class PairedAuditCoordinator:
 
             edge_digest = hashlib.sha256(edge_id.encode("utf-8")).hexdigest()[:12]
             obs_job_dir = os.path.join(observer_root, f"obs_{edge_digest}_{capture_hasher.hexdigest()[:8]}")
-            obs_staged_app = FrameStager.stage_frames(
-                app_raw, os.path.join(obs_job_dir, "frames"), "app", neutral_labels=True, copy_if_missing=False
-            )
+            # Give the observer exactly the bytes hashed for this job, even during a re-recording.
+            obs_frames_dir = os.path.join(obs_job_dir, "frames")
+            os.makedirs(obs_frames_dir, exist_ok=True)
+            obs_staged_app = [shutil.copy2(frame, obs_frames_dir) for frame in tmp_staged_app]
 
             notes_txt = (
                 "\n".join(f"- {note}" for note in capture_notes)
@@ -1120,18 +1149,22 @@ class PairedAuditCoordinator:
                     f"Cannot reconcile '{behavior_id}': app {kind} directory '{root}' no longer exists; "
                     "re-run autorefine.py audit prepare."
                 )
+            native = None
             if isinstance(expected_gen, list) and native_cid:
-                live_gen = list(RunManifestStore(root).get_case_state(str(native_cid)))
-                if live_gen != expected_gen:
+                native = _NativeCapture(root, edge_id)
+                if native.case_id != str(native_cid) or native.state != tuple(expected_gen):
                     raise ValueError(
                         f"Cannot reconcile '{behavior_id}': app capture generation changed after prepare; "
                         "re-run autorefine.py audit prepare."
                     )
-            if app_caps_dir:
+                live_app_raw, _ = native.frames()
+            elif app_caps_dir:
                 live_app_raw = FrameStager.collect_capture_dir_frames(root, edge_id)
             else:
                 live_app_raw, _ = FrameStager.collect_native_run_frames(root, edge_id)
             self._verify_live_frames(behavior_id, "app", live_app_raw, expected_app_frames, expected_app_hashes)
+            if native is not None:
+                native.verify_unchanged()
 
     def _validate_plan_paths(self, plan_doc: dict[str, Any], map_abs: str, behavior_id: str) -> None:
         plan_session = str(plan_doc.get("session_dir") or "").strip()

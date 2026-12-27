@@ -250,17 +250,26 @@ class RunManifestStore:
             return exact
         return slug_matches
 
+    def resolve_case(self, manifest: dict[str, Any], case_id: Any) -> dict[str, Any] | None:
+        """Resolve one case in a loaded manifest, preferring exact identifiers over slugs."""
+        matches = self._match_case_entries(manifest, case_id)
+        if len(matches) > 1:
+            raise ValueError(f"Ambiguous case_id '{case_id}' matched multiple entries in {self.path}")
+        return matches[0] if matches else None
+
     def get_case_state(self, case_id: Any) -> tuple[bool, int | None]:
         """Return `(found, capture_generation)` for `case_id` in `run_manifest.json`."""
         if not os.path.isfile(self.path):
             return (False, None)
-        manifest = self.load(strict_unique=True)
-        matches = self._match_case_entries(manifest, case_id)
-        if len(matches) > 1:
-            raise ValueError(f"Ambiguous case_id '{case_id}' matched multiple entries in {self.path}")
-        if not matches:
+        entry = self.resolve_case(self.load(), case_id)
+        return self.case_state_from(entry)
+
+    @staticmethod
+    def case_state_from(entry: dict[str, Any] | None) -> tuple[bool, int | None]:
+        """Read the generation directly from the selected recording."""
+        if entry is None:
             return (False, None)
-        raw_gen = matches[0].get("capture_generation")
+        raw_gen = entry.get("capture_generation")
         gen = raw_gen if (isinstance(raw_gen, int) and not isinstance(raw_gen, bool)) else None
         return (True, gen)
 
@@ -295,15 +304,11 @@ class RunManifestStore:
             return False
 
         with locked_file(self.path):
-            manifest = load_json(self.path)
-            self._validate_unique_cases(manifest, self.path)
-            matches = self._match_case_entries(manifest, target_cid)
-            if len(matches) > 1:
-                raise ValueError(f"Ambiguous case_id '{target_cid}' matched multiple entries in {self.path}")
-            if not matches:
+            manifest = self.load()
+            entry = self.resolve_case(manifest, target_cid)
+            if entry is None:
                 return False
 
-            entry = matches[0]
             if failed_reason:
                 entry.update(status="failed", failure_reason=failed_reason, integrity_verified=False)
             elif check_key:
