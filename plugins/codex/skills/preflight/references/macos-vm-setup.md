@@ -1,104 +1,36 @@
-# macOS VM & Test Host Screen Recording Setup Guide
+# Preparing a macOS test host
 
-This guide describes how to pre-authorize and verify `AutoRefineMacRecorder.app` (`~/Library/Application Support/AutoRefine/AutoRefineMacRecorder.app`) across any macOS virtualization tool (Tart, UTM, Parallels Desktop, VMware Fusion, VirtualBuddy, Lume, cloud macOS instances, or optional `mcp-relay` guests) as well as standalone remote physical test Macs.
+Use this guide for a reusable VM image, a physical test Mac or a change of execution target. The preflight skill controls when to ask the user about setup. Only the user can approve system dialogs or apply the optional reminder settings below. Never suggest editing `TCC.db`. Agents must never modify approval stores.
 
-> [!IMPORTANT]
-> **Two macOS Virtualization UX Traps to Watch For:**
->
-> 1. **UX Pitfall 1 — System Settings Toggle Alone Leaves a Hidden Second Popup:** Enabling `AutoRefineMacRecorder` in **System Settings > Privacy & Security > Screen & System Audio Recording** only completes step 1 of 2. On macOS 15+, macOS does not display its second confirmation dialog (*"AutoRefineMacRecorder is requesting to bypass the system private window picker and directly access your screen and audio"*) until an actual screen capture runs (`doctor`). Sealing or snapshotting a VM right after toggling System Settings leaves clones blocked by that popup on first capture.
-> 2. **UX Pitfall 2 — Frozen VM Timestamp Triggers a 30-Day Re-Prompt (Unlike Daily-Use Macs):** You rarely encounter this reminder on an actively used personal Mac because routine captures continuously refresh macOS's last-used timestamp. Saving a VM base image or snapshot freezes that timestamp at bake time—so clones booted more than 30 days after baking appear idle for >30 days to macOS and will re-prompt on first capture. The same happens to any recorder left idle for 30 days. See [Avoiding the 30-Day Re-Prompt](#avoiding-the-30-day-re-prompt) for the options (`RO-1` keep-warm agent, `RO-2` base-image refresh, `RO-3` MDM `com.apple.applicationaccess` `forceBypassScreenCaptureAlert` profile, `RO-4` far-future approval date). Agents only suggest these options; the user runs them.
+## Two consent pitfalls
 
-## 0. Pre-Run Gate (`CK-1` & `CK-2`) & Re-Prompt Briefing Protocol
+- **A second dialog may appear on first capture.** On macOS 15 and later, enabling AutoRefineMacRecorder in System Settings may leave a second confirmation pending until the first live frame check. Ask the user to click **Allow** in the target desktop. Verify readiness again before saving an image.
+- **An idle recorder may prompt again after 30 days.** A saved image freezes its last-use timestamp. A clone of an old image can prompt on its first capture, even if other clones ran recently. Discuss the options below once when the target changes or needs setup.
 
-Run this mandatory two-stage gate before Step 3 whenever `platform == "macos"` so `ui-capture` subagents execute strictly non-interactively:
+## 1. Prepare the runner account
 
-### Stage A (`CK-1` — Resolve Target Topology First)
+1. Sign in to the unlocked desktop as the account that will run the tests. On a VM, work on the writable base image. The account's Application Support directory and recording consent are user-specific.
+2. Install the signed recorder during setup. For an offline host, stage a verified archive or signed app. Check for a duplicate in `/Applications` if the user sees two settings entries. Use a development signature only for internal builds.
+3. Request permission from the target desktop. Have the user enable **AutoRefineMacRecorder** under **System Settings > Privacy & Security > Screen & System Audio Recording**. The physical Mac's local display is the right place to grant consent. On a VM offer an interactive console only if the provider supports one.
+4. Run the live `doctor` check on the target. Require the release signature for distribution. Resolve any remaining consent dialog with the user and repeat until the check passes. A settings toggle alone cannot confirm live capture.
+5. Before saving a VM, remove temporary runs, private keys, developer certificates and notary profiles. Shut down gracefully to persist consent, then save the base image. Check that clones reach an unlocked runner desktop before scheduling work.
 
-- Read the user's current instructions and machine-local preferences at `~/.config/auto-refine/macos-env.json` via `python3 <SCRIPT_PREFIX>/autorefine.py capture macos env-config --show`. NEVER store personal VM paths or host-local topology inside shared `.auto-refine/config.json`.
-- Check `declined_vm_recommendation`: when `true`, do NOT re-prompt or recommend switching to an isolated VM unless the user explicitly asks to revisit VM setup (clearing the preference with `env-config --clear-vm-decline`). If the user declines a VM recommendation during `CK-1`, persist `python3 <SCRIPT_PREFIX>/autorefine.py capture macos env-config --decline-vm`.
-- Proactively detect available macOS virtualization (local hypervisors such as Tart, UTM, Parallels, VMware, VirtualBuddy, or Lume, as well as `mcp-relay` via read-only `relay_probe(scope="host")` and `relay_acquisition_capabilities`). Do NOT use `relay_search` to assume `~/Library/Application Support/AutoRefine/AutoRefineMacRecorder.app` is missing because image scanners only catalog `/Applications`.
-- When selecting among `mcp-relay` cluster images, inspect `relay_probe` output directly—preferring images that match the required macOS version, have full node replication sync (`synced_nodes == total_nodes`), are on the newest OS release, and offer the highest acquirable capacity—and restrict leases to synced nodes only.
-- Persist any confirmed mode (`local`, `isolated-vm`, `physical-mac`), `--provider`, `--target`, and `--os-version` (for example `macos26` or `macos27`) via `env-config --mode ... [--os-version ...]`. `macos-env.json` isolates per-target verification records under `<mode>:<provider_scope>:<provider>:<target>:<os_version>` so migrating from a single-host VM to a cluster (`migration_recheck_required`), switching OS versions, or falling back to `local` preserves independent verification state.
+## 2. Select a worker
 
-### Stage B (`CK-2` — Target-Scoped Read-Only Doctor & Probe Compatibility)
+- Inspect available macOS hosts and VM images for the requested OS version. An application scan limited to `/Applications` can miss a recorder under `~/Library/Application Support/AutoRefine/`. Verify inside the target.
+- On a cluster, prefer fully synchronized images and restrict placement to synchronized hosts. Among compatible versions consider capacity and OS updates. For relay providers, check the reported synchronization counts and console support before acquisition.
+- Keep the UI input driver and signed recorder together. They supply different parts of the evidence. Run the live check again after switching the mode, provider, target or OS version.
 
-Execute inside the resolved target environment (local Mac, acquired VM guest, or physical Mac):
+## 3. Discuss recurring consent with the user
 
-```bash
-python3 <SCRIPT_PREFIX>/autorefine.py capture macos doctor [--check-update] [--check-probe-compat --target-app <path>]
-```
+For local and physical Macs, offer the daily reminder option. For a VM, offer the base-image refresh instead. Also offer the management profile for eligible managed machines, the remaining user-managed option and **Skip for now**. Give the steps for the selected option only. Never run, install, write or upload any of these options yourself.
 
-- `--check-update` (or `autorefine.py capture macos check-update`) is strictly non-blocking: network errors or timeouts return `"checked": false` and NEVER alter `doctor`'s exit code.
-- **Exit `0` (`ready`)**: Skip Setup completely with zero file writes or installs and proceed immediately to Step 3.
-- **Exit `17` (`probe_compat_failed` from `--check-probe-compat` or `check-probe-compat`)**: Either `xcrun --find clang` is unavailable or the target `.app` enables Hardened Runtime without `com.apple.security.cs.disable-library-validation` or `com.apple.security.get-task-allow`. Either rebuild with `relaxed_debug_signing`, execute inside an `isolated-vm`, or pass `--probe-mode off` for visual-only capture.
-- **Exit `11` / `12` / `13` / `15` (`local` mode)**: Run targeted one-time Setup for the specific failure only (`install-recorder` with `--remove-legacy-applications` on exit `13`; `request-permission` on exit `15` when `system_consent_modal_present` is absent), then re-run `doctor`. When exit `15` reports `system_consent_modal_present`, ask the user to click **Allow** and wait for confirmation before re-running `doctor`; do not start Step 3 until `doctor` exits `0`.
-- **Non-zero in `isolated-vm` or `physical-mac`**: Stop before waves and follow Sections 1–3 below. For `isolated-vm` exit `15` consent modals, offer interactive VNC console assistance (`relay_console_open` / `relay_console_resolve`) **ONLY** when `relay_acquisition_capabilities` confirms interactive VNC console support on a VM guest (where the user clicks **Allow**); otherwise fall back to standard offline VM or physical-display instructions.
-- **Clean uninstall**: When retiring a host or VM recorder setup, run `python3 <SCRIPT_PREFIX>/autorefine.py capture macos uninstall-recorder [--purge-config] [--dry-run]` to stop running `AutoRefineMacRecorder` processes and remove the `.app` bundle, `~/.cache/auto-refine`, and optionally `macos-env.json`.
-
-### Re-Prompt Briefing Trigger & Delivery Rules
-
-- **When to brief (trigger once per event, never repeat on subsequent `doctor` exit `0` runs against the same unchanged target):**
-  1. The user asks to prepare, bake, or configure a macOS VM image (`isolated-vm`) or remote test Mac (`physical-mac`).
-  2. Stage A (`CK-1`) persists a mode for the first time or changes `macos_execution_mode` or `vm_target` (such as migrating from `local` to `isolated-vm`, or switching to a newly created VM base image).
-  3. One-time Setup runs in Stage B (`CK-2`).
-  4. `doctor` exits `15` (including `system_consent_modal_present`) in any mode.
-- **Interactive Setup / VM Image Baking (`doctor != 0`, or preparing/configuring a VM image or host):** Explain UX Pitfall 1 (two-step approval) and UX Pitfall 2 (30-day re-prompt) in visible text first, then present a single-select picker listing the mode-matching options (`RO-2`, `RO-3`, `RO-4`, plus *Skip for now* for `isolated-vm`; `RO-1`, `RO-3`, `RO-4`, plus *Skip for now* for `local` / `physical-mac`). After the user selects an option, copy **only that selected option's** ready-to-run steps from [Avoiding the 30-Day Re-Prompt](#avoiding-the-30-day-re-prompt) into your message.
-- **Already-Ready Target Switch (`doctor` exits `0` right after `CK-1` sets or switches `mode` / `vm_target` during a playtest run):** Do **not** block Step 3 with a picker; emit a short non-blocking note naming the mode-matching `RO-*` options (referencing this guide and offering steps on request) and proceed immediately into Step 3.
-- **Hard prohibitions:** Agents **MUST NOT** execute, install, load, write, or upload anything for an `RO` option, **MUST NOT** click **Allow** on the user's behalf, **MUST NOT** suggest editing `TCC.db`, and **MUST NOT** wait for the user's choice before Step 3 when `doctor` exits `0`.
-
-## 1. Universal 5-Step VM Image Baking Workflow (GUI Session)
-
-Follow these five steps whenever preparing or upgrading a reusable macOS VM base image (`isolated-vm`):
-
-1. **Boot the writable base image with GUI and log into the exact runner account:**
-   - Start your VM in GUI mode and sign into the **same macOS desktop user account** that automated test runs will execute under (`~/Library/Application Support/` and Screen Recording permissions are scoped per user).
-   - Enable **Automatic Login** for that desktop account in **System Settings > Users & Groups** so cloned VMs boot directly into an active, unlocked Aqua WindowServer desktop session.
-2. **Install and verify `AutoRefineMacRecorder.app` inside the VM:**
-   - Run online installation (verifies `SHA-256`, `codesign`, `stapler`, and `spctl`, and strips `com.apple.quarantine` unconditionally):
-     ```bash
-     python3 <SCRIPT_PREFIX>/autorefine.py capture macos install-recorder
-     ```
-   - For air-gapped VMs or local developer builds, install from a staged archive or `.app` bundle (pass `--allow-dev-signed` only for internal Apple Development builds):
-     ```bash
-     python3 <SCRIPT_PREFIX>/autorefine.py capture macos install-recorder --from-archive /path/to/AutoRefineMacRecorder-macos-arm64.zip --sha256 <hex>
-     ```
-   - If an older copy exists at `/Applications/AutoRefineMacRecorder.app`, pass `--remove-legacy-applications` (or remove it manually) so System Settings does not show duplicate toggles.
-3. **Complete both macOS Screen Recording approvals:**
-   - **Approval A — System Settings Screen Recording toggle:** Run:
-     ```bash
-     python3 <SCRIPT_PREFIX>/autorefine.py capture macos request-permission
-     ```
-     This invokes `CGRequestScreenCaptureAccess()` from the `.app` bundle and opens **System Settings > Privacy & Security > Screen & System Audio Recording** so you do not have to browse hidden `~/Library/` folders in Finder. Toggle **AutoRefineMacRecorder** on. If permission was previously denied or expired, reset TCC first (`tccutil reset ScreenCapture com.wezzard-design.auto-refine.mac.recorder`) and re-run `request-permission`.
-   - **Approval B — System Private-Window-Picker Bypass Confirmation:** On macOS 15+, enabling the System Settings toggle alone is not enough for unattended full-display `ScreenCaptureKit` capture. Run `doctor` (Step 4): macOS displays a system confirmation alert (*"AutoRefineMacRecorder is requesting to bypass the system private window picker and directly access your screen and audio"*), and `doctor` detects that blocking modal and exits `15`. Click **Allow** in the VM GUI window.
-
-     > [!WARNING]
-     > Do not shut down or snapshot the VM right after toggling System Settings — always complete Step 4 (`doctor` -> click **Allow** -> `doctor` exits `0`) first.
-4. **Verify readiness and perform a clean 1-frame capture check before sealing:**
-   - Re-run the strictly read-only diagnostic check:
-     ```bash
-     python3 <SCRIPT_PREFIX>/autorefine.py capture macos doctor --require-release-signature
-     ```
-     Confirm exit code `0` (`status == "ready"`), confirming unlocked GUI session, valid non-`cdhash` signature, no quarantine attribute, `ffmpeg`/`ffprobe`, no blocking system consent modals (`UserNotificationCenter`, `CoreServicesUIAgent`, `SecurityAgent`, `Setup Assistant`) on screen, and a live 1-frame `ScreenCaptureKit` smoke capture.
-   - Remove any temporary test runs (`.auto-refine/runs/`), private keys, developer certificates, or notary profiles before shutting down.
-5. **Cleanly shut down and save the base image / snapshot:**
-   - Always shut down gracefully (`sudo shutdown -h now` or Apple menu > Shut Down) so `tccd` and `replayd` state flush cleanly to disk.
-   - Never hard-power-off before saving the template or snapshot. Rebuilding and overwriting `AutoRefineMacRecorder.app` later with the same Apple Developer certificate and `CFBundleIdentifier` keeps this permission valid without re-prompting.
-
-### 30-Day Inactivity Re-Prompt Behavior on Frozen VM Base Images
-
-- After you click **Allow** on the system private-window-picker dialog, macOS (`replayd`) tracks when `AutoRefineMacRecorder` was last used and re-displays the confirmation alert if the app goes unused for more than **30 days** (`2592000` seconds).
-- On an actively used host Mac, routine captures keep advancing that timestamp. On a frozen VM base image or snapshot, however, the timestamp saved inside the image does not advance while the image sits idle—so new clones booted more than 30 days after the base image was saved will show that dialog again on their first capture (which `doctor` catches with exit `15` and `system_consent_modal_present`).
-
-### Avoiding the 30-Day Re-Prompt
-
-Apple's macOS 15.1 beta 6 release notes say: "Users will see fewer dialogs if they regularly use apps in which they have already acknowledged and accepted the risks." Each option below keeps the timer fresh or turns the dialog off. `doctor` exit `15` catches any re-prompt an option did not stop. Agents present the options that match the user's mode and copy the steps into their message. **Agents MUST NOT run, install, write, or upload any of them.** The user chooses and runs them.
-
-| Option | Modes | What the user does | Undo |
-| --- | --- | --- | --- |
-| `RO-1` Keep-warm launchd agent | `local`, `physical-mac` | Installs a per-user LaunchAgent that runs `doctor` once a day. | Unload it and delete the plist. |
-| `RO-2` Base-image refresh | `isolated-vm` | Boots the writable base image, runs `doctor`, and re-saves it at least every 3 weeks. | Stop refreshing. |
-| `RO-3` MDM Restrictions profile | MDM-enrolled Macs or VMs, macOS 15.1+ | Uploads a profile with `forceBypassScreenCaptureAlert = true` to their own MDM server. | Remove the profile in the MDM server. |
-| `RO-4` Far-future approval date | `isolated-vm`; usable in any mode | Writes a far-future date for the recorder into replayd's `ScreenCaptureApprovals.plist` in the base image. | Delete the entry. |
+| Option | Applicable hosts | What the user manages |
+| --- | --- | --- |
+| Daily LaunchAgent (RO-1) | Local or physical Mac | Schedule a live check while the desktop is unlocked. |
+| Base-image refresh (RO-2) | Isolated VM | Refresh the writable image at least every three weeks. |
+| MDM restrictions profile (RO-3) | Enrolled hosts on macOS 15.1 or later | Manage the policy through the organization's MDM service. |
+| Far-future approval date (RO-4) | User-managed host or image | Review the local approval setting and its risks. |
 
 #### `RO-1` Keep-Warm launchd Agent (`local`, `physical-mac`)
 
@@ -158,11 +90,11 @@ A daily `doctor` run launches a separate recorder instance through LaunchService
 
 A saved image cannot keep itself fresh, and clones are discarded after use, so only refreshing the base image helps. An image prepared with `RO-4` does not need this refresh.
 
-1. Keep the base image name stable so `env-config --target` and clone commands stay valid. Write the save date in the reminder's notes (or the hypervisor's description field) instead.
+1. Keep the base image name stable so saved target settings and clone commands stay valid. Write the save date in the reminder's notes (or the hypervisor's description field) instead.
 2. Set a repeating reminder (calendar, or a host `launchd`/`cron` job that only notifies) for every 3 weeks.
 3. On each reminder, refresh the image while the timer is still fresh, so no dialog appears:
    - Boot the **writable base image** (not a clone) in GUI mode and log into the runner account.
-   - Run `python3 <SCRIPT_PREFIX>/autorefine.py capture macos doctor` and confirm exit `0`. If it exits `15`, click **Allow** in the VM window and run `doctor` again until it exits `0`.
+   - Run the live `capture macos doctor` check. If a consent dialog appears, ask the user to approve it in the VM window, then verify readiness again.
    - Shut down cleanly (Section 1, Step 5), save the image under the same name, and update the save date in the reminder's notes.
 
 #### `RO-3` MDM Restrictions Profile (MDM-Enrolled Macs Only, macOS 15.1+)
@@ -225,7 +157,7 @@ Run these steps inside the **writable base image**, logged into the runner accou
    defaults write "$plist" "<RECORDER_KEY>" -date "3024-01-01 00:00:00 +0000"
    defaults read "$plist"   # confirm the new date
    ```
-5. Run `python3 <SCRIPT_PREFIX>/autorefine.py capture macos doctor` and confirm exit `0`. If the dialog still appears, log out and back in, then run `doctor` again.
+5. Verify recorder readiness on the target desktop before saving the image.
 6. Remove the terminal's Full Disk Access if you granted it only for this. Shut down cleanly (Section 1, Step 5) and save the image.
 
 To undo, delete the entry; the next capture asks for approval again:
@@ -233,37 +165,3 @@ To undo, delete the entry; the next capture asks for approval again:
 ```bash
 defaults delete "$plist" "<RECORDER_KEY>"
 ```
-
-## 2. Automated / Coordinated Image Environments
-
-- `auto-refine` scripts and skills **MUST NOT** modify `TCC.db` or `replayd` approval stores, and **MUST NOT** run the `RO` options themselves; every target image or host is verified strictly through `autorefine.py capture macos doctor` in an unlocked GUI session with zero-credential hygiene checks passing before promotion.
-- On MDM-managed macOS 15.1+ fleets, suggest `RO-3` (an MDM Restrictions profile with `forceBypassScreenCaptureAlert = true`) to suppress recurring system capture confirmation dialogs across clones.
-- In orchestrated VM fleets (`mcp-relay`), `cua-driver` (accessibility/GUI input and optional screenshot gate) and `AutoRefineMacRecorder.app` (60 fps `CLOCK_UPTIME_RAW` recording in `~/Library/Application Support/AutoRefine/`) serve complementary roles and coexist in the same image.
-- **Cluster Image Selection & Node Sync Hygiene:** When selecting among `mcp-relay` cluster images, inspect `relay_probe` output to prefer images matching the required macOS version with full node sync (`synced_nodes == total_nodes`), newest OS version, and highest acquirable capacity. Verify lagging, missing, or unreachable nodes are synced before opening general scheduling, and restrict leases to synced hosts only.
-- **Interactive VNC Console Assistance (`isolated-vm` only):** When `doctor` exits `15` (`system_consent_modal_present`) on a VM guest, offer interactive VNC console assistance (`relay_console_open` / `relay_console_resolve` / `relay_console_cancel`) **ONLY** when `relay_acquisition_capabilities` confirms interactive VNC console support for that VM (so the user clicks **Allow** themselves; agents **MUST NOT** click **Allow** on the user's behalf). Otherwise—such as local hypervisors without relay VNC console, offline/air-gapped VMs, or `physical-mac` hosts—fall back to standard offline VM GUI or local-display instructions.
-
-## 3. Standalone Remote Physical Test Macs (`physical-mac`)
-
-- Physical test Macs do not use VM snapshot restore or VM VNC console workflows.
-- Sign into the physical Mac's test runner desktop account directly (GUI console unlocked), run `autorefine.py capture macos install-recorder`, run `autorefine.py capture macos request-permission` on its local display, and verify `autorefine.py capture macos doctor` exits `0` before dispatching test runs.
-
-## 4. Machine-Local Topology, Probe Compatibility, Updates & Clean Uninstall
-
-- **Per-OS-Version & Cluster Migration Target Isolation (`env-config`):** Machine-local preferences in `~/.config/auto-refine/macos-env.json` store independent `"targets"` entries classified by `provider_scope` (`single-host-vm` vs. `cluster`) and keyed by `<mode>:<provider_scope>:<provider>:<target>:<os_version>`:
-  ```bash
-  python3 <SCRIPT_PREFIX>/autorefine.py capture macos env-config \
-    --mode isolated-vm --provider tart --target pilot-macos27-work --os-version macos27
-  ```
-  Migrating from a single-host VM to a cluster clears inherited verification (`migration_recheck_required=true`, `last_doctor_status=null`), and switching between `macos26`, `macos27`, or falling back to `local` keeps each target's `environment_fingerprint`, `os_version`, `last_doctor_status`, and `updated_at_utc` isolated. Users who prefer to stay on `local` without repeated VM prompts can persist `"declined_vm_recommendation": true` via `env-config --decline-vm` (and clear it later with `env-config --clear-vm-decline`).
-- **Probe Injection Compatibility (`check-probe-compat`):** Before attaching `AutoRefineMacContinuityProbe.dylib`, check compiler availability (`xcrun --find clang`), SIP (`csrutil status`), and target `.app` Hardened Runtime entitlements:
-  ```bash
-  python3 <SCRIPT_PREFIX>/autorefine.py capture macos check-probe-compat --target-app /path/to/Target.app
-  python3 <SCRIPT_PREFIX>/autorefine.py capture macos doctor --check-probe-compat --target-app /path/to/Target.app
-  ```
-  If Hardened Runtime (`flags=...runtime`) is enabled without `com.apple.security.cs.disable-library-validation` or `com.apple.security.get-task-allow` (or `clang` is missing), `check-probe-compat` and `doctor --check-probe-compat` exit `17` (`EXIT_PROBE_COMPAT`) and recommend `relaxed_debug_signing`, testing in an `isolated_vm`, or passing `--probe-mode off` to `record-case`.
-- **Non-Blocking Update Check (`check-update`):** Run `autorefine.py capture macos check-update` or pass `--check-update` to `doctor`. Network errors or timeouts (`--timeout-sec 3.0`) return `"checked": false` and never alter `doctor` exit codes or block a run.
-- **Clean Uninstall (`uninstall-recorder`):** Stop any running `AutoRefineMacRecorder` processes (`pkill -x AutoRefineMacRecorder`) and remove the `.app` bundle, empty `AutoRefine/` parent directory, and probe cache (`~/.cache/auto-refine`):
-  ```bash
-  python3 <SCRIPT_PREFIX>/autorefine.py capture macos uninstall-recorder [--purge-config] [--dry-run]
-  ```
-  Pass `--dry-run` to preview removals without modifying disk or processes, and `--purge-config` to also delete `~/.config/auto-refine/macos-env.json`.

@@ -694,14 +694,27 @@ static NSDictionary * _Nullable DetectBlockingSystemModalWindow(void) {
 
 @end
 
-static void PrintUsage(void) {
-    fprintf(stderr,
+static void PrintUsage(FILE *stream) {
+    fprintf(stream,
             "Usage:\n"
             "  AutoRefineMacRecorder --check-permission [<output_file>]\n"
             "  AutoRefineMacRecorder --request-permission [<output_file>]\n"
             "  AutoRefineMacRecorder --smoke-frame <output_json> [--timeout-sec <sec>]\n"
             "  AutoRefineMacRecorder --output <output.mp4> [--control-socket <sock_path>]\n"
-            "  AutoRefineMacRecorder <output.mp4>\n");
+            "  AutoRefineMacRecorder <output.mp4>\n"
+            "  AutoRefineMacRecorder -h | --help\n\n"
+            "Check permission without prompting or request it in a GUI session.\n"
+            "Both modes print 1 for granted or 0 for denied and optionally write that\n"
+            "value to a file. Only the user can grant Screen Recording permission.\n\n"
+            "Use --smoke-frame to test capture and write JSON with the result.\n"
+            "The timeout defaults to 2.5 seconds with a minimum of 0.2 seconds.\n\n"
+            "Recording replaces the output MP4. Read the recording_started JSON event\n"
+            "on stdout or the supplied Unix socket for the first frame's timestamp.\n"
+            "Send SIGINT, SIGTERM or a line containing stop on the socket to finish.\n"
+            "Wait for recording_stopped before reading the video.\n\n"
+            "Exit 0 means success, 1 means denied or capture failed and 2 indicates\n"
+            "invalid arguments or a permission status file error.\n\n"
+            "Example:\n  AutoRefineMacRecorder --smoke-frame result.json --timeout-sec 3\n");
 }
 
 int main(int argc, const char *argv[]) {
@@ -717,10 +730,15 @@ int main(int argc, const char *argv[]) {
             [args addObject:arg];
         }
 
+        if ([args containsObject:@"--help"] || [args containsObject:@"-h"]) {
+            PrintUsage(stdout);
+            return 0;
+        }
+
         if (args.count >= 1 && ([args[0] isEqualToString:@"--check-permission"] ||
                                 [args[0] isEqualToString:@"--request-permission"])) {
             if (args.count > 2) {
-                PrintUsage();
+                PrintUsage(stderr);
                 return 2;
             }
             BOOL isRequest = [args[0] isEqualToString:@"--request-permission"];
@@ -749,12 +767,12 @@ int main(int argc, const char *argv[]) {
                 } else if ([arg isEqualToString:@"--timeout-sec"] && i + 1 < args.count) {
                     timeoutSec = [args[++i] doubleValue];
                 } else {
-                    PrintUsage();
+                    PrintUsage(stderr);
                     return 2;
                 }
             }
             if (smokeOutPath.length == 0) {
-                PrintUsage();
+                PrintUsage(stderr);
                 return 2;
             }
             [[NSFileManager defaultManager] removeItemAtPath:smokeOutPath error:nil];
@@ -777,14 +795,14 @@ int main(int argc, const char *argv[]) {
                 } else if ([arg isEqualToString:@"--control-socket"] && i + 1 < args.count) {
                     socketPath = args[++i];
                 } else {
-                    PrintUsage();
+                    PrintUsage(stderr);
                     return 2;
                 }
             }
         }
 
         if (outPath.length == 0) {
-            PrintUsage();
+            PrintUsage(stderr);
             return 2;
         }
 

@@ -15,6 +15,7 @@ from typing import Any
 
 from _autorefine.slicer import RunManifestStore, is_failed_manifest_case
 from _autorefine.primitives import (
+    add_command,
     assert_within_real_root,
     load_json,
     locked_file,
@@ -1684,46 +1685,52 @@ def cmd_reconcile(args: argparse.Namespace) -> int:
 def build_audit_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="autorefine.py audit",
-        description="Build isolated blind observation + two-judge paired comparison jobs and reconcile verdicts."
+        description="Prepare blind app observations and compare two independent judgments.",
+        epilog="Use COMMAND --help for inputs, decision codes and examples.",
     )
-    sub = parser.add_subparsers(dest="command", required=True)
+    sub = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
 
-    p_prep = sub.add_parser("prepare", help="Stage paired frames and generate blind observer + gated 2-judge prompts.")
-    p_prep.add_argument("--session-dir", required=True)
-    p_prep.add_argument("--source-captures", required=True, help="Directory holding source captures or native run-<N>.")
-    p_prep.add_argument("--app-run-dir", default=None, help="Native ui-capture run-<N> directory.")
-    p_prep.add_argument("--app-captures", default=None, help="Alternative directory of pre-captured app frames.")
-    p_prep.add_argument("--out-dir", default=None)
-    p_prep.add_argument("--include-implemented", action="store_true")
-    p_prep.add_argument(
-        "--read-tool",
-        default=None,
-        help="Optional override for image read tool (defaults from platform adapter_runtime.json or read_file).",
+    p_prep = add_command(
+        sub, "prepare", "Stage paired evidence and create blind observer and judge prompts.",
+        "Record edge behaviors and the user's instructions first. Supply --app-run-dir or --app-captures. "
+        "Read plan_path and jobs from the JSON result. After recording the app observation, run again "
+        "to obtain judge prompts and evidence revisions. Invalid or missing evidence exits 2.",
+        example='--session-dir "$session_dir" --source-captures "$session_dir/source/captures" --app-run-dir "$run_dir"',
     )
+    p_prep.add_argument("--session-dir", required=True, help="Read brief.json and exploration_map.json from this session.")
+    p_prep.add_argument("--source-captures", required=True, help="Locate source frames in a capture directory or native run-N.")
+    p_prep.add_argument("--app-run-dir", default=None, help="Use a native run-N with synchronized app captures.")
+    p_prep.add_argument("--app-captures", default=None, help="Use an existing directory of app frames as the alternative input.")
+    p_prep.add_argument("--out-dir", default=None, help="Write plans and prompts here (default: <session_dir>/pair_jobs).")
+    p_prep.add_argument("--include-implemented", action="store_true", help="Include verified behaviors even outside a regression pass.")
+    p_prep.add_argument("--read-tool", default=None, help="Override the adapter's image reader (fallback: read_file).")
     p_prep.set_defaults(func=cmd_prepare)
 
-    p_rec = sub.add_parser(
-        "reconcile",
-        help="Reconcile Judge 1 and Judge 2 verdicts (exit 11 on split re-judge, exit 14 on capture_mismatch).",
+    p_rec = add_command(
+        sub, "reconcile", "Reconcile two independent verdicts and update the behavior in the map.",
+        "Supply two verdict and note pairs or JSON objects with behavior_id, verdict, note and "
+        "evidence_revision. JSON may also wrap several objects in a verdicts array. Cite a frame "
+        "such as app_00 in each note. Print a JSON decision. Exit 0 records it, 11 requests one blind tiebreaker, "
+        "14 requires recapture and 2 rejects invalid or stale evidence. After exit 11 resubmit both "
+        "original judgments with the tiebreaker.",
+        example='--session-dir "$session_dir" --behavior-id inbox_visible --judge1-json first.json --judge2-json second.json',
     )
-    p_rec.add_argument("--session-dir", default=None)
-    p_rec.add_argument("--map", default=None)
-    p_rec.add_argument("--jobs-dir", default=None)
-    p_rec.add_argument("--behavior-id", required=True)
-    p_rec.add_argument(
-        "--evidence-revision",
-        default=None,
-        help="Exact prepared evidence_revision digest for scalar --judgeN-verdict calls (required when not embedded in --judgeN-json).",
-    )
-    p_rec.add_argument("--judge1-verdict", default=None)
-    p_rec.add_argument("--judge1-note", default="")
-    p_rec.add_argument("--judge1-json", default=None, help="Structured JSON string or file path from Judge 1.")
-    p_rec.add_argument("--judge2-verdict", default=None)
-    p_rec.add_argument("--judge2-note", default="")
-    p_rec.add_argument("--judge2-json", default=None, help="Structured JSON string or file path from Judge 2.")
-    p_rec.add_argument("--tiebreaker-verdict", default=None)
-    p_rec.add_argument("--tiebreaker-note", default="")
-    p_rec.add_argument("--tiebreaker-json", default=None, help="Structured JSON string or file path from Tiebreaker.")
+    p_rec.add_argument("--session-dir", default=None, help="Use the session directory (default: map directory or current directory).")
+    p_rec.add_argument("--map", default=None, help="Select exploration_map.json inside the same session.")
+    p_rec.add_argument("--jobs-dir", default=None, help="Read internal_plan.json from prepare's --out-dir (default: <session_dir>/pair_jobs).")
+    p_rec.add_argument("--behavior-id", required=True, help="Select one behavior in the active plan and verdicts.")
+    p_rec.add_argument("--evidence-revision", default=None,
+                       help="Supply the prepared digest for scalar verdicts. Each JSON submission must carry its own matching revision.")
+    for judge in ("judge1", "judge2", "tiebreaker"):
+        options = "Use implemented, missing or capture_mismatch."
+        if judge == "tiebreaker":
+            options += " The tiebreaker may also use inconclusive."
+        p_rec.add_argument(f"--{judge}-verdict", default=None, help=options)
+        p_rec.add_argument(f"--{judge}-note", default="", help="Cite inspected frames in the evidence for this scalar verdict.")
+        p_rec.add_argument(
+            f"--{judge}-json", default=None,
+            help="Supply this judgment as inline JSON or a file instead of separate verdict and note options.",
+        )
     p_rec.set_defaults(func=cmd_reconcile)
 
     return parser

@@ -28,7 +28,7 @@ from typing import Any, Callable
 from _autorefine.slicer import RunManifestStore
 from _autorefine.work_queue import ensure_queued, host_machine_id
 from _autorefine.primitives import (
-    allocate_session_and_run, assert_within_real_root, load_json, save_json, sha256_bytes, sha256_file,
+    add_command, allocate_session_and_run, assert_within_real_root, load_json, save_json, sha256_bytes, sha256_file,
     sha256_text, slugify, utc_now_iso,
 )
 
@@ -2146,9 +2146,19 @@ unpack_workspace = CaptureStager.unpack_workspace
 
 
 def build_ios_probe_cli_main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="autorefine.py capture build-ios-probe", description="Build iOS interaction and animation interval probe dylib.")
+    parser = argparse.ArgumentParser(
+        prog="autorefine.py capture build-ios-probe",
+        description=(
+            "Compile the iOS continuity probe with Xcode. Use the ui-capture skill\n"
+            "for bundled sources or provide --source. Read dylib_path and cached in\n"
+            "the JSON result."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="Example:\n  python3 %(prog)s --sdk iphonesimulator --arch arm64",
+    )
     parser.add_argument("--out", default=None, help="Output .dylib path (defaults to cache directory).")
-    parser.add_argument("--sdk", default="iphonesimulator", choices=["iphonesimulator", "iphoneos"])
+    parser.add_argument("--sdk", default="iphonesimulator", choices=["iphonesimulator", "iphoneos"],
+                        help="Build for the Simulator (default) or a physical device.")
     parser.add_argument("--arch", default="arm64", help="Target CPU architecture (default: arm64).")
     parser.add_argument("--deployment-target", default="18.0", help="Minimum iOS version (default: 18.0).")
     parser.add_argument("--source", default=None, help="Optional override path to AutoRefineContinuityProbe.m.")
@@ -2170,7 +2180,13 @@ def build_ios_probe_cli_main(argv: list[str] | None = None) -> int:
 def build_macos_probe_cli_main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="autorefine.py capture build-macos-probe",
-        description="Build macOS continuity probe dylib or signed AutoRefineMacRecorder.app bundle."
+        description=(
+            "Compile the macOS probe or build a signed recorder with Xcode. The\n"
+            "ui-capture skill bundles the sources. The recorder requires a signing\n"
+            "identity. Read dylib_path or app_path in the JSON result."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="Example:\n  python3 %(prog)s --target probe --sdk macosx --arch arm64",
     )
     parser.add_argument(
         "--target",
@@ -2178,7 +2194,7 @@ def build_macos_probe_cli_main(argv: list[str] | None = None) -> int:
         choices=["probe", "recorder"],
         help="Build target: probe (.dylib, default) or recorder (.app bundle).",
     )
-    parser.add_argument("--out", default=None, help="Output .dylib path for --target probe.")
+    parser.add_argument("--out", default=None, help="Write the probe here instead of the cache. For a recorder, --app-path takes precedence.")
     parser.add_argument(
         "--app-path",
         default=None,
@@ -2209,7 +2225,7 @@ def build_macos_probe_cli_main(argv: list[str] | None = None) -> int:
         default=None,
         help="Optional directory to write release zip and SHA256SUMS when --target recorder is selected.",
     )
-    parser.add_argument("--bundle-version", default="1", help="CFBundleVersion string for --target recorder.")
+    parser.add_argument("--bundle-version", default="1", help="Set CFBundleVersion for the recorder (default: %(default)s).")
     parser.add_argument("--sdk", default="macosx", help="macOS SDK name (default: macosx).")
     parser.add_argument("--arch", default="arm64", help="Target CPU architecture (default: arm64).")
     parser.add_argument("--deployment-target", default="15.0", help="Minimum macOS version (default: 15.0).")
@@ -2246,16 +2262,36 @@ def build_macos_probe_cli_main(argv: list[str] | None = None) -> int:
     return 0
 
 
-def _add_init_session(sub: Any, *, task_help: str, device_help: str) -> None:
-    p_init = sub.add_parser("init-session", help="Initialize or advance a session directory to run-N.")
-    p_init.add_argument("--runs-root", default=os.path.join(".auto-refine", "runs"))
-    p_init.add_argument("--session-dir", default=None, help="Existing session dir to allocate next run-N in.")
-    p_init.add_argument("--project-config", default=None, help="Optional path to .auto-refine/config.json.")
-    p_init.add_argument("--task", required=True, help=task_help)
-    p_init.add_argument("--product", default=None, help="Product or target name (defaults from .auto-refine/config.json).")
-    p_init.add_argument("--platform", default=None, help="Target platform (defaults from .auto-refine/config.json).")
-    p_init.add_argument("--tz", default="UTC", help="Timezone for session ID timestamp (default: UTC).")
-    p_init.add_argument("--device", default="", help=device_help)
+def _add_init_session(sub: argparse._SubParsersAction, platform: str) -> None:
+    p_init = add_command(
+        sub, "init-session", "Allocate a run-N directory and write its run_manifest.json.",
+        "Print JSON with session_dir, run_dir and run_index. Provide a product name or project config. "
+        + ("The platform defaults to macos." if platform == "macos" else "Provide the platform explicitly or in the config."),
+        example=f"--task sheet-open --product Notes --platform {platform}",
+    )
+    p_init.add_argument("--runs-root", default=os.path.join(".auto-refine", "runs"),
+                        help="Create new sessions here (default: %(default)s).")
+    p_init.add_argument("--session-dir", default=None, help="Allocate the next run in an existing session.")
+    p_init.add_argument("--project-config", default=None, help="Read defaults here or look up .auto-refine/config.json from the working directory.")
+    p_init.add_argument("--task", required=True, help="Use this task name in the session ID.")
+    p_init.add_argument("--product", default=None, help="Override the configured app_name.")
+    p_init.add_argument("--platform", default=None, help="Override the configured platform.")
+    p_init.add_argument("--tz", default="UTC", help="Use this IANA time zone in the session ID (default: %(default)s).")
+    p_init.add_argument("--device", default="", help="Label the device in the manifest. Defaults to the first configured device.")
+
+
+def _add_record_case(sub: argparse._SubParsersAction, platform: str, example: str) -> argparse.ArgumentParser:
+    p = add_command(
+        sub, "record-case", f"Record one {platform} case through the local test queue.",
+        "Replace the case recording, update run_manifest.json and print JSON with case.exit_code. "
+        "A failed test exits 1. Enable instrumentation with --probe-dylib or --auto-build-probe. "
+        "Have the driver log interactions in AUTO_REFINE_CASE_DIR/input_events.jsonl.",
+        usage="%(prog)s --run-dir DIR --case-id ID [options] -- <command> [args ...]",
+        example=example,
+    )
+    p.add_argument("--run-dir", required=True, help="Save evidence under this run-N directory.")
+    p.add_argument("--case-id", required=True, help="Name the case directory under cases/. Reusing a name replaces previous evidence.")
+    return p
 
 
 def _init_capture_session(parser: argparse.ArgumentParser, args: argparse.Namespace, *, platform: str) -> int:
@@ -2305,47 +2341,39 @@ def _queue_record_command(
 def ios_cli_main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="autorefine.py capture ios",
-        description="Manage isolated auto-refine session/run directories and synchronized iOS capture."
+        description="Prepare and record iOS or iPadOS Simulator runs.",
+        epilog="Use COMMAND --help for options, diagnostic exit codes and examples.",
     )
-    sub = parser.add_subparsers(dest="cmd", required=True)
+    sub = parser.add_subparsers(dest="cmd", required=True, metavar="COMMAND")
 
-    p_doc = sub.add_parser(
-        "doctor",
-        help="Read-only diagnostic check for iOS/iPadOS Simulator capture readiness (never queues or boots).",
+    p_doc = add_command(
+        sub, "doctor", "Check Simulator capture readiness without booting a device or entering the queue.",
+        "Print matching devices and diagnostics as JSON. Exit 0 means ready. Failures are 11 for Xcode "
+        "or simctl, 12 for ffmpeg or ffprobe, 16 for a runtime or device and 17 for clang or the Simulator SDK.",
+        example='--platform ios --device "$udid" --require-booted',
     )
-    p_doc.add_argument("--platform", default="ios", choices=["ios", "ipados"], help="Target Simulator platform.")
-    p_doc.add_argument("--device", default="", help="Optional Simulator device name substring or UDID.")
-    p_doc.add_argument(
-        "--require-booted",
-        action="store_true",
-        default=False,
-        help="Require at least one matching Simulator device to already be in the Booted state.",
-    )
+    p_doc.add_argument("--platform", default="ios", choices=["ios", "ipados"], help="Select the Simulator platform (default: %(default)s).")
+    p_doc.add_argument("--device", default="", help="Match a device name substring or UDID. Omit to check all devices.")
+    p_doc.add_argument("--require-booted", action="store_true", default=False, help="Require a matching device that is already booted.")
 
-    _add_init_session(
-        sub, task_help="Task name slug source (e.g. sheet-polish).", device_help="Optional device name or UDID metadata.",
+    _add_init_session(sub, "ios")
+    p_rec = _add_record_case(
+        sub, "iOS Simulator",
+        '--run-dir "$run_dir" --case-id inbox --udid "$udid" --auto-build-probe -- xcodebuild test -scheme Notes',
     )
-
-    p_rec = sub.add_parser("record-case", help="Record one iOS Simulator test case into run-N/cases/<case_id>/ .")
-    p_rec.add_argument("--run-dir", required=True, help="Target run-N directory path.")
-    p_rec.add_argument("--case-id", required=True, help="Test case identifier.")
-    p_rec.add_argument("--udid", default="booted", help="Booted Simulator UDID (default: booted).")
-    p_rec.add_argument("--probe-dylib", default=None, help="Optional path to AutoRefineContinuityProbe.dylib.")
-    p_rec.add_argument("--auto-build-probe", action="store_true", help="Compile/cache the probe dylib automatically.")
+    p_rec.add_argument("--udid", default="booted", help="Select a Simulator UDID (default: %(default)s).")
+    p_rec.add_argument("--probe-dylib", default=None, help="Use this prebuilt AutoRefineContinuityProbe.dylib.")
+    p_rec.add_argument("--auto-build-probe", action="store_true", help="Compile or reuse the probe when --probe-dylib is absent.")
     p_rec.add_argument(
-        "--probe-mode",
-        default="auto",
-        choices=["auto", "xcuitest", "direct", "off"],
-        help="Probe injection mode: xcuitest exports TEST_RUNNER_AUTO_REFINE_*, direct exports SIMCTL_CHILD_* (default: auto).",
+        "--probe-mode", default="auto", choices=["auto", "xcuitest", "direct", "off"],
+        help="With a probe, auto selects direct for simctl launch (SIMCTL_CHILD_*) and xcuitest otherwise. "
+             "Forward AUTO_REFINE_* from the test runner to the app in xcuitest mode. Use off to disable injection.",
     )
-    p_rec.add_argument("--settle-after", type=float, default=0.25, help="Seconds to wait after test exit before SIGINT.")
-    p_rec.add_argument(
-        "--startup-timeout",
-        type=float,
-        default=15.0,
-        help="Seconds to wait for simctl Recording started handshake.",
-    )
-    p_rec.add_argument("command", nargs=argparse.REMAINDER, help="Target test command prefixed with `--`.")
+    p_rec.add_argument("--settle-after", type=float, default=0.25,
+                       help="Wait this many seconds after test exit before stopping video (default: %(default)s).")
+    p_rec.add_argument("--startup-timeout", type=float, default=15.0,
+                       help="Wait this many seconds for simctl to confirm recording (default: %(default)s).")
+    p_rec.add_argument("command", nargs=argparse.REMAINDER, help="Place -- before the test command and its arguments.")
 
     args = parser.parse_args(argv)
     if args.cmd == "doctor":
@@ -2382,94 +2410,122 @@ def ios_cli_main(argv: list[str] | None = None) -> int:
 def build_macos_cli_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="autorefine.py capture macos",
-        description="Manage isolated auto-refine session directories and synchronized macOS capture."
+        description="Prepare a macOS host, manage its recorder and record test runs.",
+        epilog="Use COMMAND --help for options, diagnostic exit codes and examples.",
     )
-    sub = parser.add_subparsers(dest="cmd", required=True)
+    sub = parser.add_subparsers(dest="cmd", required=True, metavar="COMMAND")
 
-    _add_init_session(sub, task_help="Task name slug source.", device_help="Optional host/VM device label.")
-
-    p_rec = sub.add_parser("record-case", help="Record one macOS UI case into run-N/cases/<case_id>/.")
-    p_rec.add_argument("--run-dir", required=True, help="Target run-N directory path.")
-    p_rec.add_argument("--case-id", required=True, help="Test case identifier.")
-    p_rec.add_argument("--probe-dylib", default=None, help="Optional path to AutoRefineMacContinuityProbe.dylib.")
-    p_rec.add_argument("--auto-build-probe", action="store_true", help="Compile/cache the macOS probe dylib.")
+    _add_init_session(sub, "macos")
+    p_rec = _add_record_case(
+        sub, "macOS",
+        '--run-dir "$run_dir" --case-id inbox --probe-mode harness --auto-build-probe -- python3 drive_app.py',
+    )
+    p_rec.add_argument("--probe-dylib", default=None, help="Use this prebuilt AutoRefineMacContinuityProbe.dylib.")
+    p_rec.add_argument("--auto-build-probe", action="store_true", help="Compile or reuse the probe when --probe-dylib is absent.")
     p_rec.add_argument(
-        "--probe-mode",
-        default="direct",
-        choices=["direct", "harness", "off"],
-        help="direct exports DYLD_INSERT_LIBRARIES to command; harness sets AUTO_REFINE_PROBE_DYLIB/LOG only.",
+        "--probe-mode", default="direct", choices=["direct", "harness", "off"],
+        help="With a probe, direct (default) injects DYLD_INSERT_LIBRARIES into the command. "
+             "Use harness for drivers that forward AUTO_REFINE_PROBE_DYLIB and AUTO_REFINE_PROBE_LOG to the app. "
+             "Use off to disable injection.",
     )
-    p_rec.add_argument("--settle-after", type=float, default=0.25, help="Seconds to wait after exit before stop.")
-    p_rec.add_argument("--lead-in", type=float, default=0.20, help="Seconds to wait after recording start.")
-    p_rec.add_argument(
-        "--startup-timeout-sec",
-        type=float,
-        default=15.0,
-        help="Seconds to wait for AutoRefineMacRecorder.app Frame-0 startup handshake (default: 15.0).",
+    p_rec.add_argument("--settle-after", type=float, default=0.25,
+                       help="Wait this many seconds after command exit before stopping video (default: %(default)s).")
+    p_rec.add_argument("--lead-in", type=float, default=0.20,
+                       help="Wait this many seconds after recording starts before launching the command (default: %(default)s).")
+    p_rec.add_argument("--startup-timeout-sec", type=float, default=15.0,
+                       help="Limit the wait for the recorder's first frame in seconds (default: %(default)s).")
+    recorder_help = f"Use the signed recorder bundle at this path (overrides {RECORDER_APP_ENV})."
+    p_rec.add_argument("--recorder-app", default=None, help=recorder_help)
+    p_rec.add_argument("command", nargs=argparse.REMAINDER, help="Place -- before the app or driver command and its arguments.")
+
+    p_doc = add_command(
+        sub, "doctor", "Check macOS recording readiness and capture one test frame without changing setup.",
+        "Read checks, host_id and remediation in the JSON result. Exit 0 means ready. Failures are "
+        "11 for a missing recorder, 12 for signature or quarantine, 13 for a duplicate recorder, "
+        "14 for a locked desktop, 15 for permission or consent, 16 for media tools and 17 for probe compatibility.",
+        example='--check-probe-compat --target-app "$app_path"',
     )
-    p_rec.add_argument(
-        "--recorder-app",
-        default=None,
-        help=f"Optional override path to signed AutoRefineMacRecorder.app (env: {RECORDER_APP_ENV}).",
+    p_doc.add_argument("--recorder-app", default=None, help=recorder_help)
+    p_doc.add_argument("--require-release-signature", action="store_true",
+                       help="Also require notarization and Gatekeeper approval for a distributed build.")
+    p_doc.add_argument("--smoke-timeout-sec", type=float, default=2.5,
+                       help="Limit the one-frame check in seconds (default: %(default)s).")
+    p_doc.add_argument("--check-update", action="store_true", help="Report release availability without affecting the exit code.")
+    p_doc.add_argument("--check-probe-compat", action="store_true", help="Also check clang, SIP and Hardened Runtime compatibility.")
+    p_doc.add_argument("--target-app", default=None, help="Inspect this product .app when --check-probe-compat is set.")
+
+    app_path_help = f"Override the recorder path ({RECORDER_APP_ENV} or {DEFAULT_RECORDER_APP_PATH})."
+    config_help = f"Override the host settings path ({LOCAL_ENV_CONFIG_ENV} or {LOCAL_ENV_CONFIG_PATH})."
+    p_inst = add_command(
+        sub, "install-recorder", "Install or replace the signed macOS recorder.",
+        "Use at most one of --from-archive, --from-app and --release-url. The default downloads the latest "
+        "release. The installer clears quarantine on the staged bundle, verifies its signature and prints "
+        "the installation path and verification results as JSON.",
+        example='--from-archive AutoRefineMacRecorder-macos-arm64.zip --sha256 "$digest"',
     )
-    p_rec.add_argument("command", nargs=argparse.REMAINDER, help="Target command prefixed with `--`.")
+    p_inst.add_argument("--app-path", default=None, help=app_path_help)
+    p_inst.add_argument("--from-archive", default=None, help="Import a local release ZIP. Supply --sha256 to verify its digest.")
+    p_inst.add_argument("--from-app", default=None, help="Import an existing signed .app bundle.")
+    p_inst.add_argument("--release-url", default=None, help=f"Download this ZIP URL instead of {RELEASE_URL_ENV} or the latest release.")
+    p_inst.add_argument("--sha256", default=None, help="Verify this hexadecimal archive digest instead of downloading checksums.")
+    p_inst.add_argument("--sha256-url", default=None, help=f"Fetch SHA256SUMS for a download here (overrides {RELEASE_SHA256SUMS_URL_ENV}).")
+    p_inst.add_argument("--allow-dev-signed", action="store_true",
+                        help="Accept a valid developer signature without requiring release notarization and Gatekeeper approval.")
+    p_inst.add_argument("--remove-legacy-applications", action="store_true",
+                        help=f"Delete the duplicate {LEGACY_APPLICATIONS_APP_PATH} after installing elsewhere.")
 
-    p_doc = sub.add_parser("doctor", help="Run strict read-only macOS recorder & session readiness check.")
-    p_doc.add_argument("--recorder-app", default=None, help="Optional override path to AutoRefineMacRecorder.app.")
-    p_doc.add_argument(
-        "--require-release-signature",
-        action="store_true",
-        help="Require notarization + Gatekeeper spctl pass in addition to valid non-cdhash signature.",
+    p_uninst = add_command(
+        sub, "uninstall-recorder", "Stop recorder processes and remove the recorder bundle and cache.",
+        "Print removed and retained paths as JSON. The default keeps the host configuration.",
+        example="--dry-run",
     )
-    p_doc.add_argument(
-        "--smoke-timeout-sec",
-        type=float,
-        default=2.5,
-        help="Seconds to wait for non-blocking 1-frame capture verification (default: 2.5).",
+    p_uninst.add_argument("--app-path", default=None, help=app_path_help)
+    p_uninst.add_argument("--config", default=None, help=config_help)
+    p_uninst.add_argument("--cache-dir", default=None, help="Delete this cache directory tree (default: ~/.cache/auto-refine).")
+    p_uninst.add_argument("--purge-config", action="store_true", help="Also delete the machine-local configuration.")
+    p_uninst.add_argument("--dry-run", action="store_true", help="Preview affected paths without stopping processes or deleting files.")
+
+    p_upd = add_command(
+        sub, "check-update", "Compare the installed recorder with the latest release without installing it.",
+        "Inspect checked in the JSON output. Network failures return checked=false and still exit 0.",
+        example="--timeout-sec 3",
     )
-    p_doc.add_argument("--check-update", action="store_true", help="Include non-blocking latest-release check.")
-    p_doc.add_argument("--check-probe-compat", action="store_true", help="Check clang, SIP, and Hardened Runtime.")
-    p_doc.add_argument("--target-app", default=None, help="Optional target .app path for --check-probe-compat.")
+    p_upd.add_argument("--recorder-app", default=None, help=recorder_help)
+    p_upd.add_argument("--timeout-sec", type=float, default=3.0, help="Limit the release query in seconds (default: %(default)s, minimum 0.1).")
 
-    p_inst = sub.add_parser("install-recorder", help="Download or import signed AutoRefineMacRecorder.app.")
-    p_inst.add_argument("--app-path", default=None)
-    p_inst.add_argument("--from-archive", default=None)
-    p_inst.add_argument("--from-app", default=None)
-    p_inst.add_argument("--release-url", default=None)
-    p_inst.add_argument("--sha256", default=None)
-    p_inst.add_argument("--sha256-url", default=None)
-    p_inst.add_argument("--allow-dev-signed", action="store_true")
-    p_inst.add_argument("--remove-legacy-applications", action="store_true")
+    p_compat = add_command(
+        sub, "check-probe-compat", "Check whether the macOS continuity probe can run.",
+        "Review the JSON compatibility result for clang, SIP and Hardened Runtime. Exit 17 means incompatible.",
+        example='--target-app "$app_path"',
+    )
+    p_compat.add_argument("--target-app", default=None, help="Include the product .app in the compatibility check.")
 
-    p_uninst = sub.add_parser("uninstall-recorder", help="Stop and remove AutoRefineMacRecorder bundle and cache.")
-    p_uninst.add_argument("--app-path", default=None)
-    p_uninst.add_argument("--config", default=None)
-    p_uninst.add_argument("--cache-dir", default=None)
-    p_uninst.add_argument("--purge-config", action="store_true")
-    p_uninst.add_argument("--dry-run", action="store_true")
+    p_req = add_command(
+        sub, "request-permission", "Ask macOS to register the recorder for Screen Recording.",
+        "Print the grant state as JSON. Only the user can grant consent. Exit 15 means approval is still "
+        "needed. Run doctor after approval to verify live capture.",
+        example="--no-open-settings",
+    )
+    p_req.add_argument("--recorder-app", default=None, help=recorder_help)
+    p_req.add_argument("--no-open-settings", action="store_true", help="Skip opening System Settings if the request is denied.")
 
-    p_upd = sub.add_parser("check-update", help="Non-blocking check for newer AutoRefineMacRecorder releases.")
-    p_upd.add_argument("--recorder-app", default=None)
-    p_upd.add_argument("--timeout-sec", type=float, default=3.0)
-
-    p_compat = sub.add_parser("check-probe-compat", help="Check clang, SIP, and Hardened Runtime compatibility.")
-    p_compat.add_argument("--target-app", default=None)
-
-    p_req = sub.add_parser("request-permission", help="Register AutoRefineMacRecorder.app in Screen Recording.")
-    p_req.add_argument("--recorder-app", default=None)
-    p_req.add_argument("--no-open-settings", action="store_true")
-
-    p_env = sub.add_parser("env-config", help="Read or write machine-local macOS execution topology.")
-    p_env.add_argument("--config", default=None)
-    p_env.add_argument("--show", action="store_true")
-    p_env.add_argument("--mode", choices=["local", "isolated-vm", "physical-mac"], default=None)
-    p_env.add_argument("--provider", default=None)
-    p_env.add_argument("--target", default=None)
-    p_env.add_argument("--os-version", default=None)
-    p_env.add_argument("--doctor-status", default=None)
+    p_env = add_command(
+        sub, "env-config", "Read or update the machine-local macOS execution settings.",
+        "Print JSON without writing when no update options are given. Updates are keyed by mode, provider, "
+        "target and OS version. Setting --mode replaces those target details.",
+        example="--show",
+    )
+    p_env.add_argument("--config", default=None, help=config_help)
+    p_env.add_argument("--show", action="store_true", help="Display the saved preferences. Use alone for a read-only check.")
+    p_env.add_argument("--mode", choices=["local", "isolated-vm", "physical-mac"], default=None,
+                       help="Select the execution environment. Supply its provider, target and OS version together.")
+    p_env.add_argument("--provider", default=None, help="Name the VM or host provider.")
+    p_env.add_argument("--target", default=None, help="Identify the VM or physical host.")
+    p_env.add_argument("--os-version", default=None, help="Record the target macOS version.")
+    p_env.add_argument("--doctor-status", default=None, help="Save the latest doctor result for this target.")
     p_env_decline = p_env.add_mutually_exclusive_group()
-    p_env_decline.add_argument("--decline-vm", action="store_true")
-    p_env_decline.add_argument("--clear-vm-decline", action="store_true")
+    p_env_decline.add_argument("--decline-vm", action="store_true", help="Remember that the user declined VM recommendations.")
+    p_env_decline.add_argument("--clear-vm-decline", action="store_true", help="Clear the saved decision about VM recommendations.")
     return parser
 
 
@@ -2588,18 +2644,25 @@ def stage_cli_main(argv: list[str] | None = None) -> int:
     )
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    p_pack = sub.add_parser("pack", help="Pack a repository working tree into a symlink-free .tar.gz archive.")
-    p_pack.add_argument("--repo", required=True, help="Path to target repository working tree.")
-    p_pack.add_argument("--out", required=True, help="Output .tar.gz file path.")
-    p_pack.add_argument(
-        "--include-skill-root",
-        default=None,
-        help="Optional auto-refine skill/core root whose scripts/ and probes/ are bundled under .auto-refine-runtime/.",
+    p_pack = add_command(
+        sub, "pack", "Pack a working tree for a separate capture host.",
+        "Write a symlink-free tar.gz and print the archive path, file count and size as JSON. "
+        "Skip .git, .auto-refine, .auto-refine-runtime, DerivedData, .build and Python caches. "
+        "Invalid paths or archive errors exit 2.",
+        example='--repo "$PWD" --out "$archive" --include-skill-root "$skill_root"',
     )
+    p_pack.add_argument("--repo", required=True, help="Read files from this repository working tree.")
+    p_pack.add_argument("--out", required=True, help="Write or replace this .tar.gz file outside the working tree.")
+    p_pack.add_argument("--include-skill-root", default=None,
+                        help="Bundle scripts/ and probes/ from this skill root under .auto-refine-runtime/.")
 
-    p_unpack = sub.add_parser("unpack", help="Safely validate and unpack a staged .tar.gz archive.")
-    p_unpack.add_argument("--archive", required=True, help="Input .tar.gz archive path.")
-    p_unpack.add_argument("--dest", required=True, help="Destination directory on target host.")
+    p_unpack = add_command(
+        sub, "unpack", "Validate and extract a staged workspace archive.",
+        "Check members before writing. Links and unsafe paths exit 2. Print dest_dir and extracted_count as JSON.",
+        example='--archive "$archive" --dest "$guest_work"',
+    )
+    p_unpack.add_argument("--archive", required=True, help="Read the tar.gz created by capture pack.")
+    p_unpack.add_argument("--dest", required=True, help="Extract here. Existing files at matching paths will be overwritten.")
 
     args = parser.parse_args(argv)
     try:
@@ -2634,7 +2697,9 @@ def cli_main(argv: list[str] | None = None) -> int:
         "  unpack             Safely unpack staged .tar.gz archive\n"
         "  slice              Slice recorded video into fixed-FPS frames and audit_plan.json\n"
         "  check-inputs       Verify recorded input_events.jsonl against probe logs\n"
-        "  check-stale        Verify final video frame freshness against settle screenshot\n"
+        "  check-stale        Verify final video frame freshness against settle screenshot\n\n"
+        "Append --help to a command for examples. Use ios --help or macos --help for platform commands.\n"
+        "Run probe builds from ui-capture for bundled Objective-C sources.\n"
     )
     if not raw or raw[0] in ("-h", "--help"):
         print(help_text)

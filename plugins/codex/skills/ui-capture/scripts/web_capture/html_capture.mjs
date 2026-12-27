@@ -1,23 +1,5 @@
 #!/usr/bin/env node
-/**
- * Config-driven Playwright capture adapter for HTML prototypes, wireframes, and web apps.
- *
- * Resolves `playwright` from the target workspace (`process.cwd()`) or standard Node
- * module paths so the plugin itself stays dependency-free.
- *
- * Modes (`spec.mode` or `--mode`):
- *   - `inventory`: inspect screens, visible interactive controls (`controls_total`,
- *                  `controls_truncated`), copy, and `data-*` native hints.
- *   - `static`:    capture `<scenario_id>.png` and visible `<scenario_id>.txt` per scenario.
- *   - `interaction`: deliver real Playwright pointer/key input, pause finite animations from
- *                    `document.getAnimations()`, step dynamically through each animation's
- *                    full `endTime` on a `1 / fps` grid without artificial duration caps,
- *                    write `before.png`, `t_NNNNms.png`, `settled.png`, `motion.json`, and
- *                    `input_events.jsonl`.
- *
- * Usage:
- *   node html_capture.mjs [--session-dir <session_dir>] --spec <spec.json> --out <out_dir> [--mode static|interaction|inventory]
- */
+/** Playwright capture adapter for HTML prototypes and web apps. */
 
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
@@ -98,6 +80,53 @@ async function launchChromiumBrowser(chromium) {
   }
 }
 
+const USAGE = 'Usage: node html_capture.mjs --spec FILE --out DIR [options]';
+const HELP = `${USAGE}
+
+Capture a page with Playwright and Chromium. Print the result as JSON on
+success (exit 0). Capture and configuration errors exit 1.
+
+Options:
+  --spec FILE        Read a JSON capture spec. FILE and DIR may also be
+                     supplied as the first two positional arguments.
+  --out DIR          Write captures here. Use a dedicated output directory.
+  --mode MODE        Select inventory, static or interaction. Overrides
+                     spec.mode. The default is interaction with a cases array
+                     and static otherwise.
+  --session-dir DIR  Restrict the page to the locked local snapshot from
+                     source/lock_manifest.json. Omit html to use its entry_path.
+  --html PATH        Override spec.html. Resolve relative paths from the spec.
+                     HTTP(S) URLs are allowed only outside locked sessions.
+  --scenario ID      Select a static scenario or match a case ID or scenario
+                     in interaction mode (default: all). Inventory covers all.
+  --max-ms MS        Override input.max_ms for automatic animation sampling.
+                     A positive cap can truncate motion. Omit for full timing.
+  -h, --help         Show this help without opening files or starting a browser.
+
+Spec and outputs:
+  Use html or --html unless the session supplies the page. The viewport
+  object defaults to {"width":1440,"height":900} at device_scale_factor 1.
+  Use window_selector to capture a visible element. Use scenario_selectors
+  for per-scenario overrides in static mode. Each entry in scenarios maps a
+  name to an array of setup steps (click, key, eval or wait_ms) run after
+  init_steps. The page waits initial_wait_ms (default 300) before setup.
+  Use letters, digits, underscores and hyphens for IDs. Start with a letter
+  or digit.
+
+  inventory     Write inventory.json with text, controls and native hints.
+  static        Write <scenario>.png and <scenario>.txt for each scenario.
+  interaction   Give each case an id, optional scenario and inputs array.
+                Give each input an id and a click selector or key. Sample
+                finite animations at input.fps (default 30) or set steps_ms
+                to an array of offsets. Replace PNGs, motion.json and
+                input_events.jsonl in each <case>/<input>/ directory.
+
+Example spec:
+  {"html":"page.html","cases":[{"id":"panel","inputs":[{"id":"open","click":"#open"}]}]}
+
+Example:
+  node html_capture.mjs --spec spec.json --out captures --mode interaction`;
+
 function parseArgs(argv) {
   const out = {
     specPath: null,
@@ -123,7 +152,7 @@ function parseArgs(argv) {
   if (!out.specPath && positional[0]) out.specPath = positional[0];
   if (!out.outDir && positional[1]) out.outDir = positional[1];
   if (!out.specPath || !out.outDir) {
-    throw new Error('Usage: node html_capture.mjs [--session-dir <dir>] --spec <spec.json> --out <out_dir> [--mode static|interaction|inventory]');
+    throw new Error(`${USAGE}\nRun with --help for modes and a sample spec.`);
   }
   return out;
 }
@@ -420,7 +449,12 @@ async function collectPageInventory(page) {
 }
 
 async function main() {
-  const args = parseArgs(process.argv.slice(2));
+  const argv = process.argv.slice(2);
+  if (argv.includes('-h') || argv.includes('--help')) {
+    console.log(HELP);
+    return;
+  }
+  const args = parseArgs(argv);
   const specAbs = path.resolve(args.specPath);
   const specDir = path.dirname(specAbs);
   const spec = JSON.parse(fs.readFileSync(specAbs, 'utf8'));

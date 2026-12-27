@@ -10,7 +10,7 @@ import sys
 from typing import Any
 
 from _autorefine.primitives import (
-    is_real_image_file, load_json, locked_file, parse_json_argument, save_json, sha256_file, split_optional_csv,
+    add_command, is_real_image_file, load_json, locked_file, parse_json_argument, save_json, sha256_file, split_optional_csv,
     utc_now_iso, validate_image_reference, validate_slug,
 )
 
@@ -463,61 +463,81 @@ def _def_cmd_summarize(args: argparse.Namespace) -> int:
 
 
 def build_defects_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="autorefine.py defects", description="Manage standalone defects in <session_dir>/defects.json.")
-    sub = parser.add_subparsers(dest="command", required=True)
+    parser = argparse.ArgumentParser(
+        prog="autorefine.py defects",
+        description="Track defects and their evidence in <session_dir>/defects.json.",
+        epilog="Use COMMAND --help for examples. Invalid inputs exit 2.",
+    )
+    sub = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
 
-    p_init = sub.add_parser("init", help="Initialize <session_dir>/defects.json.")
-    p_init.add_argument("--session-dir", default=".")
-    p_init.add_argument("--defects", default=None)
-    p_init.add_argument("--force-reset", action="store_true")
+    def add_location(p: argparse.ArgumentParser) -> None:
+        p.add_argument("--session-dir", default=".", help="Locate defects.json here (default: current directory).")
+        p.add_argument("--defects", default=None, help="Use this ledger file instead of --session-dir/defects.json.")
+
+    p_init = add_command(
+        sub, "init", "Initialize defects.json and print the JSON ledger and path.",
+        "Preserve existing defects unless explicitly reset.", example='--session-dir "$session_dir"',
+    )
+    add_location(p_init)
+    p_init.add_argument("--force-reset", action="store_true", help="Discard all existing defects and create an empty ledger.")
     p_init.set_defaults(func=_def_cmd_init)
 
-    p_rec = sub.add_parser("record", help="Create or update a defect with before/after evidence.")
-    p_rec.add_argument("--session-dir", default=".")
-    p_rec.add_argument("--defects", default=None)
-    p_rec.add_argument("--defect-id", required=True)
-    p_rec.add_argument("--title", default=None)
-    p_rec.add_argument("--category", default=None, choices=list(VALID_DEFECT_CATEGORIES))
-    p_rec.add_argument("--severity", default=None, choices=list(VALID_DEFECT_SEVERITIES))
-    p_rec.add_argument("--status", default=None, choices=list(VALID_DEFECT_STATUSES))
-    p_rec.add_argument("--node-ids", default=None, help="Comma-separated state node IDs.")
-    p_rec.add_argument("--edge-ids", default=None, help="Comma-separated edge IDs.")
-    p_rec.add_argument("--behavior-ids", default=None, help="Comma-separated behavior IDs.")
-    p_rec.add_argument("--source-frame", default=None)
-    p_rec.add_argument("--source-note", default=None)
-    p_rec.add_argument("--before-frame", default=None)
-    p_rec.add_argument("--before-video", default=None)
-    p_rec.add_argument("--before-start", type=float, default=None)
-    p_rec.add_argument("--before-end", type=float, default=None)
-    p_rec.add_argument("--before-run", default=None)
-    p_rec.add_argument("--before-note", default=None)
-    p_rec.add_argument("--before-annotations-json", default=None)
-    p_rec.add_argument("--after-frame", default=None)
-    p_rec.add_argument("--after-video", default=None)
-    p_rec.add_argument("--after-start", type=float, default=None)
-    p_rec.add_argument("--after-end", type=float, default=None)
-    p_rec.add_argument("--after-run", default=None)
-    p_rec.add_argument("--after-note", default=None)
-    p_rec.add_argument("--after-annotations-json", default=None)
-    p_rec.add_argument("--annotations-json", default=None)
-    p_rec.add_argument("--what-changed", action="append", default=None)
-    p_rec.add_argument("--what-changed-json", default=None)
-    p_rec.add_argument("--fix-summary", default=None)
-    p_rec.add_argument("--changed-files", default=None)
-    p_rec.add_argument("--round-id", default=None)
-    p_rec.add_argument("--wave", type=int, default=None)
-    p_rec.add_argument("--overwrite-before", action="store_true")
+    p_rec = add_command(
+        sub, "record", "Create or update a defect and print the saved JSON entry.",
+        "New entries require --title. Reuse the ID after verification. A fixed defect requires "
+        "--after-frame or --after-video evidence. Invalid transitions exit 2. Use session-relative "
+        "media paths. Supply annotations inline or as a JSON file containing an array of boxes "
+        "with x, y, w and h in [0, 1] and an optional label.",
+        example='--session-dir "$session_dir" --defect-id clipping --title "Toolbar clips" --round-id r1 --wave 1 --edge-ids e0 '
+                '--before-frame run-1/inbox.png --before-annotations-json \'[{"x":0.6,"y":0,"w":0.4,"h":0.1}]\'',
+    )
+    add_location(p_rec)
+    p_rec.add_argument("--defect-id", required=True, help="Use a stable lowercase slug, such as toolbar_clip.")
+    p_rec.add_argument("--title", default=None, help="Describe the visible issue. Required on creation.")
+    p_rec.add_argument("--category", default=None, choices=list(VALID_DEFECT_CATEGORIES),
+                       help="Classify the evidence as a still image or a transition (default: static).")
+    p_rec.add_argument("--severity", default=None, choices=list(VALID_DEFECT_SEVERITIES),
+                       help="Set the impact on users (default: medium).")
+    p_rec.add_argument("--status", default=None, choices=list(VALID_DEFECT_STATUSES),
+                       help="Track the issue from open (default) to fixed or deferred.")
+    for kind in ("node", "edge", "behavior"):
+        p_rec.add_argument(f"--{kind}-ids", default=None, help=f"List affected {kind} IDs, separated by commas.")
+    p_rec.add_argument("--source-frame", default=None, help="Attach a prototype image for a three-way comparison.")
+    p_rec.add_argument("--source-note", default=None, help="Describe the expected appearance in the prototype.")
+    for side in ("before", "after"):
+        p_rec.add_argument(f"--{side}-frame", default=None, help=f"Attach the still image {side} the fix.")
+        p_rec.add_argument(f"--{side}-video", default=None, help=f"Attach the motion recording {side} the fix.")
+        p_rec.add_argument(f"--{side}-start", type=float, default=None, help="Start the clip at this offset in seconds.")
+        p_rec.add_argument(f"--{side}-end", type=float, default=None, help="End the clip at this offset in seconds.")
+        p_rec.add_argument(f"--{side}-run", default=None, help="Identify the run-N directory for this evidence.")
+        p_rec.add_argument(f"--{side}-note", default=None, help=f"Describe what is visible {side} the fix.")
+        p_rec.add_argument(f"--{side}-annotations-json", default=None, help=f"Replace the {side} image's annotation boxes.")
+    p_rec.add_argument("--annotations-json", default=None, help="Replace shared boxes. Set side to before, after or both (default).")
+    p_rec.add_argument("--what-changed", action="append", default=None,
+                       help="Describe one visible change in a sentence. Repeat for up to three report bullets.")
+    p_rec.add_argument("--what-changed-json", default=None, help="Supply a JSON string array or file before any --what-changed entries.")
+    p_rec.add_argument("--fix-summary", default=None, help="Explain how the issue was fixed.")
+    p_rec.add_argument("--changed-files", default=None, help="List modified paths, separated by commas.")
+    p_rec.add_argument("--round-id", default=None, help="Link the round that exposed the issue.")
+    p_rec.add_argument("--wave", type=int, default=None, help="Record the wave number.")
+    p_rec.add_argument("--overwrite-before", action="store_true",
+                       help="Replace previously saved before media, timing, run or notes. The default fills gaps only.")
     p_rec.set_defaults(func=_def_cmd_record)
 
-    p_list = sub.add_parser("list", help="List tracked defects.")
-    p_list.add_argument("--session-dir", default=".")
-    p_list.add_argument("--defects", default=None)
-    p_list.add_argument("--status", default=None, choices=list(VALID_DEFECT_STATUSES))
+    p_list = add_command(
+        sub, "list", "Print matching defects and their count as JSON.",
+        example='--session-dir "$session_dir" --status open',
+    )
+    add_location(p_list)
+    p_list.add_argument("--status", default=None, choices=list(VALID_DEFECT_STATUSES),
+                        help="Return only this status. Defaults to all defects.")
     p_list.set_defaults(func=_def_cmd_list)
 
-    p_sum = sub.add_parser("summarize", help="Summarize defect counts and open items.")
-    p_sum.add_argument("--session-dir", default=".")
-    p_sum.add_argument("--defects", default=None)
+    p_sum = add_command(
+        sub, "summarize", "Print JSON counts by status and category with the remaining open items.",
+        example='--session-dir "$session_dir"',
+    )
+    add_location(p_sum)
     p_sum.set_defaults(func=_def_cmd_summarize)
 
     return parser

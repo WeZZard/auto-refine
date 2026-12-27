@@ -1268,13 +1268,19 @@ def cli_main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     if raw_argv[:1] in (["_worker"], ["_runner"]):
         return WorkQueueRunner.main(raw_argv)
+    from _autorefine.primitives import add_command
+
     own, command = _cli_split_command(raw_argv)
 
     parser = argparse.ArgumentParser(
         prog="autorefine.py work-queue",
-        description="auto-refine single-slot FIFO work queues (test and per-target merge).",
+        description="Serialize local tests or merges in submission order. Each repository and target branch "
+                    "has its own merge queue. Queues live under ~/Library/Application Support/AutoRefine/queues "
+                    "on macOS or $XDG_STATE_HOME/auto-refine/queues on Linux (default state home: ~/.local/state). "
+                    f"Set {ENV_ROOT} to override the queue directory.",
+        epilog="Run a subcommand with --help for examples. Queue usage errors exit 2.",
     )
-    sub = parser.add_subparsers(dest="cmd", required=True)
+    sub = parser.add_subparsers(dest="cmd", required=True, metavar="COMMAND")
 
     def add_target(p: argparse.ArgumentParser) -> None:
         p.add_argument(
@@ -1284,31 +1290,69 @@ def cli_main(argv: list[str] | None = None) -> int:
             help="Use the merge queue of this repository and branch instead of the test queue.",
         )
 
-    for cmd_name in ("submit", "run"):
-        p = sub.add_parser(cmd_name)
+    results = (
+        f"Returns the command's exit code, {EXIT_TIMEOUT} on execution timeout, "
+        f"{EXIT_CANCELLED} on cancellation or {EXIT_ABANDONED} if the worker abandoned the item."
+    )
+    item_help = "Use the id from submit, such as test.1."
+    command_usage = "%(prog)s [options] -- <command> [args ...]"
+    submit_parser = add_command(
+        sub, "submit", "Enqueue a command and immediately print its JSON record.",
+        "Pass the returned id to wait, status or cancel. Submitting inside the same queue exits 2. "
+        "Use run for nested work.",
+        usage=command_usage, example='--label "full tests" -- python3 -m unittest discover',
+    )
+    run_parser = add_command(
+        sub, "run", "Enqueue a command and stream its output until it finishes.",
+        f"Nested work in the same queue runs inline. {results}",
+        usage=command_usage, example='--merge-target "$repo" "$branch" -- git -C "$repo" merge --ff-only "$session_branch"',
+    )
+    for p in (submit_parser, run_parser):
         add_target(p)
-        p.add_argument("--cwd", default=None)
+        p.add_argument("--cwd", default=None, help="Run in this directory. Defaults to the current directory.")
         p.add_argument(
             "--timeout",
             type=float,
             default=None,
-            help="Time limit for the command in seconds (0 disables). Default: 3600 test, 1800 merge.",
+            help=f"Limit execution to this many seconds. Defaults to {DEFAULT_TIMEOUTS['test']:g} for tests "
+                 f"and {DEFAULT_TIMEOUTS['merge']:g} for merges. Use 0 to disable the limit.",
         )
-        p.add_argument("--label", default=None)
-    p = sub.add_parser("wait")
-    p.add_argument("id")
-    p.add_argument("--timeout", type=float, default=None, help="Stop waiting after this many seconds (exit 75).")
-    p.add_argument("--no-log", action="store_true", help="Do not stream the item's output.")
-    p = sub.add_parser("status")
-    p.add_argument("id", nargs="?")
+        p.add_argument("--label", default=None, help="Name the item in status output. Defaults to the executable name.")
+    p = add_command(
+        sub, "wait", "Stream the item log and wait for completion.",
+        f"{results} Exit {EXIT_WAIT_TIMEOUT} leaves the item queued or running. Repeat wait with the same id to check again.",
+        example="test.1 --timeout 60",
+    )
+    p.add_argument("id", help=item_help)
+    p.add_argument("--timeout", type=float, default=None, help="Limit this wait in seconds. Zero or omission waits indefinitely.")
+    p.add_argument("--no-log", action="store_true", help="Suppress the item's output.")
+    p = add_command(
+        sub, "status", "Print one item or a queue snapshot as JSON.",
+        "The default queue is test. Position 0 means running and 1 means next in line.",
+        example="--all",
+    )
+    p.add_argument("id", nargs="?", help=f"{item_help} This overrides queue selection.")
     add_target(p)
     p.add_argument("--all", action="store_true", help="Show every queue under the queue root.")
-    p = sub.add_parser("prune", help="Recover stranded items when no worker is alive and delete expired terminal items.")
+    p = add_command(
+        sub, "prune", "Recover stranded work and delete expired items and their logs.",
+        f"Recover running items only when no worker holds the lease. Remove completed items older than "
+        f"{RETENTION_SEC / 3600:g} hours and print the remaining queues as JSON. Defaults to the test queue.",
+        example="",
+    )
     add_target(p)
     p.add_argument("--all", action="store_true", help="Prune every queue under the queue root.")
-    p = sub.add_parser("cancel")
-    p.add_argument("id")
-    sub.add_parser("host-id", help="Print the canonical hardware host identifier as JSON without touching queues.")
+    p = add_command(
+        sub, "cancel", "Request cancellation of a queued or running command.",
+        f"Print the updated item as JSON. Use wait to confirm termination. Cancelled items exit {EXIT_CANCELLED}.",
+        example="test.1",
+    )
+    p.add_argument("id", help=item_help)
+    add_command(
+        sub, "host-id", "Print the host identifier and platform as JSON without touching queues.",
+        "Compare host_id on the controller and worker before offloading tests.",
+        example="",
+    )
 
     args = parser.parse_args(own)
     try:

@@ -1,134 +1,23 @@
-# Prototype-to-Product Sync & Behavior-Driven Refinement
+# Studying and synchronizing a prototype
 
-Internally, every `auto-refine` session follows one general model with two input categories (**prototype** or **product**) and two jobs:
+## Decide what to preserve
 
-1. **Synchronize a prototype to a product** (creating the product from scratch if it does not exist yet).
-2. **Keep refining a product** (`source: {"kind": "product", "self_reference": true}`).
+- Work from the locked snapshot and its local assets throughout the session. If the source selection changes, lock it again before studying it. Use named visual references as supporting material.
+- Resolve conflicting evidence in this order. Start with observed prototype behavior, then the user's exact instructions, then observed environment controls and data flow. Use stories or documentation only as supplementary context.
+- For an incremental sync, compare changed prototype paths, watched product paths and the target OS version against the committed baseline. Include carried `pending_items`. Preserve intentional product-only changes in `divergences` and suggest corresponding prototype improvements.
+- Keep the exploration map and raw evidence local to this session. The committed per-target baseline carries the source and destination revisions, recorded differences and unfinished work between sessions.
 
----
+## Observe the running prototype
 
-## 1. Natural-Language Intake & Internal Brief (`brief.json`)
+Operate the locked source with real input. Write the following artifacts under the session's `source/` directory. Omit the schema, datasets and flow only when there is no domain mock data.
 
-- **Speak in the user's words, never internal jargon.** Users say things like *"I have a prototype. Build a macOS app from it"*, *"I edited the prototype. Bring the app up to date"*, or *"Keep refining this app."* Never expose raw internal JSON field names (`source`, `destination`, `self_reference`) in conversation or reports.
-- **Two clean schemas, zero tech or runtime enums:**
-  - **Prototype (`source` in Job 1):** `{"kind": "prototype", "paths": ["/abs/path/..."]}` (no `name`, no `runtime`, no `platform`).
-  - **Product (`destination` in Job 1 & 2):** `{"kind": "product", "name": "...", "project_path": "...", "target": "...", "platform": "...", "version": "..."}` (`version` optional; UI technology comes from the user's project codebase or verbatim `instructions`).
-  - **Self-reference shortcut (Job 2):** `{"kind": "product", "self_reference": true}` points straight to `destination`.
-- **Driver selection via natural-language understanding:** Choose between the three supported drivers — **Web (`playwright`)**, **macOS (`cua-driver`)**, and **iOS/iPadOS (`ios-simulator`)** — from `source.paths`, `source.kind`, and `destination.platform`. Ask once only when multiple targets in a workspace make the product ambiguous or when a stop boundary is missing.
-- **Verbatim instructions & named references:** Store every user quote word for word in `instructions[]` (`--instruction "<exact quote>"`), never paraphrased. Record third-party visual references mentioned by name in `named_references[]` (never as `source`).
+1. **Environment controls.** In `environment.json`, record each control's ID, kind (switch, slider, option or parameter), allowed values or range, and default. Include applicable platform controls such as appearance, window size, orientation, Dynamic Type, Reduce Motion, locale and connectivity. Test defaults, then boundaries, then pairs of controls that interact.
+2. **Data schema.** Inspect fixtures, store defaults, preview data and mock handlers. Describe domain entities and persistent workspace state in `data_schema.json` using JSON Schema Draft 2020-12. Cover required and nullable fields, enums, bounds and reusable `$defs`. Exclude transient hover, popover and animation state.
+3. **Datasets.** Save one compact `datasets/<id>.json` per distinct layout or behavior. Cover empty, standard, dense, long or right-to-left copy, missing optional fields, errors and pending loads. Validate each dataset against the schema. Use a seed preset for large stores.
+4. **Data flow.** In `data_flow.json`, describe each `trigger`, `reads`, `writes` and visible effect (`drives_ui`). Use `dataset_load`, `user:<action>`, `env.<control>` or `async:<event>` for the trigger and JSON Pointers for the data involved. Verify loading, editing, environment changes and recovery by operating the prototype. Pure styling changes belong with screen behaviors.
+5. **Screen behaviors.** For each in-scope transition, record one observable expectation per Given / When / Then statement. Cover presence, placement, motion, copy and state. Use the language of the interface and attach ordered source images. Keep implementation details and selectors out of the observation.
+6. **Interactive opportunities.** Apply the discovery checklist in the main skill to the prototype too. Include controls hidden behind focus, keyboard shortcuts, changes of environment and dataset switches. Record each mid-flow change on its own edge.
 
-```bash
-python3 "$SKILL_SCRIPTS/autorefine.py" session init-brief \
-  --session-dir "$session_dir" \
-  --source-kind prototype \
-  --source-path "artifacts/design/studio.html" \
-  --source-path "artifacts/design/mock.json" \
-  --instruction "Build a macOS 27 AppKit app from this prototype." \
-  --destination-name "Computer" \
-  --project-path "/abs/path/to/repo" \
-  --destination-target "ComputerMac" \
-  --destination-platform "macOS" \
-  --destination-version "27"
-```
+## Build or update the product
 
----
-
-## 2. Locking Source, Per-Target Baselines & Run Index (`manifest.json`)
-
-- **Lock source paths immediately:** `autorefine.py session lock-source --session-dir "$session_dir"` copies all `source.paths` (plus local relative HTML/CSS assets) into a content-addressed immutable snapshot directory `<session_dir>/source/snapshots/<sha256[:16]>/`, publishes `<session_dir>/source/lock_manifest.json` (pure JSON pointer, zero symlinks), and synchronizes `brief.json` under the source-lock mutex. Identical-digest re-locks verify the existing snapshot's on-disk tree hash and rebuild it if missing or damaged, while manifest write failures leave the previous snapshot intact. All prototype inspection and capture during the session MUST read from the locked snapshot.
-- **Per-target committed baseline (`<product_root>/.auto-refine/baselines/<target>-<platform>.json`):**
-  - Ephemeral per-run files under `.auto-refine/runs/<session_id>/` stay gitignored and are indexed by `<session_dir>/manifest.json` (`brief`, `state`, `source_lock`, `environment`, `data_schema`, `datasets`, `data_flow`, `exploration_map`, `defects`, `capture_runs`, `report`, plus `baseline_ref`).
-  - Committed per-target baselines store clustered Git `source.repos[]` (`remote`, `commit`, `dirty`, `paths`, per-file SHA-256 `files`) + `standalone_files`, destination `commit` + `watch_paths`, `completed`, `pending_items`, and product-only `divergences[]`.
-  - Check incremental build scope at session start via `autorefine.py session diff-baseline --session-dir "$session_dir"`, which runs path-scoped `git diff <commit> -- <paths>` on both prototype repos and destination `watch_paths`, plus carried `pending_items` and OS version changes.
-  - Record intentional product-only fixes that differ from the prototype in the committed baseline via `autorefine.py session record-divergence --baseline <baseline.json> ...` so future syncs preserve them and surface back-port suggestions.
-- **Truth precedence:** (1) Observed live prototype behavior, (2) verbatim user instructions, (3) observed environment controls and data flow, (4) optional user stories or docs (supplementary context only — never required, and live observed behavior always wins on conflict).
-
----
-
-## 3. Official Versioned Platform Guidelines & Capability Gate
-
-1. Search the platform vendor's official documentation for the exact `(platform, version)` target (reusing matching cached pages under `.auto-refine/guidelines/<platform>-<version>/`) and save retrieved pages via `autorefine.py session save-guideline`.
-2. Verify capture readiness via `autorefine.py session check-capabilities --session-dir "$session_dir"` (passing `--source-driver` / `--destination-driver` when NLU selects a non-obvious driver). **Fail closed** if any required driver or recorder is unavailable.
-
----
-
-## 4. Prototype Study & Identification Criteria
-
-Operate the locked prototype directly and write four focused JSON files under `<session_dir>/source/` (auto-indexed by `manifest.json`; omit `data_schema.json`, `datasets/`, and `data_flow.json` only when the prototype has no domain mock data).
-
-### 4.1 Identifying Environment Controls (`source/environment.json`)
-
-- Identify controls that change surrounding context rather than user domain data—such as appearance, window size, orientation, dynamic type, reduced motion, locale, network state, simulated clock, user role, or prototype debug toggles.
-- Use standard keys (`device`, `appearance`, `window_size`, `orientation`, `dynamic_type`, `reduce_motion`, `locale`, `network`) and add prototype-specific controls alongside them.
-- Record each control's `id`, `kind` (`switch`, `slider`, `option`, `parameter`), allowed values or range, and default.
-- Test the default state first, sweep each control's boundary values, and test pairwise combinations only where controls interact.
-
-### 4.2 Identifying Data Schema (`source/data_schema.json`)
-
-- Inspect all mock data in the locked source (inline fixtures, JSON files, store defaults, preview data, and mock handlers).
-- Include domain entities and workspace state; exclude transient UI state such as hover, open popovers, or animation progress.
-- Write a standard JSON Schema (Draft 2020-12) covering required fields, nullable fields, enums, bounds, and reusable `$defs` entities.
-
-### 4.3 Identifying Datasets (`source/datasets/<id>.json`)
-
-- Create one compact dataset per state that changes visible layout or behavior: `empty`, `standard`, `dense`, `edge_copy` (long text, missing optional fields, RTL), and `error_or_pending`.
-- Validate every dataset against `data_schema.json`. For large product databases, store a compact seed preset instead of raw rows.
-- In the destination product, look for an existing mock-data loader (launch flags, environment variables, debug menus, or preview fixtures) before adding a new debug hook.
-
-### 4.4 Identifying Data Flow (`source/data_flow.json`)
-
-- Record each flow as `trigger` (`dataset_load`, `user:<action>`, `env.<control>`, or `async:<event>`), `reads` and `writes` (JSON Pointers into `data_schema.json`), and `drives_ui` (the visible UI effect).
-- Verify each flow by operating the running prototype across environments and datasets, not by reading code alone.
-- Cover initial load, user edits, environment-dependent behavior (such as offline queueing), and loading or error recovery; skip pure styling transitions.
-
-### 4.5 Identifying Screen Behaviors (`exploration_map.json` Edge Behaviors)
-
-- Write each behavior as an atomic `Given / When / Then` statement in plain user-visible language across five aspects: Presence, Placement, Motion, Copy, and State (never DOM tags, CSS selectors, or code symbols).
-- Attach each behavior directly onto its owning edge in `exploration_map.json` (`edge.behaviors[]`); the enclosing edge and its connected state nodes automatically supply its `environment` and `dataset_id`.
-- Record mid-flow environment and dataset changes (window resize, appearance toggle, rotation, dataset swap) the same way as clicks and keys.
-- Record everything observed in the live source without pre-filtering shortcuts; observed behavior overrides stale docs or user stories.
-- On incremental sync runs, record only the behaviors inside this run's incremental scope (plus carried `pending_items`); `exploration_map.json` stays ephemeral and is never committed to Git.
-
-```bash
-python3 "$SKILL_SCRIPTS/autorefine.py" exploration-map upsert-behavior \
-  --session-dir "$session_dir" \
-  --behavior-id "device_panel_open" \
-  --edge-id "e1" \
-  --title "Opening a device's details panel" \
-  --given "The workspace is online with standard_devices loaded." \
-  --when "You click the MacBook-Air device." \
-  --then-source "A details panel slides in from the right edge and fades in smoothly while the canvas stays still." \
-  --source-frames "$session_dir/source/captures/e1/before.png,$session_dir/source/captures/e1/settled.png" \
-  --motion-summary "slide 280 ms, fade 200 ms"
-```
-
----
-
-## 5. Building or Loading Mock Data in the Destination Product
-
-1. Assemble the builder brief from `brief.json`, `source/{environment.json,data_schema.json,datasets/,data_flow.json}`, `exploration_map.json`, cached official vendor guidelines, named references, and committed baseline `divergences[]`.
-2. If the destination product already exists, inspect it first for an existing mock-data loader (launch flags, environment variables, debug menu, seed script, or preview store) and reuse it directly before introducing `#if DEBUG` hooks.
-3. If no product exists yet, create the project matching the user's repository conventions or verbatim instructions, build every screen and interaction, wire lightweight `#if DEBUG` dataset and environment hooks mirroring `environment.json` and `datasets/`, smoke-verify launches, and enter the wave loop.
-
----
-
-## 6. Paired Capture, Blind `behavior-observer` & Two-Judge `behavior-judge` Comparison
-
-In Job 1 sessions (`source.kind == "prototype"`):
-
-1. Capture the destination product via `ui-capture` using real user input, and attach captures to the matching edges in `exploration_map.json` (`record-capture`).
-2. Prepare blind observer and gated two-judge jobs grouped by `edge_id`:
-
-   ```bash
-   python3 "$SKILL_SCRIPTS/autorefine.py" audit prepare \
-     --session-dir "$session_dir" \
-     --source-captures "$session_dir/source/captures" \
-     --app-run-dir "$run_dir"
-   ```
-
-3. Dispatch the blind `behavior-observer` subagent using the opaque `observe_app_prompt` path from `pair_audit_plan.json` (seeing ONLY `app_*` frames and opaque `obs_NN` trigger tokens) and record its plain-language observation via `autorefine.py exploration-map record-app-observation` (recording a changed observation atomically resets any prior verdict and `review_state` to `pending`). Re-run `autorefine.py audit prepare` to emit the gated `judge_1_prompt.md`, `judge_2_prompt.md`, and per-behavior `evidence_revisions`.
-4. Dispatch two independent read-only `behavior-judge` subagents (reading 1 PNG per turn and echoing each behavior's exact `evidence_revision` in their verdict JSON) and reconcile via `autorefine.py audit reconcile --judge1-json ... --judge2-json ...` (or `--evidence-revision <rev>` with scalar `--judgeN-verdict` flags). Reconciliation runs inside one `ExplorationMap` single-file transaction on `exploration_map.json`, validates map containment within the session root before mutating anything, and strictly enforces matching `evidence_revision` on every judge verdict:
-   - Unanimous `implemented` or `missing` commits the verdict and atomically refreshes the enclosing edge status in `exploration_map.json`.
-   - `capture_mismatch` (`exit 14`) reopens the behavior as `pending` for re-capture instead of recording a false `missing` defect.
-   - Disagreement (`exit 11`) transitions the behavior to `under_review` and emits `judge_tiebreaker_prompt.md` for at most one fresh blind tiebreaker judge.
-5. Record every `missing` behavior or visual issue in `<session_dir>/defects.json` via `autorefine.py defects record`, fix, re-capture, and re-verify until passing.
+Use the brief, observed behaviors, data artifacts, versioned guidelines, named references and preserved divergences together. Check for existing launch arguments, seed scripts, debug menus, preview stores or mock loaders before adding debug-only hooks. When starting from scratch, follow the repository conventions and the user's instructions. Verify launch with the relevant datasets and environments before comparing the two products.

@@ -31,6 +31,7 @@ from functools import cached_property
 from typing import Any
 
 from _autorefine.primitives import (
+    add_command,
     assert_within_real_root,
     atomic_write_bytes,
     atomic_write_text,
@@ -2610,7 +2611,15 @@ def finalize_session(state_path: str, *, now: str | None, serve: bool, host: str
 def build_cli_main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="autorefine.py report build",
-        description="Build 100% offline Before/After comparison HTML and Markdown report."
+        description=(
+            "Publish an offline HTML comparison and Markdown summary from the session map,\n"
+            "defects and captured media. Write report/generations/<id>/ before switching\n"
+            "report/current.json atomically and refreshing the index.html redirect.\n"
+            "The JSON result includes index_html, summary_md, media_dir and stats.\n"
+            "Invalid inputs or a failed build exit 2."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog='Example:\n  python3 %(prog)s --session-dir "$session_dir"',
     )
     parser.add_argument("--session-dir", required=True, help="Session directory containing exploration_map.json.")
     parser.add_argument("--map", default=None, help="Optional override path to exploration_map.json.")
@@ -2618,7 +2627,7 @@ def build_cli_main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--latest-pointer",
         default=None,
-        help="Optional HTML redirect path (e.g. .auto-refine/latest-report.html).",
+        help="Override the latest-report.html redirect above the runs directory.",
     )
     parser.add_argument(
         "--no-video-stitch",
@@ -2652,17 +2661,30 @@ def _build_serve_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="autorefine.py report", description="Auto-refine per-project streaming report server")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    for name in ("ensure", "serve", "status", "stop"):
-        p = sub.add_parser(name)
-        p.add_argument("--runs-root", required=True, help="Directory containing <session_id>/report/ bundles")
-        p.add_argument("--state-file", default=None, help="Override path to server.json")
+    for name, summary, details, options in (
+        ("ensure", "Start or reuse the background report hub.",
+         "Print the hub and session URLs. Use --json to check whether a server was reused.",
+         '--session "$session_id" --json'),
+        ("serve", "Serve reports in the foreground with HTTP byte ranges.",
+         "Write the PID and port to server.json. Stop with Ctrl+C or report stop.",
+         "--host 127.0.0.1"),
+        ("status", "Check the report hub without starting it.",
+         "Read running in the JSON response. A stopped server also exits 0.", "--json"),
+        ("stop", "Stop the verified report hub for this project.",
+         "Read stopped and reason in the JSON response. An absent server also exits 0.", "--json"),
+    ):
+        p = add_command(sub, name, summary, details, example=f"--runs-root .auto-refine/runs {options}")
+        p.add_argument("--runs-root", required=True, help="Use the directory containing <session_id>/report/ bundles.")
+        p.add_argument("--state-file", default=None, help="Override server.json in the parent of --runs-root.")
         if name in ("ensure", "serve"):
-            p.add_argument("--host", default=DEFAULT_HOST, help="Bind host (default: 0.0.0.0)")
-            p.add_argument("--port", type=int, default=None, help="Bind port (default: deterministic per project)")
+            p.add_argument("--host", default=DEFAULT_HOST,
+                           help="Bind a new server to this address (default: %(default)s, all interfaces). Use 127.0.0.1 for local access.")
+            p.add_argument("--port", type=int, default=None,
+                           help="Set the listening port. Omit for the project default or use 0 for an available port.")
         if name in ("ensure", "status"):
-            p.add_argument("--session", default=None, help="Highlight direct URL for this session ID")
+            p.add_argument("--session", default=None, help="Include a direct URL for this session ID in the JSON output.")
         if name in ("ensure", "status", "stop"):
-            p.add_argument("--json", action="store_true", help="Emit JSON output")
+            p.add_argument("--json", action="store_true", help="Print machine-readable JSON instead of a text summary.")
     return parser
 
 
@@ -2722,7 +2744,8 @@ def cli_main(argv: list[str] | None = None) -> int:
         "  ensure  Start or reuse the background HTTP Range report hub\n"
         "  serve   Run the foreground HTTP Range report hub\n"
         "  status  Show report hub status\n"
-        "  stop    Stop the running report hub\n"
+        "  stop    Stop the running report hub\n\n"
+        "Use python3 autorefine.py report <command> --help for options and examples.\n"
     )
     if not raw or raw[0] in ("-h", "--help"):
         print(help_text)

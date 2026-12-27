@@ -17,7 +17,7 @@ from urllib.parse import unquote, urlparse, urlsplit
 from zoneinfo import ZoneInfo
 
 from _autorefine.primitives import (
-    allocate_session_and_run, assert_within_real_root, atomic_write_bytes, compute_tree_manifest,
+    add_command, allocate_session_and_run, assert_within_real_root, atomic_write_bytes, compute_tree_manifest,
     ensure_auto_refine_gitignore, format_session_id, load_json, locked_file, locked_files, nearest_existing_dir,
     parse_clock_or_iso, reserve_new_session_dir, resolve_now, save_json,
     sha256_bytes, sha256_file, slugify, utc_now_iso,
@@ -2641,128 +2641,194 @@ def cmd_extend(args: argparse.Namespace) -> int:
     return 0
 
 
-def build_controller_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="autorefine.py session", description="Project config, stop-condition, and checkpoint controller for auto-refine.")
-    sub = parser.add_subparsers(dest="command", required=True)
+def _add_state_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--state", "--state-file", dest="state", default=None,
+                        help="Use this state.json file. Overrides --session-dir.")
+    parser.add_argument("--session-dir", default=None,
+                        help="Read or write state.json here. Defaults to the active session.")
+    parser.add_argument("--now", default=None, help="Override the current time with HH:MM or an ISO 8601 timestamp.")
 
-    p_cfg = sub.add_parser("init-config", help="Create and validate .auto-refine/config.json.")
-    p_cfg.add_argument("--config", required=True)
-    p_cfg.add_argument("--app-name", required=True)
-    p_cfg.add_argument("--platform", required=True)
-    p_cfg.add_argument("--target-devices", default="")
-    p_cfg.add_argument("--hig-standard", default="")
-    p_cfg.add_argument("--principle", action="append", default=[])
-    p_cfg.add_argument("--auditor-model", default=None)
-    p_cfg.add_argument("--auditor-reasoning-effort", default=None)
-    p_cfg.add_argument("--record-command", default=None)
-    p_cfg.add_argument("--ui-test-command", required=True)
-    p_cfg.add_argument("--full-test-command", required=True)
-    p_cfg.add_argument("--static-check-command", default=None)
-    p_cfg.add_argument("--deploy-command", default=None)
-    p_cfg.add_argument("--ledger-path", default=None)
-    p_cfg.add_argument("--ledger-target", default=None)
+
+def _add_stop_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--mode", required=True, choices=["rounds", "until", "hybrid"],
+                        help="Choose a round target, a deadline or both. Hybrid requires both options.")
+    parser.add_argument("--rounds", type=int, default=None, help="Set the minimum passing rounds for rounds or hybrid (> 0).")
+    parser.add_argument("--until", default=None,
+                        help="Set the deadline for until or hybrid. Use the next HH:MM in --tz or an ISO 8601 timestamp.")
+    parser.add_argument("--tz", default="UTC", help="Use this IANA time zone for local times (default: %(default)s).")
+    parser.add_argument("--buffer-minutes", type=int, default=20,
+                        help="Reserve this many minutes before the deadline for wrap-up (default: %(default)s, minimum 0).")
+    parser.add_argument("--wave-size", type=int, default=5,
+                        help="Group this many rounds per wave (default: %(default)s, minimum 1).")
+    parser.add_argument("--default-round-sec", type=float, default=180.0,
+                        help="Estimate seconds per round before timing data exists (default: %(default)s, must be positive).")
+
+
+def _add_round_options(parser: argparse.ArgumentParser) -> None:
+    _add_state_options(parser)
+    parser.add_argument("--round-id", required=True, help="Identify the round. Reuse this ID when retrying it.")
+    parser.add_argument("--wave", type=int, default=None, help="Associate this round with a wave number.")
+    parser.add_argument("--edge-id", default=None, help="Link this round to a registered exploration map edge.")
+    parser.add_argument("--run-dir", default=None, help="Identify the run-N directory containing the captured evidence.")
+
+
+_INSTRUCTION_HELP = "Store the user's exact words. Repeat for multiple instructions."
+
+
+def build_controller_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="autorefine.py session",
+        description="Set up a project, track refinement rounds and preserve evidence across sessions.",
+        epilog="Use COMMAND --help for examples. Commands print JSON on success. Invalid arguments exit 2.",
+    )
+    sub = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
+
+    p_cfg = add_command(
+        sub, "init-config", "Create or replace the project configuration.",
+        "Include at least one nonempty --principle. Print the validated JSON and clear pending setup for "
+        "sessions using this file. Invalid configuration exits 1.",
+        usage="%(prog)s --config FILE --app-name NAME --platform PLATFORM\n"
+              "       --principle TEXT --ui-test-command CMD --full-test-command CMD [options]",
+        example='--config .auto-refine/config.json --app-name Notes --platform macos '
+                '--principle "Keep text legible." --ui-test-command "./test-ui" --full-test-command "./test-all"',
+    )
+    p_cfg.add_argument("--config", required=True, help="Write JSON here (usually .auto-refine/config.json).")
+    p_cfg.add_argument("--app-name", required=True, help="Set the product display name.")
+    p_cfg.add_argument("--platform", required=True, help="Name the platform and optionally its UI toolkit.")
+    p_cfg.add_argument("--target-devices", default="", help="List device names or viewports, separated by commas.")
+    p_cfg.add_argument("--hig-standard", default="", help="Name the applicable design standard, such as Apple HIG.")
+    p_cfg.add_argument("--principle", action="append", default=[],
+                       help="Required at least once. Add this invariant to design_principles. Repeat for each principle.")
+    p_cfg.add_argument("--auditor-model", default=None, help="Override the host's visual auditor model.")
+    p_cfg.add_argument("--auditor-reasoning-effort", default=None, help="Override the host's reasoning effort if supported.")
+    p_cfg.add_argument("--record-command", default=None,
+                       help="Store a separate recording command with {{VIDEO_PATH}}. Omit when the UI test records video.")
+    p_cfg.add_argument("--ui-test-command", required=True,
+                       help="Store the command for one scenario. Templates may use {{SCENARIO_ID}} and {{LOG_PATH}}.")
+    p_cfg.add_argument("--full-test-command", required=True, help="Store the regression command to run before each wave commit.")
+    p_cfg.add_argument("--static-check-command", default=None, help="Store the optional lint or invariant check command.")
+    p_cfg.add_argument("--deploy-command", default=None, help="Store the optional deployment command for wrap-up.")
+    p_cfg.add_argument("--ledger-path", default=None, help="Override playtest-ledger.md or the target-specific ledger path.")
+    p_cfg.add_argument("--ledger-target", default=None, help="Select playtest-ledger-<target>.md for parallel targets.")
     p_cfg.set_defaults(func=cmd_init_config)
 
-    p_val = sub.add_parser("validate-config", help="Validate an existing .auto-refine/config.json.")
-    p_val.add_argument("--config", required=True)
+    p_val = add_command(
+        sub, "validate-config", "Check a project configuration without changing it.",
+        f"Required fields are {', '.join(REQUIRED_CONFIG_KEYS)}. Use nonempty strings and a nonempty "
+        "array of strings for design_principles. Optional target_devices is an array of device names. "
+        f"Optional strings are {', '.join(OPTIONAL_STRING_KEYS)}. Use null for unset options. "
+        "See init-config --help for command templates. Print valid and errors as JSON. "
+        "Exit 0 means valid, 1 means schema errors and 2 means missing or malformed JSON.",
+        example="--config .auto-refine/config.json",
+    )
+    p_val.add_argument("--config", required=True, help="Read this existing project JSON file.")
     p_val.set_defaults(func=cmd_validate_config)
 
-    p_init = sub.add_parser("init-state", help="Initialize run controller state.")
-    p_init.add_argument("--state", "--state-file", dest="state", default=None)
-    p_init.add_argument("--session-dir", default=None)
-    p_init.add_argument("--config", default=None)
-    p_init.add_argument("--mode", required=True, choices=["rounds", "until", "hybrid"])
-    p_init.add_argument("--rounds", type=int, default=None)
-    p_init.add_argument("--until", default=None)
-    p_init.add_argument("--tz", default="UTC")
-    p_init.add_argument("--buffer-minutes", type=int, default=20)
-    p_init.add_argument("--wave-size", type=int, default=5)
-    p_init.add_argument("--default-round-sec", type=float, default=180.0)
-    p_init.add_argument("--now", default=None)
+    p_init = add_command(
+        sub, "init-state", "Initialize or replace controller state and mark it active.",
+        "This resets the round and wave history and prints the pacing evaluation as JSON. "
+        "Use bootstrap to allocate a complete new session.",
+        example='--session-dir "$session_dir" --mode until --until 08:00 --tz America/Los_Angeles',
+    )
+    _add_state_options(p_init)
+    p_init.add_argument("--config", default=None, help="Validate and link an existing project configuration.")
+    _add_stop_options(p_init)
     p_init.set_defaults(func=cmd_init)
 
-    p_start = sub.add_parser("start-round", help="Record start timestamp for an in-progress round.")
-    p_start.add_argument("--state", "--state-file", dest="state", default=None)
-    p_start.add_argument("--session-dir", default=None)
-    p_start.add_argument("--round-id", required=True)
-    p_start.add_argument("--wave", type=int, default=None)
-    p_start.add_argument("--edge-id", default=None)
-    p_start.add_argument("--run-dir", default=None)
-    p_start.add_argument("--now", default=None)
+    p_start = add_command(
+        sub, "start-round", "Save the start time of a round in progress.",
+        "Print the active round as JSON. Use the same ID with record-round to measure its duration.",
+        example='--session-dir "$session_dir" --round-id r1 --wave 1 --edge-id e0',
+    )
+    _add_round_options(p_start)
     p_start.set_defaults(func=cmd_start_round)
 
-    p_rec = sub.add_parser("record-round", help="Record a completed round result and duration.")
-    p_rec.add_argument("--state", "--state-file", dest="state", default=None)
-    p_rec.add_argument("--session-dir", default=None)
-    p_rec.add_argument("--round-id", required=True)
-    p_rec.add_argument("--wave", type=int, default=None)
-    p_rec.add_argument("--edge-id", default=None)
-    p_rec.add_argument("--run-dir", default=None)
-    p_rec.add_argument("--defect-ids", default="")
-    p_rec.add_argument("--status", required=True, choices=["pass", "fail", "deferred"])
-    p_rec.add_argument("--duration-sec", type=float, default=None)
-    p_rec.add_argument("--audited-frames", default="")
-    p_rec.add_argument("--validate-audited-frames", action="store_true")
-    p_rec.add_argument("--notes", default="")
-    p_rec.add_argument("--now", default=None)
+    p_rec = add_command(
+        sub, "record-round", "Save a round result and print the updated pacing evaluation as JSON.",
+        "Retries update the same round and accumulate time. An unknown edge or a failed frame check exits 2.",
+        example='--session-dir "$session_dir" --round-id r1 --wave 1 --edge-id e0 --status pass '
+                '--audited-frames run-1/inbox.png --validate-audited-frames',
+    )
+    _add_round_options(p_rec)
+    p_rec.add_argument("--defect-ids", default="", help="List linked defect IDs, separated by commas.")
+    p_rec.add_argument("--status", required=True, choices=["pass", "fail", "deferred"],
+                       help="Record the outcome. Only passing rounds count toward the target.")
+    p_rec.add_argument("--duration-sec", type=float, default=None, help="Override elapsed seconds since start-round.")
+    p_rec.add_argument("--audited-frames", default="", help="List inspected image paths, separated by commas.")
+    p_rec.add_argument("--validate-audited-frames", action="store_true",
+                       help="Check each frame exists relative to the session or current directory before saving.")
+    p_rec.add_argument("--notes", default="", help="Record findings and verification notes.")
     p_rec.set_defaults(func=cmd_record_round)
 
-    p_wave = sub.add_parser("record-wave", help="Record a banked wave commit checkpoint.")
-    p_wave.add_argument("--state", "--state-file", dest="state", default=None)
-    p_wave.add_argument("--session-dir", default=None)
-    p_wave.add_argument("--wave", type=int, required=True)
-    p_wave.add_argument("--commit", required=True)
-    p_wave.add_argument("--rounds", default="")
-    p_wave.add_argument("--notes", default="")
-    p_wave.add_argument("--now", default=None)
+    p_wave = add_command(
+        sub, "record-wave", "Save a wave checkpoint and print the updated JSON pacing evaluation.",
+        "Record an existing commit. Reusing the wave number replaces its checkpoint.",
+        example='--session-dir "$session_dir" --wave 1 --commit "$commit" --rounds r1',
+    )
+    _add_state_options(p_wave)
+    p_wave.add_argument("--wave", type=int, required=True, help="Identify the completed wave by number.")
+    p_wave.add_argument("--commit", required=True, help="Supply the verified Git commit ID.")
+    p_wave.add_argument("--rounds", default="", help="List round IDs in this wave, separated by commas.")
+    p_wave.add_argument("--notes", default="", help="Record regression results or other checkpoint notes.")
     p_wave.set_defaults(func=cmd_record_wave)
 
-    p_chk = sub.add_parser("check", help="Check whether to continue or wrap up (exit 0 or 10).")
-    p_chk.add_argument("--state", "--state-file", dest="state", default=None)
-    p_chk.add_argument("--session-dir", default=None)
-    p_chk.add_argument("--for-wave", action="store_true")
-    p_chk.add_argument("--now", default=None)
+    p_chk = add_command(
+        sub, "check", "Decide whether another round or wave fits the stop policy.",
+        "Read action and recommended_wave_size in the JSON evaluation. Exit 0 means continue. "
+        "Exit 10 means wrap_up even if work remains.",
+        example='--session-dir "$session_dir" --for-wave',
+    )
+    _add_state_options(p_chk)
+    p_chk.add_argument("--for-wave", action="store_true", help="Evaluate a whole wave instead of a single round.")
     p_chk.set_defaults(func=cmd_check)
 
-    p_st = sub.add_parser("status", help="Print full controller state and pacing summary.")
-    p_st.add_argument("--state", "--state-file", dest="state", default=None)
-    p_st.add_argument("--session-dir", default=None)
-    p_st.add_argument("--now", default=None)
+    p_st = add_command(
+        sub, "status", "Print the JSON evaluation, project config, waves and rounds.",
+        "Use this to resume a session. Check the action in evaluation for the stop decision.",
+        example='--session-dir "$session_dir"',
+    )
+    _add_state_options(p_st)
     p_st.set_defaults(func=cmd_status)
 
-    p_boot = sub.add_parser("bootstrap", help="Validate config, allocate run-1/, and initialize state.json.")
-    p_boot.add_argument("--config", default=".auto-refine/config.json")
-    p_boot.add_argument("--allow-pending-config", action="store_true")
-    p_boot.add_argument("--runs-root", default=".auto-refine/runs")
-    p_boot.add_argument("--task", required=True)
-    p_boot.add_argument("--product", default="")
-    p_boot.add_argument("--target", default="")
-    p_boot.add_argument("--project-path", default=None)
-    p_boot.add_argument("--platform", default="")
-    p_boot.add_argument("--device", default="")
-    p_boot.add_argument("--mode", required=True, choices=["rounds", "until", "hybrid"])
-    p_boot.add_argument("--rounds", type=int, default=None)
-    p_boot.add_argument("--until", default=None)
-    p_boot.add_argument("--tz", default="UTC")
-    p_boot.add_argument("--buffer-minutes", type=int, default=20)
-    p_boot.add_argument("--wave-size", type=int, default=5)
-    p_boot.add_argument("--default-round-sec", type=float, default=180.0)
-    p_boot.add_argument("--source-path", action="append", default=[])
-    p_boot.add_argument("--source-kind", default=None)
-    p_boot.add_argument("--instruction", action="append", default=[])
-    p_boot.add_argument("--target-version", default=None)
-    p_boot.add_argument("--now", default=None)
+    p_boot = add_command(
+        sub, "bootstrap", "Create an active session, its brief, map, defect ledger and first run.",
+        "Lock local sources and compare the target baseline. Save session_dir and run_dir from the JSON "
+        "result and review incremental_scope and evaluation before starting.",
+        example='--task sync --product Notes --platform macos --mode rounds --rounds 5 '
+                '--source-path prototype.html --instruction "Build the app from my prototype."',
+    )
+    p_boot.add_argument("--config", default=".auto-refine/config.json", help="Load project settings (default: %(default)s).")
+    p_boot.add_argument("--allow-pending-config", action="store_true",
+                        help="Start without a config if --product and --platform are explicit. Run init-config before rounds.")
+    p_boot.add_argument("--runs-root", default=".auto-refine/runs", help="Create the session under this directory (default: %(default)s).")
+    p_boot.add_argument("--task", required=True, help="Use this task name in the session ID.")
+    p_boot.add_argument("--product", default="", help="Override app_name from the project config.")
+    p_boot.add_argument("--target", default="", help="Name the build target for its baseline. Defaults to the product.")
+    p_boot.add_argument("--project-path", default=None, help="Set the product root. Defaults to the current directory.")
+    p_boot.add_argument("--platform", default="", help="Override the platform from the project config.")
+    p_boot.add_argument("--device", default="", help="Override the first configured device for run-1.")
+    _add_stop_options(p_boot)
+    p_boot.add_argument("--source-path", action="append", default=[],
+                        help="Identify a source file or directory to lock. Repeat for multiple sources. Omit for self-review.")
+    p_boot.add_argument("--source-kind", default=None, help="Use prototype (default with paths) or product (default without paths).")
+    p_boot.add_argument("--instruction", action="append", default=[], help=_INSTRUCTION_HELP)
+    p_boot.add_argument("--target-version", default=None, help="Record the destination OS version for guidelines and comparisons.")
+    p_boot.add_argument("--now", default=None, help="Override the current time with HH:MM or an ISO 8601 timestamp.")
     p_boot.set_defaults(func=cmd_bootstrap_session)
 
-    p_ext = sub.add_parser("extend", help="Extend an active session's deadline or target rounds.")
-    p_ext.add_argument("--state", "--state-file", dest="state", default=None)
-    p_ext.add_argument("--session-dir", default=None)
-    p_ext.add_argument("--until", default=None)
-    p_ext.add_argument("--hours", type=float, default=None)
-    p_ext.add_argument("--add-rounds", type=int, default=None)
-    p_ext.add_argument("--mode", choices=["rounds", "until", "hybrid"], default=None)
-    p_ext.add_argument("--buffer-minutes", type=int, default=None)
-    p_ext.add_argument("--now", default=None)
+    p_ext = add_command(
+        sub, "extend", "Update an active stop policy without losing recorded rounds.",
+        "Supply --until, --hours, --add-rounds or --mode. Adding a second boundary selects hybrid by default. "
+        "Print the revised JSON evaluation and mode transition.",
+        example='--session-dir "$session_dir" --hours 2 --add-rounds 5',
+    )
+    _add_state_options(p_ext)
+    p_ext.add_argument("--until", default=None, help="Set a nondecreasing deadline as HH:MM or ISO 8601. Overrides --hours.")
+    p_ext.add_argument("--hours", type=float, default=None, help="Add positive hours to the later of now and the current deadline.")
+    p_ext.add_argument("--add-rounds", type=int, default=None, help="Add a positive count to the greater of the target and passed rounds.")
+    p_ext.add_argument("--mode", choices=["rounds", "until", "hybrid"], default=None,
+                       help="Select the active boundaries. A single-boundary mode removes the other target.")
+    p_ext.add_argument("--buffer-minutes", type=int, default=None, help="Override the wrap-up reserve when extending the deadline (minimum 0).")
     p_ext.set_defaults(func=cmd_extend)
 
     return parser
@@ -2983,108 +3049,158 @@ def _brief_cmd_list_divergences(args: argparse.Namespace) -> int:
     return 0
 
 
-def _add_brief_subcommands(sub: argparse._SubParsersAction) -> None:
+def _add_brief_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--session-dir", default=".", help="Locate brief.json in this directory (default: current directory).")
+    parser.add_argument("--brief", default=None, help="Use this brief.json path instead of --session-dir.")
 
-    p_init = sub.add_parser("init-brief", help="Create or update <session_dir>/brief.json.")
-    p_init.add_argument("--session-dir", default=".")
-    p_init.add_argument("--brief", default=None)
-    p_init.add_argument("--source-kind", choices=list(VALID_SOURCE_KINDS), default=None)
-    p_init.add_argument("--source-path", action="append", default=[])
-    p_init.add_argument("--self-reference", action="store_true", default=None)
-    p_init.add_argument("--instruction", action="append", default=[])
-    p_init.add_argument("--instruction-file", action="append", default=[])
-    p_init.add_argument("--destination-name", default=None)
-    p_init.add_argument("--project-path", default=None)
-    p_init.add_argument("--destination-target", default=None)
-    p_init.add_argument("--destination-platform", default=None)
-    p_init.add_argument("--destination-version", default=None)
-    p_init.add_argument("--named-references-json", default=None)
+
+def _add_brief_subcommands(sub: argparse._SubParsersAction) -> None:
+    p_init = add_command(
+        sub, "init-brief", "Create or update the session brief and refresh its manifest.",
+        "Print the merged brief as JSON. Changing the source selection can invalidate an existing lock. "
+        "Run lock-source before inspecting changed sources.",
+        example='--session-dir "$session_dir" --source-kind prototype --source-path prototype.html '
+                '--instruction "Build the app from my prototype."',
+    )
+    _add_brief_options(p_init)
+    p_init.add_argument("--source-kind", choices=list(VALID_SOURCE_KINDS), default=None,
+                        help="Set the reference type. New briefs infer prototype from paths, otherwise product.")
+    p_init.add_argument("--source-path", action="append", default=[],
+                        help="Replace the source selection. Repeat for multiple files or directories.")
+    p_init.add_argument("--self-reference", action="store_true", default=None, help="Review the destination product against itself.")
+    p_init.add_argument("--instruction", action="append", default=[], help=_INSTRUCTION_HELP)
+    p_init.add_argument("--instruction-file", action="append", default=[],
+                        help="Append the complete text of a UTF-8 file. Repeat for multiple files.")
+    p_init.add_argument("--destination-name", default=None, help="Name the product to build or refine.")
+    p_init.add_argument("--project-path", default=None, help="Set the destination project root.")
+    p_init.add_argument("--destination-target", default=None, help="Identify the build target for baseline comparisons.")
+    p_init.add_argument("--destination-platform", default=None, help="Name the destination platform, such as macos.")
+    p_init.add_argument("--destination-version", default=None, help="Record the OS version used for guideline matching.")
+    p_init.add_argument("--named-references-json", default=None,
+                        help="Merge a JSON array or file by name. Entries may include notes and images with path and source_url.")
     p_init.set_defaults(func=_brief_cmd_init)
 
-    p_lock = sub.add_parser(
-        "lock-source",
-        help="Copy and hash source paths into <session_dir>/source/snapshots/<sha256[:16]>/.",
+    p_lock = add_command(
+        sub, "lock-source", "Lock the source selection and print its JSON metadata.",
+        "Store the local files under source/snapshots/<sha16>/ and update source/lock_manifest.json "
+        "and the existing brief. Use locked_path and entry_path for subsequent capture.",
+        example='--session-dir "$session_dir" --source-path prototype.html',
     )
-    p_lock.add_argument("--session-dir", required=True)
-    p_lock.add_argument("--source-path", action="append", default=[])
-    p_lock.add_argument("--kind", choices=list(VALID_SOURCE_KINDS), default=None)
-    p_lock.add_argument("--self-reference", action="store_true")
-    p_lock.add_argument("--git-commit", default=None)
-    p_lock.add_argument("--force", action="store_true")
+    p_lock.add_argument("--session-dir", required=True, help="Select the session containing source/ and brief.json.")
+    p_lock.add_argument("--source-path", action="append", default=[],
+                        help="Override the brief's paths. Repeat for more inputs. Snapshots require at least one local path.")
+    p_lock.add_argument("--kind", choices=list(VALID_SOURCE_KINDS), default=None, help="Override the source type from the brief.")
+    p_lock.add_argument("--self-reference", action="store_true",
+                        help="Track the live product in place without copying it. Defaults to the destination project.")
+    p_lock.add_argument("--git-commit", default=None, help="Record this Git revision as source provenance.")
+    p_lock.add_argument("--force", action="store_true", help="Allow replacement of a lock whose content digest differs.")
     p_lock.set_defaults(func=_brief_cmd_lock_source)
 
-    p_guide = sub.add_parser("save-guideline", help="Save an official vendor design guideline page.")
-    p_guide.add_argument("--guidelines-root", default=".auto-refine/guidelines")
-    p_guide.add_argument("--session-dir", default=None)
-    p_guide.add_argument("--platform", required=True)
-    p_guide.add_argument("--version", default="current")
-    p_guide.add_argument("--title", required=True)
-    p_guide.add_argument("--url", required=True)
-    p_guide.add_argument("--slug", default="")
-    p_guide.add_argument("--content", default=None)
-    p_guide.add_argument("--content-file", default=None)
+    p_guide = add_command(
+        sub, "save-guideline", "Cache the supplied vendor guideline text and print its JSON index entry.",
+        "Provide --content or --content-file. The URL identifies the source. Fetch the page separately.",
+        example='--session-dir "$session_dir" --platform macos --version 15 --title "Layout" '
+                '--url "$vendor_url" --content-file layout.md',
+    )
+    p_guide.add_argument("--guidelines-root", default=".auto-refine/guidelines", help="Store versioned Markdown here (default: %(default)s).")
+    p_guide.add_argument("--session-dir", default=None, help="Attach the entry to an existing brief in this session.")
+    p_guide.add_argument("--platform", required=True, help="Use the platform from the brief.")
+    p_guide.add_argument("--version", default="current", help="Identify the target OS version (default: %(default)s).")
+    p_guide.add_argument("--title", required=True, help="Supply the vendor page title.")
+    p_guide.add_argument("--url", required=True, help="Supply the official HTTP or HTTPS source URL.")
+    p_guide.add_argument("--slug", default="", help="Override the filename stem derived from the title.")
+    p_guide.add_argument("--content", default=None, help="Pass the page text inline.")
+    p_guide.add_argument("--content-file", default=None, help="Read UTF-8 text from this file. Overrides --content.")
     p_guide.set_defaults(func=_brief_cmd_save_guideline)
 
-    p_cap = sub.add_parser("check-capabilities", help="Verify hardware-input driver and screen recorder readiness.")
-    p_cap.add_argument("--session-dir", default=".")
-    p_cap.add_argument("--brief", default=None)
-    p_cap.add_argument("--workspace-dir", default=None)
-    p_cap.add_argument("--source-driver", default=None, help="Optional NLU-selected source driver (web, macos, ios, ipados).")
-    p_cap.add_argument("--destination-driver", default=None, help="Optional NLU-selected destination driver.")
-    p_cap.add_argument("--skip-live-doctor", action="store_true")
+    p_cap = add_command(
+        sub, "check-capabilities", "Check real input and synchronized recording for the source and destination.",
+        "Save capabilities in the brief and print JSON. Exit 2 means a capability is unavailable, the brief "
+        "changed during the check or a live result superseded this check. Require verified=true before capture.",
+        example='--session-dir "$session_dir" --workspace-dir "$PWD"',
+    )
+    _add_brief_options(p_cap)
+    p_cap.add_argument("--workspace-dir", default=None, help="Resolve tools here. Defaults to the project path or current directory.")
+    p_cap.add_argument("--source-driver", default=None, help="Override source driver selection with web, macos, ios or ipados.")
+    p_cap.add_argument("--destination-driver", default=None, help="Override destination driver selection with web, macos, ios or ipados.")
+    p_cap.add_argument("--skip-live-doctor", action="store_true",
+                       help="Run a preliminary check only (verified=false). Repeat without this flag on the execution host.")
     p_cap.set_defaults(func=_brief_cmd_check_capabilities)
 
-    p_show = sub.add_parser("show-brief", help="Print <session_dir>/brief.json.")
-    p_show.add_argument("--session-dir", default=".")
-    p_show.add_argument("--brief", default=None)
+    p_show = add_command(
+        sub, "show-brief", "Print the current session brief as JSON.",
+        "The output includes the user's verbatim instructions.", example='--session-dir "$session_dir"',
+    )
+    _add_brief_options(p_show)
     p_show.set_defaults(func=_brief_cmd_show)
 
-    p_man = sub.add_parser("refresh-manifest", help="Refresh <session_dir>/manifest.json from directory artifacts.")
-    p_man.add_argument("--session-dir", required=True)
-    p_man.add_argument("--baseline-ref", default=None)
+    p_man = add_command(
+        sub, "refresh-manifest", "Rebuild manifest.json from session artifacts and print the JSON index.",
+        example='--session-dir "$session_dir"',
+    )
+    p_man.add_argument("--session-dir", required=True, help="Scan this session's artifacts and run-N directories.")
+    p_man.add_argument("--baseline-ref", default=None, help="Record the path to the corresponding project baseline.")
     p_man.set_defaults(func=_brief_cmd_refresh_manifest)
 
-    p_diff = sub.add_parser("diff-baseline", help="Compute path-scoped git diff incremental scope against committed baseline.")
-    p_diff.add_argument("--session-dir", default=".")
-    p_diff.add_argument("--brief", default=None)
-    p_diff.add_argument("--baseline", default=None)
+    baseline_help = "Override the baseline path derived from the destination project, target and platform."
+    p_diff = add_command(
+        sub, "diff-baseline", "Compare current source and product paths with a saved baseline.",
+        "Print the incremental scope as JSON, including pending work from earlier sessions.",
+        example='--session-dir "$session_dir"',
+    )
+    _add_brief_options(p_diff)
+    p_diff.add_argument("--baseline", default=None, help=baseline_help)
     p_diff.set_defaults(func=_brief_cmd_diff_baseline)
 
-    p_bank = sub.add_parser("bank-baseline", help="Write or update committed per-target baseline JSON.")
-    p_bank.add_argument("--session-dir", default=".")
-    p_bank.add_argument("--brief", default=None)
-    p_bank.add_argument("--baseline", default=None)
-    p_bank.add_argument("--watch-paths", default=None, help="Comma-separated repo-relative watch paths.")
-    p_bank.add_argument("--incomplete", action="store_true", help="Mark baseline incomplete and serialize pending_items.")
+    p_bank = add_command(
+        sub, "bank-baseline", "Save a target baseline and print its path and contents as JSON.",
+        "Check source provenance and refresh the session manifest. Commit the resulting baseline in the product repository.",
+        example='--session-dir "$session_dir" --watch-paths Sources,Resources',
+    )
+    _add_brief_options(p_bank)
+    p_bank.add_argument("--baseline", default=None, help=baseline_help)
+    p_bank.add_argument("--watch-paths", default=None, help="List repository-relative paths for future comparisons, separated by commas.")
+    p_bank.add_argument("--incomplete", action="store_true", help="Mark the baseline incomplete and preserve pending_items for the next session.")
     p_bank.set_defaults(func=_brief_cmd_bank_baseline)
 
-    p_div = sub.add_parser("record-divergence", help="Record a product-only divergence in a committed baseline.")
-    p_div.add_argument("--baseline", required=True)
-    p_div.add_argument("--divergence-id", required=True)
-    p_div.add_argument("--summary", required=True)
-    p_div.add_argument("--rationale", default="")
-    p_div.add_argument("--backport-suggestion", default="")
-    p_div.add_argument("--edge-id", default="")
-    p_div.add_argument("--defect-id", default="")
-    p_div.add_argument("--changed-files", default="")
+    p_div = add_command(
+        sub, "record-divergence", "Preserve an intentional product-only change in the baseline.",
+        "Print the saved entry as JSON. Reusing its ID updates that entry.",
+        example='--baseline "$baseline" --divergence-id focus --summary "Show a focus ring during keyboard navigation."',
+    )
+    p_div.add_argument("--baseline", required=True, help="Create or update this target baseline JSON file.")
+    p_div.add_argument("--divergence-id", required=True, help="Assign a stable identifier to this difference.")
+    p_div.add_argument("--summary", required=True, help="Describe the visible product change in plain language.")
+    p_div.add_argument("--rationale", default="", help="Explain why future prototype syncs should preserve it.")
+    p_div.add_argument("--backport-suggestion", default="", help="Describe the corresponding improvement for the prototype.")
+    p_div.add_argument("--edge-id", default="", help="Link the affected exploration map transition.")
+    p_div.add_argument("--defect-id", default="", help="Link the associated defect.")
+    p_div.add_argument("--changed-files", default="", help="List modified file paths, separated by commas.")
     p_div.set_defaults(func=_brief_cmd_record_divergence)
 
-    p_ldiv = sub.add_parser("list-divergences", help="List divergences recorded in a committed baseline.")
-    p_ldiv.add_argument("--baseline", required=True)
+    p_ldiv = add_command(
+        sub, "list-divergences", "Print the JSON count and list of intentional product differences.",
+        "A missing baseline gives an empty list.", example='--baseline "$baseline"',
+    )
+    p_ldiv.add_argument("--baseline", required=True, help="Read this target baseline JSON file.")
     p_ldiv.set_defaults(func=_brief_cmd_list_divergences)
+
 
 def build_session_parser(*, finalize_handler: Any = None) -> argparse.ArgumentParser:
     parser = build_controller_parser()
     sub = next(action for action in parser._actions if isinstance(action, argparse._SubParsersAction))
     _add_brief_subcommands(sub)
     if finalize_handler is not None:
-        p_fin = sub.add_parser("finalize", help="Validate exploration_map.json, build report, and ensure server.")
-        p_fin.add_argument("--state", "--state-file", dest="state", default=None)
-        p_fin.add_argument("--session-dir", default=None)
-        p_fin.add_argument("--no-serve", action="store_true")
-        p_fin.add_argument("--host", default="0.0.0.0")
-        p_fin.add_argument("--port", type=int, default=None)
-        p_fin.add_argument("--now", default=None)
+        p_fin = add_command(
+            sub, "finalize", "Close the session, publish its report and update the target baseline.",
+            "Print completion_status, report paths and server URLs as JSON. Check for incomplete even on exit 0. "
+            "Invalid map data exits 2.",
+            example='--session-dir "$session_dir" --no-serve',
+        )
+        _add_state_options(p_fin)
+        p_fin.add_argument("--no-serve", action="store_true", help="Skip starting or reusing the HTTP report hub.")
+        p_fin.add_argument("--host", default="0.0.0.0", help="Bind a new hub to this address (default: %(default)s, all interfaces).")
+        p_fin.add_argument("--port", type=int, default=None, help="Bind a new hub to this port. Defaults to a project-specific port.")
         p_fin.set_defaults(func=finalize_handler)
     return parser
 

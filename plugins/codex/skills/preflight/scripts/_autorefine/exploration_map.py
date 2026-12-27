@@ -11,7 +11,7 @@ from collections import deque
 from typing import Any
 
 from _autorefine.primitives import (
-    load_json, locked_file, parse_json_argument, save_json, sha256_text, split_optional_csv, utc_now_iso, validate_slug,
+    add_command, load_json, locked_file, parse_json_argument, save_json, sha256_text, split_optional_csv, utc_now_iso, validate_slug,
 )
 from _autorefine.ledgers import PlainTextValidator, load_defects, summarize_defects_data, validate_and_hash_frames
 
@@ -1113,7 +1113,7 @@ def _resolve_map_path(args: argparse.Namespace) -> str:
 
 
 def _add_map_location_args(subparser: argparse.ArgumentParser) -> None:
-    subparser.add_argument("--session-dir", default=".", help="Session directory containing exploration_map.json.")
+    subparser.add_argument("--session-dir", default=".", help="Locate exploration_map.json here (default: current directory).")
     subparser.add_argument("--map", default=None, help="Explicit path to exploration_map.json (overrides --session-dir).")
 
 
@@ -1130,90 +1130,147 @@ def build_exploration_map_parser() -> argparse.ArgumentParser:
         prog="autorefine.py exploration-map",
         description="Manage single-root exploration state graphs and embedded edge behaviors (exploration_map.json v3)."
     )
-    sub = parser.add_subparsers(dest="command", required=True)
+    sub = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
+    parser.epilog = (
+        "Use lowercase IDs with letters, digits, underscores or hyphens. Start with a letter or digit. "
+        "Use COMMAND --help for examples. Invalid inputs exit 2."
+    )
 
-    p_init = sub.add_parser("init", help="Initialize exploration_map.json v3 with permanent virtual 'entry' node.")
+    p_init = add_command(
+        sub, "init", "Initialize a version 3 map with the permanent entry node.",
+        "Print the map as JSON. Preserve existing nodes and edges unless explicitly reset.",
+        example='--session-dir "$session_dir"',
+    )
     _add_map_location_args(p_init)
-    p_init.add_argument("--force", action="store_true")
+    p_init.add_argument("--force", action="store_true", help="Discard the existing graph, captures and embedded behaviors.")
 
-    p_node = sub.add_parser("upsert-node", help="Create or update a state node (screen, environment, dataset_id).")
+    p_node = add_command(
+        sub, "upsert-node", "Save a screen, environment and dataset as a state node.",
+        "Print the node as JSON. Use separate nodes for distinct states of the same screen.",
+        example='--session-dir "$session_dir" --node-id s0 --screen inbox --environment-json \'{"appearance":"light"}\' --dataset-id standard',
+    )
     _add_map_location_args(p_node)
-    p_node.add_argument("--node-id", required=True)
-    p_node.add_argument("--screen", required=True)
-    p_node.add_argument("--title", default=None)
-    p_node.add_argument("--environment-json", default=None)
-    p_node.add_argument("--dataset-id", default=None)
+    p_node.add_argument("--node-id", required=True, help="Identify the state by a lowercase slug. The ID entry is reserved.")
+    p_node.add_argument("--screen", required=True, help="Name the logical screen with a slug matching ^[a-z][a-z0-9_-]*$.")
+    p_node.add_argument("--title", default=None, help="Give the state a readable display title.")
+    p_node.add_argument("--environment-json", default=None, help="Supply a JSON object or file describing conditions such as size and appearance.")
+    p_node.add_argument("--dataset-id", default=None, help="Identify the loaded data preset. Pass an empty string to clear it.")
 
-    p_del_node = sub.add_parser("delete-node", help="Delete an unreferenced state node.")
+    p_del_node = add_command(
+        sub, "delete-node", "Remove an unreferenced state and print the remaining count as JSON.",
+        "Deleting entry or a node linked by an edge exits 2.", example='--session-dir "$session_dir" --node-id unused',
+    )
     _add_map_location_args(p_del_node)
-    p_del_node.add_argument("--node-id", required=True)
+    p_del_node.add_argument("--node-id", required=True, help="Select the state to remove.")
 
-    p_edge = sub.add_parser("upsert-edge", help="Create or update a typed edge (launch, ui_action, environment_change, dataset_change).")
+    p_edge = add_command(
+        sub, "upsert-edge", "Link two existing nodes and print the saved transition as JSON.",
+        "A launch connects entry to a state. Other transitions connect states. Supply JSON objects "
+        "inline or by filename. Omitted captures are preserved. An empty capture object clears its slot.",
+        example='--session-dir "$session_dir" --edge-id e0 --kind launch --from-node entry --to-node s0',
+    )
     _add_map_location_args(p_edge)
-    p_edge.add_argument("--edge-id", required=True)
-    p_edge.add_argument("--kind", required=True, choices=list(VALID_EDGE_KINDS))
-    p_edge.add_argument("--from-node", required=True)
-    p_edge.add_argument("--to-node", required=True)
-    p_edge.add_argument("--action", default=None)
-    p_edge.add_argument("--surface-json", default=None)
-    p_edge.add_argument("--delta-json", default=None)
-    p_edge.add_argument("--dataset-id", default=None)
-    p_edge.add_argument("--status", default="pending", choices=list(VALID_EDGE_STATUSES))
-    p_edge.add_argument("--source-capture", default=None)
-    p_edge.add_argument("--source-capture-json", default=None)
-    p_edge.add_argument("--initial-capture", default=None)
-    p_edge.add_argument("--initial-capture-json", default=None)
-    p_edge.add_argument("--final-capture", default=None)
-    p_edge.add_argument("--final-capture-json", default=None)
+    p_edge.add_argument("--edge-id", required=True, help="Assign a stable lowercase slug to the transition.")
+    p_edge.add_argument("--kind", required=True, choices=list(VALID_EDGE_KINDS), help="Select the trigger for the transition.")
+    p_edge.add_argument("--from-node", required=True, help="Use entry for launch or an existing state ID for other triggers.")
+    p_edge.add_argument("--to-node", required=True, help="Select the resulting state ID.")
+    p_edge.add_argument("--action", default=None, help="Describe the interaction for a ui_action edge.")
+    p_edge.add_argument("--surface-json", default=None, help='Identify the interaction with a kind and target, e.g. {"kind":"keyboard","target":"Return"}.')
+    p_edge.add_argument("--delta-json", default=None, help='Supply a nonempty change object for environment_change, e.g. {"appearance":"dark"}.')
+    p_edge.add_argument("--dataset-id", default=None, help="Supply the new dataset ID for dataset_change.")
+    p_edge.add_argument("--status", default="pending", choices=list(VALID_EDGE_STATUSES),
+                        help="Set progress (default: %(default)s, including on update). Use set-edge-status to verify a pass.")
+    for slot, label in (("source", "prototype"), ("initial", "first app"), ("final", "verified app")):
+        p_edge.add_argument(f"--{slot}-capture", default=None, help=f"Set the {label} image path.")
+        p_edge.add_argument(f"--{slot}-capture-json", default=None, help=f"Set the {label} capture with frames and optional settled_frame.")
 
-    p_del_edge = sub.add_parser("delete-edge", help="Delete an edge while preserving reachability from 'entry'.")
+    p_del_edge = add_command(
+        sub, "delete-edge", "Remove an edge and its embedded behaviors.",
+        "Print remaining counts as JSON. An invalid or disconnected result exits 2 without saving.",
+        example='--session-dir "$session_dir" --edge-id unused',
+    )
     _add_map_location_args(p_del_edge)
-    p_del_edge.add_argument("--edge-id", required=True)
-    p_del_edge.add_argument("--prune-orphan-nodes", action="store_true")
+    p_del_edge.add_argument("--edge-id", required=True, help="Select the transition to remove.")
+    p_del_edge.add_argument("--prune-orphan-nodes", action="store_true", help="Also drop states that become unreachable from entry.")
 
-    p_cap = sub.add_parser("record-capture", help="Attach source_capture, initial_capture, or final_capture to an edge.")
+    p_cap = add_command(
+        sub, "record-capture", "Attach evidence to an existing edge and print the updated edge as JSON.",
+        "Supply --capture or --capture-json. Use session-relative paths. A span may also include "
+        "run_dir, case_id, video, clip_start_sec, clip_end_sec and note.",
+        example='--session-dir "$session_dir" --edge-id e0 --slot initial_capture '
+                '--capture-json \'{"run_dir":"run-1","frames":["run-1/inbox.png"]}\'',
+    )
     _add_map_location_args(p_cap)
-    p_cap.add_argument("--edge-id", required=True)
-    p_cap.add_argument("--slot", required=True, choices=["source_capture", "initial_capture", "final_capture"])
-    p_cap.add_argument("--capture", default=None, help="Single frame path string.")
-    p_cap.add_argument("--capture-json", default=None, help="Structured capture span JSON object or file.")
-    p_cap.add_argument("--overwrite", action="store_true")
+    p_cap.add_argument("--edge-id", required=True, help="Identify the captured transition.")
+    p_cap.add_argument("--slot", required=True, choices=list(_CAPTURE_SLOTS),
+                       help="Select the prototype, first app capture or verified app capture.")
+    p_cap.add_argument("--capture", default=None, help="Provide a single image path.")
+    p_cap.add_argument("--capture-json", default=None,
+                       help="Supply an inline object or JSON file with ordered frames. By default the last frame is the settled_frame.")
+    p_cap.add_argument("--overwrite", action="store_true", help="Allow replacing the protected initial_capture. Other slots can always be updated.")
 
-    p_st = sub.add_parser("set-edge-status", help="Set status on an edge after checking embedded behavior and defect guards.")
+    p_st = add_command(
+        sub, "set-edge-status", "Change progress and print the updated edge as JSON.",
+        "Marking an edge passed exits 2 if any attached behavior is unimplemented or any open defect references it.",
+        example='--session-dir "$session_dir" --edge-id e0 --status passed',
+    )
     _add_map_location_args(p_st)
-    p_st.add_argument("--edge-id", required=True)
-    p_st.add_argument("--status", required=True, choices=list(VALID_EDGE_STATUSES))
+    p_st.add_argument("--edge-id", required=True, help="Select an existing transition.")
+    p_st.add_argument("--status", required=True, choices=list(VALID_EDGE_STATUSES), help="Set the new exploration status.")
 
-    p_beh = sub.add_parser("upsert-behavior", help="Add or update an observed BDD behavior directly on an edge.")
+    p_beh = add_command(
+        sub, "upsert-behavior", "Save an observed prototype behavior on an edge and print it as JSON.",
+        "Describe what a person sees in plain language. Include at least one source image directly "
+        "or via source_capture. Changing evidence can reopen the behavior for review.",
+        example='--session-dir "$session_dir" --edge-id e0 --behavior-id inbox_visible --title "Inbox opens" '
+                '--given "I have messages." --when "I launch the app." --then-source "The inbox shows my messages." '
+                '--source-frames source/captures/inbox.png',
+    )
     _add_map_location_args(p_beh)
-    p_beh.add_argument("--behavior-id", required=True)
-    p_beh.add_argument("--edge-id", required=True)
-    p_beh.add_argument("--title", required=True)
-    p_beh.add_argument("--given", required=True)
-    p_beh.add_argument("--when", required=True)
-    p_beh.add_argument("--then-source", required=True)
-    p_beh.add_argument("--source-frames", default=None, help="Comma-separated source frame paths (falls back to edge.source_capture).")
-    p_beh.add_argument("--motion-summary", default="")
-    p_beh.add_argument("--source-fingerprint", default="")
+    p_beh.add_argument("--behavior-id", required=True, help="Use a lowercase slug unique across the map. Reuse it to edit or move the behavior.")
+    p_beh.add_argument("--edge-id", required=True, help="Select the transition that owns this behavior.")
+    p_beh.add_argument("--title", required=True, help="Name one observable behavior.")
+    p_beh.add_argument("--given", required=True, help="Describe the initial conditions.")
+    p_beh.add_argument("--when", required=True, help="Describe the user action or external trigger.")
+    p_beh.add_argument("--then-source", required=True, help="Describe the resulting visible prototype behavior.")
+    p_beh.add_argument("--source-frames", default=None, help="List source images separated by commas. Defaults to the edge's source_capture.")
+    p_beh.add_argument("--motion-summary", default="", help="Describe the visible movement and its timing.")
+    p_beh.add_argument("--source-fingerprint", default="", help="Override the fingerprint normally computed from context, behavior and images.")
 
-    p_obs = sub.add_parser("record-app-observation", help="Record blind destination observation for an edge behavior.")
+    p_obs = add_command(
+        sub, "record-app-observation", "Save a blind observation and print the updated behavior as JSON.",
+        "Changed text or frame content resets the prior review. Prepare fresh judge prompts before comparison.",
+        example='--session-dir "$session_dir" --behavior-id inbox_visible --then-app "Messages fill the inbox." '
+                '--app-frames run-1/inbox.png',
+    )
     _add_map_location_args(p_obs)
-    p_obs.add_argument("--behavior-id", required=True)
-    p_obs.add_argument("--then-app", required=True)
-    p_obs.add_argument("--app-frames", required=True, help="Comma-separated observed app frame paths.")
-    p_obs.add_argument("--observer-id", default="blind-app-observer")
+    p_obs.add_argument("--behavior-id", required=True, help="Select the behavior corresponding to the observer's task.")
+    p_obs.add_argument("--then-app", required=True, help="Record the observer's description of the visible app result.")
+    p_obs.add_argument("--app-frames", required=True, help="List existing inspected images in order, separated by commas.")
+    p_obs.add_argument("--observer-id", default="blind-app-observer", help="Identify the observer (default: %(default)s).")
 
-    p_ver = sub.add_parser("record-verdict", help="Record non-completing behavior status (pending, missing, unresolved).")
+    p_ver = add_command(
+        sub, "record-verdict", "Record an incomplete behavior status and print the updated behavior as JSON.",
+        "Only audit reconcile can mark a behavior implemented or under_review.",
+        example='--session-dir "$session_dir" --behavior-id inbox_visible --status pending --note "Awaiting new frames."',
+    )
     _add_map_location_args(p_ver)
-    p_ver.add_argument("--behavior-id", required=True)
-    p_ver.add_argument("--status", choices=list(CLI_MUTABLE_BEHAVIOR_STATUSES), required=True)
-    p_ver.add_argument("--note", default="")
-    p_ver.add_argument("--judges-json", default=None)
+    p_ver.add_argument("--behavior-id", required=True, help="Select the behavior to update.")
+    p_ver.add_argument("--status", choices=list(CLI_MUTABLE_BEHAVIOR_STATUSES), required=True, help="Set the outstanding review status.")
+    p_ver.add_argument("--note", default="", help="Explain the evidence or remaining uncertainty.")
+    p_ver.add_argument("--judges-json", default=None, help="Pass an inline JSON array of objects with judge_id, verdict and note.")
 
-    p_val = sub.add_parser("validate", help="Validate single-root reachability from 'entry', embedded behaviors, and schema invariants.")
+    p_val = add_command(
+        sub, "validate", "Check reachability from entry, behavior consistency and open defects.",
+        "Print JSON diagnostics. Exit 0 means valid. Exit 2 indicates errors to fix before publishing.",
+        example='--session-dir "$session_dir"',
+    )
     _add_map_location_args(p_val)
 
-    p_sum = sub.add_parser("summary", help="Print JSON summary of exploration_map.json v3 (graph, behaviors, and defects).")
+    p_sum = add_command(
+        sub, "summary", "Print JSON coverage for states, transitions, behaviors and defects.",
+        example='--session-dir "$session_dir"',
+    )
     _add_map_location_args(p_sum)
     return parser
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import datetime as dt
 import errno
 import fcntl
@@ -13,6 +14,7 @@ import shutil
 import struct
 import subprocess
 import tempfile
+import textwrap
 import threading
 from contextlib import ExitStack, contextmanager
 from typing import Any, Iterator
@@ -22,6 +24,19 @@ IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 _RUN_DIR_RE = re.compile(r"^run-([1-9][0-9]*)$")
 _AUTO_REFINE_GITIGNORE = "*\n!.gitignore\n!baselines/\n!baselines/*.json\n"
+
+
+def add_command(
+    sub: argparse._SubParsersAction, name: str, summary: str, details: str = "", *,
+    example: str, usage: str | None = None,
+) -> argparse.ArgumentParser:
+    """Share the command summary between group and leaf help. Keep examples copyable."""
+    return sub.add_parser(
+        name, help=summary, usage=usage,
+        description=textwrap.fill(f"{summary} {details}".strip(), width=78, break_on_hyphens=False),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=f"Example:\n  python3 %(prog)s {example}".rstrip(),
+    )
 
 
 def _ensure_parent_dir(path: str) -> str:

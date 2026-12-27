@@ -124,26 +124,28 @@ class SkillPromptTests(unittest.TestCase):
                     violations.append(f"{rel}: stale subcommand or path {token!r}")
 
         session_py = read_text(os.path.join(CORE_DIR, "scripts", "_autorefine", "session.py"))
-        if "source/snapshot/" in session_py or "under source/snapshot" in session_py:
+        if re.search(r"\bsource/snapshot\b", session_py):
             violations.append("core/scripts/_autorefine/session.py: stale help text mentioning source/snapshot")
 
         self.assertEqual(violations, [], "Non-executable or stale CLI docs found:\n" + "\n".join(violations))
 
-    def test_documented_work_queue_and_exploration_map_examples_and_cli_exit_two_policies(self) -> None:
-        import io
+    def test_skills_link_only_their_packaged_references_and_point_to_command_help(self) -> None:
+        for platform in PLATFORMS:
+            for skill_name in ("auto-refine", "preflight", "ui-capture"):
+                with self.subTest(platform=platform, skill=skill_name):
+                    root = os.path.join(PLUGINS_DIR, platform, "skills", skill_name)
+                    skill = read_text(os.path.join(root, "SKILL.md"))
+                    self.assertIn('autorefine.py" --help', skill)
+                    if os.path.isfile(os.path.join(root, "scripts", "web_capture", "html_capture.mjs")):
+                        self.assertIn('html_capture.mjs" --help', skill)
+                    shipped = {name for name in os.listdir(os.path.join(root, "references")) if name.endswith(".md")}
+                    linked = set(re.findall(r"\]\(\./references/([^#)]+\.md)(?:#[^)]*)?\)", skill))
+                    self.assertEqual(linked, shipped)
+
+    def test_invalid_cli_inputs_and_malformed_adapter_metadata_exit_two(self) -> None:
         import json
         import tempfile
-        from unittest import mock
         from tests.support.paths import SCRIPTS_DIR
-
-        # L-01: work-queue.md must not reference undefined $Q after switching to function q().
-        wq_doc = read_text(os.path.join(CORE_DIR, "references", "work-queue.md"))
-        self.assertNotIn("$Q ", wq_doc, "work-queue.md still contains undefined $Q variable")
-
-        # L-01: exploration-path-discovery.md example sequence must define s0, s1, s2 before creating edges to them.
-        map_doc = read_text(os.path.join(CORE_DIR, "references", "exploration-path-discovery.md"))
-        for nid in ("--node-id \"s0\"", "--node-id \"s1\"", "--node-id \"s2\""):
-            self.assertIn(nid, map_doc, f"exploration-path-discovery.md missing node definition {nid}")
 
         # L-02: invalid --rounds 0 in session bootstrap and duplicate case_id in capture check-inputs return exit 2.
         cli_path = os.path.join(SCRIPTS_DIR, "autorefine.py")

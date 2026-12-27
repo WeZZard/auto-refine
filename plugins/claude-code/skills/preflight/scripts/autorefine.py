@@ -66,6 +66,12 @@ def _format_usage(installed: set[str]) -> str:
             else desc
         )
         lines.append(f"  {group:<16} {effective_desc}")
+    lines.extend((
+        "",
+        "Use python3 autorefine.py <group> --help to list commands in this skill.",
+        "Append --help to any command for its inputs, outputs and an example.",
+        "For example, run python3 autorefine.py capture ios record-case --help.",
+    ))
     return "\n".join(lines)
 
 

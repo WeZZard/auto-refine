@@ -21,12 +21,7 @@
       "include_probes": false,
       "references": [
         "prototype-conversion.md",
-        "project-config-schema.md",
-        "exploration-path-discovery.md",
-        "comparison-report.md",
-        "continuity-probe.md",
-        "recording-pitfalls.md",
-        "work-queue.md",
+        "execution-host.md",
         "ledger-template.md",
         "visual-auditor-prompt.md",
         "behavior-observer-prompt.md",
@@ -53,9 +48,8 @@
       "include_templates": false,
       "include_probes": false,
       "references": [
-        "continuity-probe.md",
-        "macos-vm-setup.md",
-        "work-queue.md"
+        "execution-host.md",
+        "macos-vm-setup.md"
       ],
       "codex_interface": {
         "display_name": "Preflight",
@@ -78,9 +72,8 @@
       "include_templates": false,
       "include_probes": true,
       "references": [
-        "continuity-probe.md",
-        "recording-pitfalls.md",
-        "work-queue.md"
+        "execution-host.md",
+        "continuity-probe.md"
       ],
       "codex_interface": {
         "display_name": "UI Capture",

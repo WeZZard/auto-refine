@@ -14,7 +14,9 @@ import sys
 import tempfile
 from typing import Any, Mapping, Sequence
 
-from _autorefine.primitives import link_or_copy_file, load_json, locked_file, normalize_case_id, save_json, slugify, utc_now_iso
+from _autorefine.primitives import (
+    add_command, link_or_copy_file, load_json, locked_file, normalize_case_id, save_json, slugify, utc_now_iso,
+)
 from _autorefine.work_queue import ensure_queued
 
 EXIT_INPUT_UNAVAILABLE = 18
@@ -1330,44 +1332,38 @@ def prepare_audit_jobs(
 def slice_cli_main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="autorefine.py capture slice",
-        description="Read a run-N directory, map probe intervals onto a 0-based fixed-FPS grid, and emit audit_plan.json."
+        description=(
+            "Align video with probe events and write PNG slices and audit_plan.json.\n"
+            "Each case needs a positive target_fps in recording_meta.json. Decoding\n"
+            "uses ffmpeg and ffprobe and enters the local test queue automatically.\n"
+            "Print JSON with the plan path and job counts. Invalid input exits 2."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog='Example:\n  python3 %(prog)s --run-dir "$run_dir"',
     )
-    parser.add_argument("--run-dir", required=True, help="Path to `.auto-refine/runs/<session_id>/run-<N>`.")
+    parser.add_argument("--run-dir", required=True, help="Read the run-N directory containing run_manifest.json and cases/.")
     parser.add_argument(
         "--rebase-only",
         action="store_true",
         default=False,
         help="Rewrite guest absolute paths in an existing audit_plan.json onto --run-dir without ffmpeg or queueing.",
     )
-    parser.add_argument("--target-frames-per-job", type=int, default=80)
-    parser.add_argument("--max-cases-per-job", type=int, default=10)
-    parser.add_argument("--heavy-window-frames", type=int, default=40)
-    parser.add_argument(
-        "--hard-max-frames-per-window",
-        type=int,
-        default=120,
-        help="Max frames per continuity segment before overlapping split (default: 120; pass 60 for tighter fan-out).",
-    )
-    parser.add_argument("--overlap-frames", type=int, default=2)
-    parser.add_argument(
-        "--min-update-window-sec",
-        type=float,
-        default=0.02,
-        help="Minimum duration (sec) for update-only micro-windows without explicit signals (default: 0.02).",
-    )
-    parser.add_argument(
-        "--no-filter-micro-update-windows",
-        dest="filter_micro_update_windows",
-        action="store_false",
-        default=True,
-        help="Disable filtering of 1-tick update-only micro-windows shorter than --min-update-window-sec.",
-    )
-    parser.add_argument(
-        "--dedup-static-holds",
-        action="store_true",
-        default=False,
-        help="Collapse contiguous runs of >= 3 identical coded_index frames inside continuity windows to entry/exit boundaries.",
-    )
+    parser.add_argument("--target-frames-per-job", type=int, default=80,
+                        help="Aim for this many frames per shared audit job (default: %(default)s).")
+    parser.add_argument("--max-cases-per-job", type=int, default=10,
+                        help="Limit distinct cases in a shared job (default: %(default)s).")
+    parser.add_argument("--heavy-window-frames", type=int, default=40,
+                        help="Give windows with at least this many frames a dedicated job (default: %(default)s).")
+    parser.add_argument("--hard-max-frames-per-window", type=int, default=120,
+                        help="Split longer continuity windows into overlapping segments (default: %(default)s frames).")
+    parser.add_argument("--overlap-frames", type=int, default=2,
+                        help="Share this many frames between segments. Keep below the split limit (default: %(default)s).")
+    parser.add_argument("--min-update-window-sec", type=float, default=0.02,
+                        help="Filter shorter single-tick update windows without explicit signals (default: %(default)s seconds).")
+    parser.add_argument("--no-filter-micro-update-windows", dest="filter_micro_update_windows", action="store_false",
+                        default=True, help="Retain even the shortest update-only windows.")
+    parser.add_argument("--dedup-static-holds", action="store_true", default=False,
+                        help="Keep just the first and last frames of holds spanning at least three identical coded frames.")
     args = parser.parse_args(argv)
     if args.rebase_only:
         try:
@@ -1437,42 +1433,46 @@ def build_integrity_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="autorefine.py capture", description="Verify capture frame freshness and input-event delivery.")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_st = sub.add_parser(
-        "check-stale",
-        help="Fail with exit 19 (capture_stale) when video final frame diverges from settle screenshot.",
+    def add_manifest_options(p: argparse.ArgumentParser) -> None:
+        p.add_argument("--run-dir", default=None, help="Use with --case-id to update integrity in run-N/run_manifest.json.")
+        p.add_argument("--case-id", default=None, help="Select the recorded case to update in the run manifest.")
+        p.add_argument("--no-update-manifest", action="store_true", help="Read evidence without changing the run manifest.")
+
+    p_st = add_command(
+        sub, "check-stale", "Compare the last video frame with an independent settled screenshot.",
+        "Print JSON with the result and differences. Exit 19 means capture_stale. Recapture the case "
+        "if decoding fails or either difference exceeds its limit.",
+        example='--video "$case_dir/video.mp4" --reference-image "$case_dir/settle_check.png" '
+                '--run-dir "$run_dir" --case-id "$case_id"',
     )
-    p_st.add_argument("--video", required=True)
-    p_st.add_argument("--reference-image", required=True)
-    p_st.add_argument("--max-mean-l1", type=float, default=12.0)
-    p_st.add_argument("--max-block-l1", type=float, default=28.0)
-    p_st.add_argument("--run-dir", default=None)
-    p_st.add_argument("--case-id", default=None)
-    p_st.add_argument(
-        "--no-update-manifest",
-        action="store_true",
-        help="Run a pure read-only freshness check without mutating run_manifest.json.",
-    )
+    p_st.add_argument("--video", required=True, help="Read the recorded video for this case.")
+    p_st.add_argument("--reference-image", required=True, help="Read a screenshot of the same view taken at final settle.")
+    p_st.add_argument("--max-mean-l1", type=float, default=12.0,
+                      help="Limit the mean absolute difference over the image (default: %(default)s).")
+    p_st.add_argument("--max-block-l1", type=float, default=28.0,
+                      help="Limit the largest tile's mean absolute difference (default: %(default)s).")
+    add_manifest_options(p_st)
     p_st.set_defaults(func=cmd_check_stale)
 
-    p_in = sub.add_parser(
-        "check-inputs",
-        help="Fail with exit 18 (hardware_input_unavailable) when test inputs break the contract.",
+    p_in = add_command(
+        sub, "check-inputs", "Verify recorded input events and optional probe timing.",
+        "Print JSON with counts and violations. Exit 18 means hardware_input_unavailable. "
+        "Setup events do not count as test input. All driver results must indicate success. "
+        f"Use a class from {', '.join(sorted(ALLOWED_INPUT_CLASSES))}. "
+        f"Choose a path from {', '.join(sorted(ALLOWED_INPUT_PATHS))}. "
+        f"Only {', '.join(sorted(_TEXT_INPUT_CLASSES))} may use accessibility.",
+        example='--input-events "$case_dir/input_events.jsonl" --probe-jsonl "$case_dir/probe.jsonl" '
+                '--run-dir "$run_dir" --case-id "$case_id"',
     )
-    p_in.add_argument("--input-events", required=True)
-    p_in.add_argument("--probe-jsonl", default=None)
-    p_in.add_argument("--tolerance-sec", type=float, default=1.0)
-    p_in.add_argument("--run-dir", default=None)
-    p_in.add_argument("--case-id", default=None)
-    p_in.add_argument(
-        "--allow-static",
-        action="store_true",
-        help="Allow static-only inspection cases with zero test input events.",
-    )
-    p_in.add_argument(
-        "--no-update-manifest",
-        action="store_true",
-        help="Run a pure read-only input-event check without mutating run_manifest.json.",
-    )
+    p_in.add_argument("--input-events", required=True,
+                      help="Read one JSON object per line with monotonic t in seconds, phase (setup or test, default test), "
+                           "class, path, target and the driver's result.")
+    p_in.add_argument("--probe-jsonl", default=None, help="Check test events against intervals in this probe log.")
+    p_in.add_argument("--tolerance-sec", type=float, default=1.0,
+                      help="Allow this many seconds on either side of a probe interval (default: %(default)s).")
+    add_manifest_options(p_in)
+    p_in.add_argument("--allow-static", action="store_true",
+                      help="Allow an absent input log or no test events for a static inspection.")
     p_in.set_defaults(func=cmd_check_inputs)
 
     return parser

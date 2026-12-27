@@ -1,6 +1,6 @@
 # Playtest Ledger Template (`playtest-ledger.md`)
 
-Initialize the ledger file declared in `.auto-refine/config.json` (`ledger_path`, default `playtest-ledger.md`, or target-scoped `playtest-ledger-<target>.md` when running parallel worktrees such as `--ledger-target iphone` / `--ledger-target ipad`) using the structure below and update it after every wave checkpoint.
+Use this structure at the project's configured `ledger_path`. Update it after every wave checkpoint.
 
 ```markdown
 # <APP_NAME> Auto-Refine Visual QA Ledger
@@ -19,7 +19,7 @@ Initialize the ledger file declared in `.auto-refine/config.json` (`ledger_path`
 
 | Round | Focus Area | Device / Orientation | Status | Audited Frames | Defects Found & Fixed |
 | --- | --- | --- | --- | --- | --- |
-| R1 | `<scenario_id>` | `<target>` | PASS | `.auto-refine/runs/round_01/audited/frame_00120.png, ...` | `<short summary or None>` |
+| R1 | `<scenario_id>` | `<target>` | PASS | `.auto-refine/runs/<session_id>/run-1/slices/<case_id>/visual/frame_00120.png` | `<short summary or None>` |
 
 ---
 
