@@ -956,6 +956,9 @@ class WorkQueueRunner:
             sock.close()
 
     def _spawn_worker_process(self) -> None:
+        # Only the client needs this import. The watchdog runs this module in isolation.
+        from _autorefine.primitives import start_background_process
+
         cli_entry = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "autorefine.py"))
         cmd = (
             [sys.executable, cli_entry, "work-queue", "_worker", self.queue_name]
@@ -963,15 +966,7 @@ class WorkQueueRunner:
             else [sys.executable, os.path.abspath(__file__), "_worker", self.queue_name]
         )
         self.store.queue_dir.mkdir(parents=True, exist_ok=True)
-        with open(self.store.worker_log_path, "ab") as wlog:
-            subprocess.Popen(
-                cmd,
-                stdin=subprocess.DEVNULL,
-                stdout=wlog,
-                stderr=subprocess.STDOUT,
-                start_new_session=True,
-                close_fds=True,
-            )
+        start_background_process(cmd, self.store.worker_log_path)
 
     def ensure_worker(self, *, timeout: float = WORKER_STARTUP_TIMEOUT_SEC) -> None:
         """Ensure the queue's single worker process is awake and draining queued items."""

@@ -39,6 +39,7 @@ from _autorefine.primitives import (
     locked_file,
     probe_image_dimensions,
     save_json,
+    start_background_process,
     utc_now_iso,
 )
 from _autorefine.ledgers import (
@@ -2381,12 +2382,7 @@ class ReportHubServer:
             if self.port is not None:
                 cmd.extend(["--port", str(self.port)])
 
-            with open(log_path, "ab") as log_fh:
-                proc = subprocess.Popen(
-                    cmd,
-                    start_new_session=True, stdin=subprocess.DEVNULL, stdout=log_fh, stderr=subprocess.STDOUT, close_fds=True,
-                )
-
+            proc = start_background_process(cmd, log_path)
             deadline = time.monotonic() + wait_timeout
             while time.monotonic() < deadline and proc.poll() is None:
                 cur_state = _load_json_safe(self.state_file)

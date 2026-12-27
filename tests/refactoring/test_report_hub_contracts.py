@@ -7,6 +7,7 @@ import subprocess
 import unittest
 import urllib.error
 import urllib.request
+import warnings
 from unittest import mock
 
 from _autorefine.report import build_report
@@ -725,6 +726,7 @@ class ReportAndHubContractTests(unittest.TestCase):
         session_id = os.path.basename(session_dir)
         state_file = os.path.join(tmp, "server.json")
 
+        caught = self.enterContext(warnings.catch_warnings(record=True, action="always", category=ResourceWarning))
         started = report_builder_mod.ensure_server(
             runs_root, host="127.0.0.1", port=0, state_file=state_file, session_id=session_id
         )
@@ -749,7 +751,14 @@ class ReportAndHubContractTests(unittest.TestCase):
             self.assertIn(f"/runs/{session_id}/g/{gen['generation_id']}/index.html?mode=issues&round=round_02", loc)
             redir.exception.close()
         finally:
-            report_builder_mod.stop_server(runs_root, state_file=state_file)
+            stopped = report_builder_mod.stop_server(runs_root, state_file=state_file)
+
+        with self.subTest("resource warnings"):
+            self.assertEqual([str(w.message) for w in caught if w.category is ResourceWarning], [])
+        with self.subTest("shutdown"):
+            self.assertTrue(stopped["stopped"], stopped)
+        with self.assertRaises(ChildProcessError, msg="The stopped report hub was still a child process"):
+            os.waitpid(started["pid"], os.WNOHANG)
 
     def test_dagre_layout_avoids_node_intersections_preserves_entry_screen_and_embeds_license(self) -> None:
         import json

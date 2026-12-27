@@ -9,6 +9,7 @@ import subprocess
 import sys
 import time
 import unittest
+import warnings
 from unittest import mock
 
 from _autorefine import work_queue
@@ -27,7 +28,7 @@ from _autorefine.work_queue import (
     submit,
     wait,
 )
-from tests.support.files import make_temp_dir, read_text
+from tests.support.files import make_temp_dir, read_text, write_text
 from tests.support.paths import SCRIPTS_DIR
 
 
@@ -44,6 +45,29 @@ def _wait_for_file(path: str, timeout: float = 5.0) -> str:
 
 
 class WorkQueueProcessBoundaryTests(unittest.TestCase):
+    def test_submit_returns_before_job_finishes_and_reaps_worker_without_warnings(self) -> None:
+        tmp = make_temp_dir(self)
+        with (
+            mock.patch.dict(os.environ, {ENV_ROOT: os.path.join(tmp, "queues")}),
+            warnings.catch_warnings(record=True, action="always", category=ResourceWarning) as caught,
+        ):
+            # The job can only finish successfully once submit has returned.
+            command = "import os, time\nwhile not os.path.exists('release'): time.sleep(0.02)"
+            item = submit(TEST_QUEUE, [sys.executable, "-c", command], cwd=tmp, timeout=5.0)
+            write_text(os.path.join(tmp, "release"), "ok")
+            self.assertEqual(wait(item["id"], timeout=10.0, stream_log=False), 0)
+
+            # The worker exits after publishing the result. Don't launch another process to reap it.
+            worker_pid = status(None, item["id"], False)["worker_pid"]
+            deadline = time.monotonic() + 3.0
+            while pid_alive(worker_pid) and time.monotonic() < deadline:
+                time.sleep(0.02)
+
+        with self.subTest("worker warnings"):
+            self.assertEqual([str(w.message) for w in caught if w.category is ResourceWarning], [])
+        with self.assertRaises(ChildProcessError, msg=f"Worker {worker_pid} was not reaped"):
+            os.waitpid(worker_pid, os.WNOHANG)
+
     def test_worker_runs_waiting_job_after_plugin_directory_moves(self) -> None:
         tmp = make_temp_dir(self)
         plugin = os.path.join(tmp, "plugin")

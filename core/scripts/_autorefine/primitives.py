@@ -1,4 +1,4 @@
-"""Shared file I/O, path bounds, time, hashing, image validation, and session slugs (Layer 0)."""
+"""Shared file I/O, process launching, path bounds, time, hashing, image validation, and session slugs (Layer 0)."""
 
 from __future__ import annotations
 
@@ -97,6 +97,24 @@ def save_json(path: str, payload: dict[str, Any]) -> None:
     """Atomically persist a UTF-8 JSON object using a unique sibling temp file."""
     serialized = json.dumps(payload, indent=2) + "\n"
     atomic_write_text(path, serialized)
+
+
+def start_background_process(command: list[str], log_path: str | os.PathLike[str]) -> subprocess.Popen[bytes]:
+    """Launch an independent process and collect its exit status if this caller outlives it."""
+    with open(log_path, "ab") as log:
+        proc = subprocess.Popen(
+            command, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+            start_new_session=True, close_fds=True,
+        )
+    # The bound method retains the child handle. A short-lived CLI can still exit first.
+    try:
+        threading.Thread(target=proc.wait, name=f"wait-{proc.pid}", daemon=True).start()
+    except BaseException:
+        # Don't leave a service running when its launcher couldn't take ownership.
+        proc.kill()
+        proc.wait()
+        raise
+    return proc
 
 
 _FILE_LOCK_GUARD = threading.Lock()
