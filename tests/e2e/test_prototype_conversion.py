@@ -304,7 +304,7 @@ class PrototypeConversionWorkflowTests(unittest.TestCase):
         index_html = read_text(report_out["index_html"])
         self.assertNotIn("source_artifact", summary_md)
         self.assertNotIn("destination_app", summary_md)
-        self.assertIn("| Prototype | App Before | App After |", summary_md)
+        self.assertIn("| Source (prototype) | Destination before | Destination after |", summary_md)
         self.assertIn("Back-Port List", summary_md)
         self.assertIn("ar-source-context-script", index_html)
         return baseline_path

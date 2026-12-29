@@ -145,7 +145,7 @@ class JobPlanningTests(unittest.TestCase):
 
         empty_run = sb.path("run-2")
         os.makedirs(os.path.join(empty_run, "cases"), exist_ok=True)
-        with self.assertRaisesRegex(ValueError, "Zero verified app frames"):
+        with self.assertRaisesRegex(ValueError, "Zero verified destination frames"):
             prepare_pair_jobs(session_dir=sdir, source_captures_dir=src_caps, app_run_dir=empty_run)
 
     def test_failed_manifest_cases_are_never_planned(self) -> None:
@@ -288,7 +288,7 @@ class JobPlanningTests(unittest.TestCase):
             {"case_id": "e1", "target_fps": 60, "record_start_media_time": 10.0},
         )
 
-        with self.assertRaisesRegex(ValueError, "Zero verified app frames"):
+        with self.assertRaisesRegex(ValueError, "Zero verified destination frames"):
             prepare_pair_jobs(session_dir=sdir, source_captures_dir=src_caps, app_run_dir=run_dir)
 
         write_json(

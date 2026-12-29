@@ -502,11 +502,11 @@ def build_defects_parser() -> argparse.ArgumentParser:
                        help="Track the issue from open (default) to fixed or deferred.")
     for kind in ("node", "edge", "behavior"):
         p_rec.add_argument(f"--{kind}-ids", default=None, help=f"List affected {kind} IDs, separated by commas.")
-    p_rec.add_argument("--source-frame", default=None, help="Attach a prototype image for a three-way comparison.")
-    p_rec.add_argument("--source-note", default=None, help="Describe the expected appearance in the prototype.")
+    p_rec.add_argument("--source-frame", default=None, help="Compare a source frame with the destination before and after a fix.")
+    p_rec.add_argument("--source-note", default=None, help="Describe the appearance observed in the source.")
     for side in ("before", "after"):
-        p_rec.add_argument(f"--{side}-frame", default=None, help=f"Attach the still image {side} the fix.")
-        p_rec.add_argument(f"--{side}-video", default=None, help=f"Attach the motion recording {side} the fix.")
+        p_rec.add_argument(f"--{side}-frame", default=None, help=f"Attach a destination frame from {side} the fix.")
+        p_rec.add_argument(f"--{side}-video", default=None, help=f"Attach a destination recording from {side} the fix.")
         p_rec.add_argument(f"--{side}-start", type=float, default=None, help="Start the clip at this offset in seconds.")
         p_rec.add_argument(f"--{side}-end", type=float, default=None, help="End the clip at this offset in seconds.")
         p_rec.add_argument(f"--{side}-run", default=None, help="Identify the run-N directory for this evidence.")

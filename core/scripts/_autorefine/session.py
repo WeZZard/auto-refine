@@ -1018,7 +1018,7 @@ class GuidelineStore:
 
 
 class BaselineStore:
-    """Manages committed per-target baselines, incremental scope diffs, and product divergences."""
+    """Manages committed per-target baselines, incremental scope diffs, and destination changes."""
 
     def __init__(self, path: str) -> None:
         self.path = os.path.abspath(path)
@@ -1431,7 +1431,7 @@ class BaselineStore:
         self, *, divergence_id: str, summary: str, rationale: str = "", backport_suggestion: str = "",
         edge_id: str = "", defect_id: str = "", changed_files: list[str] | None = None,
     ) -> dict[str, Any]:
-        """Record or update a product-only divergence in a committed per-target baseline file."""
+        """Save an intentional difference between the source and destination in the target baseline."""
         if not summary.strip():
             raise ValueError("Divergence --summary must be non-empty.")
 
@@ -2693,7 +2693,7 @@ def build_controller_parser() -> argparse.ArgumentParser:
                 '--principle "Keep text legible." --ui-test-command "./test-ui" --full-test-command "./test-all"',
     )
     p_cfg.add_argument("--config", required=True, help="Write JSON here (usually .auto-refine/config.json).")
-    p_cfg.add_argument("--app-name", required=True, help="Set the product display name.")
+    p_cfg.add_argument("--app-name", required=True, help="Set the destination display name.")
     p_cfg.add_argument("--platform", required=True, help="Name the platform and optionally its UI toolkit.")
     p_cfg.add_argument("--target-devices", default="", help="List device names or viewports, separated by commas.")
     p_cfg.add_argument("--hig-standard", default="", help="Name the applicable design standard, such as Apple HIG.")
@@ -2792,7 +2792,7 @@ def build_controller_parser() -> argparse.ArgumentParser:
 
     p_boot = add_command(
         sub, "bootstrap", "Create an active session, its brief, map, defect ledger and first run.",
-        "Lock local sources and compare the target baseline. Save session_dir and run_dir from the JSON "
+        "Lock local source files and compare the destination with its baseline. Save session_dir and run_dir from the JSON "
         "result and review incremental_scope and evaluation before starting.",
         example='--task sync --product Notes --platform macos --mode rounds --rounds 5 '
                 '--source-path prototype.html --instruction "Build the app from my prototype."',
@@ -2802,15 +2802,15 @@ def build_controller_parser() -> argparse.ArgumentParser:
                         help="Start without a config if --product and --platform are explicit. Run init-config before rounds.")
     p_boot.add_argument("--runs-root", default=".auto-refine/runs", help="Create the session under this directory (default: %(default)s).")
     p_boot.add_argument("--task", required=True, help="Use this task name in the session ID.")
-    p_boot.add_argument("--product", default="", help="Override app_name from the project config.")
-    p_boot.add_argument("--target", default="", help="Name the build target for its baseline. Defaults to the product.")
-    p_boot.add_argument("--project-path", default=None, help="Set the product root. Defaults to the current directory.")
-    p_boot.add_argument("--platform", default="", help="Override the platform from the project config.")
+    p_boot.add_argument("--product", default="", help="Set the destination name, overriding app_name in the project config.")
+    p_boot.add_argument("--target", default="", help="Name the build target for its baseline. Defaults to the destination name.")
+    p_boot.add_argument("--project-path", default=None, help="Set the destination project root. Defaults to the current directory.")
+    p_boot.add_argument("--platform", default="", help="Override the destination platform from the project config.")
     p_boot.add_argument("--device", default="", help="Override the first configured device for run-1.")
     _add_stop_options(p_boot)
     p_boot.add_argument("--source-path", action="append", default=[],
-                        help="Identify a source file or directory to lock. Repeat for multiple sources. Omit for self-review.")
-    p_boot.add_argument("--source-kind", default=None, help="Use prototype (default with paths) or product (default without paths).")
+                        help="Specify a source file or directory to lock. Repeat for multiple paths. Omit to use the destination as its own source.")
+    p_boot.add_argument("--source-kind", default=None, help="Set the source kind to prototype (default with paths) or product (an app, default without paths).")
     p_boot.add_argument("--instruction", action="append", default=[], help=_INSTRUCTION_HELP)
     p_boot.add_argument("--target-version", default=None, help="Record the destination OS version for guidelines and comparisons.")
     p_boot.add_argument("--now", default=None, help="Override the current time with HH:MM or an ISO 8601 timestamp.")
@@ -2888,7 +2888,7 @@ def _brief_cmd_lock_source(args: argparse.Namespace) -> int:
         proj = ((brief or {}).get("destination") or {}).get("project_path") or os.getcwd()
         src_paths = [str(proj)]
     if not src_paths:
-        raise ValueError("--source-path is required (or pass --self-reference for product refinement).")
+        raise ValueError("--source-path is required (or pass --self-reference to use the destination as the source).")
 
     lock_targets = src_paths
     explicit_urls: list[str] = []
@@ -3058,20 +3058,20 @@ def _add_brief_subcommands(sub: argparse._SubParsersAction) -> None:
     p_init = add_command(
         sub, "init-brief", "Create or update the session brief and refresh its manifest.",
         "Print the merged brief as JSON. Changing the source selection can invalidate an existing lock. "
-        "Run lock-source before inspecting changed sources.",
+        "Run lock-source before inspecting a changed source.",
         example='--session-dir "$session_dir" --source-kind prototype --source-path prototype.html '
                 '--instruction "Build the app from my prototype."',
     )
     _add_brief_options(p_init)
     p_init.add_argument("--source-kind", choices=list(VALID_SOURCE_KINDS), default=None,
-                        help="Set the reference type. New briefs infer prototype from paths, otherwise product.")
+                        help="Set the source kind. New briefs infer prototype with paths and product without paths.")
     p_init.add_argument("--source-path", action="append", default=[],
                         help="Replace the source selection. Repeat for multiple files or directories.")
-    p_init.add_argument("--self-reference", action="store_true", default=None, help="Review the destination product against itself.")
+    p_init.add_argument("--self-reference", action="store_true", default=None, help="Use the destination as the source for behavior discovery.")
     p_init.add_argument("--instruction", action="append", default=[], help=_INSTRUCTION_HELP)
     p_init.add_argument("--instruction-file", action="append", default=[],
                         help="Append the complete text of a UTF-8 file. Repeat for multiple files.")
-    p_init.add_argument("--destination-name", default=None, help="Name the product to build or refine.")
+    p_init.add_argument("--destination-name", default=None, help="Name the destination to build, sync or refine.")
     p_init.add_argument("--project-path", default=None, help="Set the destination project root.")
     p_init.add_argument("--destination-target", default=None, help="Identify the build target for baseline comparisons.")
     p_init.add_argument("--destination-platform", default=None, help="Name the destination platform, such as macos.")
@@ -3089,16 +3089,16 @@ def _add_brief_subcommands(sub: argparse._SubParsersAction) -> None:
     p_lock.add_argument("--session-dir", required=True, help="Select the session containing source/ and brief.json.")
     p_lock.add_argument("--source-path", action="append", default=[],
                         help="Override the brief's paths. Repeat for more inputs. Snapshots require at least one local path.")
-    p_lock.add_argument("--kind", choices=list(VALID_SOURCE_KINDS), default=None, help="Override the source type from the brief.")
+    p_lock.add_argument("--kind", choices=list(VALID_SOURCE_KINDS), default=None, help="Override the source kind from the brief.")
     p_lock.add_argument("--self-reference", action="store_true",
-                        help="Track the live product in place without copying it. Defaults to the destination project.")
+                        help="Track the destination in place as the source without copying it.")
     p_lock.add_argument("--git-commit", default=None, help="Record this Git revision as source provenance.")
     p_lock.add_argument("--force", action="store_true", help="Allow replacement of a lock whose content digest differs.")
     p_lock.set_defaults(func=_brief_cmd_lock_source)
 
     p_guide = add_command(
         sub, "save-guideline", "Cache the supplied vendor guideline text and print its JSON index entry.",
-        "Provide --content or --content-file. The URL identifies the source. Fetch the page separately.",
+        "Provide --content or --content-file. Supply the vendor page URL and fetch the page separately.",
         example='--session-dir "$session_dir" --platform macos --version 15 --title "Layout" '
                 '--url "$vendor_url" --content-file layout.md',
     )
@@ -3107,7 +3107,7 @@ def _add_brief_subcommands(sub: argparse._SubParsersAction) -> None:
     p_guide.add_argument("--platform", required=True, help="Use the platform from the brief.")
     p_guide.add_argument("--version", default="current", help="Identify the target OS version (default: %(default)s).")
     p_guide.add_argument("--title", required=True, help="Supply the vendor page title.")
-    p_guide.add_argument("--url", required=True, help="Supply the official HTTP or HTTPS source URL.")
+    p_guide.add_argument("--url", required=True, help="Supply the official HTTP or HTTPS guideline URL.")
     p_guide.add_argument("--slug", default="", help="Override the filename stem derived from the title.")
     p_guide.add_argument("--content", default=None, help="Pass the page text inline.")
     p_guide.add_argument("--content-file", default=None, help="Read UTF-8 text from this file. Overrides --content.")
@@ -3144,7 +3144,7 @@ def _add_brief_subcommands(sub: argparse._SubParsersAction) -> None:
 
     baseline_help = "Override the baseline path derived from the destination project, target and platform."
     p_diff = add_command(
-        sub, "diff-baseline", "Compare current source and product paths with a saved baseline.",
+        sub, "diff-baseline", "Compare current source and destination paths with a saved baseline.",
         "Print the incremental scope as JSON, including pending work from earlier sessions.",
         example='--session-dir "$session_dir"',
     )
@@ -3154,7 +3154,7 @@ def _add_brief_subcommands(sub: argparse._SubParsersAction) -> None:
 
     p_bank = add_command(
         sub, "bank-baseline", "Save a target baseline and print its path and contents as JSON.",
-        "Check source provenance and refresh the session manifest. Commit the resulting baseline in the product repository.",
+        "Check source provenance and refresh the session manifest. Commit the resulting baseline in the destination repository.",
         example='--session-dir "$session_dir" --watch-paths Sources,Resources',
     )
     _add_brief_options(p_bank)
@@ -3164,22 +3164,22 @@ def _add_brief_subcommands(sub: argparse._SubParsersAction) -> None:
     p_bank.set_defaults(func=_brief_cmd_bank_baseline)
 
     p_div = add_command(
-        sub, "record-divergence", "Preserve an intentional product-only change in the baseline.",
+        sub, "record-divergence", "Preserve an intentional change unique to the destination in the baseline.",
         "Print the saved entry as JSON. Reusing its ID updates that entry.",
         example='--baseline "$baseline" --divergence-id focus --summary "Show a focus ring during keyboard navigation."',
     )
     p_div.add_argument("--baseline", required=True, help="Create or update this target baseline JSON file.")
     p_div.add_argument("--divergence-id", required=True, help="Assign a stable identifier to this difference.")
-    p_div.add_argument("--summary", required=True, help="Describe the visible product change in plain language.")
-    p_div.add_argument("--rationale", default="", help="Explain why future prototype syncs should preserve it.")
-    p_div.add_argument("--backport-suggestion", default="", help="Describe the corresponding improvement for the prototype.")
+    p_div.add_argument("--summary", required=True, help="Describe the visible change in the destination in plain language.")
+    p_div.add_argument("--rationale", default="", help="Explain why future syncs from the source should preserve it.")
+    p_div.add_argument("--backport-suggestion", default="", help="Describe the corresponding improvement for the source.")
     p_div.add_argument("--edge-id", default="", help="Link the affected exploration map transition.")
     p_div.add_argument("--defect-id", default="", help="Link the associated defect.")
     p_div.add_argument("--changed-files", default="", help="List modified file paths, separated by commas.")
     p_div.set_defaults(func=_brief_cmd_record_divergence)
 
     p_ldiv = add_command(
-        sub, "list-divergences", "Print the JSON count and list of intentional product differences.",
+        sub, "list-divergences", "Print the JSON count and list of intentional differences between source and destination.",
         "A missing baseline gives an empty list.", example='--baseline "$baseline"',
     )
     p_ldiv.add_argument("--baseline", required=True, help="Read this target baseline JSON file.")

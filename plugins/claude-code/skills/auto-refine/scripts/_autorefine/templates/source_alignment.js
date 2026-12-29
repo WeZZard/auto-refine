@@ -20,19 +20,19 @@
       ? `<div style="margin-top:8px;font-size:12.5px;"><strong>Instructions:</strong> ${CTX.instructions.map(q => `&ldquo;${esc(q)}&rdquo;`).join(' &middot; ')}</div>`
       : '';
     const rowsHtml = (CTX.behaviors && CTX.behaviors.length)
-      ? `<table class="ar-src-table"><thead><tr><th>Behavior</th><th>Observed in ${esc(CTX.source_label)}</th><th>Observed in ${esc(CTX.app_label)}</th><th>Status</th></tr></thead><tbody>` +
+      ? `<table class="ar-src-table"><thead><tr><th>Behavior</th><th>${esc(CTX.source_label)}</th><th>${esc(CTX.app_label)}</th><th>Status</th></tr></thead><tbody>` +
         CTX.behaviors.map(b => `<tr><td><strong>${esc(b.title || b.behavior_id)}</strong><div style="opacity:.75;font-size:11.5px;">Given ${esc(b.given)} &middot; When ${esc(b.when)}</div></td><td>${esc(b.then_source)}</td><td>${esc((b.app_observation && b.app_observation.then_app) || '—')}</td><td><code>${esc(b.status)}</code></td></tr>`).join('') +
         `</tbody></table>`
       : '';
     const divHtml = (CTX.divergences && CTX.divergences.length)
-      ? `<div style="margin-top:10px;font-size:12.5px;"><strong>App-Only Fixes (${esc(CTX.source_label)} Back-Port List):</strong><ul style="margin:4px 0 0 18px;">` +
+      ? `<div style="margin-top:10px;font-size:12.5px;"><strong>Destination Fixes &amp; Source Back-Port List</strong><ul style="margin:4px 0 0 18px;">` +
         CTX.divergences.map(d => {
           const ref = d.edge_id || d.divergence_id || d.scenario_id || '';
           return `<li><code>${esc(ref)}</code>: ${esc(d.summary)} &mdash; <em>Back-port:</em> ${esc(d.backport_suggestion)}</li>`;
         }).join('') +
         `</ul></div>`
       : '';
-    return `<details class="ar-src-banner" ${!isComplete ? 'open' : ''}><summary style="cursor:pointer;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;"><span><strong>${esc(CTX.source_label)} Alignment &amp; Behavior Checklist</strong>${statsLine ? ` <span style="opacity:.75;font-size:12.5px;">&middot; ${esc(statsLine)}</span>` : ''}</span><span class="ar-src-pill ${esc(st)}">${esc(statusText)}</span></summary>${instHtml}${rowsHtml}${divHtml}</details>`;
+    return `<details class="ar-src-banner" ${!isComplete ? 'open' : ''}><summary style="cursor:pointer;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;"><span><strong>Behavior Checklist</strong>${statsLine ? ` <span style="opacity:.75;font-size:12.5px;">&middot; ${esc(statsLine)}</span>` : ''}</span><span class="ar-src-pill ${esc(st)}">${esc(statusText)}</span></summary>${instHtml}${rowsHtml}${divHtml}</details>`;
   }
 
   function resolveActivePath() {
@@ -56,7 +56,7 @@
     if (activePath && activePath.source_reference && activePath.source_reference.frame_rel && !panel.querySelector('.ar-entrance-src-ref')) {
       const headings = Array.from(panel.querySelectorAll('.section-heading'));
       const entHeading = headings.find(h => (h.textContent || '').trim() === 'Entrance Overview');
-      const cardMarkup = `<div class="ar-entrance-src-ref"><div style="font-size:11.5px;font-weight:600;opacity:.75;">${esc(CTX.source_label)} Entrance Reference${activePath.source_reference.note ? ` &middot; ${esc(activePath.source_reference.note)}` : ''}</div><img src="${esc(activePath.source_reference.frame_rel)}" alt="${esc(CTX.source_label)} entrance reference" /></div>`;
+      const cardMarkup = `<div class="ar-entrance-src-ref"><div style="font-size:11.5px;font-weight:600;opacity:.75;">${esc(CTX.source_label)} · Initial state${activePath.source_reference.note ? ` &middot; ${esc(activePath.source_reference.note)}` : ''}</div><img src="${esc(activePath.source_reference.frame_rel)}" alt="${esc(CTX.source_label)} initial state" /></div>`;
       if (entHeading && entHeading.parentElement) {
         entHeading.parentElement.insertAdjacentHTML('beforeend', cardMarkup);
       } else {
@@ -74,7 +74,7 @@
               if (header) {
                 header.insertAdjacentHTML(
                   'afterend',
-                  `<div class="ar-src-ref-card"><div style="font-size:11.5px;font-weight:600;opacity:.75;">${esc(CTX.source_label)} Reference${d.source_reference.note ? ` &middot; ${esc(d.source_reference.note)}` : ''}</div><img src="${esc(d.source_reference.frame_rel)}" alt="${esc(CTX.source_label)} reference" /></div>`
+                  `<div class="ar-src-ref-card"><div style="font-size:11.5px;font-weight:600;opacity:.75;">${esc(CTX.source_label)}${d.source_reference.note ? ` &middot; ${esc(d.source_reference.note)}` : ''}</div><img src="${esc(d.source_reference.frame_rel)}" alt="${esc(CTX.source_label)} frame" /></div>`
                 );
               }
             }

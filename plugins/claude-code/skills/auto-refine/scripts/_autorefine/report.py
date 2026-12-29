@@ -187,7 +187,7 @@ def sanitize_display_label(raw: Any, fallback: str) -> str:
     text = str(raw or "").strip()
     if text.lower().startswith("your "):
         text = text[5:].strip()
-    replaced = _INTERNAL_DEST_RE.sub("App", _INTERNAL_SOURCE_RE.sub("Prototype", text))
+    replaced = _INTERNAL_DEST_RE.sub("Destination", _INTERNAL_SOURCE_RE.sub("Source", text))
     cleaned = re.sub(r"\s+", " ", replaced).strip()
     if not cleaned:
         return fallback
@@ -889,7 +889,7 @@ class ReportBuilder:
     @classmethod
     def package_source_context(
         cls, *, session_dir: str, packaged_paths: list[dict[str, Any]],
-        repo_root: str, app_name: str = "App", include_raw_instructions: bool = False,
+        repo_root: str, app_name: str = "", include_raw_instructions: bool = False,
         brief: dict[str, Any] | None = None, map_doc: dict[str, Any] | None = None,
         state_doc: dict[str, Any] | None = None, defects_list: list[dict[str, Any]] | None = None,
         divergences: list[dict[str, Any]] | None = None, now_override: str | None = None,
@@ -918,8 +918,9 @@ class ReportBuilder:
         if not (is_paired_proto or has_behaviors or divergences or any_source_media):
             return None
 
-        source_label = sanitize_display_label("Prototype" if source.get("kind") == "prototype" else "Source Product", "Prototype")
-        app_label = sanitize_display_label(destination.get("name") or destination.get("target") or app_name or "App", "App")
+        source_label = {"prototype": "Source (prototype)", "product": "Source (app)"}.get(source.get("kind"), "Source")
+        name = sanitize_display_label(destination.get("name") or destination.get("target") or app_name, "Destination")
+        app_label = f"Destination ({name})" if name != "Destination" else name
         if isinstance(beh_summary, dict):
             beh_summary = {**beh_summary, "source_label": source_label, "app_label": app_label}
 
@@ -953,12 +954,12 @@ class ReportBuilder:
         ctx = model.get("source_context")
         if not isinstance(ctx, dict):
             return ""
-        src_lbl = sanitize_display_label(ctx.get("source_label"), "Prototype")
-        app_lbl = sanitize_display_label(ctx.get("app_label"), "App")
+        src_lbl = sanitize_display_label(ctx.get("source_label"), "Source")
+        app_lbl = sanitize_display_label(ctx.get("app_label"), "Destination")
         badge = {"complete": "COMPLETE", "in_progress": "IN PROGRESS"}.get(
             str(ctx.get("completion_status") or "incomplete"), "INCOMPLETE"
         )
-        lines = ["", f"## {src_lbl} Alignment & Observed Behaviors", "", f"- **Session Completion Status:** `{badge}`"]
+        lines = ["", "## Source and Destination Behaviors", "", f"- **Session Completion Status:** `{badge}`"]
         if ctx.get("source_sha256"):
             lines.append(f"- **Locked {src_lbl} SHA-256:** `{ctx['source_sha256'][:16]}…`")
 
@@ -986,7 +987,7 @@ class ReportBuilder:
         if behaviors:
             lines.extend([
                 "",
-                f"| Behavior | Given / When | Observed in {escape_markdown_cell(src_lbl)} | Observed in {escape_markdown_cell(app_lbl)} | Status |",
+                f"| Behavior | Given / When | {escape_markdown_cell(src_lbl)} | {escape_markdown_cell(app_lbl)} | Status |",
                 "| --- | --- | --- | --- | --- |",
             ])
             for beh in behaviors:
@@ -1002,7 +1003,7 @@ class ReportBuilder:
 
         divergences = ctx.get("divergences") or []
         if divergences:
-            lines.extend(["", f"### App-Only Fixes & {src_lbl} Back-Port List", ""])
+            lines.extend(["", "### Destination Fixes & Source Back-Port List", ""])
             for div in divergences:
                 edge_part = f" (`{div['edge_id']}`)" if div.get("edge_id") else ""
                 lines.append(
@@ -1018,10 +1019,10 @@ class ReportBuilder:
         src_ref = defect.get("source_reference")
         if not isinstance(src_ref, dict) or not src_ref.get("frame_rel"):
             return None
-        clean_lbl = escape_markdown_cell(sanitize_display_label(source_label, "Prototype"))
-        b_cell = f"![App Before]({defect['before']['frame_rel']})" if defect["before"]["frame_rel"] else "_No frame_"
-        a_cell = f"![App After]({defect['after']['frame_rel']})" if defect["after"]["frame_rel"] else "_No frame_"
-        return ["", f"| {clean_lbl} | App Before | App After |", "| --- | --- | --- |", f"| ![{clean_lbl}]({src_ref['frame_rel']}) | {b_cell} | {a_cell} |"]
+        clean_lbl = escape_markdown_cell(sanitize_display_label(source_label, "Source"))
+        b_cell = f"![Destination before]({defect['before']['frame_rel']})" if defect["before"]["frame_rel"] else "_No frame_"
+        a_cell = f"![Destination after]({defect['after']['frame_rel']})" if defect["after"]["frame_rel"] else "_No frame_"
+        return ["", f"| {clean_lbl} | Destination before | Destination after |", "| --- | --- | --- |", f"| ![{clean_lbl}]({src_ref['frame_rel']}) | {b_cell} | {a_cell} |"]
 
     @classmethod
     def inject_source_html(cls, html_text: str, model: dict[str, Any]) -> str:
@@ -1033,8 +1034,8 @@ class ReportBuilder:
         if not isinstance(ctx, dict):
             return html_text
         labels = {
-            "source_label": sanitize_display_label(ctx.get("source_label"), "Prototype"),
-            "app_label": sanitize_display_label(ctx.get("app_label"), "App"),
+            "source_label": sanitize_display_label(ctx.get("source_label"), "Source"),
+            "app_label": sanitize_display_label(ctx.get("app_label"), "Destination"),
         }
         # Generated pages already contain the checklist. Standalone HTML fragments need a full copy.
         if embedded:
@@ -1052,7 +1053,7 @@ class ReportBuilder:
     @classmethod
     def render_summary_markdown(cls, model: dict[str, Any]) -> str:
         stats = model["stats"]
-        app_title = sanitize_display_label(model.get("app_name") or "Application", "Application")
+        app_title = sanitize_display_label(model.get("app_name"), "Destination")
         lines = [f"# {app_title} — Before / After Comparison Summary", "", f"- **Session:** `{model.get('session_id') or ''}`"]
         if model.get("platform"):
             lines.append(f"- **Platform:** {model['platform']}")
@@ -1321,7 +1322,7 @@ class ReportBuilder:
             raise ValueError("Invalid exploration_map.json (single-root validation failed): " + "; ".join(diag["errors"]))
 
         dest = (brief_doc or {}).get("destination") or {}
-        app_name = str(dest.get("name") or dest.get("target") or state_doc.get("app_name") or "Application")
+        app_name = str(dest.get("name") or dest.get("target") or state_doc.get("app_name") or "Destination")
         platform = str(dest.get("platform") or state_doc.get("platform") or "")
         root_screen = GraphTopologyBuilder.VIRTUAL_ROOT_SCREEN_ID
 
@@ -1355,7 +1356,7 @@ class ReportBuilder:
             published_at = utc_now_iso()
             model: dict[str, Any] = {
                 "session_id": os.path.basename(self.session_dir),
-                "app_name": sanitize_display_label(app_name, "Application"),
+                "app_name": sanitize_display_label(app_name, "Destination"),
                 "platform": platform, "root_screen": root_screen,
                 "discovery_sources": ["accessibility_tree", "responder_chain", "environment"],
                 "generated_at": published_at,
@@ -1801,7 +1802,7 @@ class SessionDiscovery:
         if len(run_list) > 1:
             search_bar = (
                 '<div class="filter-bar"><input id="run-filter" class="filter-input" type="search" '
-                'placeholder="Filter by session ID, app, or platform..." autocomplete="off" />'
+                'placeholder="Filter by session ID, destination, or platform..." autocomplete="off" />'
                 f'<span id="run-count" class="filter-count">{len(run_list)} sessions</span></div>'
             )
         else:

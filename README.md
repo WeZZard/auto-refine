@@ -5,7 +5,7 @@
 <h1 align="center">Auto Refine</h1>
 
 <p align="center">
-  An agent skill plugin that turns HTML prototypes into native apps, syncs prototype edits without losing app-only fixes, and runs autonomous frame-by-frame visual QA backed by an offline diff viewer and exploration map.
+  An agent skill plugin that turns HTML prototypes into native apps, syncs prototype edits while preserving intentional fixes, and runs autonomous frame-by-frame visual QA backed by an offline diff viewer and exploration map.
 </p>
 
 <p align="center">
@@ -15,7 +15,9 @@
 
 ## The Refinement Loop
 
-Auto Refine discovers reachable screens and paths, drives your app with real input, inspects the recorded frames through isolated subagents under blind, read-only instructions, fixes confirmed defects, and refreshes the comparison report on every pass until your goal or deadline is reached.
+The **source** is the prototype or app Auto Refine explores to discover behaviors. The **destination** is the product it builds, syncs or refines. When you refine an existing app against itself, that app fills both roles.
+
+Auto Refine maps reachable screens and paths, drives the destination with real input and sends recorded frames to independent, read-only reviewers. It fixes confirmed defects and refreshes the comparison report on every pass until your goal or deadline is reached.
 
 ```mermaid
 flowchart LR
@@ -41,7 +43,7 @@ Every wave updates a self-contained HTML report and a Markdown summary so you ca
 
 - **Interactive Before/After comparator:** Inspect every fix with a Wipe Slider, Pixel Diff overlay, or Side-by-Side view, complete with numbered callouts (`Δ1`, `Δ2`) highlighting the exact region that changed.
 - **Picture-in-Picture Exploration Map:** Navigate every discovered screen and flow from a single root graph, filter by round, path, or issue severity, and play back motion clips for transition fixes.
-- **Behavior completion checklist:** Track every observed prototype behavior, its two-judge verification status, and any app-only improvements queued for back-porting to your wireframe.
+- **Behavior completion checklist:** Compare source and destination observations for each behavior, check the two judges' verdicts and review destination improvements you could bring back to the source.
 
 ## Workflows
 
@@ -50,7 +52,7 @@ State your goal in plain language. Auto Refine detects whether you are building 
 | Workflow | Example Prompt | What Auto Refine Does |
 | --- | --- | --- |
 | **Build from a prototype** | *"I have an HTML wireframe. Build a macOS app based on this and refine it."* | Locks an immutable copy of your wireframe, retrieves the target OS version's official vendor design guidelines, observes every prototype interaction, builds the app, and refines it until every observed behavior passes blind verification. |
-| **Sync prototype edits** | *"I changed the wireframe. Bring the app up to date without losing app fixes."* | Fingerprints each scenario against the previous session, carries unchanged verdicts forward, reopens only edited or added behaviors, preserves recorded app-only fixes, and outputs a back-port list. |
+| **Sync prototype edits** | *"I changed the wireframe. Bring the app up to date without losing app fixes."* | Fingerprints each scenario against the previous session, carries unchanged verdicts forward, reopens only edited or added behaviors, preserves recorded fixes in the destination, and suggests improvements for the source. |
 | **Refine an existing app** | *"Run 20 rounds of autonomous visual QA refinement across my app."* | Maps reachable screens autonomously, runs real-input playtests, audits frame-by-frame visual quality and motion continuity, fixes confirmed defects, and checkpoints waves with full regression tests. |
 
 ## Guarantees

@@ -13,6 +13,17 @@ from tests.support.files import make_temp_dir, read_text
 
 
 class ReportSourceAlignmentTests(unittest.TestCase):
+    def test_app_source_is_distinct_from_the_named_destination(self) -> None:
+        sb = SessionBuilder(make_temp_dir(self))
+        sdir = sb.paired_session(
+            source_kind="product", source_paths=[sb.path("Notes.app")],
+            destination_name="Notes for iPad", destination_platform="iPadOS",
+        )
+        sb.behavior(sdir, "launch", edge_id="e0", frames=[sb.png("launch.png")])
+        report = build_report(session_dir=sdir)
+        self.assertIn("| Source (app) | Destination (Notes for iPad) |", read_text(report["summary_md"]))
+        self.assertIn('"source_label": "Source (app)"', read_text(report["index_html"]))
+
     def test_paired_report_embeds_the_full_behavior_checklist_once(self) -> None:
         sb = SessionBuilder(make_temp_dir(self))
         private_quote = "Follow the private launch notes."
@@ -30,8 +41,9 @@ class ReportSourceAlignmentTests(unittest.TestCase):
         html_txt = read_text(rep["index_html"])
         md_txt = read_text(rep["summary_md"])
         self.assertIn("Behavior Checklist", html_txt)
-        self.assertIn("Observed in Prototype", md_txt)
-        self.assertIn("Observed in Daybook", md_txt)
+        self.assertIn("| Source (prototype) | Destination (Daybook) |", md_txt)
+        self.assertIn('"source_label": "Source (prototype)"', html_txt)
+        self.assertIn('"app_label": "Destination (Daybook)"', html_txt)
         self.assertNotIn(private_quote, html_txt)
         self.assertNotIn(private_quote, md_txt)
         for behavior in (launch, panel):
@@ -39,7 +51,7 @@ class ReportSourceAlignmentTests(unittest.TestCase):
                 self.assertIn(behavior[field], html_txt)
                 self.assertIn(behavior[field], md_txt)
 
-        # Pending items also appear in the summary. Only the full checklist includes app observations.
+        # Pending items also appear in the summary. Only the full checklist includes destination observations.
         for observation in ("Yesterday is selected.", "The panel stays closed."):
             with self.subTest(observation=observation):
                 self.assertIn(observation, md_txt)
@@ -55,8 +67,8 @@ class ReportSourceAlignmentTests(unittest.TestCase):
         html_txt = inject_source_html(fragment, {"source_context": context})
         self.assertIn(fragment, html_txt)
         self.assertIn("Behavior Checklist", html_txt)
-        self.assertIn("Prototype preview", html_txt)
-        self.assertIn("App demo", html_txt)
+        self.assertIn("Source preview", html_txt)
+        self.assertIn("Destination demo", html_txt)
         self.assertIn("Preview markup", html_txt)
         self.assertIn("The closing tag", html_txt)
         self.assertNotIn("The closing tag </script>", html_txt)
@@ -100,5 +112,6 @@ class ReportSourceAlignmentTests(unittest.TestCase):
         self.assertIn("media/e0/source_reference.png", md_txt)
         self.assertTrue(os.path.isfile(os.path.join(rep["media_dir"], "e0", "source_reference.png")))
         self.assertIn("compact_toolbar", md_txt)
+        self.assertIn("Destination Fixes & Source Back-Port List", md_txt)
         self.assertIn("toolbar_clip", md_txt)
         self.assertIn("ar-entrance-src-ref", html_txt)

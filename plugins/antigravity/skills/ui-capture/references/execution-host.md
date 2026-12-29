@@ -1,6 +1,6 @@
 # Choosing a test host and scheduling work
 
-Keep each product and platform in a separate session. Before a native capture, find available workers through the host's tools and machine-local settings. Recheck the target inside the worker before running tests.
+Keep each destination and platform in a separate session. Before a native capture, find available workers through the host's tools and machine-local settings. Recheck the target inside the worker before running tests.
 
 ## Choose where to run
 

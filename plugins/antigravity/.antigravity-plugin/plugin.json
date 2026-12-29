@@ -2,7 +2,7 @@
   "name": "auto-refine",
   "displayName": "Auto Refine",
   "version": "0.2.0",
-  "description": "Convert HTML prototypes or wireframes into native apps, sync prototype edits, and run autonomous multi-round visual and interactive UI refinement with locked source snapshots, versioned official platform guidelines, blind behavior comparison, and sequential multimodal auditing.",
+  "description": "Discover behaviors in a source prototype or app, then build, sync or refine the destination app. Review real-input recordings frame by frame, compare behaviors blindly and verify fixes against platform guidelines.",
   "logo": "assets/logo.svg",
   "author": {
     "name": "WeZZard",

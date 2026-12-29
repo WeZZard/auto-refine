@@ -407,7 +407,7 @@ class ReportAndHubContractTests(unittest.TestCase):
         html_txt = read_text(report_out["index_html"])
         self.assertNotIn("unrelated_default_divergence", summary_txt)
         self.assertNotIn("unrelated_default_divergence", html_txt)
-        self.assertNotIn("App-Only Fixes", summary_txt)
+        self.assertNotIn("Destination Fixes & Source Back-Port List", summary_txt)
 
     def test_failed_report_rebuild_keeps_served_report_intact(self) -> None:
         tmp = make_temp_dir(self)

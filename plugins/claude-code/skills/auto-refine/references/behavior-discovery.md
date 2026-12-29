@@ -1,14 +1,14 @@
 # Behavior discovery
 
-Inspect the current state, exercise a path, observe the response and record the transition. Expand to newly reachable actions, environments and datasets as you go.
+Explore the source to discover behaviors. Inspect the current state, exercise a path, observe the response and record the transition. Expand to newly reachable actions, environments and datasets as you go.
 
 ## 1. Determine the discovery scope
 
-Use the locked prototype and its local assets when provided. If the source selection changes, lock it again before continuing. For app-only refinement, use the app itself as the reference.
+Identify the source and destination in `brief.json`. For a distinct source, explore its locked snapshot and local assets. If the source selection changes, lock it again before continuing. When `self_reference == true`, explore the destination in place.
 
 Prioritize changed paths and carried `pending_items` in `incremental_scope`. Keep the exploration map and raw evidence local to the session. The committed per-target baseline carries revisions, intentional differences and unfinished work between sessions.
 
-Use the session's `source/` directory for the reference interface's environment and data. When exploring additional app paths during a sync, preserve the prototype artifacts and record the app's conditions on the map.
+Save the source's environment and data under the session's `source/` directory. When exploring additional paths in the destination, record their conditions on the map and leave the source's recorded conditions intact.
 
 ## 2. Identify environment controls
 
@@ -28,7 +28,7 @@ Inspect the accessibility tree, menus, responder chains, event handlers, shortcu
 
 ## 5. Exercise and observe behaviors
 
-Use `html_capture.mjs` with the session lock for HTML prototypes and `ui-capture` for native interfaces and app runs. Drive each path with real input. Capture the starting state, the full transition and the settled result, including delayed responses.
+Use `html_capture.mjs` with the session lock when the source is an HTML prototype. Use `ui-capture` for other sources and for destination runs. Drive each path with real input. Capture the starting state, the full transition and the settled result, including delayed responses.
 
 Watch what appears, moves or disappears. Check placement, copy, focus and state. For example, clicking **Close** is the action. The inspector sliding right and fading is the behavior. An instant dismissal can produce the same final frame.
 
@@ -44,19 +44,19 @@ Keep a separate state for each screen, environment and dataset combination. Crea
 
 Describe what happened in the language of the interface. Keep selectors and implementation details out of observations.
 
-- **Prototype expectations.** For each in-scope behavior observed in the prototype, use `exploration-map upsert-behavior` to attach one Given / When / Then statement to its edge. Describe a single observable outcome and supply ordered source frames.
-- **App observations.** Keep the first verified app recording as `initial_capture`. Never use app frames as prototype evidence or create prototype expectations from the app's current behavior.
+- **Source expectations.** When the source is a prototype, use `exploration-map upsert-behavior` to attach one Given / When / Then statement to the edge for each in-scope behavior. Describe a single observable outcome and supply ordered source frames.
+- **Destination observations.** Keep the first verified destination recording as `initial_capture`. Never use destination frames as prototype evidence. When the destination is its own source, its observed behavior may contain defects. Derive expectations from the design intent as described in section 8.
 
-## 8. Apply findings to the product
+## 8. Apply findings to the destination
 
-### When syncing from a prototype
+### When the source is a prototype
 
-For an incremental sync, compare changed prototype paths, watched product paths and the target OS version against the committed baseline. Preserve intentional app-only changes in `divergences` and suggest corresponding improvements to the prototype.
+For an incremental sync, compare changed source paths, watched destination paths and the destination OS version against the committed baseline. Preserve intentional changes unique to the destination in `divergences` and suggest corresponding improvements to the source.
 
-Resolve conflicting evidence in this order. Start with observed prototype behavior, then the user's exact instructions, then observed environment controls and data flow. Use stories or documentation only as supplementary context.
+Resolve conflicting evidence in this order. Start with observed source behavior, then the user's exact instructions, then observed environment controls and data flow. Use stories or documentation only as supplementary context.
 
-Build or update the app using the brief, recorded expectations, data artifacts, versioned platform guidelines, named visual references and preserved divergences. Follow repository conventions when starting from scratch. Check for launch arguments, seed scripts, debug menus or preview stores before adding debug-only hooks. Verify launch with the relevant datasets and environments before comparing the two interfaces.
+Build or update the destination using the brief, recorded expectations, data artifacts, versioned platform guidelines, named visual references and preserved divergences. Follow repository conventions when starting from scratch. Check for launch arguments, seed scripts, debug menus or preview stores before adding debug-only hooks. Verify launch with the relevant datasets and environments before comparing the destination with the source.
 
-### When refining an existing app
+### When the destination is its own source
 
-Use the brief, design intent, platform guidelines and product code to identify expected visual states and motion for blind review. The initial recording shows current behavior and may contain defects. Check it against those expectations in Step 3, then fix confirmed defects and replay the affected paths.
+Use the brief, design intent, platform guidelines and the destination's code to identify expected visual states and motion for blind review. Check the initial recording against those expectations in Step 3, then fix confirmed defects and replay the affected paths.

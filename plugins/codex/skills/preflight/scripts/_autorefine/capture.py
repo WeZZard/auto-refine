@@ -2265,7 +2265,7 @@ def build_macos_probe_cli_main(argv: list[str] | None = None) -> int:
 def _add_init_session(sub: argparse._SubParsersAction, platform: str) -> None:
     p_init = add_command(
         sub, "init-session", "Allocate a run-N directory and write its run_manifest.json.",
-        "Print JSON with session_dir, run_dir and run_index. Provide a product name or project config. "
+        "Print JSON with session_dir, run_dir and run_index. Provide the destination name or project config. "
         + ("The platform defaults to macos." if platform == "macos" else "Provide the platform explicitly or in the config."),
         example=f"--task sheet-open --product Notes --platform {platform}",
     )
@@ -2274,7 +2274,7 @@ def _add_init_session(sub: argparse._SubParsersAction, platform: str) -> None:
     p_init.add_argument("--session-dir", default=None, help="Allocate the next run in an existing session.")
     p_init.add_argument("--project-config", default=None, help="Read defaults here or look up .auto-refine/config.json from the working directory.")
     p_init.add_argument("--task", required=True, help="Use this task name in the session ID.")
-    p_init.add_argument("--product", default=None, help="Override the configured app_name.")
+    p_init.add_argument("--product", default=None, help="Use this destination name instead of the configured app_name.")
     p_init.add_argument("--platform", default=None, help="Override the configured platform.")
     p_init.add_argument("--tz", default="UTC", help="Use this IANA time zone in the session ID (default: %(default)s).")
     p_init.add_argument("--device", default="", help="Label the device in the manifest. Defaults to the first configured device.")
@@ -2452,7 +2452,7 @@ def build_macos_cli_parser() -> argparse.ArgumentParser:
                        help="Limit the one-frame check in seconds (default: %(default)s).")
     p_doc.add_argument("--check-update", action="store_true", help="Report release availability without affecting the exit code.")
     p_doc.add_argument("--check-probe-compat", action="store_true", help="Also check clang, SIP and Hardened Runtime compatibility.")
-    p_doc.add_argument("--target-app", default=None, help="Inspect this product .app when --check-probe-compat is set.")
+    p_doc.add_argument("--target-app", default=None, help="Inspect this .app bundle when --check-probe-compat is set.")
 
     app_path_help = f"Override the recorder path ({RECORDER_APP_ENV} or {DEFAULT_RECORDER_APP_PATH})."
     config_help = f"Override the host settings path ({LOCAL_ENV_CONFIG_ENV} or {LOCAL_ENV_CONFIG_PATH})."
@@ -2498,7 +2498,7 @@ def build_macos_cli_parser() -> argparse.ArgumentParser:
         "Review the JSON compatibility result for clang, SIP and Hardened Runtime. Exit 17 means incompatible.",
         example='--target-app "$app_path"',
     )
-    p_compat.add_argument("--target-app", default=None, help="Include the product .app in the compatibility check.")
+    p_compat.add_argument("--target-app", default=None, help="Check compatibility with this .app bundle.")
 
     p_req = add_command(
         sub, "request-permission", "Ask macOS to register the recorder for Screen Recording.",

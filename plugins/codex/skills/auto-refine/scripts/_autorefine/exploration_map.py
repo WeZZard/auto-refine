@@ -267,7 +267,7 @@ class ExplorationMap:
 
     @staticmethod
     def observation_fingerprint(beh: dict[str, Any]) -> str:
-        """Compute deterministic fingerprint of a behavior's current blind app observation."""
+        """Compute deterministic fingerprint of the blind observation of a behavior in the destination."""
         obs = beh.get("app_observation")
         if not isinstance(obs, dict):
             return ""
@@ -794,7 +794,7 @@ class ExplorationMap:
         self, *, behavior_id: str, then_app: str, app_frames: list[str] | None = None,
         observer_id: str = "blind-app-observer",
     ) -> dict[str, Any]:
-        """Record what a blind observer saw on the destination product for `behavior_id`."""
+        """Record what a blind observer saw in the destination for `behavior_id`."""
         bid = validate_slug(behavior_id, "behavior_id")
         clean_then_app = PlainTextValidator.validate(then_app, "then_app")
         validated_frames, frame_sha256s = validate_and_hash_frames(
@@ -839,7 +839,7 @@ class ExplorationMap:
         if normalized_status in ("implemented", "under_review") and not _internal_verified_reconcile:
             raise ValueError(
                 f"Direct mutation to status='{normalized_status}' is forbidden; run autorefine.py audit reconcile "
-                "after a prepared job, blind app observation, and two independent judges."
+                "after a prepared job, a blind observation of the destination, and two independent judges."
             )
 
         with locked_file(self.path):
@@ -1180,7 +1180,7 @@ def build_exploration_map_parser() -> argparse.ArgumentParser:
     p_edge.add_argument("--dataset-id", default=None, help="Supply the new dataset ID for dataset_change.")
     p_edge.add_argument("--status", default="pending", choices=list(VALID_EDGE_STATUSES),
                         help="Set progress (default: %(default)s, including on update). Use set-edge-status to verify a pass.")
-    for slot, label in (("source", "prototype"), ("initial", "first app"), ("final", "verified app")):
+    for slot, label in (("source", "source"), ("initial", "initial destination"), ("final", "verified destination")):
         p_edge.add_argument(f"--{slot}-capture", default=None, help=f"Set the {label} image path.")
         p_edge.add_argument(f"--{slot}-capture-json", default=None, help=f"Set the {label} capture with frames and optional settled_frame.")
 
@@ -1203,7 +1203,7 @@ def build_exploration_map_parser() -> argparse.ArgumentParser:
     _add_map_location_args(p_cap)
     p_cap.add_argument("--edge-id", required=True, help="Identify the captured transition.")
     p_cap.add_argument("--slot", required=True, choices=list(_CAPTURE_SLOTS),
-                       help="Select the prototype, first app capture or verified app capture.")
+                       help="Select the source capture, initial destination capture or verified destination capture.")
     p_cap.add_argument("--capture", default=None, help="Provide a single image path.")
     p_cap.add_argument("--capture-json", default=None,
                        help="Supply an inline object or JSON file with ordered frames. By default the last frame is the settled_frame.")
@@ -1219,7 +1219,7 @@ def build_exploration_map_parser() -> argparse.ArgumentParser:
     p_st.add_argument("--status", required=True, choices=list(VALID_EDGE_STATUSES), help="Set the new exploration status.")
 
     p_beh = add_command(
-        sub, "upsert-behavior", "Save an observed prototype behavior on an edge and print it as JSON.",
+        sub, "upsert-behavior", "Save a behavior observed in the source on an edge and print it as JSON.",
         "Describe what a person sees in plain language. Include at least one source image directly "
         "or via source_capture. Changing evidence can reopen the behavior for review.",
         example='--session-dir "$session_dir" --edge-id e0 --behavior-id inbox_visible --title "Inbox opens" '
@@ -1232,21 +1232,21 @@ def build_exploration_map_parser() -> argparse.ArgumentParser:
     p_beh.add_argument("--title", required=True, help="Name one observable behavior.")
     p_beh.add_argument("--given", required=True, help="Describe the initial conditions.")
     p_beh.add_argument("--when", required=True, help="Describe the user action or external trigger.")
-    p_beh.add_argument("--then-source", required=True, help="Describe the resulting visible prototype behavior.")
+    p_beh.add_argument("--then-source", required=True, help="Describe the visible result in the source.")
     p_beh.add_argument("--source-frames", default=None, help="List source images separated by commas. Defaults to the edge's source_capture.")
     p_beh.add_argument("--motion-summary", default="", help="Describe the visible movement and its timing.")
     p_beh.add_argument("--source-fingerprint", default="", help="Override the fingerprint normally computed from context, behavior and images.")
 
     p_obs = add_command(
-        sub, "record-app-observation", "Save a blind observation and print the updated behavior as JSON.",
+        sub, "record-app-observation", "Save a blind observation of the destination and print the updated behavior as JSON.",
         "Changed text or frame content resets the prior review. Prepare fresh judge prompts before comparison.",
         example='--session-dir "$session_dir" --behavior-id inbox_visible --then-app "Messages fill the inbox." '
                 '--app-frames run-1/inbox.png',
     )
     _add_map_location_args(p_obs)
     p_obs.add_argument("--behavior-id", required=True, help="Select the behavior corresponding to the observer's task.")
-    p_obs.add_argument("--then-app", required=True, help="Record the observer's description of the visible app result.")
-    p_obs.add_argument("--app-frames", required=True, help="List existing inspected images in order, separated by commas.")
+    p_obs.add_argument("--then-app", required=True, help="Record what the observer saw in the destination.")
+    p_obs.add_argument("--app-frames", required=True, help="List the inspected destination frames in order, separated by commas.")
     p_obs.add_argument("--observer-id", default="blind-app-observer", help="Identify the observer (default: %(default)s).")
 
     p_ver = add_command(
