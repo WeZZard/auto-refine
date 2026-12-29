@@ -72,6 +72,35 @@ class ReportCompletionStatusTests(unittest.TestCase):
         self.assertNotIn("`COMPLETE`", md_empty)
         self.assertIn("`IN PROGRESS`", md_empty)
 
+    def test_deadline_banks_pending_quality_without_source_coverage_or_private_requirements(self) -> None:
+        from _autorefine.exploration_map import ExplorationMap
+        from _autorefine.report import finalize_session
+        from tests.support.files import read_json
+
+        sb = SessionBuilder(make_temp_dir(self))
+        boot = sb.bootstrap(
+            sb.project(), "--mode", "until", "--until", "12:00", "--now", "2026-12-21T10:00:00Z",
+            "--instruction", "Polish the private launch experience.", task="refine-only",
+        )
+        path = sb.ensure_edge(boot["session_dir"], "e0")
+        ExplorationMap(path).set_review(
+            edge_id="e0", goal="refine", given="The app is closed.", when="Open it.",
+            expectation="Use our confidential animation specification.",
+        )
+        summary = finalize_session(boot["state_path"], now="2026-12-21T12:05:00Z", serve=False, host="127.0.0.1", port=None)
+        self.assertEqual(summary["completion_status"], "incomplete")
+        self.assertEqual(summary["quality_summary"]["remaining"], 1)
+        self.assertNotIn("behavior_summary", summary)
+        banked = read_json(summary["baseline"]["baseline_path"])
+        self.assertFalse(banked["completed"])
+        self.assertEqual([i["kind"] for i in banked["pending_items"]], ["quality"])
+        self.assertEqual(banked["pending_items"][0]["edge_id"], "e0")
+        for key in ("summary_md", "index_html"):
+            text = read_text(summary["report"][key])
+            self.assertIn("Build Quality", text)
+            self.assertNotIn("confidential animation", text)
+            self.assertNotIn("private launch experience", text)
+
     def test_refinement_only_session_with_open_defects_is_never_marked_complete(self) -> None:
         from _autorefine.ledgers import record_defect
         from _autorefine.report import finalize_session

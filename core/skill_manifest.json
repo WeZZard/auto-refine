@@ -22,9 +22,8 @@
         "behavior-discovery.md",
         "execution-host.md",
         "ledger-template.md",
-        "visual-auditor-prompt.md",
-        "behavior-observer-prompt.md",
-        "behavior-judge-prompt.md"
+        "observer-prompt.md",
+        "judge-prompt.md"
       ],
       "codex_interface": {
         "from_plugin_meta": true

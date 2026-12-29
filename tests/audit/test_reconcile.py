@@ -22,6 +22,42 @@ def _first_beh(map_path: str) -> dict[str, object]:
 
 
 class ReconcileTests(unittest.TestCase):
+    def test_legacy_plan_can_finish_a_split_but_cannot_vote_on_an_assigned_review(self) -> None:
+        sb = SessionBuilder(make_temp_dir(self))
+        session = sb.paired_session()
+        src, app = sb.capture_dirs()
+        graph = ExplorationMap(sb.ensure_edge(session))
+        sb.behavior(session, "panel", frames=[os.path.join(src, "e1.png")])
+        sb.observation(session, "panel", frames=[os.path.join(app, "e1.png")])
+        behavior = _first_beh(graph.path)
+        jobs = os.path.join(session, "pair_jobs")
+        token = "a" * 64
+        revision = PairedAuditCoordinator.compute_evidence_revision(graph.path, behavior, token)
+        # Unversioned plans stored the complete job on each behavior.
+        write_json(os.path.join(jobs, "internal_plan.json"), {
+            "session_dir": session, "map_path": graph.path, "jobs_root": jobs,
+            "behaviors": {"panel": {
+                "job_id": "pair_001_e1", "edge_id": "e1", "phase": "ready_for_judges",
+                "attempt_token": token, "evidence_revision": revision,
+                "source_captures_dir": src, "app_captures_dir": app,
+                "staged_source_hashes": behavior["source_evidence"]["frame_sha256s"],
+                "staged_app_hashes": behavior["app_observation"]["frame_sha256s"],
+                "tiebreaker_prompt_body": "Inspect the recorded frames.",
+            }},
+        })
+        votes = dict(judge1_verdict="PASS", judge1_note="Visible in app_00.",
+                     judge2_verdict="differs", judge2_note="Different from source_00.",
+                     evidence_revision=revision)
+        self.assertEqual(sb.reconcile(session, "panel", **votes)["action"], "rejudge_once")
+        votes.update(tiebreaker_verdict="matches", tiebreaker_note="Equivalent in app_00 and source_00.")
+        self.assertEqual(sb.reconcile(session, "panel", **votes)["final_status"], "implemented")
+        self.assertEqual(graph.summarize()["quality"]["total"], 0)
+        graph.set_review(edge_id="e1", goal="sync", given="A device is visible.",
+                         when="Select the device.", expectation="Show its name.")
+        with self.assertRaisesRegex(ValueError, "legacy vote"):
+            sb.reconcile(session, "panel", **votes)
+        self.assertFalse(graph.summarize()["behaviors"]["all_implemented"])
+
     def test_only_rerecording_the_prepared_native_case_invalidates_its_verdict(self) -> None:
         sb = SessionBuilder(make_temp_dir(self))
         sdir = sb.paired_session()
@@ -564,6 +600,7 @@ class ReconcileTests(unittest.TestCase):
         src_a, app_a = sb.capture_dirs("e0")
         sb.behavior(session_a, "b1", edge_id="e0", frames=[os.path.join(src_a, "e0.png")])
         sb.judged_ready(session_a, "b1", src_a, app_a)
+        sb.pass_quality(session_a, "e0")
 
         with self.assertRaisesRegex(ValueError, "map"):
             sb.reconcile(
@@ -679,6 +716,7 @@ class ReconcileTests(unittest.TestCase):
         src_caps, app_caps = sb.capture_dirs("e1")
         sb.behavior(sdir, "b1", edge_id="e1", frames=[os.path.join(src_caps, "e1.png")])
         sb.judged_ready(sdir, "b1", src_caps, app_caps)
+        sb.pass_quality(sdir)
         sb.reconcile(
             sdir,
             "b1",
@@ -935,6 +973,7 @@ class ReconcileTests(unittest.TestCase):
         src_caps, app_caps = sb.capture_dirs("e1")
         sb.behavior(sdir, "b1", edge_id="e1", frames=[os.path.join(src_caps, "e1.png")])
         sb.judged_ready(sdir, "b1", src_caps, app_caps)
+        sb.pass_quality(sdir)
         sb.reconcile(
             sdir, "b1",
             judge1_verdict="implemented", judge1_note="Verified app_00.png.",
@@ -1061,6 +1100,7 @@ class ReconcileTests(unittest.TestCase):
         # Rename frame timing label t_0ms.png -> t_500ms.png (identical bytes!) -> evidence_revision MUST change.
         renamed_app = os.path.join(app_dir, "e1", "t_500ms.png")
         os.replace(app_img, renamed_app)
+        sb.prepare(sdir, src_dir, app_dir)
         sb.observation(sdir, "b1", frames=[renamed_app], then_app="Opens cleanly.")
         plan_500 = sb.prepare(sdir, src_dir, app_dir)
         rev_500 = plan_500["jobs"][0]["evidence_revisions"]["b1"]
@@ -1112,6 +1152,7 @@ class ReconcileTests(unittest.TestCase):
         upsert_edge(map_mv, edge_id="e2", kind="ui_action", from_node="s1", to_node="s2", action="Open", status="pending")
         sb.behavior(sdir_mv, "b1", edge_id="e1", frames=[os.path.join(src_r, "e1.png")])
         sb.judged_ready(sdir_mv, "b1", src_r, app_r)
+        sb.pass_quality(sdir_mv)
         sb.reconcile(
             sdir_mv, "b1",
             judge1_verdict="implemented", judge1_note="Verified app_00.png.",

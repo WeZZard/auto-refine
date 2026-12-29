@@ -248,6 +248,7 @@ class JobPlanningTests(unittest.TestCase):
         src_caps, app_caps = sb.capture_dirs("e1")
         sb.behavior(sdir, "b1", edge_id="e1", frames=[os.path.join(src_caps, "e1.png")])
         sb.judged_ready(sdir, "b1", src_caps, app_caps)
+        sb.pass_quality(sdir)
         sb.reconcile(
             sdir,
             "b1",

@@ -21,6 +21,9 @@ VALID_NODE_KINDS = ("entry", "state")
 VALID_EDGE_KINDS = ("launch", "ui_action", "environment_change", "dataset_change")
 VALID_EDGE_STATUSES = ("pending", "in_progress", "passed", "deferred", "skipped")
 VALID_SURFACE_KINDS = ("accessibility", "responder_chain", "keyboard", "menu", "gesture", "dom", "runtime")
+REVIEW_GOALS = ("build", "sync", "refine")
+QUALITY_TYPES = ("interaction_check", "visual_check", "continuity_check")
+QUALITY_STATUSES = ("pending", "under_review", "PASS", "FAIL", "unresolved")
 VALID_BEHAVIOR_STATUSES = ("pending", "under_review", "implemented", "missing", "unresolved")
 CLI_MUTABLE_BEHAVIOR_STATUSES = ("pending", "missing", "unresolved")
 SCREEN_ID_RE = re.compile(r"^[a-z][a-z0-9_-]*$")
@@ -96,6 +99,20 @@ def _invalidate_behavior_review(behavior: dict[str, Any]) -> None:
     })
     behavior.pop("review_state", None)
     behavior.pop("manual_override", None)
+
+
+def requires_fidelity(edge: dict[str, Any]) -> bool:
+    """Legacy source behaviors are explicit comparisons unless the goal changes to refinement."""
+    goal = edge.get("review", {}).get("goal")
+    return goal in ("build", "sync") if goal else bool(edge.get("behaviors"))
+
+
+def quality_complete(edge: dict[str, Any]) -> bool:
+    """An assigned review stays open until every required destination check passes."""
+    if "review" not in edge:
+        return True
+    checks = edge["review"].get("checks", [])
+    return bool(checks) and all(c.get("status") == "PASS" for c in checks)
 
 
 def _node_context_for_edge(node_map: dict[str, dict[str, Any]], edge: dict[str, Any]) -> tuple[dict[str, Any], str | None]:
@@ -254,11 +271,16 @@ class ExplorationMap:
         for edge in edges:
             if not isinstance(edge, dict):
                 continue
+            review = edge.get("review", {})
+            if not isinstance(review, dict) or (review.get("goal") is not None and review["goal"] not in REVIEW_GOALS):
+                raise ValueError(f"Malformed review on edge '{edge.get('id')}'.")
             raw_behs = edge.get("behaviors")
             if raw_behs is None:
                 continue
             if not isinstance(raw_behs, list):
                 raise ValueError(f"Malformed edge '{edge.get('id')}': 'behaviors' must be a list.")
+            if not requires_fidelity(edge):
+                continue
             for beh in raw_behs:
                 if not isinstance(beh, dict):
                     raise ValueError(f"Malformed behavior entry on edge '{edge.get('id')}': expected object.")
@@ -307,22 +329,27 @@ class ExplorationMap:
         *, promote: bool, behavior_removed: bool = False,
     ) -> None:
         behaviors = [b for b in (edge.get("behaviors") or []) if isinstance(b, dict)]
-        if not behaviors:
+        if not behaviors and "review" not in edge:
             if behavior_removed and edge.get("status") == "passed":
                 edge["status"] = "pending"
             return
 
         eid = str(edge.get("id") or "")
-        statuses = {str(b.get("status") or "pending").lower() for b in behaviors}
+        statuses = set()
+        if requires_fidelity(edge):
+            statuses = {str(b.get("status") or "pending").lower() for b in behaviors} or {"pending"}
         has_open_defect = eid in open_defect_edges
 
-        if statuses == {"implemented"} and not has_open_defect:
+        if statuses <= {"implemented"} and quality_complete(edge) and not has_open_defect and not behavior_removed:
             if promote:
                 edge["status"] = "passed"
             return
 
         if promote:
-            if statuses & {"missing", "unresolved", "under_review"}:
+            checks = edge.get("review", {}).get("checks", [])
+            if statuses & {"missing", "unresolved", "under_review"} or any(
+                item.get("status") in ("FAIL", "unresolved", "under_review") for item in checks
+            ):
                 edge["status"] = "in_progress"
             else:
                 edge["status"] = "pending"
@@ -433,12 +460,35 @@ class ExplorationMap:
                             )
                         edge_behaviors.append(beh)
 
+            if "review" in edge:
+                review = edge["review"]
+                if not isinstance(review, dict) or not isinstance(review.get("checks", []), list):
+                    errors.append(f"Edge '{eid}' has malformed quality checks.")
+                    continue
+                if review.get("goal") is not None and review["goal"] not in REVIEW_GOALS:
+                    errors.append(f"Edge '{eid}' has an invalid review goal.")
+                seen_items = set()
+                for check in review.get("checks", []):
+                    if (not isinstance(check, dict) or not isinstance(check.get("item_id"), str)
+                            or not check["item_id"] or check["item_id"] in seen_items
+                            or check.get("check_type") not in QUALITY_TYPES
+                            or check.get("status") not in QUALITY_STATUSES):
+                        errors.append(f"Edge '{eid}' has an invalid or duplicate quality check.")
+                        break
+                    seen_items.add(check["item_id"])
+                else:
+                    if status == "passed" and not quality_complete(edge):
+                        errors.append(f"Edge '{eid}' cannot pass with incomplete quality checks.")
             if status == "passed":
                 if eid in open_defects_by_edge:
                     errors.append(
                         f"Edge '{eid}' cannot have status='passed' while open defects reference it: "
                         f"{open_defects_by_edge[eid]}."
                     )
+                if not requires_fidelity(edge):
+                    continue
+                if not edge_behaviors:
+                    errors.append(f"Edge '{eid}' still requires source behaviors.")
                 for beh in edge_behaviors:
                     bid = str(beh.get("behavior_id") or "")
                     b_status = str(beh.get("status") or "pending").strip().lower()
@@ -626,6 +676,8 @@ class ExplorationMap:
                 if raw_capture is not _UNSET:
                     entry[key] = CaptureRef.normalize(raw_capture)
 
+            if status == "passed" and "review" in entry:
+                self._require_passable_edge(data, eid)
             self.save(data)
             return entry
 
@@ -649,6 +701,12 @@ class ExplorationMap:
             self.save(data)
             return edge
 
+    def _require_passable_edge(self, candidate: dict[str, Any], edge_id: str) -> None:
+        diag = self.validate_data(candidate, defects_list=self._load_defects())
+        edge_errs = [err for err in diag["errors"] if f"Edge '{edge_id}'" in err]
+        if edge_errs:
+            raise ValueError("; ".join(edge_errs))
+
     def set_edge_status(self, edge_id: str, status: str) -> dict[str, Any]:
         """Update an edge's status after verifying preconditions against embedded behaviors and defects."""
         if status not in VALID_EDGE_STATUSES:
@@ -659,11 +717,7 @@ class ExplorationMap:
             edge = self.find_edge(candidate, edge_id)
             edge["status"] = status
             if status == "passed":
-                defects = self._load_defects()
-                diag = self.validate_data(candidate, defects_list=defects)
-                edge_errs = [err for err in diag["errors"] if f"Edge '{edge_id}'" in err]
-                if edge_errs:
-                    raise ValueError("; ".join(edge_errs))
+                self._require_passable_edge(candidate, edge_id)
 
             self.save(candidate)
             return edge
@@ -695,6 +749,38 @@ class ExplorationMap:
             self.save(candidate)
             return {"deleted_edge": edge_id, "remaining_edges": len(edges), "remaining_nodes": len(candidate["nodes"]) - 1}
 
+    def set_review(
+        self, *, edge_id: str, goal: str, given: str, when: str, expectation: str,
+    ) -> dict[str, Any]:
+        """Assign a quality review independently of any source behaviors on the edge."""
+        if goal not in REVIEW_GOALS:
+            raise ValueError(f"Unknown review goal '{goal}'.")
+        fields = {
+            "goal": goal, "given": PlainTextValidator.validate(given, "given"),
+            "when": PlainTextValidator.validate(when, "when"),
+            "expectation": PlainTextValidator.validate(expectation, "expectation"),
+        }
+        with locked_file(self.path):
+            data = self.load()
+            edge = self.find_edge(data, edge_id)
+            review = edge.setdefault("review", {})
+            if any(review.get(k) != v for k, v in fields.items()):
+                edge["review"] = {**fields, "checks": [], "revision": review.get("revision", 0) + 1}
+                for behavior in edge.get("behaviors", []):
+                    _invalidate_behavior_review(behavior)
+                    behavior["app_observation"] = None
+                edge["status"] = "pending"
+                self.save(data)
+            return edge["review"]
+
+    @staticmethod
+    def review_context(data: dict[str, Any], edge: dict[str, Any]) -> dict[str, Any]:
+        """Capture the conditions and requested outcome, excluding votes and internal paths."""
+        review = edge.get("review", {})
+        return _enrich_behavior(
+            {key: review.get(key, "") for key in ("goal", "given", "when", "expectation")}, edge, _node_index(data),
+        )
+
     def upsert_behavior(
         self, *, behavior_id: str, edge_id: str, title: str, given: str, when: str, then_source: str,
         source_frames: list[str] | None = None, motion_summary: str = "", source_fingerprint: str = "",
@@ -712,6 +798,8 @@ class ExplorationMap:
         with locked_file(self.path):
             data = self.load()
             target_edge = self.find_edge(data, eid)
+            if target_edge.get("review", {}).get("goal") == "refine":
+                raise ValueError("Record refinement requirements with set-review. A comparison needs a build or sync goal.")
             node_map = _node_index(data)
             env_dict, ds_id = _node_context_for_edge(node_map, target_edge)
 
@@ -745,6 +833,8 @@ class ExplorationMap:
 
             moved_from_edge: dict[str, Any] | None = None
             if entry is None:
+                if "review" in target_edge:
+                    target_edge["review"]["checks"] = []
                 entry = {
                     "behavior_id": bid, "app_observation": None, "status": "pending",
                     "behavior_revision": 1,
@@ -775,6 +865,8 @@ class ExplorationMap:
 
                 if (prev_fp and prev_fp != computed_fp) or prev_content != new_content:
                     _invalidate_behavior_review(entry)
+                    if "review" in target_edge:
+                        target_edge["review"]["checks"] = []
                     entry["app_observation"] = None
 
             entry.update({
@@ -791,11 +883,12 @@ class ExplorationMap:
             return _enrich_behavior(entry, target_edge, node_map)
 
     def record_app_observation(
-        self, *, behavior_id: str, then_app: str, app_frames: list[str] | None = None,
+        self, *, behavior_id: str | None = None, edge_id: str | None = None, then_app: str, app_frames: list[str] | None = None,
         observer_id: str = "blind-app-observer",
     ) -> dict[str, Any]:
-        """Record what a blind observer saw in the destination for `behavior_id`."""
-        bid = validate_slug(behavior_id, "behavior_id")
+        """Save a blind description for an edge or a specific source behavior."""
+        if bool(behavior_id) == bool(edge_id):
+            raise ValueError("Select exactly one of --edge-id and --behavior-id.")
         clean_then_app = PlainTextValidator.validate(then_app, "then_app")
         validated_frames, frame_sha256s = validate_and_hash_frames(
             app_frames, self.session_dir, field_name="app_frames", require_existing=True,
@@ -804,27 +897,78 @@ class ExplorationMap:
 
         with locked_file(self.path):
             data = self.load()
-            edge, item = self.find_behavior(data, bid)
+            if behavior_id:
+                edge, item = self.find_behavior(data, validate_slug(behavior_id, "behavior_id"))
+                if not requires_fidelity(edge):
+                    raise ValueError("Use --edge-id for a refinement observation.")
+            else:
+                edge = self.find_edge(data, str(edge_id))
+                if "review" not in edge or requires_fidelity(edge):
+                    raise ValueError("Use --edge-id for a destination-only review and --behavior-id for a source behavior.")
+                item = edge["review"]
+            review = edge.get("review", {})
+            token = review.get("capture_token")
+            if token and token == review.get("rejected_capture_token"):
+                raise ValueError("Prepare a fresh destination capture before recording another observation.")
             node_map = _node_index(data)
             prev_obs = item.get("app_observation")
             observation_changed = (
                 not isinstance(prev_obs, dict)
                 or str(prev_obs.get("then_app") or "") != clean_then_app
+                or list(prev_obs.get("frames") or []) != validated_frames
                 or list(prev_obs.get("frame_sha256s") or []) != frame_sha256s
+                or prev_obs.get("capture_token") != token
             )
             now = utc_now_iso()
             item["app_observation"] = {
                 "then_app": clean_then_app, "frames": validated_frames, "frame_sha256s": frame_sha256s,
                 "observer_id": observer_id.strip() or "blind-app-observer", "observed_at": now,
+                **({"capture_token": token} if token else {}),
             }
             if observation_changed:
-                _invalidate_behavior_review(item)
+                if behavior_id:
+                    _invalidate_behavior_review(item)
+                if "review" in edge:
+                    review["revision"] = review.get("revision", 0) + 1
+                    review["checks"] = []
             item["updated_at"] = now
 
             open_defects = _open_defects_by_edge(self._load_defects())
             self._reconcile_edge_status(edge, open_defects, promote=False)
             self.save(data)
             return _enrich_behavior(item, edge, node_map)
+
+    def record_quality_decision(
+        self, *, edge_id: str, item_id: str, decision: dict[str, Any],
+    ) -> None:
+        """Commit one reconciled quality check under the same lock as the enclosing edge."""
+        with locked_file(self.path):
+            data = self.load()
+            edge = self.find_edge(data, edge_id)
+            check = next(c for c in edge["review"]["checks"] if c["item_id"] == item_id)
+            check.update({
+                "status": decision["final_status"], "note": decision["note_text"],
+                "judges": decision["judges_log"], "annotations": decision["annotations"] or [],
+                "review_state": decision["review_state"],
+            })
+            if decision["clear_app_obs"]:
+                self.invalidate_capture(edge)
+            self._reconcile_edge_status(edge, _open_defects_by_edge(self._load_defects()), promote=True)
+            self.save(data)
+
+    @staticmethod
+    def invalidate_capture(edge: dict[str, Any]) -> None:
+        """A mismatch invalidates the observation shared by every check on this recording."""
+        review = edge.get("review", {})
+        review["revision"] = review.get("revision", 0) + 1
+        review.pop("app_observation", None)
+        if review.get("capture_token"):
+            review["rejected_capture_token"] = review["capture_token"]
+        for behavior in edge.get("behaviors", []):
+            behavior["app_observation"] = None
+            behavior["status"] = "pending"
+        for check in review.get("checks", []):
+            check["status"] = "pending"
 
     def record_verdict(
         self, *, behavior_id: str, status: str, verdict_note: str = "", judges: list[dict[str, Any]] | None = None,
@@ -851,6 +995,8 @@ class ExplorationMap:
             item["verdict_note"] = verdict_note.strip()
             if clear_app_observation:
                 item["app_observation"] = None
+                if "review" in edge:
+                    self.invalidate_capture(edge)
             if judges is not None:
                 item["judges"] = [
                     {
@@ -892,6 +1038,32 @@ class ExplorationMap:
             self.save(data)
             return _enrich_behavior(item, edge, node_map)
 
+    @staticmethod
+    def summarize_quality(data: dict[str, Any] | None) -> dict[str, Any]:
+        """Expose results without publishing private goals, capture paths or internal vote state."""
+        items = []
+        agreed = judged = 0
+        for edge in (data or {}).get("edges", []):
+            if "review" not in edge:
+                continue
+            checks = edge["review"].get("checks") or [{"status": "pending", "check_type": "review"}]
+            for check in checks:
+                votes = check.get("judges", [])
+                if len(votes) >= 2:
+                    judged += 1
+                    agreed += int(votes[0]["verdict"] == votes[1]["verdict"])
+                items.append({
+                    "edge_id": edge["id"],
+                    **{k: check[k] for k in ("item_id", "check_type", "status", "note", "annotations") if k in check},
+                })
+        pending = [item for item in items if item["status"] != "PASS"]
+        return {
+            "total": len(items), "passed": len(items) - len(pending),
+            "remaining": len(pending), "items": items, "pending": pending,
+            "judge_agreement": {"initial_agreements": agreed, "judged_with_two_judges": judged,
+                                "agreement_rate": round(agreed / judged, 4) if judged else None},
+        }
+
     @classmethod
     def summarize_behaviors_data(
         cls, data: dict[str, Any] | None, *, source_label: str = "exploration_map.json",
@@ -930,13 +1102,18 @@ class ExplorationMap:
                 if str(judges[0].get("verdict")).lower() == str(judges[1].get("verdict")).lower():
                     initial_agreements += 1
 
+        unrecorded = [
+            edge["id"] for edge in data["edges"]
+            if isinstance(edge, dict) and requires_fidelity(edge) and not edge.get("behaviors")
+        ]
         total = len(raw_list)
         agreement_rate = round(initial_agreements / judged_pairs, 4) if judged_pairs > 0 else None
         return {
             "schema_version": int(data.get("schema_version") or MAP_SCHEMA_VERSION),
             "total": total, "by_status": counts, "implemented_count": counts["implemented"],
             "remaining_count": total - counts["implemented"],
-            "all_implemented": total > 0 and counts["implemented"] == total,
+            "all_implemented": total > 0 and counts["implemented"] == total and not unrecorded,
+            "unrecorded_source_edges": unrecorded,
             "missing_behaviors": missing_list,
             "judge_agreement": {
                 "judged_with_two_judges": judged_pairs,
@@ -984,7 +1161,7 @@ class ExplorationMap:
             "valid": diag["valid"], "validation_errors": diag["errors"], "unreachable_nodes": diag["unreachable_nodes"],
             "node_count": len(nodes), "screen_count": len(screens), "screens": screens, "edge_count": len(edges),
             "edges_by_status": edges_by_status, "edges_by_kind": edges_by_kind, "next_pending_edge": next_pending_edge,
-            "behaviors": beh_summary,
+            "behaviors": beh_summary, "quality": self.summarize_quality(data),
         }
         if defects is not None:
             defect_summary = summarize_defects_data(defects)
@@ -1068,11 +1245,11 @@ def upsert_behavior(
 
 
 def record_app_observation(
-    map_path: str, *, behavior_id: str, then_app: str, app_frames: list[str] | None = None,
+    map_path: str, *, behavior_id: str | None = None, edge_id: str | None = None, then_app: str, app_frames: list[str] | None = None,
     observer_id: str = "blind-app-observer",
 ) -> dict[str, Any]:
     return ExplorationMap(map_path).record_app_observation(
-        behavior_id=behavior_id, then_app=then_app, app_frames=app_frames, observer_id=observer_id,
+        behavior_id=behavior_id, edge_id=edge_id, then_app=then_app, app_frames=app_frames, observer_id=observer_id,
     )
 
 
@@ -1218,6 +1395,21 @@ def build_exploration_map_parser() -> argparse.ArgumentParser:
     p_st.add_argument("--edge-id", required=True, help="Select an existing transition.")
     p_st.add_argument("--status", required=True, choices=list(VALID_EDGE_STATUSES), help="Set the new exploration status.")
 
+    p_review = add_command(
+        sub, "set-review", "Set the destination quality requirements for one interaction.",
+        "Write a neutral trigger and the requested visible result. Add source behaviors with upsert-behavior "
+        "only when the request requires a comparison.",
+        example='--session-dir "$session_dir" --edge-id open --goal refine --given "The device list is visible." '
+                '--when "Select a device." --expectation "Show its full name and role in a smoothly sliding panel."',
+    )
+    _add_map_location_args(p_review)
+    p_review.add_argument("--edge-id", required=True, help="Select a transition to review.")
+    p_review.add_argument("--goal", required=True, choices=REVIEW_GOALS,
+                          help="Use build or sync to require source fidelity, or refine for destination quality alone.")
+    p_review.add_argument("--given", required=True, help="Describe the initial conditions without expectations.")
+    p_review.add_argument("--when", required=True, help="Describe the user action or external trigger.")
+    p_review.add_argument("--expectation", required=True, help="Give the judge the required outcome and intentional design context.")
+
     p_beh = add_command(
         sub, "upsert-behavior", "Save a behavior observed in the source on an edge and print it as JSON.",
         "Describe what a person sees in plain language. Include at least one source image directly "
@@ -1244,7 +1436,9 @@ def build_exploration_map_parser() -> argparse.ArgumentParser:
                 '--app-frames run-1/inbox.png',
     )
     _add_map_location_args(p_obs)
-    p_obs.add_argument("--behavior-id", required=True, help="Select the behavior corresponding to the observer's task.")
+    target = p_obs.add_mutually_exclusive_group(required=True)
+    target.add_argument("--edge-id", help="Select an edge with only destination quality requirements.")
+    target.add_argument("--behavior-id", help="Select the behavior corresponding to the observer's task.")
     p_obs.add_argument("--then-app", required=True, help="Record what the observer saw in the destination.")
     p_obs.add_argument("--app-frames", required=True, help="List the inspected destination frames in order, separated by commas.")
     p_obs.add_argument("--observer-id", default="blind-app-observer", help="Identify the observer (default: %(default)s).")
@@ -1317,6 +1511,10 @@ def cli_main(argv: list[str] | None = None) -> int:
             out = record_edge_capture(map_path, edge_id=args.edge_id, slot=args.slot, capture=cap, overwrite=args.overwrite)
         elif args.command == "set-edge-status":
             out = set_edge_status(map_path, args.edge_id, args.status)
+        elif args.command == "set-review":
+            out = ExplorationMap(map_path).set_review(
+                edge_id=args.edge_id, goal=args.goal, given=args.given, when=args.when, expectation=args.expectation,
+            )
         elif args.command == "upsert-behavior":
             out = upsert_behavior(
                 map_path,
@@ -1334,7 +1532,7 @@ def cli_main(argv: list[str] | None = None) -> int:
             out = record_app_observation(
                 map_path,
                 behavior_id=args.behavior_id,
-                then_app=args.then_app,
+                edge_id=args.edge_id, then_app=args.then_app,
                 app_frames=split_optional_csv(args.app_frames),
                 observer_id=args.observer_id,
             )

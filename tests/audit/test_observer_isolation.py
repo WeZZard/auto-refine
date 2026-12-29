@@ -73,6 +73,7 @@ class ObserverIsolationTests(unittest.TestCase):
             judge2_note="Verified source_00_settled.png and app_00_settled.png.",
         )
 
+        sb.pass_quality(sdir, "e_a")
         plan2 = sb.prepare(sdir, src_caps, app_caps)
         self.assertEqual([j["edge_id"] for j in plan2["jobs"]], ["e_b"])
         job_b_after = plan2["jobs"][0]

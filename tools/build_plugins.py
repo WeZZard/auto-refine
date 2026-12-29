@@ -144,8 +144,7 @@ def _populate_sliced_skill(
             "SCRIPT_PREFIX": script_prefix,
             "ASK_USER_NOTE": adapter["ask_user_note"],
             "ASK_PICKER_NOTE": adapter["ask_picker_note"],
-            "PAIRED_DISPATCH_BLOCK": adapter["paired_dispatch_block"],
-            "AUDITOR_DISPATCH_BLOCK": adapter["auditor_dispatch_block"],
+            "REVIEW_DISPATCH_BLOCK": adapter["review_dispatch_block"],
         },
         label,
     )

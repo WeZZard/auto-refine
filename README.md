@@ -61,7 +61,7 @@ Auto Refine chooses what to explore in the source and how to verify the destinat
 
 - **Real-input interaction only:** Interactive tests drive the target through real input paths (such as hardware pointer and keyboard events on macOS, XCUITest touch and gesture synthesis on iOS and iPadOS, or Playwright browser events on web apps) rather than accessibility shortcuts.
 - **Synchronized continuity capture:** Native runtime probes log input, animation, and drawing intervals alongside recorded video so frame slicing focuses on real transitions instead of fixed wall-clock polling.
-- **Blind visual auditing:** Isolated subagents assembled at runtime (`visual-auditor`, `behavior-observer`, and `behavior-judge`) inspect staged frames from disk under blind, read-only instructions (with host-dependent tool enforcement: Antigravity disables write and MCP tools, Claude Code uses `Explore`, and Codex inherits the parent sandbox), and paired behaviors require two-judge agreement.
+- **Blind review.** A fresh observer describes the destination from ordered frames. Two independent judges check interaction, appearance and motion against the user's requirements. For build and sync work, they also evaluate each required source behavior and explain adaptations for the platform and product stage.
 - **Fail-closed verification gates:** Sessions stop cleanly when a target lacks a real-input driver or synchronized recorder, when recorded frames go stale, or when a wall-clock deadline arrives before every observed behavior is implemented.
 
 ## Stop Conditions

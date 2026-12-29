@@ -6,9 +6,9 @@
     const bs = CTX.behavior_summary;
     const st = CTX.completion_status || 'incomplete';
     const isComplete = st === 'complete';
-    const statusText = st === 'complete'
-      ? 'Complete · All observed behaviors implemented'
-      : (st === 'in_progress' ? 'In Progress · Verification rounds remaining' : 'Incomplete · Observed behaviors remaining');
+    const quality = CTX.quality;
+    const statusText = st === 'complete' ? 'Complete' : (st === 'in_progress' ? 'In progress' : 'Incomplete');
+    const heading = quality ? (bs ? 'Build Quality and Source Fidelity' : 'Build Quality') : 'Behavior Checklist';
     let statsLine = '';
     if (bs && bs.total > 0) {
       const ja = bs.judge_agreement && bs.judge_agreement.agreement_rate != null
@@ -16,12 +16,25 @@
         : '';
       statsLine = `${bs.implemented_count} / ${bs.total} behaviors implemented${ja}`;
     }
+    let qualityHtml = '';
+    if (quality) {
+      statsLine = `${quality.passed} / ${quality.total} quality checks passed` + (statsLine ? ' · ' + statsLine : '');
+      const qa = quality.judge_agreement;
+      if (qa?.judged_with_two_judges) {
+        statsLine += ` · Quality agreement ${qa.initial_agreements}/${qa.judged_with_two_judges}`;
+      }
+      qualityHtml = '<table class="ar-src-table"><thead><tr><th>Interaction</th><th>Check</th><th>Status</th><th>Evidence</th></tr></thead><tbody>' +
+        quality.items.map(c => `<tr><td>${esc(c.edge_id)}</td><td>${esc(c.item_id || c.check_type)}</td><td>${esc(c.status)}</td><td>${esc(c.note)}</td></tr>`).join('') +
+        '</tbody></table>';
+    }
     const instHtml = (CTX.instructions && CTX.instructions.length)
       ? `<div style="margin-top:8px;font-size:12.5px;"><strong>Instructions:</strong> ${CTX.instructions.map(q => `&ldquo;${esc(q)}&rdquo;`).join(' &middot; ')}</div>`
       : '';
+    const unrecorded = (bs?.unrecorded_source_edges || []).map(id =>
+      `<p>Source behavior evidence is still required for ${esc(id)}.</p>`).join('');
     const rowsHtml = (CTX.behaviors && CTX.behaviors.length)
-      ? `<table class="ar-src-table"><thead><tr><th>Behavior</th><th>${esc(CTX.source_label)}</th><th>${esc(CTX.app_label)}</th><th>Status</th></tr></thead><tbody>` +
-        CTX.behaviors.map(b => `<tr><td><strong>${esc(b.title || b.behavior_id)}</strong><div style="opacity:.75;font-size:11.5px;">Given ${esc(b.given)} &middot; When ${esc(b.when)}</div></td><td>${esc(b.then_source)}</td><td>${esc((b.app_observation && b.app_observation.then_app) || '—')}</td><td><code>${esc(b.status)}</code></td></tr>`).join('') +
+      ? `<table class="ar-src-table"><thead><tr><th>Behavior</th><th>${esc(CTX.source_label)}</th><th>${esc(CTX.app_label)}</th><th>Status</th><th>Evidence and rationale</th></tr></thead><tbody>` +
+        CTX.behaviors.map(b => `<tr><td><strong>${esc(b.title || b.behavior_id)}</strong><div style="opacity:.75;font-size:11.5px;">Given ${esc(b.given)} &middot; When ${esc(b.when)}</div></td><td>${esc(b.then_source)}</td><td>${esc((b.app_observation && b.app_observation.then_app) || '—')}</td><td><code>${esc(b.status)}</code></td><td>${esc(b.verdict_note)}</td></tr>`).join('') +
         `</tbody></table>`
       : '';
     const divHtml = (CTX.divergences && CTX.divergences.length)
@@ -32,7 +45,7 @@
         }).join('') +
         `</ul></div>`
       : '';
-    return `<details class="ar-src-banner" ${!isComplete ? 'open' : ''}><summary style="cursor:pointer;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;"><span><strong>Behavior Checklist</strong>${statsLine ? ` <span style="opacity:.75;font-size:12.5px;">&middot; ${esc(statsLine)}</span>` : ''}</span><span class="ar-src-pill ${esc(st)}">${esc(statusText)}</span></summary>${instHtml}${rowsHtml}${divHtml}</details>`;
+    return `<details class="ar-src-banner" ${!isComplete ? 'open' : ''}><summary style="cursor:pointer;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;"><span><strong>${heading}</strong>${statsLine ? ` <span style="opacity:.75;font-size:12.5px;">&middot; ${esc(statsLine)}</span>` : ''}</span><span class="ar-src-pill ${esc(st)}">${esc(statusText)}</span></summary>${instHtml}${qualityHtml}${unrecorded}${rowsHtml}${divHtml}</details>`;
   }
 
   function resolveActivePath() {

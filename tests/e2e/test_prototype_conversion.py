@@ -1,12 +1,14 @@
-"""End-to-end Job 1 prototype sync, two-judge reconciliation, standalone defects, reporting, and VCS-first incremental baseline workflow."""
+"""End-to-end prototype sync, two-judge reconciliation, standalone defects, reporting, and VCS-first incremental baseline workflow."""
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import unittest
 from typing import Any
 
+from tests.support.builders import quality_vote
 from tests.support.files import make_temp_dir, read_json, read_text, write_text
 from tests.support.media import make_png
 from tests.support.processes import run_cli_json
@@ -268,6 +270,16 @@ class PrototypeConversionWorkflowTests(unittest.TestCase):
             "--judge2-verdict", "implemented", "--judge2-note", "Confirmed in app_01 against source_01.",
         )
 
+        pending = run_cli_json("autorefine.py", "session", "check", "--session-dir", session_dir, "--for-wave")
+        self.assertGreater(pending["quality_checks_remaining"], 0)
+        self.assertEqual(pending["behaviors_remaining"], 0)
+        for job in prep_judges["jobs"]:
+            for check in job["checks"]:
+                payload = json.dumps({"checks": [quality_vote(check)]})
+                run_cli_json(
+                    "autorefine.py", "audit", "reconcile", "--session-dir", session_dir,
+                    "--item-id", check["item_id"], "--judge1-json", payload, "--judge2-json", payload,
+                )
         chk_done = run_cli_json("autorefine.py", "session", "check", "--session-dir", session_dir, "--for-wave", expect_rc=10)
         self.assertEqual(chk_done["completion_status"], "complete")
 

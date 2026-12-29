@@ -61,20 +61,16 @@ Save findings under the session's `source/` directory as you explore. Omit the s
 
 Describe what happened in the language of the interface. Keep selectors and implementation details out of observations.
 
-- **Source evidence.** For a distinct source, use `exploration-map record-capture` to attach the verified evidence to its edge as `source_capture`. Supply the ordered `frames` as session-relative paths.
-- **Source expectations.** When the source is a prototype, use `exploration-map upsert-behavior` to attach one Given / When / Then statement to the edge for each in-scope behavior. Describe a single observable outcome. The behavior inherits the edge's source frames unless you supply a more specific sequence.
-- **Destination observations.** Keep the first verified destination recording as `initial_capture`. Never use destination frames as prototype evidence. When the destination is its own source, its observed behavior may contain defects. Derive expectations from the design intent as described in section 8.
+- **Build quality.** Use `exploration-map set-review` on every in-scope edge. Set `--goal refine` to improve the destination on its own terms. Set `--goal build` or `--goal sync` when the request requires preserving source behavior. Supply a neutral starting condition and action with `--given` and `--when`. In `--expectation`, describe the user’s requested outcome, expected appearance, movement and intentional exceptions. Include relevant platform conventions and approved differences. Keep the first verified destination recording as `initial_capture`.
+- **Source fidelity.** For each outcome the user wants carried over, attach the verified source recording as `source_capture` with ordered, session-relative `frames`. Use `exploration-map upsert-behavior` to record one observable Given / When / Then per required source behavior. Include purposeful motion and timing. Keep the evidence for the source and destination distinct. A named visual reference alone adds no behavior to preserve.
+- **Mixed requests.** A sync may also ask for new destination features. Give those changes their own quality requirements. Add a source behavior only for the parts that must carry over.
 
 ## 8. Apply findings to the destination
 
-### When the source is a prototype
+Use the user’s exact instructions, design intent, named references and official platform guidelines to define success. Inspect the destination’s code as needed to understand intended states, keyboard focus, layout and motion. Share observable requirements with the judges. Keep implementation details private.
 
-For an incremental sync, compare changed source paths, watched destination paths and the destination OS version against the committed baseline. Preserve intentional changes unique to the destination in `divergences` and suggest corresponding improvements to the source.
+For refinement, use the existing product’s behavior to find opportunities and reproduce problems. Its current behavior can contain defects. Verify the requested improvements under the relevant conditions.
 
-Resolve conflicting evidence in this order. Start with observed source behavior, then the user's exact instructions, then observed environment controls and data flow. Use stories or documentation only as supplementary context.
+For building or syncing from a source, identify the behavior to preserve from observed interactions, environment controls and data flow. Treat stories and documentation as supplementary. Translate platform conventions and prototype shortcuts into suitable product behavior. Preserve purposeful feedback and access to actions and information. Record intentional destination differences in `divergences` and include the rationale in the relevant review expectations.
 
-Build or update the destination using the brief, recorded expectations, data artifacts, versioned platform guidelines, named visual references and preserved divergences. Follow repository conventions when starting from scratch. Check for launch arguments, seed scripts, debug menus or preview stores before adding debug-only hooks. Verify launch with the relevant datasets and environments before comparing the destination with the source.
-
-### When the destination is its own source
-
-Use the brief, design intent, platform guidelines and the destination's code to identify expected visual states and motion for blind review. Check the initial recording against those expectations in Step 3, then fix confirmed defects and replay the affected paths.
+For an incremental sync, compare changed source paths, watched destination paths and the destination OS version with the committed baseline. Suggest useful destination improvements for the source. Follow repository conventions when scaffolding. Check for launch arguments, seed scripts, debug menus or preview stores before adding debug-only hooks. Verify launch with the relevant datasets and environments before Step 3.

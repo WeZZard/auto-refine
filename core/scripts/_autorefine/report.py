@@ -913,9 +913,10 @@ class ReportBuilder:
         )
 
         source, destination = (brief or {}).get("source") or {}, (brief or {}).get("destination") or {}
+        quality = ExplorationMap.summarize_quality(map_doc)
         is_paired_proto = bool(brief and not source.get("self_reference", False) and source.get("kind") == "prototype")
-        has_behaviors = bool(beh_summary and beh_summary.get("total", 0) > 0)
-        if not (is_paired_proto or has_behaviors or divergences or any_source_media):
+        has_behaviors = bool(beh_summary and (beh_summary.get("total") or beh_summary.get("unrecorded_source_edges")))
+        if not (quality["total"] or is_paired_proto or has_behaviors or divergences or any_source_media):
             return None
 
         source_label = {"prototype": "Source (prototype)", "product": "Source (app)"}.get(source.get("kind"), "Source")
@@ -945,7 +946,8 @@ class ReportBuilder:
             "instruction_count": len(raw_instructions), "instructions": raw_instructions if publish_quotes else [],
             "guidelines": guidelines,
             "completion_status": str(comp_res.get("completion_status") or "in_progress"),
-            "behavior_summary": beh_summary, "behaviors": beh_items, "divergences": divergences,
+            "behavior_summary": beh_summary if has_behaviors else None, "behaviors": beh_items, "divergences": divergences,
+            "quality": {k: v for k, v in quality.items() if k != "pending"} if quality["total"] else None,
         }
 
     @classmethod
@@ -959,11 +961,28 @@ class ReportBuilder:
         badge = {"complete": "COMPLETE", "in_progress": "IN PROGRESS"}.get(
             str(ctx.get("completion_status") or "incomplete"), "INCOMPLETE"
         )
-        lines = ["", "## Source and Destination Behaviors", "", f"- **Session Completion Status:** `{badge}`"]
+        quality = ctx.get("quality")
+        title = "Build Quality and Source Fidelity" if quality and ctx.get("behavior_summary") else (
+            "Build Quality" if quality else "Source and Destination Behaviors"
+        )
+        lines = ["", f"## {title}", "", f"- **Session Completion Status:** `{badge}`"]
+        if quality:
+            lines.append(f"- **Quality checks passed:** {quality['passed']} / {quality['total']}")
+            judges = quality["judge_agreement"]
+            if judges["judged_with_two_judges"]:
+                lines.append(f"- **Quality checks with initial agreement:** {judges['initial_agreements']} / "
+                             f"{judges['judged_with_two_judges']}")
+            lines.extend(["", "| Interaction | Check | Status | Evidence |", "| --- | --- | --- | --- |"])
+            for item in quality["items"]:
+                cells = (item["edge_id"], item.get("item_id", item["check_type"]), item["status"], item.get("note", ""))
+                lines.append("| " + " | ".join(escape_markdown_cell(value) for value in cells) + " |")
+            lines.append("")
         if ctx.get("source_sha256"):
             lines.append(f"- **Locked {src_lbl} SHA-256:** `{ctx['source_sha256'][:16]}…`")
 
         beh_sum = ctx.get("behavior_summary")
+        for edge_id in (beh_sum or {}).get("unrecorded_source_edges", []):
+            lines.append(f"- Source behavior evidence is still required for {escape_markdown_cell(edge_id)}.")
         if isinstance(beh_sum, dict) and beh_sum.get("total", 0) > 0:
             lines.append(
                 f"- **Observed Behaviors Implemented:** {beh_sum['implemented_count']} / {beh_sum['total']} "
@@ -987,8 +1006,8 @@ class ReportBuilder:
         if behaviors:
             lines.extend([
                 "",
-                f"| Behavior | Given / When | {escape_markdown_cell(src_lbl)} | {escape_markdown_cell(app_lbl)} | Status |",
-                "| --- | --- | --- | --- | --- |",
+                f"| Behavior | Given / When | {escape_markdown_cell(src_lbl)} | {escape_markdown_cell(app_lbl)} | Status | Evidence and rationale |",
+                "| --- | --- | --- | --- | --- | --- |",
             ])
             for beh in behaviors:
                 if not isinstance(beh, dict):
@@ -998,7 +1017,8 @@ class ReportBuilder:
                 t_cell = f"{escape_markdown_cell(beh.get('title', beh.get('behavior_id')))} (`{escape_markdown_cell(beh.get('behavior_id'))}`)"
                 lines.append(
                     f"| {t_cell} | {escape_markdown_cell(gw)} | {escape_markdown_cell(beh.get('then_source', ''))} "
-                    f"| {escape_markdown_cell(app_obs)} | `{escape_markdown_cell(beh.get('status', 'pending'))}` |"
+                    f"| {escape_markdown_cell(app_obs)} | `{escape_markdown_cell(beh.get('status', 'pending'))}` "
+                    f"| {escape_markdown_cell(beh.get('verdict_note', ''))} |"
                 )
 
         divergences = ctx.get("divergences") or []
@@ -2600,6 +2620,7 @@ def finalize_session(state_path: str, *, now: str | None, serve: bool, host: str
         "waves": state.get("waves", []), "rounds": state.get("rounds", []),
         "exploration_summary": map_summary, "report": report_payload, "server": server_payload,
         **({"behavior_summary": behavior_summary} if behavior_summary is not None else {}),
+        **({"quality_summary": map_summary["quality"]} if map_summary and map_summary["quality"]["total"] else {}),
         **({"defect_summary": defect_summary} if defect_summary is not None else {}),
         **({"baseline": {"baseline_path": baseline_payload["baseline_path"], "completed": baseline_payload["completed"]}} if baseline_payload is not None else {}),
     }

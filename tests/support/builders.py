@@ -6,6 +6,7 @@ Builders call the real `_autorefine` APIs so each test only states what is speci
 from __future__ import annotations
 
 import argparse
+import json
 import os
 from typing import Any
 
@@ -30,6 +31,21 @@ from tests.support.media import make_png
 def controller_args(*argv: str) -> argparse.Namespace:
     """Parse `refine_controller.py` arguments with the real parser, for session APIs that take a Namespace."""
     return build_controller_parser().parse_args(list(argv))
+
+
+def quality_vote(check: dict[str, Any], verdict: str = "PASS") -> dict[str, Any]:
+    """Build a complete vote for one prepared check, including the staged frame names."""
+    frames = check["frames"]
+    return {
+        "item_id": check["item_id"], "check_type": check["check_type"],
+        "evidence_revision": check["evidence_revision"], "verdict": verdict,
+        "note": f"Inspected the inspector in {frames[-1]}.",
+        "findings": [
+            {"frame": name, "verdict": "PASS" if verdict == "inconclusive" else verdict, "note": "Panel visible."}
+            for name in frames
+        ],
+        "annotations": [{"x": .4, "y": .3, "w": .2, "h": .1, "label": "Clipped title"}] if verdict == "FAIL" else [],
+    }
 
 
 class SessionBuilder:
@@ -215,6 +231,16 @@ class SessionBuilder:
         app_frame = os.path.join(app_captures, f"{self._edge_of(session_dir, behavior_id)}.png")
         self.observation(session_dir, behavior_id, frames=[app_frame])
         return self.prepare(session_dir, source_captures, app_captures)
+
+    def pass_quality(self, session_dir: str, edge_id: str = "e1") -> None:
+        """Submit two passing votes for each destination check on the selected edge."""
+        plan = read_json(self.path(session_dir, "pair_jobs", "pair_audit_plan.json"))
+        job = next(j for j in plan["jobs"] if j["edge_id"] == edge_id)
+        for check in job["checks"]:
+            payload = json.dumps({"checks": [quality_vote(check)]})
+            reconcile_two_judges(
+                map_path=self.map_path(session_dir), item_id=check["item_id"], judge1_json=payload, judge2_json=payload,
+            )
 
     def evidence_revision(self, session_dir: str, behavior_id: str) -> str | None:
         plan_path = os.path.join(session_dir, "pair_jobs", "pair_audit_plan.json")

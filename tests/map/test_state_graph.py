@@ -178,6 +178,8 @@ class ExplorationStateGraphTests(unittest.TestCase):
             judge2_note="Verified in app_00.png.",
             map_path=self.map_path,
         )
+        self.assertEqual(read_json(self.map_path)["edges"][0]["status"], "pending")
+        self.sb.pass_quality(self.sdir)
         edge = read_json(self.map_path)["edges"][0]
         self.assertEqual(edge["status"], "passed")
         self.assertEqual([b["behavior_id"] for b in edge["behaviors"]], ["b1"])

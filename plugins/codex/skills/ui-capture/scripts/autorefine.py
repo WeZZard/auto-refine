@@ -14,7 +14,7 @@ _GROUP_SPECS: tuple[tuple[str, str, str], ...] = (
     ("defects", "ledgers", "Manage standalone tracked defects in <session_dir>/defects.json"),
     ("exploration-map", "exploration_map", "Manage single-root exploration state graphs and edge behaviors in exploration_map.json"),
     ("capture", "capture", "Build probes, run iOS/macOS capture, pack/unpack workspace, slice frames, verify integrity"),
-    ("audit", "audit", "Prepare blind observer/judge jobs and reconcile paired verdicts"),
+    ("audit", "audit", "Prepare blind reviews and reconcile quality checks and source comparisons"),
     ("report", "report", "Build versioned offline comparison reports and manage the HTTP Range report hub"),
     ("work-queue", "work_queue", "Manage machine-local FIFO test and per-target merge queues"),
 )

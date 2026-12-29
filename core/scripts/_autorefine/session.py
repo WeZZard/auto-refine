@@ -1155,7 +1155,7 @@ class BaselineStore:
             scope["has_baseline"]
             and scope.get("baseline_completed")
             and not scope["source_changed"]
-            and not any(item.get("kind") == "behavior" for item in scope["pending_items"])
+            and not any(item.get("kind") in ("behavior", "quality") for item in scope["pending_items"])
         )
 
     def compute_incremental_scope(self, brief: dict[str, Any]) -> dict[str, Any]:
@@ -1376,8 +1376,13 @@ class BaselineStore:
         if not completed:
             map_path = os.path.join(session_abs, "exploration_map.json")
             if os.path.isfile(map_path):
-                missing = (summarize_behaviors(map_path) or {}).get("missing_behaviors") or []
+                summary = summarize_behaviors(map_path) or {}
+                for edge_id in summary.get("unrecorded_source_edges", []):
+                    pending_items.append({"kind": "behavior", "edge_id": edge_id, "status": "unrecorded"})
+                missing = summary.get("missing_behaviors") or []
                 pending_items.extend({"kind": "behavior", **item} for item in missing)
+                quality = ExplorationMap.summarize_quality(load_map(map_path))
+                pending_items.extend({"kind": "quality", **item} for item in quality["pending"])
             def_path = os.path.join(session_abs, "defects.json")
             if os.path.isfile(def_path):
                 open_defects = summarize_defects(def_path).get("open_defects") or []
@@ -1868,14 +1873,20 @@ class SessionPacer:
     @staticmethod
     def _artifact_summary(
         brief: dict[str, Any] | None, beh_summary: dict[str, Any] | None, def_summary: dict[str, Any] | None,
-        map_edge_summary: dict[str, int] | None = None,
+        map_edge_summary: dict[str, int] | None = None, *, map_doc: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         source = (brief or {}).get("source") or {}
-        is_paired = bool(brief and not source.get("self_reference", False) and source.get("kind") == "prototype")
+        quality = ExplorationMap.summarize_quality(map_doc)
+        # Explicit edge requirements determine scope. Preserve the discovery gate for unscoped sessions.
+        is_paired = bool(
+            (beh_summary or {}).get("unrecorded_source_edges")
+            or (not quality["total"] and source.get("kind") == "prototype" and not source.get("self_reference"))
+        )
         return {
             "brief": brief,
             "is_paired": is_paired,
             "beh_summary": beh_summary,
+            "quality": quality,
             "def_summary": def_summary,
             "has_source_tracking": bool(is_paired or (beh_summary and beh_summary.get("total", 0) > 0)),
             "map_edge_summary": map_edge_summary,
@@ -1910,7 +1921,7 @@ class SessionPacer:
                 "pending_or_active": sum(1 for e in edges if e.get("status") in ("pending", "in_progress")),
             }
 
-        return cls._artifact_summary(brief, beh_summary, def_summary, map_edge_summary)
+        return cls._artifact_summary(brief, beh_summary, def_summary, map_edge_summary, map_doc=map_data)
 
     def _evaluate_budget(
         self, *, mode: str, target_rounds: int | None, passed_rounds: int, wave_size: int,
@@ -1962,7 +1973,7 @@ class SessionPacer:
         cls._check_capture_capabilities(brief)
         beh_summary = summarize_behaviors_data(map_doc) if map_doc is not None else None
         def_summary = summarize_defects_data(defects_list) if defects_list is not None else None
-        return cls._artifact_summary(brief, beh_summary, def_summary)
+        return cls._artifact_summary(brief, beh_summary, def_summary, map_doc=map_doc)
 
     def _apply_completion_gate(
         self, *, action: str, reason: str, recommended_wave_size: int, mode: str, wave_size: int,
@@ -2006,33 +2017,47 @@ class SessionPacer:
         tot = int(beh["total"]) if (has_source and beh) else 0
         impl = int(beh["implemented_count"]) if (has_source and beh) else 0
         rem = int(beh["remaining_count"]) if (has_source and beh) else 0
-        if not has_source:
+        unrecorded = (beh or {}).get("unrecorded_source_edges", [])
+        if unrecorded:
+            beh_ready = False
+        elif not has_source:
             beh_ready = True
         else:
             beh_ready = allow_zero if (is_paired and tot == 0) else (bool(beh and beh["all_implemented"]) if tot > 0 else True)
 
-        if beh_ready and open_defects == 0:
+        quality = artifacts["quality"]
+        remaining_checks = quality["remaining"]
+        if beh_ready and not remaining_checks and open_defects == 0:
             completion_status = "complete" if action == "wrap_up" else "in_progress"
         elif action == "wrap_up" and mode == "rounds":
             action, completion_status = "continue", "in_progress"
-            if has_source and is_paired and tot == 0 and not allow_zero:
+            if unrecorded or (has_source and is_paired and tot == 0 and not allow_zero):
                 reason = "behaviors_not_recorded_yet"
             elif has_source and not beh_ready:
                 reason = f"behaviors_incomplete ({impl}/{tot} implemented)"
+            elif remaining_checks:
+                reason = f"quality_checks_incomplete ({quality['passed']}/{quality['total']} passed)"
             else:
                 reason = f"open_defects_remaining ({open_defects})"
-            recommended_wave_size = min(wave_size, max(1, rem or open_defects or 1))
+            recommended_wave_size = min(wave_size, max(1, rem or remaining_checks or open_defects or 1))
         else:
             completion_status = "incomplete" if action == "wrap_up" else "in_progress"
 
         extra: dict[str, Any] = {"completion_status": completion_status}
+        if unrecorded:
+            extra["unrecorded_source_edges"] = unrecorded
         if has_source:
             extra.update({
                 "behaviors_implemented": impl,
                 "behaviors_total": tot,
                 "behaviors_remaining": rem,
             })
-        if has_source or open_defects > 0:
+        if quality["total"]:
+            extra.update(quality_checks_passed=quality["passed"], quality_checks_total=quality["total"],
+                         quality_checks_remaining=remaining_checks)
+            if remaining_checks:
+                extra["pending_checks"] = quality["pending"]
+        if has_source or quality["total"] or open_defects > 0:
             extra["open_defects"] = open_defects
         if has_source and beh and not beh_ready and completion_status == "incomplete":
             extra["missing_behaviors"] = beh["missing_behaviors"]
@@ -2113,7 +2138,8 @@ class SessionPacer:
         beh, df = artifacts["beh_summary"], artifacts["def_summary"]
         if artifacts["is_paired"] and (not beh or beh.get("total", 0) == 0):
             return {"completion_status": "in_progress", "evaluation": None}
-        if (beh and beh.get("total", 0) > 0 and not beh["all_implemented"]) or (df and int(df.get("open_count") or 0) > 0):
+        if (artifacts["quality"]["remaining"] or (beh and beh.get("total", 0) > 0 and not beh["all_implemented"])
+                or (df and int(df.get("open_count") or 0) > 0)):
             return {"completion_status": "incomplete", "evaluation": None}
         return {"completion_status": "complete", "evaluation": None}
 
@@ -2700,7 +2726,7 @@ def build_controller_parser() -> argparse.ArgumentParser:
     p_cfg.add_argument("--hig-standard", default="", help="Name the applicable design standard, such as Apple HIG.")
     p_cfg.add_argument("--principle", action="append", default=[],
                        help="Required at least once. Add this invariant to design_principles. Repeat for each principle.")
-    p_cfg.add_argument("--auditor-model", default=None, help="Override the host's visual auditor model.")
+    p_cfg.add_argument("--auditor-model", default=None, help="Set the model for the observer and judges.")
     p_cfg.add_argument("--auditor-reasoning-effort", default=None, help="Override the host's reasoning effort if supported.")
     p_cfg.add_argument("--record-command", default=None,
                        help="Store a separate recording command with {{VIDEO_PATH}}. Omit when the UI test records video.")
