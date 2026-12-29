@@ -16,7 +16,7 @@ class VerifyCaptureIntegrityCliTests(unittest.TestCase):
         probe_file = write_jsonl(
             os.path.join(tmp, "probe.jsonl"),
             [
-                {"type": "probe_init", "media_time": 100.0},
+                {"type": "probe_init", "bundle_id": "example.Notes", "process": "Notes", "media_time": 100.0},
                 {"type": "window_start", "window_id": 1, "media_time": 105.0, "reason": "mouse"},
                 {
                     "type": "window_end",
@@ -44,7 +44,7 @@ class VerifyCaptureIntegrityCliTests(unittest.TestCase):
             "autorefine.py", "capture",
             "check-inputs",
             "--input-events", bad_events,
-            "--probe-jsonl", probe_file,
+            "--probe-jsonl", probe_file, "--app-bundle-id", "example.Notes",
             expect_rc=18,
         )
         self.assertFalse(payload["ok"])
@@ -87,7 +87,7 @@ class VerifyCaptureIntegrityCliTests(unittest.TestCase):
         probe_file = write_jsonl(
             os.path.join(run_dir, "cases", "c1", "probe.jsonl"),
             [
-                {"type": "probe_init", "media_time": 100.0},
+                {"type": "probe_init", "bundle_id": "example.Notes", "process": "Notes", "media_time": 100.0},
                 {"type": "window_start", "window_id": 1, "media_time": 105.0, "reason": "touch"},
                 {
                     "type": "window_end",
@@ -109,7 +109,7 @@ class VerifyCaptureIntegrityCliTests(unittest.TestCase):
             "autorefine.py", "capture",
             "check-inputs",
             "--input-events", events_file,
-            "--probe-jsonl", probe_file,
+            "--probe-jsonl", probe_file, "--app-bundle-id", "example.Notes",
             "--run-dir", run_dir,
             "--case-id", "c1",
             expect_rc=0,

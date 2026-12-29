@@ -4,7 +4,9 @@ Use the source identified in `brief.json`. For a distinct source, work from its 
 
 ## 1. Choose how to run the source
 
-Inspect the source's entry points, previews, launch scripts and build configurations. Look for alternate ways to explore it, such as a prototype's scenario pages or an app's debug, release and custom builds.
+Inspect the source's entry points, previews, launch scripts, build configurations and UI tests. Follow test plans and shared setup helpers to find the builds, scenarios and launch options they use. A prototype may have scenario pages and browser tests. An app may have debug, release and custom builds.
+
+When the destination is its own source, follow its configured `ui_test_command` to the relevant tests. For a distinct source, inspect tests from the locked snapshot and keep destination tests for destination exploration and verification. Even an outdated test can suggest a path. Explore the live interface regardless of test coverage.
 
 Within the user's constraints, try the most promising options. Choose the one that gives you the broadest access to relevant behaviors, environments and datasets with real input. Use another mode for paths it skips. For example, a demo might let you load any sample workspace but bypass sign-in.
 
@@ -12,14 +14,14 @@ Prioritize changed paths and carried `pending_items` in `incremental_scope`. Rev
 
 ## 2. Discover environment controls
 
-Inspect launch arguments, environment variables, URL parameters, configuration files, platform settings and the interface itself. Look for ways to vary environmental variables like appearance, window size, orientation, Dynamic Type, Reduce Motion, locale, connectivity, etc. A control may exist only at launch.
+Inspect launch arguments, environment variables, URL parameters, configuration files, platform settings and the interface itself. Check how tests set permissions, feature flags and device conditions. Look for ways to vary appearance, window size, orientation, Dynamic Type, Reduce Motion, locale and connectivity. A control may exist only at launch.
 
 Check when each change takes effect. Try defaults, limits and combinations that may reveal new behavior, such as large text in a narrow window.
 
 ## 3. Discover data schemas, datasets and data flow
 
-- **Schemas.** Compare models, stored records and service responses with what the interface accepts and saves. Look for relationships, optional fields, constraints and workspace state that survives a relaunch.
-- **Datasets.** Inspect launch options, fixtures, seed scripts, previews and mock responses. Look for data you can select, load or create that changes the layout, available actions or behavior. Reuse existing loaders.
+- **Schemas.** Compare models, test fixtures, stored records and service responses with what the interface accepts and saves. Look for relationships, optional fields, constraints and workspace state that survives a relaunch.
+- **Datasets.** Inspect launch options, test fixtures, seed scripts, previews and mock responses. Trace how tests load and reset data to reproduce states such as a pending sync or a failed save. Look for data you can select, load or create that changes the layout, available actions or behavior. Reuse existing loaders.
 - **Data flow.** Trace what reads and writes a value during loading, editing, environment changes and recovery. Verify the visible effects with real input, including delayed updates. After renaming a workspace, for example, check the title, the list of recent workspaces and the saved name after relaunch.
 
 Classify inputs by their effect. A launch argument that sets the locale controls the environment. One that loads a sample workspace selects a dataset.
@@ -28,9 +30,11 @@ Classify inputs by their effect. A launch argument that sets the locale controls
 
 Inspect the accessibility tree, menus, responder chains, event handlers, shortcuts and focus order. Look for controls revealed by keyboard focus, a different environment or a change of dataset. Include actions that become available mid-flow.
 
+Trace the prerequisites and actions in UI tests. Assertions and waits suggest responses to watch for. Try neighboring actions, alternative inputs and intermediate states the tests skip. For example, a test that sets a complete search query can suggest typing one letter at a time and clearing the query with Escape.
+
 ## 5. Exercise and observe behaviors
 
-Use `ui-capture` to exercise each interaction opportunity with real input under the relevant environments and datasets. Capture the starting state, the full transition and the settled result, including delayed responses.
+Use `ui-capture` to exercise each interaction opportunity with real input under the relevant environments and datasets. Pass along useful test cases and setup helpers. Capture the starting state, the full transition and the settled result, including delayed responses.
 
 Inspect the evidence for changes in presentation, placement, motion, content, focus and state. For example, clicking **Close** is the action. The inspector sliding right and fading is the behavior. An instant dismissal can produce the same final frame.
 
@@ -59,7 +63,7 @@ Save findings under the session's `source/` directory as you explore. Omit the s
 
 ### Observations and expectations
 
-Describe what happened in the language of the interface. Keep selectors and implementation details out of observations.
+Record the starting state, action and observed response in the language of the interface. Keep selectors, test code and assertions out of observations. If a response differs from a test's expectation, check the build, setup and timing, reproduce the interaction and note the discrepancy separately in the session. Confirm any visible defect against the user's intent and captured evidence.
 
 - **Build quality.** Use `exploration-map set-review` on every in-scope edge. Set `--goal refine` to improve the destination on its own terms. Set `--goal build` or `--goal sync` when the request requires preserving source behavior. Supply a neutral starting condition and action with `--given` and `--when`. In `--expectation`, describe the user’s requested outcome, expected appearance, movement and intentional exceptions. Include relevant platform conventions and approved differences. Keep the first verified destination recording as `initial_capture`.
 - **Source fidelity.** For each outcome the user wants carried over, attach the verified source recording as `source_capture` with ordered, session-relative `frames`. Use `exploration-map upsert-behavior` to record one observable Given / When / Then per required source behavior. Include purposeful motion and timing. Keep the evidence for the source and destination distinct. A named visual reference alone adds no behavior to preserve.

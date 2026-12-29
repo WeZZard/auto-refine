@@ -5,17 +5,108 @@ from __future__ import annotations
 import io
 import json
 import os
+import platform
 import plistlib
+import shutil
 import stat
+import subprocess
+import sys
 import unittest
 from unittest import mock
 
 from _autorefine import capture as capture_probe
-from tests.support.files import make_temp_dir, read_text, write_bytes, write_json, write_text
+from tests.support.files import make_temp_dir, read_json, read_text, write_bytes, write_json, write_jsonl, write_text
 from tests.support.processes import run_cli, run_cli_json
 
 
 class ProbeSubsystemContractTests(unittest.TestCase):
+    def test_instrumented_capture_requires_an_independent_app_id_before_queueing(self) -> None:
+        tmp = make_temp_dir(self)
+        for target in ("ios", "macos"):
+            with self.subTest(target=target), mock.patch.object(capture_probe, "ensure_queued") as queue, \
+                    mock.patch("sys.stderr", new_callable=io.StringIO) as errors:
+                with self.assertRaises(SystemExit) as result:
+                    capture_probe.cli_main([target, "record-case", "--run-dir", tmp, "--case-id", "search",
+                                            "--auto-build-probe", "--", "test-command"])
+                self.assertEqual(result.exception.code, 2)
+                self.assertIn("--app-bundle-id", errors.getvalue())
+                queue.assert_not_called()
+
+    def test_simulator_direct_and_xcuitest_launches_verify_the_app_before_publishing(self) -> None:
+        tmp = make_temp_dir(self)
+        dylib = write_text(os.path.join(tmp, "probe.dylib"), "fixture")
+        for mode, command in (("direct", ["xcrun", "simctl", "launch", "booted", "example.Notes"]),
+                              ("xcuitest", ["xcodebuild", "test"])):
+            def run_case(cmd, env, test_log, settle):
+                self.assertEqual(cmd, command)
+                self.assertNotIn("TEST_RUNNER_DYLD_INSERT_LIBRARIES", env)
+                if mode == "direct":
+                    self.assertEqual(env["SIMCTL_CHILD_DYLD_INSERT_LIBRARIES"], dylib)
+                    self.assertEqual(env["SIMCTL_CHILD_AUTO_REFINE_PROBE_LOG"], env["AUTO_REFINE_PROBE_LOG"])
+                else:
+                    self.assertNotIn("SIMCTL_CHILD_DYLD_INSERT_LIBRARIES", env)
+                    self.assertEqual(env["TEST_RUNNER_AUTO_REFINE_PROBE_DYLIB"], dylib)
+                    self.assertEqual(env["TEST_RUNNER_AUTO_REFINE_PROBE_LOG"], env["AUTO_REFINE_PROBE_LOG"])
+                write_text(os.path.join(env["AUTO_REFINE_CASE_DIR"], "video.mp4"), "video")
+                write_jsonl(env["AUTO_REFINE_PROBE_LOG"], [
+                    {"type": "probe_init", "bundle_id": "example.Notes", "process": "Notes"},
+                ])
+                return 0
+
+            proc = mock.Mock(stderr=io.StringIO("Recording started\n"))
+            proc.poll.return_value = None
+            proc.wait.return_value = 0
+            with (
+                self.subTest(mode=mode),
+                mock.patch.object(capture_probe, "ensure_queued"),
+                mock.patch.object(capture_probe, "_run_cmd", return_value=(0, "", "")),
+                mock.patch.object(capture_probe, "resolve_simulator_display_profile", return_value=None),
+                mock.patch.object(capture_probe.time, "CLOCK_UPTIME_RAW", 0, create=True),
+                mock.patch.object(capture_probe.subprocess, "Popen", return_value=proc),
+                mock.patch.object(capture_probe.ProbeToolchain, "run_case_command", side_effect=run_case),
+                mock.patch("sys.stdout", new_callable=io.StringIO),
+            ):
+                result = capture_probe.cli_main([
+                    "ios", "record-case", "--run-dir", tmp, "--case-id", mode, "--app-bundle-id", "example.Notes",
+                    "--probe-dylib", dylib, "--", *command,
+                ])
+                self.assertEqual(result, 0)
+                meta = read_json(os.path.join(tmp, "cases", mode, "recording_meta.json"))
+                self.assertEqual(meta["probe_mode"], mode)
+                self.assertEqual((meta["app_bundle_id"], meta["probe_process"]), ("example.Notes", "Notes"))
+
+    @unittest.skipUnless(sys.platform == "darwin" and shutil.which("xcrun"), "Requires macOS and Xcode")
+    def test_macos_probe_reports_the_launched_app_for_direct_and_harness_modes(self) -> None:
+        tmp = make_temp_dir(self)
+        app = os.path.join(tmp, "Notes.app", "Contents")
+        write_bytes(os.path.join(app, "Info.plist"), plistlib.dumps({
+            "CFBundleIdentifier": "example.Notes", "CFBundleExecutable": "Notes", "CFBundlePackageType": "APPL",
+        }))
+        exe = os.path.join(app, "MacOS", "Notes")
+        os.makedirs(os.path.dirname(exe))
+        src = write_text(os.path.join(tmp, "main.c"), "int main(void) { return 0; }")
+        subprocess.run(["xcrun", "--sdk", "macosx", "clang", src, "-o", exe], check=True)
+        dylib = capture_probe.build_macos_probe(
+            out_path=os.path.join(tmp, "probe.dylib"), arch=platform.machine(),
+        )["dylib_path"]
+        runner = capture_probe.MacosProbeRunner(tmp)
+        for mode in ("direct", "harness"):
+            with self.subTest(mode=mode):
+                ctx = capture_probe.ProbeToolchain.preflight_case_workspace(
+                    tmp, mode, [exe], dylib, False, self.fail, app_bundle_id="example.Notes", probe_mode=mode,
+                )
+                capture_probe.ProbeToolchain.reset_case_artifacts(ctx)
+                env = runner._build_command_env(ctx, True, mode, None)
+                if mode == "harness":
+                    self.assertNotIn(dylib, env.get("DYLD_INSERT_LIBRARIES", ""))
+                    env["DYLD_INSERT_LIBRARIES"] = env["AUTO_REFINE_PROBE_DYLIB"]
+                subprocess.run([exe], env=env, timeout=10, check=True)
+                event = json.loads(read_text(ctx["probe_log_path"]).splitlines()[0])
+                self.assertEqual(event["type"], "probe_init")
+                self.assertEqual((event["bundle_id"], event["process"]), ("example.Notes", "Notes"))
+                self.assertEqual(event["platform"], "macos")
+                self.assertGreater(event["media_time"], 0)
+
     def test_simulator_display_profile_matches_device_and_requires_usable_capabilities(self) -> None:
         tmp = make_temp_dir(self)
         # Serve fixture JSON for xcrun simctl list <devices|devicetypes> -j.
@@ -252,6 +343,7 @@ class ProbeSubsystemContractTests(unittest.TestCase):
                 run_dir,
                 "--case-id",
                 "c1",
+                "--app-bundle-id", "example.Notes",
                 "--auto-build-probe",
                 "--",
                 "true",
@@ -272,6 +364,7 @@ class ProbeSubsystemContractTests(unittest.TestCase):
                     run_dir=run_dir,
                     case_id="c1",
                     command=["true"],
+                    app_bundle_id="example.Notes",
                     auto_build_probe=True,
                     recorder_app=fake_rec,
                 )
@@ -313,6 +406,7 @@ class ProbeSubsystemContractTests(unittest.TestCase):
                 "record-case",
                 "--run-dir", run_dir,
                 "--case-id", "c1",
+                "--app-bundle-id", "example.Notes",
                 "--probe-dylib", missing_dylib,
                 "--", "true",
             )
@@ -330,6 +424,7 @@ class ProbeSubsystemContractTests(unittest.TestCase):
                     run_dir=run_dir,
                     case_id="c1",
                     command=["true"],
+                    app_bundle_id="example.Notes",
                     probe_dylib=missing_dylib,
                     recorder_app=fake_rec,
                 )
@@ -348,11 +443,11 @@ class ProbeSubsystemContractTests(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "probe"):
             capture_probe.ProbeToolchain.preflight_case_workspace(
-                run_dir, "c1", ["true"], "", False, lambda: {}
+                run_dir, "c1", ["true"], "", False, lambda: {}, app_bundle_id="example.Notes",
             )
         with self.assertRaisesRegex(ValueError, "probe"):
             capture_probe.ProbeToolchain.preflight_case_workspace(
-                run_dir, "c1", ["true"], "   ", False, lambda: {}
+                run_dir, "c1", ["true"], "   ", False, lambda: {}, app_bundle_id="example.Notes",
             )
 
         self.assertEqual(read_text(video_path), "keep-empty-probe-video")

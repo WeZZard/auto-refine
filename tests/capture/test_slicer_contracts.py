@@ -44,8 +44,11 @@ class SlicerContractTests(unittest.TestCase):
         run = make_temp_dir(self)
         case = os.path.join(run, "cases", "panel")
         write_bytes(os.path.join(case, "video.mp4"), b"stub")
-        write_json(os.path.join(case, "recording_meta.json"), {"target_fps": 10, "record_start_media_time": 10.0})
+        write_json(os.path.join(case, "recording_meta.json"), {
+            "target_fps": 10, "record_start_media_time": 10.0, "app_bundle_id": "example.Notes", "probe_process": "Notes",
+        })
         write_jsonl(os.path.join(case, "probe.jsonl"), [
+            {"type": "probe_init", "bundle_id": "example.Notes", "process": "Notes", "media_time": 10.0},
             {"type": "signal_change", "window_id": 9, "media_time": 10.3, "category": "touch", "active": 0},
             {"type": "signal_change", "window_id": 0, "media_time": 10.5, "category": "scroll", "active": 1},
             {"type": "signal_change", "window_id": "9", "media_time": 10.1, "category": "touch", "active": 1},

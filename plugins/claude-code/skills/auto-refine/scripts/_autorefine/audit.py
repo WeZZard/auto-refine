@@ -117,7 +117,7 @@ class _NativeCapture:
     def verify_unchanged(self) -> None:
         if self._verified_case() != (self.case_id, self.state):
             raise ValueError(
-                f"Native capture generation changed while reading frames for '{self.case_id}'. "
+                f"The capture generation changed while reading frames for '{self.case_id}'. "
                 "Re-run autorefine.py audit prepare."
             )
 
@@ -239,7 +239,7 @@ class _NativeCapture:
 
 
 class FrameStager:
-    """Collects verified native/capture frames and stages them with opaque neutral filenames."""
+    """Stage verified frames from recordings or capture directories with neutral filenames."""
 
     @classmethod
     def _read_folder_frames(cls, folder: str) -> list[tuple[str, str]]:
@@ -276,7 +276,7 @@ class FrameStager:
         cls, run_dir: str, scenario_id: str, pair_id: str | None = None,
         pre_input_ms: int = 80, max_window_ms: int | None = None,
     ) -> tuple[list[tuple[str, str]], list[str]]:
-        """Collect timed sliced frames from a native `ui-capture` `run-<N>/` directory."""
+        """Collect timed, sliced frames from a `ui-capture` run directory."""
         return _NativeCapture(run_dir, scenario_id, pair_id).frames(pre_input_ms, max_window_ms)
 
     @staticmethod
@@ -289,7 +289,7 @@ class FrameStager:
     def collect_capture_dir_frames(
         cls, capture_root: str, scenario_id: str, input_id: str | None = None
     ) -> list[tuple[str, str]]:
-        """Locate frames in `<root>/<scenario>/<input>/`, `<root>/<scenario>.png`, or a native `run-<N>/`."""
+        """Locate frames in `<root>/<scenario>/<input>/`, `<root>/<scenario>.png`, or a recorded `run-<N>/`."""
         root = os.path.abspath(capture_root)
         if cls.is_native_run(root):
             return cls.collect_native_run_frames(root, scenario_id, pair_id=input_id)[0]
@@ -823,7 +823,7 @@ class AuditCoordinator:
             # One canonical content-addressed bundle digest governing BOTH judge_job_dir and verdict revisions.
             staged_src_pairs = [[lbl, h] for (lbl, _), h in zip(src_raw, src_frame_hashes)]
             staged_app_pairs = [[lbl, h] for (lbl, _), h in zip(app_raw, app_frame_hashes)]
-            # A new recording can produce identical pixels. Use the verified native generation
+            # A new recording can produce identical pixels. Use the verified capture generation
             # or the original files' write times to distinguish it from a rejected recording.
             generation = (
                 [os.path.realpath(app_root), app_native_case_id, app_capture_gen] if native else
@@ -1970,7 +1970,7 @@ def build_audit_parser() -> argparse.ArgumentParser:
     p_prep.add_argument("--session-dir", required=True, help="Read brief.json and exploration_map.json from this session.")
     p_prep.add_argument("--edge-id", help="Review a single edge, including already resolved items on a replay.")
     p_prep.add_argument("--source-captures", help="Supply comparison frames when an edge lacks source_capture.")
-    p_prep.add_argument("--app-run-dir", default=None, help="Use a native run-N with synchronized destination captures.")
+    p_prep.add_argument("--app-run-dir", default=None, help="Use a run-N directory with synchronized destination recordings.")
     p_prep.add_argument("--app-captures", default=None, help="Use an existing directory of destination frames as the alternative input.")
     p_prep.add_argument("--out-dir", default=None, help="Write plans and prompts here (default: <session_dir>/pair_jobs).")
     p_prep.add_argument("--include-implemented", action="store_true", help="Include verified behaviors even outside a regression pass.")

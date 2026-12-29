@@ -60,6 +60,7 @@ static NSMutableDictionary<NSValue *, NSNumber *> *gNSAnimationExpiries = nil;
 
 #import "../ARLayerInspection.h"
 #import "../ARLayerTracking.h"
+#import "../ARProbeStartup.h"
 
 static NSMutableDictionary<NSValue *, NSNumber *> *gTrackedWindowAnims = nil;
 static NSMutableArray<NSNumber *> *gTransientWindowExpiries = nil;
@@ -1127,6 +1128,8 @@ static void autoRefineMacContinuityProbeInit(void) {
         gVerboseTicks = YES;
     }
 
+    NSString *initJson = ARProbeStartupJSON(@"macos", CACurrentMediaTime(), gIdleGapSec);
+    if (!initJson) return;
     FILE *fp = fopen(logPathCStr, "a");
     if (!fp) return;
 
@@ -1153,11 +1156,6 @@ static void autoRefineMacContinuityProbeInit(void) {
     gWindowDisplayLinks = [NSMapTable weakToStrongObjectsMapTable];
     gDisplayTargets = [NSMutableArray array];
 
-    double initWall = [[NSDate date] timeIntervalSince1970];
-    double initMedia = monotonicMediaNowLocked();
-    NSString *initJson = [NSString stringWithFormat:
-        @"{\"type\":\"probe_init\",\"platform\":\"macos\",\"wall_time\":%.6f,\"media_time\":%.6f,\"idle_gap_sec\":%.4f}",
-        initWall, initMedia, gIdleGapSec];
     writeJSONLineLocked(initJson);
     os_unfair_lock_unlock(&gProbeLock);
 

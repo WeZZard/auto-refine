@@ -38,9 +38,11 @@ class InputIntegrityTests(unittest.TestCase):
             res_noprobe = check_input_events(
                 valid_ev,
                 probe_jsonl_path=os.path.join(tmp, "missing_probe.jsonl"),
+                app_bundle_id="example.Notes",
             )
             self.assertFalse(res_noprobe["ok"])
-            self.assertEqual(res_noprobe["failure_reason"], "hardware_input_unavailable")
+            self.assertEqual(res_noprobe["failure_reason"], "probe_identity_unverified")
+            self.assertIn("missing_probe.jsonl", res_noprobe["violations"][0])
 
         with self.subTest("failed_driver_result"):
             err_ev = write_jsonl(
@@ -65,7 +67,7 @@ class InputIntegrityTests(unittest.TestCase):
         probe_file = write_jsonl(
             os.path.join(tmp, "probe.jsonl"),
             [
-                {"type": "probe_init", "media_time": 100.0},
+                {"type": "probe_init", "bundle_id": "example.Notes", "process": "Notes", "media_time": 100.0},
                 {"type": "window_start", "window_id": 1, "media_time": 105.0, "reason": "mouse"},
                 {
                     "type": "window_end",
@@ -105,7 +107,7 @@ class InputIntegrityTests(unittest.TestCase):
                 },
             ],
         )
-        res_ok = check_input_events(valid_events, probe_jsonl_path=probe_file)
+        res_ok = check_input_events(valid_events, probe_jsonl_path=probe_file, app_bundle_id="example.Notes")
         self.assertTrue(res_ok["ok"], res_ok["violations"])
 
         bad_events = write_jsonl(
@@ -121,7 +123,7 @@ class InputIntegrityTests(unittest.TestCase):
                 }
             ],
         )
-        res_bad = check_input_events(bad_events, probe_jsonl_path=probe_file)
+        res_bad = check_input_events(bad_events, probe_jsonl_path=probe_file, app_bundle_id="example.Notes")
         self.assertFalse(res_bad["ok"])
         self.assertEqual(res_bad["failure_reason"], "hardware_input_unavailable")
 
@@ -130,6 +132,7 @@ class InputIntegrityTests(unittest.TestCase):
         probe_file = write_jsonl(
             os.path.join(tmp, "probe.jsonl"),
             [
+                {"type": "probe_init", "bundle_id": "example.Notes", "process": "Notes", "media_time": 49.0},
                 {"type": "window_start", "window_id": 1, "media_time": 50.0, "reason": "touch"},
                 {
                     "type": "window_end",
@@ -144,7 +147,7 @@ class InputIntegrityTests(unittest.TestCase):
             os.path.join(tmp, "input_events.jsonl"),
             [{"t": 50.1, "phase": "test", "class": "keys", "path": "xcuitest", "target": "Return", "result": "ok"}],
         )
-        res = check_input_events(events_file, probe_jsonl_path=probe_file)
+        res = check_input_events(events_file, probe_jsonl_path=probe_file, app_bundle_id="example.Notes")
         self.assertTrue(res["ok"], res["violations"])
         self.assertIsNone(res["failure_reason"])
         self.assertEqual(res["test_events"], 1)

@@ -113,35 +113,88 @@ def _compute_max_tile_l1_96(rgb_a: bytes, rgb_b: bytes, tiles: int = 8) -> float
     return round(max_tile, 3)
 
 
-def _parse_probe_intervals(probe_jsonl_path: str) -> list[dict[str, Any]]:
+def read_probe_events(
+    path: str, app_bundle_id: str | None, *, process: str | None = None,
+) -> list[dict[str, Any]]:
+    """Read one app launch. Probe windows have process-local IDs, so never combine logs."""
+    if not isinstance(app_bundle_id, str) or not app_bundle_id.strip():
+        raise ValueError("Missing expected app bundle ID. Supply --app-bundle-id from the selected build.")
+    events: list[dict[str, Any]] = []
+    with open(path, "r", encoding="utf-8") as fh:
+        for line_no, line in enumerate(fh, 1):
+            if not line.strip():
+                continue
+            event = json.loads(line)
+            if not isinstance(event, dict):
+                raise ValueError(f"Invalid probe event at {path}:{line_no}.")
+            kind = event.get("type")
+            if kind == "probe_init":
+                actual = event.get("bundle_id")
+                name = event.get("process")
+                if actual != app_bundle_id:
+                    raise ValueError(f"Expected app {app_bundle_id!r}, got probe_init for {actual!r} ({name!r}).")
+                if not isinstance(name, str) or not name.strip():
+                    raise ValueError("Missing process name in probe_init. Rebuild the continuity probe for the app's platform.")
+                if process is not None and name != process:
+                    raise ValueError(f"Expected process {process!r}, got {name!r} in probe_init.")
+                if events:
+                    raise ValueError("Multiple probe_init events. Record each app launch in a separate case.")
+            elif not events:
+                raise ValueError("The probe log must begin with probe_init.")
+            elif any(key in event and event[key] != events[0][key] for key in ("bundle_id", "process")):
+                raise ValueError(f"Conflicting probe identity at {path}:{line_no}.")
+            if kind in ("probe_init", "window_start", "window_end", "signal_change"):
+                events.append(event)
+    if not events:
+        raise ValueError(f"Missing probe_init in {path}.")
+    return events
+
+
+def _recording_meta_path(run_dir: str, case: dict[str, Any]) -> str:
+    relative = case.get("recording_meta") or os.path.join("cases", normalize_case_id(case["case_id"]), "recording_meta.json")
+    return os.path.join(run_dir, relative)
+
+
+def _recorded_probe_events(
+    run_dir: str, case: dict[str, Any], meta: dict[str, Any], *,
+    path: str | None = None, app_bundle_id: str | None = None,
+) -> list[dict[str, Any]]:
+    """Input checks and slicing must agree on whether the recording has a verified probe."""
+    if not case.get("probe_log"):
+        if meta.get("probe_enabled") or meta.get("probe_process"):
+            raise ValueError(f"Missing probe log for case {case['case_id']}.")
+        if path is not None or app_bundle_id is not None:
+            raise ValueError("This case was recorded without a probe.")
+        return []
+    if meta.get("probe_enabled") is False or not meta.get("probe_process"):
+        raise ValueError(f"Missing or inconsistent probe identity for case {case['case_id']}. Recapture the case.")
+    recorded_path = os.path.join(run_dir, case["probe_log"])
+    if path is not None and os.path.realpath(path) != os.path.realpath(recorded_path):
+        raise ValueError("The supplied probe log does not belong to the recorded case.")
+    if app_bundle_id is not None and app_bundle_id != meta.get("app_bundle_id"):
+        raise ValueError("--app-bundle-id conflicts with the recorded case.")
+    return read_probe_events(recorded_path, meta.get("app_bundle_id"), process=meta["probe_process"])
+
+
+def _parse_probe_intervals(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
     intervals: list[dict[str, Any]] = []
     open_windows: dict[Any, dict[str, Any]] = {}
-
-    with open(probe_jsonl_path, "r", encoding="utf-8") as fh:
-        for raw in fh:
-            stripped = raw.strip()
-            if not stripped:
-                continue
-            try:
-                ev = json.loads(stripped)
-            except ValueError:
-                continue
-
-            etype, wid = ev.get("type"), ev.get("window_id")
-            if etype == "window_start":
-                open_windows[wid] = {
-                    "start": float(ev.get("media_time") or 0.0),
-                    "categories": {str(ev.get("reason") or "")},
-                }
-            elif etype == "signal_change" and wid in open_windows and ev.get("category"):
-                open_windows[wid]["categories"].add(str(ev["category"]))
-            elif etype == "window_end":
-                active = open_windows.pop(wid, None)
-                start_t = float(ev.get("start_media_time") or (active["start"] if active else 0.0))
-                end_t = float(ev.get("close_media_time") or ev.get("end_media_time") or start_t)
-                categories = set(active["categories"]) if active else set()
-                categories.update(str(r) for r in (ev.get("reasons") or []))
-                intervals.append({"start": start_t, "end": end_t, "categories": categories})
+    for ev in events:
+        etype, wid = ev.get("type"), ev.get("window_id")
+        if etype == "window_start":
+            open_windows[wid] = {
+                "start": float(ev.get("media_time") or 0.0),
+                "categories": {str(ev.get("reason") or "")},
+            }
+        elif etype == "signal_change" and wid in open_windows and ev.get("category"):
+            open_windows[wid]["categories"].add(str(ev["category"]))
+        elif etype == "window_end":
+            active = open_windows.pop(wid, None)
+            start_t = float(ev.get("start_media_time") or (active["start"] if active else 0.0))
+            end_t = float(ev.get("close_media_time") or ev.get("end_media_time") or start_t)
+            categories = set(active["categories"]) if active else set()
+            categories.update(str(r) for r in (ev.get("reasons") or []))
+            intervals.append({"start": start_t, "end": end_t, "categories": categories})
 
     for active in open_windows.values():
         intervals.append({"start": active["start"], "end": active["start"] + 5.0, "categories": active["categories"]})
@@ -478,11 +531,28 @@ class CaptureIntegrityVerifier:
 
         return setup_count, test_events, violations
 
+    def _case_probe_events(self, path: str | None, app_bundle_id: str | None) -> list[dict[str, Any]]:
+        """Use the recorded app and log for a case even if the caller omits --probe-jsonl."""
+        if self.run_dir and self.case_id:
+            store = RunManifestStore(self.run_dir)
+            case = store.resolve_case(store.load(), self.case_id) if os.path.isfile(store.path) else None
+            if case:
+                meta_path = _recording_meta_path(self.run_dir, case)
+                if case.get("probe_log") or case.get("recording_meta") or os.path.isfile(meta_path):
+                    return _recorded_probe_events(
+                        self.run_dir, case, load_json(meta_path), path=path, app_bundle_id=app_bundle_id,
+                    )
+        if path is not None:
+            return read_probe_events(path, app_bundle_id)
+        if app_bundle_id is not None:
+            raise ValueError("An app bundle ID requires a probe log.")
+        return []
+
     @classmethod
     def _check_probe_alignment(
-        cls, test_events: list[dict[str, Any]], probe_jsonl_path: str, tolerance_sec: float
+        cls, test_events: list[dict[str, Any]], probe_events: list[dict[str, Any]], tolerance_sec: float
     ) -> list[str]:
-        intervals = _parse_probe_intervals(probe_jsonl_path)
+        intervals = _parse_probe_intervals(probe_events)
         violations: list[str] = []
 
         for idx, ev in enumerate(test_events, start=1):
@@ -510,37 +580,40 @@ class CaptureIntegrityVerifier:
         return violations
 
     def _input_check_result(
-        self, ok: bool, setup_events: int, test_events_count: int, violations: list[str]
+        self, ok: bool, setup_events: int, test_events_count: int, violations: list[str], *,
+        failure_reason: str = "hardware_input_unavailable",
     ) -> dict[str, Any]:
         self.update_manifest_case(
             check_key="inputs_check_passed" if ok else None,
-            failed_reason=None if ok else "hardware_input_unavailable",
+            failed_reason=None if ok else failure_reason,
         )
         return {
             "ok": ok, "setup_events": setup_events, "test_events": test_events_count,
-            "failure_reason": None if ok else "hardware_input_unavailable", "violations": violations,
+            "failure_reason": None if ok else failure_reason, "violations": violations,
         }
 
     def check_input_events(
         self, input_events_path: str, *, probe_jsonl_path: str | None = None,
-        tolerance_sec: float = 1.0, allow_static: bool = False,
+        tolerance_sec: float = 1.0, allow_static: bool = False, app_bundle_id: str | None = None,
     ) -> dict[str, Any]:
         """Fail-closed validation of `input_events.jsonl` against the Input Event Contract."""
+        try:
+            probe_events = self._case_probe_events(probe_jsonl_path, app_bundle_id)
+        except (OSError, ValueError) as exc:
+            return self._input_check_result(
+                False, 0, 0, [f"Cannot verify probe log: {exc}"], failure_reason="probe_identity_unverified",
+            )
+
         if not os.path.isfile(input_events_path):
             if allow_static:
                 return self._input_check_result(True, 0, 0, [])
             return self._input_check_result(False, 0, 0, [f"Missing input_events.jsonl at '{input_events_path}'."])
 
-        violations: list[str] = []
-        if probe_jsonl_path is not None and not os.path.isfile(probe_jsonl_path):
-            violations.append(f"Requested probe log not found at '{probe_jsonl_path}'.")
-
-        setup_count, test_events, parse_violations = self._parse_input_events(input_events_path)
-        violations.extend(parse_violations)
+        setup_count, test_events, violations = self._parse_input_events(input_events_path)
         if not allow_static and not test_events:
             violations.append("Zero phase='test' input events recorded in input_events.jsonl.")
-        if probe_jsonl_path and os.path.isfile(probe_jsonl_path):
-            violations.extend(self._check_probe_alignment(test_events, probe_jsonl_path, tolerance_sec))
+        if probe_events:
+            violations.extend(self._check_probe_alignment(test_events, probe_events, tolerance_sec))
 
         return self._input_check_result(not violations, setup_count, len(test_events), violations)
 
@@ -561,10 +634,12 @@ def check_stale_frame(
 def check_input_events(
     input_events_path: str, probe_jsonl_path: str | None = None, tolerance_sec: float = 1.0,
     run_dir: str | None = None, case_id: str | None = None, allow_static: bool = False, update_manifest: bool = True,
+    app_bundle_id: str | None = None,
 ) -> dict[str, Any]:
     verifier = CaptureIntegrityVerifier(run_dir=run_dir, case_id=case_id, update_manifest=update_manifest)
     return verifier.check_input_events(
         input_events_path, probe_jsonl_path=probe_jsonl_path, tolerance_sec=tolerance_sec, allow_static=allow_static,
+        app_bundle_id=app_bundle_id,
     )
 
 # ---------------------------------------------------------------------------
@@ -819,27 +894,6 @@ class CaseSlicer:
         self.run_dir = os.path.abspath(run_dir)
 
     @classmethod
-    def parse_probe_jsonl(cls, log_text: str) -> dict[str, Any]:
-        """Parse AutoRefineContinuityProbe JSONL events into closed windows and signals."""
-        probe_init: dict[str, Any] | None = None
-        windows: list[dict[str, Any]] = []
-        signal_changes: list[dict[str, Any]] = []
-
-        for raw in log_text.splitlines():
-            stripped = raw.strip()
-            if not stripped:
-                continue
-            ev = json.loads(stripped)
-            etype = ev.get("type")
-            if etype == "probe_init":
-                probe_init = ev
-            elif etype == "window_end":
-                windows.append(ev)
-            elif etype == "signal_change":
-                signal_changes.append(ev)
-        return {"probe_init": probe_init, "windows": windows, "signal_changes": signal_changes}
-
-    @classmethod
     def is_micro_update_only_window(
         cls, w: dict[str, Any], window_signals: list[dict[str, Any]], min_update_window_sec: float = 0.02
     ) -> bool:
@@ -1051,18 +1105,15 @@ class CaseSlicer:
         return milestones
 
     def _plan_case_windows(
-        self, case_id: str, probe_path: str, record_start_media: float, table: VideoFrameTable,
+        self, case_id: str, events: list[dict[str, Any]], record_start_media: float, table: VideoFrameTable,
         target_fps: float, *, hard_max_frames_per_window: int, overlap_frames: int,
         min_update_window_sec: float, filter_micro_update_windows: bool, dedup_static_holds: bool,
     ) -> tuple[
         list[tuple[int, int]], list[tuple[float, float]], list[tuple[str, list[dict[str, Any]]]],
         list[dict[str, Any]], float | None, int,
     ]:
-        with open(probe_path, "r", encoding="utf-8") as fh:
-            parsed = self.parse_probe_jsonl(fh.read())
-
-        probe_init = parsed.get("probe_init")
-        probe_init_pts = float(probe_init["media_time"]) - record_start_media if (probe_init and "media_time" in probe_init) else None
+        probe_init = events[0]
+        probe_init_pts = float(probe_init["media_time"]) - record_start_media if "media_time" in probe_init else None
         max_grid_n = VideoFrameTable.map_time_to_frame_index(max(0.0, table.pts_list[-1]), target_fps)
         window_ranges: list[tuple[int, int]] = []
         window_pts_ranges: list[tuple[float, float]] = []
@@ -1071,11 +1122,14 @@ class CaseSlicer:
         filtered_micro = 0
 
         signals_by_window: dict[int, list[dict[str, Any]]] = {}
-        for index, w in enumerate(parsed["windows"]):
+        windows = (event for event in events if event["type"] == "window_end")
+        for index, w in enumerate(windows):
             wid = int(w["window_id"])
             # As before, validate the first window before reading any signal IDs.
             if index == 0:
-                for signal in parsed["signal_changes"]:
+                for signal in events:
+                    if signal["type"] != "signal_change":
+                        continue
                     signal_id = int(signal.get("window_id", -1))
                     signals_by_window.setdefault(signal_id, []).append(signal)
             win_signals = signals_by_window.get(wid, [])
@@ -1140,13 +1194,10 @@ class CaseSlicer:
                 shutil.rmtree(case_slices_root, ignore_errors=True)
             return [], 0
 
-        if case_entry.get("recording_meta"):
-            meta_path = os.path.join(self.run_dir, str(case_entry["recording_meta"]))
-        else:
-            meta_path = os.path.join(self.run_dir, "cases", case_id, "recording_meta.json")
+        meta_path = _recording_meta_path(self.run_dir, case_entry)
         rec_meta, target_fps = self.require_target_fps(meta_path, case_id)
         record_start_media = float(rec_meta["record_start_media_time"]) if "record_start_media_time" in rec_meta else None
-        probe_path = os.path.join(self.run_dir, str(case_entry["probe_log"])) if case_entry.get("probe_log") else None
+        events = _recorded_probe_events(self.run_dir, case_entry, rec_meta)
 
         window_ranges: list[tuple[int, int]] = []
         window_pts_ranges: list[tuple[float, float]] = []
@@ -1155,10 +1206,12 @@ class CaseSlicer:
         probe_init_pts: float | None = None
         filtered_micro = 0
 
-        if probe_path and os.path.isfile(probe_path) and record_start_media is not None:
+        if events:
+            if record_start_media is None:
+                raise ValueError(f"Missing recording start time for case {case_id}.")
             window_ranges, window_pts_ranges, planned_segments, continuity_items, probe_init_pts, filtered_micro = (
                 self._plan_case_windows(
-                    case_id, probe_path, record_start_media, table, target_fps,
+                    case_id, events, record_start_media, table, target_fps,
                     hard_max_frames_per_window=hard_max_frames_per_window, overlap_frames=overlap_frames,
                     min_update_window_sec=min_update_window_sec,
                     filter_micro_update_windows=filter_micro_update_windows, dedup_static_holds=dedup_static_holds,
@@ -1419,6 +1472,7 @@ def cmd_check_inputs(args: argparse.Namespace) -> int:
     res = check_input_events(
         input_events_path=args.input_events,
         probe_jsonl_path=args.probe_jsonl,
+        app_bundle_id=args.app_bundle_id,
         tolerance_sec=args.tolerance_sec,
         run_dir=args.run_dir,
         case_id=args.case_id,
@@ -1456,18 +1510,19 @@ def build_integrity_parser() -> argparse.ArgumentParser:
 
     p_in = add_command(
         sub, "check-inputs", "Verify recorded input events and optional probe timing.",
-        "Print JSON with counts and violations. Exit 18 means hardware_input_unavailable. "
+        "Print JSON with counts and violations. Exit 18 means hardware_input_unavailable or probe_identity_unverified. "
         "Setup events do not count as test input. All driver results must indicate success. "
         f"Use a class from {', '.join(sorted(ALLOWED_INPUT_CLASSES))}. "
         f"Choose a path from {', '.join(sorted(ALLOWED_INPUT_PATHS))}. "
         f"Only {', '.join(sorted(_TEXT_INPUT_CLASSES))} may use accessibility.",
-        example='--input-events "$case_dir/input_events.jsonl" --probe-jsonl "$case_dir/probe.jsonl" '
+        example='--input-events "$case_dir/input_events.jsonl" '
                 '--run-dir "$run_dir" --case-id "$case_id"',
     )
     p_in.add_argument("--input-events", required=True,
                       help="Read one JSON object per line with monotonic t in seconds, phase (setup or test, default test), "
                            "class, path, target and the driver's result.")
-    p_in.add_argument("--probe-jsonl", default=None, help="Check test events against intervals in this probe log.")
+    p_in.add_argument("--probe-jsonl", help="Use this log for a standalone check. A recorded case uses its own probe log.")
+    p_in.add_argument("--app-bundle-id", help="Expected app bundle ID for a standalone probe log. Recorded cases supply it automatically.")
     p_in.add_argument("--tolerance-sec", type=float, default=1.0,
                       help="Allow this many seconds on either side of a probe interval (default: %(default)s).")
     add_manifest_options(p_in)

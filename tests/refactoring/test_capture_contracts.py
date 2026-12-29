@@ -216,12 +216,12 @@ class CaptureSubsystemContractTests(unittest.TestCase):
         make_mp4(os.path.join(case_dir, "video.mp4"), "color=c=blue:s=160x120:r=10:d=2")
         write_json(
             os.path.join(case_dir, "recording_meta.json"),
-            {"target_fps": 15, "record_start_media_time": 10.0},
+            {"target_fps": 15, "record_start_media_time": 10.0, "app_bundle_id": "example.Notes", "probe_process": "Notes"},
         )
         write_jsonl(
             os.path.join(case_dir, "probe.jsonl"),
             [
-                {"type": "probe_init", "media_time": 10.0},
+                {"type": "probe_init", "bundle_id": "example.Notes", "process": "Notes", "media_time": 10.0},
                 {"type": "window_end", "window_id": 1, "start_media_time": 10.8, "end_media_time": 11.0},
                 {"type": "window_end", "window_id": 2, "start_media_time": 11.4, "end_media_time": 11.6},
             ],

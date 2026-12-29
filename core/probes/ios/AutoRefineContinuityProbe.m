@@ -44,6 +44,7 @@ static NSMutableArray<NSNumber *> *gNilUIViewAnimExpiries = nil;
 
 #import "../ARLayerInspection.h"
 #import "../ARLayerTracking.h"
+#import "../ARProbeStartup.h"
 
 static NSUInteger gPrevCatTouch = 0;
 static NSUInteger gPrevCatGesture = 0;
@@ -810,12 +811,6 @@ static void autoRefineContinuityProbeInit(void) {
         return;
     }
 
-    NSString *bundleID = [[NSBundle mainBundle] bundleIdentifier];
-    if (!bundleID || bundleID.length == 0) {
-        return;
-    }
-    NSString *processName = [[NSProcessInfo processInfo] processName] ?: @"";
-
     const char *idleGapCStr = getenv("AUTO_REFINE_PROBE_IDLE_GAP_MS");
     if (idleGapCStr && idleGapCStr[0] != '\0') {
         double ms = atof(idleGapCStr);
@@ -828,6 +823,8 @@ static void autoRefineContinuityProbeInit(void) {
         gVerboseTicks = YES;
     }
 
+    NSString *initJson = ARProbeStartupJSON(@"ios", CACurrentMediaTime(), gIdleGapSec);
+    if (!initJson) return;
     FILE *fp = fopen(logPathCStr, "a");
     if (!fp) return;
 
@@ -848,22 +845,6 @@ static void autoRefineContinuityProbeInit(void) {
     gAttachedScenes = [NSMutableSet set];
     gUpdateLinks = [NSMutableArray array];
 
-    double initWall = [[NSDate date] timeIntervalSince1970];
-    double initMedia = monotonicMediaNowLocked();
-    NSDictionary *initPayload = @{
-        @"type": @"probe_init",
-        @"bundle_id": bundleID,
-        @"process": processName,
-        @"wall_time": @(initWall),
-        @"media_time": @(initMedia),
-        @"idle_gap_sec": @(gIdleGapSec),
-    };
-    NSData *initData = [NSJSONSerialization dataWithJSONObject:initPayload options:0 error:nil];
-    NSString *initJson = initData
-        ? [[NSString alloc] initWithData:initData encoding:NSUTF8StringEncoding]
-        : [NSString stringWithFormat:
-            @"{\"type\":\"probe_init\",\"bundle_id\":\"%@\",\"wall_time\":%.6f,\"media_time\":%.6f,\"idle_gap_sec\":%.4f}",
-            bundleID, initWall, initMedia, gIdleGapSec];
     writeJSONLineLocked(initJson);
     os_unfair_lock_unlock(&gProbeLock);
 

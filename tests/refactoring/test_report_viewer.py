@@ -68,6 +68,27 @@ class OfflineReportViewerTests(unittest.TestCase):
 
             await tab("All Issues");
             await issues.filter({hasText: "Compose toolbar"}).click();
+
+            // Observe intermediate results and clearing through the real keyboard path.
+            await search.click();
+            async function checkSearch(query, matches) {
+              assert.equal(await search.inputValue(), query);
+              assert(await search.evaluate(el => el === document.activeElement));
+              assert.equal(await issues.count(), matches);
+              assert.equal(await main.getByRole("article").getByRole("heading").innerText(), "Compose toolbar");
+              assert(await main.getByText(matches + " of " + matches, {exact: true}).isVisible());
+              assert(await button("Next").isDisabled());
+            }
+            await page.keyboard.type("  T");
+            await checkSearch("  T", 3);
+            await page.keyboard.press("Shift+KeyO");
+            await checkSearch("  TO", 2);
+            assert.equal(await issues.filter({hasText: "Date label"}).count(), 0);
+            await page.keyboard.type("OLBAR  ");
+            await checkSearch("  TOOLBAR  ", 2);
+            await page.keyboard.press("Escape");
+            await checkSearch("", 3);
+
             // Count reads during one event without depending on the viewer's internal functions.
             const reads = await search.evaluate(input => {
               input.value = "  TOOLBAR  ";

@@ -53,8 +53,8 @@ When inspecting an ordered sequence of coded PNG frames sliced from an interacti
 
 For each listed `behavior_id`, compare the observed source and destination under equivalent conditions. Identify what the user needs preserved, including purposeful actions, visible information, hierarchy, transitions and feedback. Apply the user's instructions and approved divergences.
 
-- **Platform differences.** A native sheet may replace a browser panel if people can still reach the same details, perform the same actions and dismiss it as intended. Check the relevant platform conventions.
-- **Product maturity.** Distinguish working requirements from placeholders, browser chrome, annotations and wireframe shortcuts. A purposeful native transition can replace an instant mockup change. An omitted action or an inaccessible required field is a loss.
+- **Platform differences.** A macOS sheet may replace a browser panel if people can still reach the same details, perform the same actions and dismiss it as intended. Check the relevant platform conventions.
+- **Product maturity.** Distinguish working requirements from placeholders, browser chrome, annotations and wireframe shortcuts. A transition that helps people follow a state change can replace an instant mockup change. An omitted action or an inaccessible required field is a loss.
 - Explain each material difference with source and destination frame citations. State which requirement is preserved or lost and why. Record a justified equivalent as `implemented`. Use `missing` for lost or contradicted behavior. Use `capture_mismatch` for inadequate evidence.
 
 ## Return one JSON object
@@ -76,7 +76,7 @@ Echo the exact `evidence_revision` of each assigned item. Cite the exact staged 
   }],
   "verdicts": [{
     "behavior_id": "show_worker_limit", "evidence_revision": "<behavior revision>",
-    "verdict": "implemented", "note": "The native sheet in destination_13_settled.png exposes the same four-worker limit as the browser panel in source_01_settled.png.",
+    "verdict": "implemented", "note": "The macOS sheet in destination_13_settled.png shows the same four-worker limit as the browser panel in source_01_settled.png.",
     "annotations": []
   }]
 }

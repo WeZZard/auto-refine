@@ -3,12 +3,12 @@
   "owner": {
     "name": "WeZZard"
   },
-  "description": "Discover behaviors in a source prototype or app, then build, sync or refine the destination app. Review real-input recordings frame by frame, compare behaviors blindly and verify fixes against platform guidelines.",
+  "description": "Discover behaviors in a source prototype or app, then build, sync or refine the destination for iOS, iPadOS, macOS or the web. Compare real-input recordings frame by frame in blind reviews and verify fixes against platform guidelines.",
   "plugins": [
     {
       "name": "auto-refine",
       "source": "./plugins/claude-code",
-      "description": "Discover behaviors in a source prototype or app, then build, sync or refine the destination app. Review real-input recordings frame by frame, compare behaviors blindly and verify fixes against platform guidelines."
+      "description": "Discover behaviors in a source prototype or app, then build, sync or refine the destination for iOS, iPadOS, macOS or the web. Compare real-input recordings frame by frame in blind reviews and verify fixes against platform guidelines."
     }
   ]
 }

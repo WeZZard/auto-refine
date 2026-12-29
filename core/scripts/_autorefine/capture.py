@@ -1,4 +1,4 @@
-"""Unified native iOS and macOS probe building, doctor diagnostics, recorder setup, and synchronized capture (Layer 1)."""
+"""Probe builds, diagnostics, recorder setup and synchronized capture for iOS, iPadOS and macOS apps (Layer 1)."""
 
 from __future__ import annotations
 
@@ -25,7 +25,7 @@ import urllib.request
 import uuid
 from typing import Any, Callable
 
-from _autorefine.slicer import RunManifestStore
+from _autorefine.slicer import RunManifestStore, read_probe_events
 from _autorefine.work_queue import ensure_queued, host_machine_id
 from _autorefine.primitives import (
     add_command, allocate_session_and_run, assert_within_real_root, load_json, save_json, sha256_bytes, sha256_file,
@@ -195,7 +195,7 @@ class ProbeToolchain:
 
     @classmethod
     def find_ios_probe_source(cls, source_path: str | None = None) -> str:
-        """Resolve the Objective-C iOS probe source path from plugin or repo root."""
+        """Resolve the UIKit probe source path from plugin or repo root."""
         candidates = (
             DEFAULT_IOS_PROBE_SOURCE,
             os.path.join(SKILL_ROOT, "core", "probes", "ios", "AutoRefineContinuityProbe.m"),
@@ -213,7 +213,7 @@ class ProbeToolchain:
 
     @classmethod
     def find_recorder_source(cls, source_path: str | None = None) -> str:
-        """Resolve the Objective-C native macOS ScreenCaptureKit recorder source path."""
+        """Resolve the macOS ScreenCaptureKit recorder source path."""
         candidates = (
             DEFAULT_RECORDER_SOURCE,
             os.path.join(SKILL_ROOT, "core", "probes", "macos", "AutoRefineMacRecorder.m"),
@@ -321,7 +321,8 @@ class ProbeToolchain:
             recommended_fallback: str | None = None
             guidance = (
                 "Probe injection prerequisites are satisfied (clang available; no blocking hardened runtime detected). "
-                "If targeting a hardened binary later, use relaxed_debug_signing, isolated_vm, or --probe-mode off."
+                "Use a compatible debug build or an isolated VM for interactive cases. "
+                "Reserve --probe-mode off for visual-only cases."
             )
         else:
             recommended_fallback = "--probe-mode off"
@@ -339,8 +340,8 @@ class ProbeToolchain:
             reason_text = "; ".join(reasons) if reasons else "probe injection prerequisites not met"
             guidance = (
                 f"Probe injection incompatible ({reason_text}). "
-                "Options: rebuild with `relaxed_debug_signing` (Debug signing with `get-task-allow` or "
-                "`disable-library-validation`), run inside an `isolated_vm`, or fall back to `--probe-mode off`."
+                "Try a compatible debug build or an isolated VM. "
+                "Reserve --probe-mode off for visual-only cases."
             )
 
         return {
@@ -444,26 +445,21 @@ class ProbeToolchain:
                     return {}
         return {}
 
-    @classmethod
-    def has_valid_probe_init(cls, probe_log_path: str) -> bool:
-        """Return True when `probe_log_path` exists and contains at least one valid `probe_init` event."""
-        if not os.path.isfile(probe_log_path):
-            return False
-        with open(probe_log_path, "r", encoding="utf-8") as fh:
-            for raw in fh:
-                stripped = raw.strip()
-                if not stripped:
-                    continue
-                with contextlib.suppress(ValueError):
-                    event = json.loads(stripped)
-                    if isinstance(event, dict) and event.get("type") == "probe_init":
-                        return True
-        return False
+    @staticmethod
+    def probe_requested(
+        probe_mode: str, probe_dylib: str | None, auto_build_probe: bool, app_bundle_id: str | None,
+    ) -> bool:
+        """Validate the app identity before queueing, building or replacing a recording."""
+        enabled = probe_mode != "off" and (probe_dylib is not None or auto_build_probe)
+        if enabled and not (app_bundle_id or "").strip():
+            raise ValueError("Instrumented capture requires --app-bundle-id from the selected build.")
+        return enabled
 
     @classmethod
     def preflight_case_workspace(
         cls, run_dir: str, case_id: str, command: list[str], probe_dylib: str | None,
         auto_build_probe: bool, build_fn: Callable[[], dict[str, Any]],
+        *, app_bundle_id: str | None = None, probe_mode: str = "auto",
     ) -> dict[str, Any]:
         """Phase 1 (non-destructive): validate target command, compute case paths, and build probe dylib."""
         if not command:
@@ -472,14 +468,15 @@ class ProbeToolchain:
         case_slug = slugify(case_id, "case")
         case_dir = os.path.join(run_abs, "cases", case_slug)
         resolved_dylib: str | None = None
-        if probe_dylib is not None:
+        enabled = cls.probe_requested(probe_mode, probe_dylib, auto_build_probe, app_bundle_id)
+        if enabled and probe_dylib is not None:
             clean_dylib = str(probe_dylib).strip()
             if not clean_dylib:
                 raise ValueError("Explicit --probe-dylib path must be non-empty.")
             resolved_dylib = os.path.abspath(clean_dylib)
             if not os.path.isfile(resolved_dylib) or not os.access(resolved_dylib, os.R_OK):
                 raise FileNotFoundError(f"Probe dylib not found or unreadable: {resolved_dylib}")
-        elif auto_build_probe:
+        elif enabled:
             resolved_dylib = str(build_fn()["dylib_path"])
         return {
             "run_abs": run_abs, "raw_case_id": str(case_id), "case_slug": case_slug, "case_dir": case_dir,
@@ -488,6 +485,7 @@ class ProbeToolchain:
             "probe_log_path": os.path.join(case_dir, "probe.jsonl"),
             "test_log_path": os.path.join(case_dir, "test.log"),
             "resolved_dylib": resolved_dylib,
+            "app_bundle_id": (app_bundle_id or "").strip(),
         }
 
     @classmethod
@@ -528,16 +526,24 @@ class ProbeToolchain:
         probe_log_path = ctx["probe_log_path"]
         if not os.path.isfile(video_path) or os.path.getsize(video_path) == 0:
             raise RuntimeError(f"Recorded video is missing or empty ({video_path}); {empty_video_detail}")
-        if probe_active and not has_valid_probe_init(probe_log_path):
-            raise RuntimeError(
-                f"Probe was enabled (mode={probe_mode}) for case '{ctx['case_slug']}', "
-                f"but '{probe_log_path}' {probe_err_hint} '{ctx['test_log_path']}'."
-            )
+        identity = {}
+        if probe_active:
+            try:
+                startup = read_probe_events(probe_log_path, ctx.get("app_bundle_id"))[0]
+            except (OSError, ValueError) as exc:
+                RunManifestStore(ctx["run_abs"]).record_integrity_check(
+                    ctx["case_slug"], failed_reason="probe_identity_unverified",
+                )
+                raise RuntimeError(
+                    f"Cannot verify probe for case '{ctx['case_slug']}' (mode={probe_mode}): {exc} "
+                    f"{probe_err_hint} See '{ctx['test_log_path']}'."
+                ) from exc
+            identity = {"app_bundle_id": ctx["app_bundle_id"], "probe_process": startup["process"]}
 
         save_json(ctx["meta_path"], {
             "case_id": ctx["case_slug"], "platform": platform, "clock_domain": "CLOCK_UPTIME_RAW",
             "target_fps": 60, "video_file": "video.mp4", "probe_enabled": probe_active,
-            "probe_mode": probe_mode, "created_at_utc": utc_now_iso(), **rec_meta_fields,
+            "probe_mode": probe_mode, "created_at_utc": utc_now_iso(), **rec_meta_fields, **identity,
         })
         rel_case = os.path.join("cases", ctx["case_slug"])
         case_entry = {
@@ -545,7 +551,7 @@ class ProbeToolchain:
             "video": os.path.join(rel_case, "video.mp4"),
             "recording_meta": os.path.join(rel_case, "recording_meta.json"),
             "test_log": os.path.join(rel_case, "test.log"),
-            "probe_log": os.path.join(rel_case, "probe.jsonl") if os.path.isfile(probe_log_path) else None,
+            "probe_log": os.path.join(rel_case, "probe.jsonl") if probe_active else None,
         }
         return RunManifestStore(ctx["run_abs"]).record_case(case_entry, platform=platform, udid=udid)
 
@@ -562,7 +568,7 @@ class IosProbeRunner:
         cls, out_path: str | None = None, sdk: str = "iphonesimulator", arch: str = "arm64",
         deployment_target: str = "18.0", source_path: str | None = None, force: bool = False,
     ) -> dict[str, Any]:
-        """Compile the iOS interval probe dylib and return build metadata."""
+        """Compile the UIKit continuity probe dylib and return build metadata."""
         if sdk == "iphonesimulator":
             min_flag = f"-mios-simulator-version-min={deployment_target}"
         else:
@@ -774,7 +780,7 @@ class IosProbeRunner:
 
     @classmethod
     def resolve_probe_mode(cls, requested: str, command: list[str], probe_enabled: bool) -> str:
-        """Resolve mutually exclusive iOS probe injection mode (`off`, `xcuitest`, `direct`, or `auto`)."""
+        """Resolve the Simulator probe injection mode (`off`, `xcuitest`, `direct`, or `auto`)."""
         if not probe_enabled:
             return "off"
         mode = requested.strip().lower()
@@ -823,13 +829,14 @@ class IosProbeRunner:
     def record_case(
         self, case_id: str, command: list[str], *, probe_dylib: str | None = None, auto_build_probe: bool = False,
         settle_after_sec: float = 0.25, probe_mode: str = "auto", startup_timeout_sec: float = 15.0,
-        extra_env: dict[str, str] | None = None,
+        extra_env: dict[str, str] | None = None, app_bundle_id: str | None = None,
     ) -> dict[str, Any]:
-        """Record an iOS Simulator test command with strict `CLOCK_UPTIME_RAW` startup handshake."""
+        """Record an iOS or iPadOS Simulator test command with strict `CLOCK_UPTIME_RAW` startup handshake."""
         if not command:
             raise ValueError("A target command is required after `--`.")
         ctx = ProbeToolchain.preflight_case_workspace(
-            self.run_dir, case_id, command, probe_dylib, auto_build_probe, build_ios_probe
+            self.run_dir, case_id, command, probe_dylib, auto_build_probe, build_ios_probe,
+            app_bundle_id=app_bundle_id, probe_mode=probe_mode,
         )
         resolved_dylib = ctx["resolved_dylib"]
         effective_probe_mode = resolve_probe_mode(probe_mode, command, bool(resolved_dylib))
@@ -913,7 +920,7 @@ class IosProbeRunner:
         case_entry = ProbeToolchain.finalize_case_recording(
             ctx=ctx, platform="ios", udid=self.udid, cmd_rc=cmd_rc,
             probe_active=effective_probe_mode != "off" and bool(resolved_dylib), probe_mode=effective_probe_mode,
-            probe_err_hint="is missing a valid probe_init event. Verify XCUIApplication.launchEnvironment forwarding and inspect",
+            probe_err_hint="Check the Simulator launch target and probe environment.",
             rec_meta_fields=meta_fields, empty_video_detail=f"simctl stderr: {stderr_lines}",
         )
         return {
@@ -1715,7 +1722,8 @@ class MacosProbeRunner:
         )
 
     def _validate_preflight(
-        self, case_id: str, command: list[str], probe_dylib: str | None, auto_build_probe: bool, probe_mode: str
+        self, case_id: str, command: list[str], probe_dylib: str | None, auto_build_probe: bool, probe_mode: str,
+        app_bundle_id: str | None,
     ) -> tuple[str, dict[str, Any]]:
         """Phase 1 (strictly non-destructive): validate arguments, permissions, and build probe dylib."""
         if not command:
@@ -1732,7 +1740,8 @@ class MacosProbeRunner:
             )
 
         ctx = ProbeToolchain.preflight_case_workspace(
-            self.run_dir, case_id, command, probe_dylib, auto_build_probe, build_macos_probe
+            self.run_dir, case_id, command, probe_dylib, auto_build_probe, build_macos_probe,
+            app_bundle_id=app_bundle_id, probe_mode=probe_mode,
         )
         return resolved_app, ctx
 
@@ -1839,9 +1848,10 @@ class MacosProbeRunner:
         self, case_id: str, command: list[str], *, probe_dylib: str | None = None, auto_build_probe: bool = False,
         probe_mode: str = "direct", settle_after_sec: float = 0.25, lead_in_sec: float = 0.20,
         startup_timeout_sec: float = 15.0, extra_env: dict[str, str] | None = None,
+        app_bundle_id: str | None = None,
     ) -> dict[str, Any]:
         """Record one macOS UI test case into `<run_dir>/cases/<case_id>/` using `AutoRefineMacRecorder.app`."""
-        resolved_app, ctx = self._validate_preflight(case_id, command, probe_dylib, auto_build_probe, probe_mode)
+        resolved_app, ctx = self._validate_preflight(case_id, command, probe_dylib, auto_build_probe, probe_mode, app_bundle_id)
         ProbeToolchain.reset_case_artifacts(ctx)
 
         probe_active = bool(ctx["resolved_dylib"] and probe_mode != "off")
@@ -1854,10 +1864,7 @@ class MacosProbeRunner:
         case_entry = ProbeToolchain.finalize_case_recording(
             ctx=ctx, platform="macos", udid=NATIVE_RECORDER_BACKEND, cmd_rc=capture["cmd_rc"],
             probe_active=probe_active, probe_mode=probe_mode,
-            probe_err_hint=(
-                "(AUTO_REFINE_PROBE_LOG) is missing a valid probe_init event. "
-                "Verify DYLD_INSERT_LIBRARIES and AUTO_REFINE_PROBE_LOG forwarding, and inspect"
-            ),
+            probe_err_hint="Check the target app and probe forwarding from the launcher.",
             rec_meta_fields={
                 "recorder": NATIVE_RECORDER_BACKEND, "recorder_app": resolved_app,
                 "t_request_media_time": capture["t_before_start"],
@@ -1882,7 +1889,6 @@ _run_cmd = ProbeToolchain.run_cmd
 
 init_session_and_run = ProbeToolchain.init_session_and_run
 load_project_config_defaults = ProbeToolchain.load_project_config_defaults
-has_valid_probe_init = ProbeToolchain.has_valid_probe_init
 find_ios_probe_source = ProbeToolchain.find_ios_probe_source
 find_macos_probe_source = ProbeToolchain.find_macos_probe_source
 find_recorder_source = ProbeToolchain.find_recorder_source
@@ -1928,12 +1934,13 @@ def record_ios_case(
     run_dir: str, case_id: str, udid: str, command: list[str], probe_dylib: str | None = None,
     auto_build_probe: bool = False, settle_after_sec: float = 0.25, probe_mode: str = "auto",
     startup_timeout_sec: float = 15.0, extra_env: dict[str, str] | None = None,
+    app_bundle_id: str | None = None,
 ) -> dict[str, Any]:
-    """Record an iOS Simulator test command with strict `CLOCK_UPTIME_RAW` startup handshake."""
+    """Record an iOS or iPadOS Simulator test command with strict `CLOCK_UPTIME_RAW` startup handshake."""
     return IosProbeRunner(run_dir, udid=udid).record_case(
         case_id=case_id, command=command, probe_dylib=probe_dylib, auto_build_probe=auto_build_probe,
         settle_after_sec=settle_after_sec, probe_mode=probe_mode, startup_timeout_sec=startup_timeout_sec,
-        extra_env=extra_env,
+        extra_env=extra_env, app_bundle_id=app_bundle_id,
     )
 
 
@@ -1942,12 +1949,13 @@ def record_macos_case(
     auto_build_probe: bool = False, probe_mode: str = "direct", settle_after_sec: float = 0.25,
     lead_in_sec: float = 0.20, startup_timeout_sec: float = 15.0,
     extra_env: dict[str, str] | None = None, recorder_app: str | None = None,
+    app_bundle_id: str | None = None,
 ) -> dict[str, Any]:
     """Record one macOS UI test case into `<run_dir>/cases/<case_id>/` using `AutoRefineMacRecorder.app`."""
     return MacosProbeRunner(run_dir, recorder_app=recorder_app).record_case(
         case_id=case_id, command=command, probe_dylib=probe_dylib, auto_build_probe=auto_build_probe,
         probe_mode=probe_mode, settle_after_sec=settle_after_sec, lead_in_sec=lead_in_sec,
-        startup_timeout_sec=startup_timeout_sec, extra_env=extra_env,
+        startup_timeout_sec=startup_timeout_sec, extra_env=extra_env, app_bundle_id=app_bundle_id,
     )
 
 # ---------------------------------------------------------------------------
@@ -2149,7 +2157,7 @@ def build_ios_probe_cli_main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="autorefine.py capture build-ios-probe",
         description=(
-            "Compile the iOS continuity probe with Xcode. Use the ui-capture skill\n"
+            "Compile the iOS and iPadOS continuity probe with Xcode. Use the ui-capture skill\n"
             "for bundled sources or provide --source. Read dylib_path and cached in\n"
             "the JSON result."
         ),
@@ -2160,7 +2168,7 @@ def build_ios_probe_cli_main(argv: list[str] | None = None) -> int:
     parser.add_argument("--sdk", default="iphonesimulator", choices=["iphonesimulator", "iphoneos"],
                         help="Build for the Simulator (default) or a physical device.")
     parser.add_argument("--arch", default="arm64", help="Target CPU architecture (default: arm64).")
-    parser.add_argument("--deployment-target", default="18.0", help="Minimum iOS version (default: 18.0).")
+    parser.add_argument("--deployment-target", default="18.0", help="Minimum iOS or iPadOS version (default: 18.0).")
     parser.add_argument("--source", default=None, help="Optional override path to AutoRefineContinuityProbe.m.")
     parser.add_argument("--force", action="store_true", help="Rebuild even if source hash matches cache.")
     args = parser.parse_args(argv)
@@ -2284,13 +2292,14 @@ def _add_record_case(sub: argparse._SubParsersAction, platform: str, example: st
     p = add_command(
         sub, "record-case", f"Record one {platform} case through the local test queue.",
         "Replace the case recording, update run_manifest.json and print JSON with case.exit_code. "
-        "A failed test exits 1. Enable instrumentation with --probe-dylib or --auto-build-probe. "
+        "A failed test exits 1. For instrumentation, supply --app-bundle-id and either --probe-dylib or --auto-build-probe. "
         "Have the driver log interactions in AUTO_REFINE_CASE_DIR/input_events.jsonl.",
         usage="%(prog)s --run-dir DIR --case-id ID [options] -- <command> [args ...]",
         example=example,
     )
     p.add_argument("--run-dir", required=True, help="Save evidence under this run-N directory.")
     p.add_argument("--case-id", required=True, help="Name the case directory under cases/. Reusing a name replaces previous evidence.")
+    p.add_argument("--app-bundle-id", help="Bundle ID of the app being exercised, from the chosen build. Required with a probe.")
     return p
 
 
@@ -2329,6 +2338,10 @@ def _queue_record_command(
     if not command:
         kind = "test" if platform == "ios" else "target"
         parser.error(f"record-case requires a {kind} command after `--`.")
+    try:
+        ProbeToolchain.probe_requested(args.probe_mode, args.probe_dylib, args.auto_build_probe, args.app_bundle_id)
+    except ValueError as exc:
+        parser.error(str(exc))
     raw = sys.argv[1:] if argv is None else argv
     ensure_queued(
         label=f"record_{platform}_probe record-case {args.case_id}",
@@ -2358,8 +2371,9 @@ def ios_cli_main(argv: list[str] | None = None) -> int:
 
     _add_init_session(sub, "ios")
     p_rec = _add_record_case(
-        sub, "iOS Simulator",
-        '--run-dir "$run_dir" --case-id inbox --udid "$udid" --auto-build-probe -- xcodebuild test -scheme Notes',
+        sub, "iOS or iPadOS Simulator",
+        '--run-dir "$run_dir" --case-id inbox --udid "$udid" --app-bundle-id com.example.Notes '
+        '--auto-build-probe -- xcodebuild test -scheme Notes',
     )
     p_rec.add_argument("--udid", default="booted", help="Select a Simulator UDID (default: %(default)s).")
     p_rec.add_argument("--probe-dylib", default=None, help="Use this prebuilt AutoRefineContinuityProbe.dylib.")
@@ -2367,7 +2381,7 @@ def ios_cli_main(argv: list[str] | None = None) -> int:
     p_rec.add_argument(
         "--probe-mode", default="auto", choices=["auto", "xcuitest", "direct", "off"],
         help="With a probe, auto selects direct for simctl launch (SIMCTL_CHILD_*) and xcuitest otherwise. "
-             "Forward AUTO_REFINE_* from the test runner to the app in xcuitest mode. Use off to disable injection.",
+             "Forward AUTO_REFINE_* from the test runner to the app in xcuitest mode. Use off only for visual-only cases.",
     )
     p_rec.add_argument("--settle-after", type=float, default=0.25,
                        help="Wait this many seconds after test exit before stopping video (default: %(default)s).")
@@ -2395,6 +2409,7 @@ def ios_cli_main(argv: list[str] | None = None) -> int:
             case_id=args.case_id,
             udid=args.udid,
             command=cmd,
+            app_bundle_id=args.app_bundle_id,
             probe_dylib=args.probe_dylib,
             auto_build_probe=args.auto_build_probe,
             settle_after_sec=args.settle_after,
@@ -2418,7 +2433,8 @@ def build_macos_cli_parser() -> argparse.ArgumentParser:
     _add_init_session(sub, "macos")
     p_rec = _add_record_case(
         sub, "macOS",
-        '--run-dir "$run_dir" --case-id inbox --probe-mode harness --auto-build-probe -- python3 drive_app.py',
+        '--run-dir "$run_dir" --case-id inbox --app-bundle-id com.example.Notes '
+        '--probe-mode harness --auto-build-probe -- python3 drive_app.py',
     )
     p_rec.add_argument("--probe-dylib", default=None, help="Use this prebuilt AutoRefineMacContinuityProbe.dylib.")
     p_rec.add_argument("--auto-build-probe", action="store_true", help="Compile or reuse the probe when --probe-dylib is absent.")
@@ -2426,7 +2442,7 @@ def build_macos_cli_parser() -> argparse.ArgumentParser:
         "--probe-mode", default="direct", choices=["direct", "harness", "off"],
         help="With a probe, direct (default) injects DYLD_INSERT_LIBRARIES into the command. "
              "Use harness for drivers that forward AUTO_REFINE_PROBE_DYLIB and AUTO_REFINE_PROBE_LOG to the app. "
-             "Use off to disable injection.",
+             "Use off only for visual-only cases.",
     )
     p_rec.add_argument("--settle-after", type=float, default=0.25,
                        help="Wait this many seconds after command exit before stopping video (default: %(default)s).")
@@ -2624,6 +2640,7 @@ def macos_cli_main(argv: list[str] | None = None) -> int:
             run_dir=args.run_dir,
             case_id=args.case_id,
             command=cmd,
+            app_bundle_id=args.app_bundle_id,
             probe_dylib=args.probe_dylib,
             auto_build_probe=args.auto_build_probe,
             probe_mode=args.probe_mode,
@@ -2689,9 +2706,9 @@ def cli_main(argv: list[str] | None = None) -> int:
     help_text = (
         "usage: autorefine.py capture <subcommand> [options]\n\n"
         "Capture, probe build, workspace staging, slicing, and integrity checks:\n"
-        "  build-ios-probe    Build iOS continuity probe dylib\n"
+        "  build-ios-probe    Build the continuity probe for iOS and iPadOS\n"
         "  build-macos-probe  Build macOS probe dylib or signed recorder app\n"
-        "  ios                Manage iOS Simulator doctor, init-session, record-case\n"
+        "  ios                Manage iOS and iPadOS Simulator runs with doctor, init-session, record-case\n"
         "  macos              Manage macOS doctor, recorder install/config, init-session, record-case\n"
         "  pack               Pack symlink-free workspace .tar.gz archive\n"
         "  unpack             Safely unpack staged .tar.gz archive\n"
@@ -2709,10 +2726,12 @@ def cli_main(argv: list[str] | None = None) -> int:
         return build_ios_probe_cli_main(rest)
     if subcmd == "build-macos-probe":
         return build_macos_probe_cli_main(rest)
-    if subcmd == "ios":
-        return ios_cli_main(rest)
-    if subcmd == "macos":
-        return macos_cli_main(rest)
+    if subcmd in ("ios", "macos"):
+        try:
+            return ios_cli_main(rest) if subcmd == "ios" else macos_cli_main(rest)
+        except (OSError, RuntimeError, ValueError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
     if subcmd in ("pack", "unpack"):
         return stage_cli_main([subcmd, *rest])
     if subcmd == "slice":

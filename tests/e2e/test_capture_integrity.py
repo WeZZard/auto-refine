@@ -20,7 +20,7 @@ class CaptureIntegrityWorkflowTests(unittest.TestCase):
         probe_file = write_jsonl(
             os.path.join(tmp, "probe.jsonl"),
             [
-                {"type": "probe_init", "media_time": 100.0},
+                {"type": "probe_init", "bundle_id": "example.Notes", "process": "Notes", "media_time": 100.0},
                 {"type": "window_start", "window_id": 1, "media_time": 105.0, "reason": "mouse"},
                 {"type": "window_end", "window_id": 1, "start_media_time": 105.0, "end_media_time": 105.4, "reasons": ["mouse"]},
             ],
@@ -36,7 +36,7 @@ class CaptureIntegrityWorkflowTests(unittest.TestCase):
 
         valid_inputs = run_cli_json(
             "autorefine.py", "capture", "check-inputs",
-            "--input-events", events_file, "--probe-jsonl", probe_file,
+            "--input-events", events_file, "--probe-jsonl", probe_file, "--app-bundle-id", "example.Notes",
         )
         self.assertTrue(valid_inputs["ok"])
 
@@ -46,7 +46,7 @@ class CaptureIntegrityWorkflowTests(unittest.TestCase):
         )
         rejected_inputs = run_cli_json(
             "autorefine.py", "capture", "check-inputs",
-            "--input-events", bad_events, "--probe-jsonl", probe_file,
+            "--input-events", bad_events, "--probe-jsonl", probe_file, "--app-bundle-id", "example.Notes",
             expect_rc=18,
         )
         self.assertFalse(rejected_inputs["ok"])

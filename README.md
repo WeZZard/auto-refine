@@ -5,7 +5,7 @@
 <h1 align="center">Auto Refine</h1>
 
 <p align="center">
-  An agent skill plugin that turns HTML prototypes into native apps, syncs prototype edits while preserving intentional fixes, and runs autonomous frame-by-frame visual QA backed by an offline diff viewer and exploration map.
+  Auto Refine builds apps for iOS, iPadOS and macOS from HTML prototypes and syncs edits while preserving intentional fixes. Its frame-by-frame reviews also support web apps and include an offline diff viewer and exploration map.
 </p>
 
 <p align="center">
@@ -49,7 +49,7 @@ Every wave updates a self-contained HTML report and a Markdown summary so you ca
 
 State your goal in plain language. Auto Refine detects whether you are building from a wireframe, syncing recent edits, or polishing an existing app.
 
-Auto Refine chooses what to explore in the source and how to verify the destination. The `ui-capture` skill exercises each interaction, checks that the evidence covers the full response and returns it to Auto Refine for interpretation.
+Auto Refine explores the live source and reads existing UI tests for launch options, fixtures and paths through the interface. The `ui-capture` skill can reuse a test that delivers real input or reproduce its setup and exercise the action with a driver. Auto Refine records the visible response and investigates differences from test expectations.
 
 | Workflow | Example Prompt | What Auto Refine Does |
 | --- | --- | --- |
@@ -60,7 +60,7 @@ Auto Refine chooses what to explore in the source and how to verify the destinat
 ## Guarantees
 
 - **Real-input interaction only:** Interactive tests drive the target through real input paths (such as hardware pointer and keyboard events on macOS, XCUITest touch and gesture synthesis on iOS and iPadOS, or Playwright browser events on web apps) rather than accessibility shortcuts.
-- **Synchronized continuity capture:** Native runtime probes log input, animation, and drawing intervals alongside recorded video so frame slicing focuses on real transitions instead of fixed wall-clock polling.
+- **Synchronized continuity capture.** For apps built for iOS, iPadOS or macOS, the continuity probe runs inside the app and logs input, animation and drawing intervals alongside recorded video. Auto Refine verifies the app's identity before using those intervals.
 - **Blind review.** A fresh observer describes the destination from ordered frames. Two independent judges check interaction, appearance and motion against the user's requirements. For build and sync work, they also evaluate each required source behavior and explain adaptations for the platform and product stage.
 - **Fail-closed verification gates:** Sessions stop cleanly when a target lacks a real-input driver or synchronized recorder, when recorded frames go stale, or when a wall-clock deadline arrives before every observed behavior is implemented.
 
@@ -99,13 +99,15 @@ claude plugin install auto-refine@auto-refine
 
 ## Prerequisites & Built-In Capture Drivers
 
-Auto Refine requires **Python 3.15** (`python3`, pinned in `.python-version`) and `ffmpeg` on the host machine and works with any target platform that provides a real-input driver and synchronized video capture. Built-in probes and capture adapters are included for the targets below:
+Auto Refine requires **Python 3.15** (`python3`, pinned in `.python-version`) and `ffmpeg` on the host machine. Choose the driver for the app's target platform. Web apps and HTML prototypes use the browser driver.
 
 | Built-In Driver | Input & Capture Path | Prerequisites |
 | --- | --- | --- |
 | **macOS** | Hardware pointer and keyboard events with ScreenCaptureKit recording and AppKit continuity probe. | Xcode command-line tools, `cua-driver` or an isolated macOS VM worker, and Screen Recording permission. |
 | **iOS and iPadOS** | XCUITest touch, gesture, and simulator controls with synchronized Simulator video and UIKit continuity probe. | Xcode and iOS Simulator runtime. |
-| **Web and HTML prototypes** | Live browser input for gestures and delayed responses. A bundled helper can inventory controls, replay clicks and key presses, and sample finite Web Animations. | Node.js and Playwright with Chromium. Web app runs also require synchronized video capture. |
+| **Web apps and HTML prototypes** | Live browser input for gestures and delayed responses. A bundled helper can inventory controls, replay clicks and key presses, and sample finite Web Animations. | Node.js and Playwright with Chromium. Web app runs also require synchronized video capture. |
+
+When using a [continuity probe](core/references/continuity-probe.md), pass the selected build's bundle ID to `record-case` with `--app-bundle-id`. For iOS and iPadOS, use XCUITest or launch the app directly in Simulator. For macOS, launch the app directly or through a driver. Rebuild older probes and recapture if the log lacks the app identity.
 
 ## License
 

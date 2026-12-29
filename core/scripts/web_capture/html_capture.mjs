@@ -117,7 +117,7 @@ Spec and outputs:
   Use letters, digits, underscores and hyphens for IDs. Start with a letter
   or digit.
 
-  inventory     Write inventory.json with text, controls and native hints.
+  inventory     Write inventory.json with text, controls and component hints.
   static        Write <scenario>.png and <scenario>.txt for each scenario.
   interaction   Give each case an id, optional scenario and inputs array.
                 Give each input an id and a click selector or key. Sample

@@ -14,12 +14,12 @@ Keep each destination and platform in a separate session. Before capture, use th
 Before testing, check the target on the selected host. Require real input for every interaction and synchronized video for app runs. Stop if the host cannot meet the capture requirements.
 
 - For web apps and HTML prototypes, verify that the browser launches and the driver can perform the intended interaction.
-- For native iOS and iPadOS apps, require Xcode, `simctl` and a matching Simulator runtime. Run `capture ios doctor` for the chosen Simulator.
-- For native macOS apps, require Xcode, a real-input driver and a pre-authorized recorder. Run `capture macos doctor` in the unlocked desktop session.
+- For iOS and iPadOS apps, require Xcode, `simctl` and a matching Simulator runtime. Run `capture ios doctor` for the chosen Simulator with `--platform ios` or `--platform ipados`.
+- For macOS apps, require Xcode, a real-input driver and a pre-authorized recorder. Run `capture macos doctor` in the unlocked desktop session.
 
 ## Schedule tests
 
-- Serialize local builds, recordings, frame extraction and regression suites through the machine's `test` queue. Submit full builds and `full_test_command` yourself. Native `record-case` and decoding with `capture slice` queue themselves. Diagnostics and rebasing an existing plan need no queue slot.
+- Serialize local builds, recordings, frame extraction and regression suites through the machine's `test` queue. Submit full builds and `full_test_command` yourself. `capture ios record-case`, `capture macos record-case` and decoding with `capture slice` queue themselves. Diagnostics and rebasing an existing plan need no queue slot.
 - Use `work-queue run` for short tasks. For long tasks save the ID from `work-queue submit` and repeat `work-queue wait` on that ID if a wait expires. Never resubmit a job just because the wait ended.
 - Let the queue own each command's lock. Never hold a slot across separate commands. Reserve `AUTO_REFINE_QUEUE=off` for isolated test harnesses or hosts where competing sessions are impossible.
 - Run offloaded builds, capture, slicing and regression tests on the reserved remote host. They do not consume the controller's test queue. Release every lease and driver session in a `finally` block.
