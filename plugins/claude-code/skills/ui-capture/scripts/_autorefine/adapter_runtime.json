@@ -1,6 +1,5 @@
 {
   "platform": "claude-code",
-  "read_image_tool": "Read",
   "modules": [
     "primitives",
     "work_queue",

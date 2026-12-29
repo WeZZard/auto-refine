@@ -110,16 +110,6 @@ def render_template(template_text: str, mapping: dict[str, str], label: str) -> 
     return rendered
 
 
-def _copy_or_render_reference(src_ref: str, dst_ref: str, adapter: dict[str, Any]) -> None:
-    if src_ref.endswith(".md"):
-        raw = read_text(src_ref)
-        if "{{READ_IMAGE_TOOL}}" in raw:
-            rendered = raw.replace("{{READ_IMAGE_TOOL}}", adapter["read_image_tool"])
-            write_text(dst_ref, rendered, executable=False)
-            return
-    copy_file_normalized(src_ref, dst_ref, executable=False)
-
-
 def _populate_sliced_skill(
     *,
     skill_name: str,
@@ -142,9 +132,6 @@ def _populate_sliced_skill(
         {
             "SCRIPT_ROOT_NOTE": script_root_note,
             "SCRIPT_PREFIX": script_prefix,
-            "ASK_USER_NOTE": adapter["ask_user_note"],
-            "ASK_PICKER_NOTE": adapter["ask_picker_note"],
-            "REVIEW_DISPATCH_BLOCK": adapter["review_dispatch_block"],
         },
         label,
     )
@@ -155,7 +142,7 @@ def _populate_sliced_skill(
         src_ref = os.path.join(refs_dir, ref_rel)
         if not os.path.isfile(src_ref):
             raise FileNotFoundError(f"Manifest reference missing for skill '{skill_name}': {src_ref}")
-        _copy_or_render_reference(src_ref, os.path.join(skill_dir, "references", ref_rel), adapter)
+        copy_file_normalized(src_ref, os.path.join(skill_dir, "references", ref_rel), executable=False)
 
     dst_scripts = os.path.join(skill_dir, "scripts")
     for script_rel in spec.get("scripts") or []:
@@ -177,7 +164,6 @@ def _populate_sliced_skill(
             os.path.join(dst_pkg_root, "adapter_runtime.json"),
             {
                 "platform": adapter["platform"],
-                "read_image_tool": adapter["raw_read_image_tool"],
                 "modules": modules,
             },
         )

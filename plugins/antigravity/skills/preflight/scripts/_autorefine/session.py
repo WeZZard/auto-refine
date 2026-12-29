@@ -2726,8 +2726,10 @@ def build_controller_parser() -> argparse.ArgumentParser:
     p_cfg.add_argument("--hig-standard", default="", help="Name the applicable design standard, such as Apple HIG.")
     p_cfg.add_argument("--principle", action="append", default=[],
                        help="Required at least once. Add this invariant to design_principles. Repeat for each principle.")
-    p_cfg.add_argument("--auditor-model", default=None, help="Set the model for the observer and judges.")
-    p_cfg.add_argument("--auditor-reasoning-effort", default=None, help="Override the host's reasoning effort if supported.")
+    p_cfg.add_argument("--auditor-model", default=None,
+                       help="Store a legacy value for compatibility. Reviewers use the highest available model tier.")
+    p_cfg.add_argument("--auditor-reasoning-effort", default=None,
+                       help="Store a legacy value for compatibility. Reviewers use the highest supported effort when configurable.")
     p_cfg.add_argument("--record-command", default=None,
                        help="Store a separate recording command with {{VIDEO_PATH}}. Omit when the UI test records video.")
     p_cfg.add_argument("--ui-test-command", required=True,

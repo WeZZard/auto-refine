@@ -15,6 +15,23 @@ FORBIDDEN_DOCTOR_SHORTCUT = "If `doctor` returns `0`, skip directly to Step 2.6.
 
 
 class SkillPromptTests(unittest.TestCase):
+    def test_hosts_share_clarification_and_preflight_choices(self) -> None:
+        for skill_name, phrases in (
+            ("auto-refine", ("ask the user once before the first round", "built-in question tool",
+                             "ask in chat", "Never ask the user to approve it")),
+            ("preflight", ("only the options for that host", "Skip for now", "built-in choice picker",
+                           "short numbered list in chat", "Provide only the selected instructions")),
+        ):
+            template = read_text(os.path.join(PROMPTS_DIR, f"{skill_name}.skill.md"))
+            guidance = next(line for line in template.splitlines() if phrases[0] in line)
+            for phrase in phrases:
+                self.assertIn(phrase, guidance)
+            for platform in PLATFORMS:
+                with self.subTest(platform=platform, skill=skill_name):
+                    skill = read_text(os.path.join(PLUGINS_DIR, platform, "skills", skill_name, "SKILL.md"))
+                    self.assertIn(guidance, skill.splitlines())
+                    self.assertNotRegex(skill, r"AskUserQuestion|ask_question")
+
     def test_prompts_document_target_fps_and_prepare_audit_jobs(self) -> None:
         self.assertIn("target_fps", read_text(os.path.join(PROMPTS_DIR, "ui-capture.skill.md")))
         self.assertIn("autorefine.py capture slice", read_text(os.path.join(PROMPTS_DIR, "auto-refine.skill.md")))

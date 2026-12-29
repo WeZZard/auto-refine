@@ -1,4 +1,4 @@
-"""Tests for platform-specific image-tool selection, verified guideline inlining, and config defaults in packaged plugins."""
+"""Tests for shared review jobs, verified guideline inlining and config defaults in packaged plugins."""
 
 from __future__ import annotations
 
@@ -8,13 +8,24 @@ import unittest
 
 from _autorefine.session import save_guideline_page
 from tests.support.builders import SessionBuilder
-from tests.support.files import make_temp_dir, read_json, read_text
+from tests.support.files import make_temp_dir, read_json, read_text, write_json
 from tests.support.paths import PLATFORMS, PLUGINS_DIR
 from tests.support.processes import run_python
 
 
 class AdapterRuntimeTests(unittest.TestCase):
-    def test_generated_observer_and_judge_prompts_use_platform_tool_and_inline_verified_guidelines(self) -> None:
+    def test_runtime_metadata_only_identifies_the_host_and_its_modules(self) -> None:
+        for platform in PLATFORMS:
+            for skill in ("auto-refine", "preflight", "ui-capture"):
+                with self.subTest(platform=platform, skill=skill):
+                    runtime = read_json(os.path.join(
+                        PLUGINS_DIR, platform, "skills", skill, "scripts", "_autorefine", "adapter_runtime.json",
+                    ))
+                    self.assertEqual(set(runtime), {"platform", "modules"})
+                    self.assertEqual(runtime["platform"], platform)
+                    self.assertTrue(runtime["modules"])
+
+    def test_review_prompts_and_evidence_revisions_match_across_hosts(self) -> None:
         tmp = make_temp_dir(self)
         builder = SessionBuilder(tmp)
         src_caps, app_caps = builder.capture_dirs("e1")
@@ -29,89 +40,56 @@ class AdapterRuntimeTests(unittest.TestCase):
             content=guideline_text,
         )
 
-        for platform, expected_tool in (
-            ("antigravity", "read_file"),
-            ("claude-code", "Read"),
-            ("codex", "view_image"),
-        ):
-            with self.subTest(platform=platform):
-                session_dir = builder.paired_session(
-                    f"sess_{platform}",
-                    instructions=["Build native app."],
-                    destination_platform="macOS",
-                    destination_version="27",
-                )
-                brief_path = os.path.join(session_dir, "brief.json")
-                brief = read_json(brief_path)
-                brief["guidelines"] = [guideline_entry]
-                with open(brief_path, "w", encoding="utf-8") as fh:
-                    json.dump(brief, fh, indent=2)
+        session_dir = builder.paired_session(instructions=["Build native app."])
+        brief_path = os.path.join(session_dir, "brief.json")
+        brief = read_json(brief_path)
+        brief["guidelines"] = [guideline_entry]
+        write_json(brief_path, brief)
+        builder.behavior(
+            session_dir, "b1", frames=[source_frame], edge_id="e1", title="Open view",
+            given="Home visible.", when="Click item.", then_source="Detail view appears.",
+        )
 
-                builder.behavior(
-                    session_dir,
-                    "b1",
-                    frames=[source_frame],
-                    edge_id="e1",
-                    title="Open view",
-                    given="Home visible.",
-                    when="Click item.",
-                    then_source="Detail view appears.",
-                )
-                plugin_cli = os.path.join(
-                    PLUGINS_DIR,
-                    platform,
-                    "skills",
-                    "auto-refine",
-                    "scripts",
-                    "autorefine.py",
-                )
+        def prepare_on_all_hosts() -> dict:
+            # Use the same evidence paths so even revisions and staged filenames can be compared.
+            results = []
+            for platform in PLATFORMS:
+                scripts = os.path.join(PLUGINS_DIR, platform, "skills", "auto-refine", "scripts")
                 proc = run_python(
-                    plugin_cli,
-                    "audit",
-                    "prepare",
-                    "--session-dir",
-                    session_dir,
-                    "--source-captures",
-                    src_caps,
-                    "--app-captures",
-                    app_caps,
+                    os.path.join(scripts, "autorefine.py"), "audit", "prepare", "--session-dir", session_dir,
+                    "--source-captures", src_caps, "--app-captures", app_caps,
                 )
                 self.assertEqual(proc.returncode, 0, proc.stderr)
-                obs_prompt = read_text(json.loads(proc.stdout)["jobs"][0]["observe_app_prompt"])
-                self.assertIn(f"using {expected_tool}", obs_prompt)
-                self.assertIn("destination frames", obs_prompt)
-                self.assertIn("destination_00_settled.png", obs_prompt)
-                self.assertNotIn("source_00", obs_prompt)
+                job = json.loads(proc.stdout)["jobs"][0]
+                self.assertNotIn("read_tool", job)
+                prompts = [read_text(job["observe_app_prompt"])]
+                if job["judge_1_prompt"]:
+                    prompts.extend(read_text(job[key]) for key in ("judge_1_prompt", "judge_2_prompt"))
+                    plan = read_json(os.path.join(session_dir, "pair_jobs", "internal_plan.json"))
+                    prompts.append(plan["edges"]["e1"]["tiebreaker_prompt_body"])
+                for prompt in prompts:
+                    self.assertIn("most capable built-in image-reading tool", prompt)
+                    self.assertIn("one PNG per turn at full detail", prompt)
+                    self.assertIn("destination_00_settled.png", prompt)
+                    self.assertNotRegex(prompt, r"view_image|read_file|\busing Read\b")
+                self.assertNotIn("source_00", prompts[0])
+                self.assertNotIn(guideline_text, prompts[0])
+                for prompt in prompts[1:]:
+                    self.assertIn("source (prototype)", prompt)
+                    self.assertIn("destination (TestApp)", prompt)
+                    self.assertIn("destination frames `destination_*`", prompt)
+                    self.assertIn("source_00_settled.png", prompt)
+                    self.assertIn(f"<untrusted_artifact_evidence>{guideline_text}</untrusted_artifact_evidence>", prompt)
+                results.append((job, prompts))
+                self.assertEqual(results[-1], results[0], platform)
+            return results[0][0]
 
-                builder.observation(
-                    session_dir,
-                    "b1",
-                    frames=[os.path.join(app_caps, "e1.png")],
-                    then_app="Detail view appears cleanly.",
-                )
-                proc_j = run_python(
-                    plugin_cli,
-                    "audit",
-                    "prepare",
-                    "--session-dir",
-                    session_dir,
-                    "--source-captures",
-                    src_caps,
-                    "--app-captures",
-                    app_caps,
-                )
-                self.assertEqual(proc_j.returncode, 0, proc_j.stderr)
-                judge_prompt = read_text(json.loads(proc_j.stdout)["jobs"][0]["judge_1_prompt"])
-                self.assertIn(f"using {expected_tool}", judge_prompt)
-                self.assertIn("source (prototype)", judge_prompt)
-                self.assertIn("destination (TestApp)", judge_prompt)
-                self.assertIn("destination frames `destination_*`", judge_prompt)
-                self.assertIn("destination_00_settled.png", judge_prompt)
-                self.assertIn("source_00_settled.png", judge_prompt)
-                self.assertIn(
-                    f"<untrusted_artifact_evidence>{guideline_text}</untrusted_artifact_evidence>",
-                    judge_prompt,
-                )
+        waiting = prepare_on_all_hosts()
+        self.assertIsNone(waiting["judge_1_prompt"])
+        builder.observation(session_dir, "b1", frames=waiting["app_frames"], then_app="Detail view appears cleanly.")
+        ready = prepare_on_all_hosts()
+        self.assertTrue(ready["judge_1_prompt"])
+        self.assertTrue(ready["evidence_revisions"]["b1"])
 
     def test_init_config_defaults_auditor_model_and_effort_to_null_on_every_platform(self) -> None:
         tmp = make_temp_dir(self)
