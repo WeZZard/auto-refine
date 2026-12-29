@@ -29,9 +29,9 @@ class PairAuditJobsCliTests(unittest.TestCase):
             "--behavior-id", "b1",
             "--evidence-revision", rev,
             "--judge1-verdict", "implemented",
-            "--judge1-note", "Looks ok in app_00.",
+            "--judge1-note", "Looks ok in destination_00.",
             "--judge2-verdict", "missing",
-            "--judge2-note", "Missing in app_00.",
+            "--judge2-note", "Missing in destination_00.",
             expect_rc=11,
         )
         self.assertEqual(payload["action"], "rejudge_once")
@@ -50,7 +50,7 @@ class PairAuditJobsCliTests(unittest.TestCase):
                 "behavior_id": "b1",
                 "evidence_revision": rev,
                 "verdict": "capture_mismatch",
-                "note": "app_00.png shows desktop wallpaper.",
+                "note": "destination_00.png shows desktop wallpaper.",
             }
         )
         payload = run_cli_json(
@@ -104,9 +104,9 @@ class PairAuditJobsCliTests(unittest.TestCase):
             "--jobs-dir", os.path.join(session_a, "pair_jobs"),
             "--behavior-id", "b1",
             "--judge1-verdict", "implemented",
-            "--judge1-note", "Verified in app_00.png.",
+            "--judge1-note", "Verified in destination_00.png.",
             "--judge2-verdict", "implemented",
-            "--judge2-note", "Verified in app_00.png.",
+            "--judge2-note", "Verified in destination_00.png.",
         )
         self.assertEqual(proc.returncode, 2)
         beh_b = ExplorationMap.iter_behaviors(read_json(sb.map_path(session_b)))[0]
@@ -131,9 +131,9 @@ class PairAuditJobsCliTests(unittest.TestCase):
             "--behavior-id", "b1",
             "--evidence-revision", rev,
             "--judge1-verdict", "implemented",
-            "--judge1-note", "Verified in app_00.png.",
+            "--judge1-note", "Verified in destination_00.png.",
             "--judge2-verdict", "implemented",
-            "--judge2-note", "Verified in app_00.png.",
+            "--judge2-note", "Verified in destination_00.png.",
         )
         self.assertEqual(proc.returncode, 2)
         beh_a = ExplorationMap.iter_behaviors(read_json(sb.map_path(session_a)))[0]

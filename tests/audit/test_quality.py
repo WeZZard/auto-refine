@@ -72,7 +72,7 @@ class DestinationReviewTests(unittest.TestCase):
         self.assertEqual(SessionPacer.evaluate_completion(self.session)["completion_status"], "incomplete")
         with self.assertRaisesRegex(ValueError, "quality verdict"):
             self.sb.reconcile(self.session, "workers", judge1_verdict="PASS", judge2_verdict="PASS",
-                              judge1_note="app_00", judge2_note="app_00")
+                              judge1_note="destination_00", judge2_note="destination_00")
         verdict = {
             "behavior_id": "workers", "verdict": "missing",
             "evidence_revision": mixed["evidence_revisions"]["workers"],
@@ -80,7 +80,8 @@ class DestinationReviewTests(unittest.TestCase):
                     f"is absent in {os.path.basename(mixed['app_frames'][-1])}.",
             "annotations": [{"x": .65, "y": .4, "w": .3, "h": .1, "label": "Missing limit", "side": "after"}],
         }
-        for invalid in ({"note": "Missing in app_00 vs source_00."}, {"annotations": []}):
+        for invalid in ({"note": "Missing in destination_00 vs source_00."},
+                        {"note": verdict["note"].replace("destination_00_", "app_00_")}, {"annotations": []}):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 self.sb.reconcile(self.session, "workers", judge1_json=json.dumps({**verdict, **invalid}),
                                   judge2_json=json.dumps(verdict))
@@ -97,6 +98,24 @@ class DestinationReviewTests(unittest.TestCase):
         self.assertNotIn("four-worker limit", read_text(refined["judge_1_prompt"]))
         self.sb.pass_quality(self.session)
         self.assertEqual(SessionPacer.evaluate_completion(self.session)["completion_status"], "complete")
+
+    def test_restaging_an_observation_updates_citations_without_modifying_saved_evidence(self) -> None:
+        staged = self.prepare()["app_frames"][0]
+        legacy = os.path.join(os.path.dirname(staged), "app_00_settled.png")
+        os.rename(staged, legacy)
+        self.graph.record_app_observation(
+            edge_id="e1", then_app="The name is visible in app_00_settled.png.", app_frames=[legacy],
+        )
+        job = self.prepare()
+        self.assertEqual(job["phase"], "ready_for_judges")
+        self.assertTrue(os.path.isfile(legacy))
+        original = self.graph.find_edge(self.graph.load(), "e1")["review"]["app_observation"]
+        self.assertIn("app_00_settled.png", original["then_app"])
+        for prompt in ("judge_1_prompt", "judge_2_prompt"):
+            text = read_text(job[prompt])
+            self.assertIn("The name is visible in destination_00_settled.png.", text)
+            self.assertNotIn("app_00_settled.png", text)
+        self.sb.pass_quality(self.session)
 
     def test_observer_must_cite_staged_frames_even_when_raw_pixels_match(self) -> None:
         job = self.prepare()
@@ -178,7 +197,7 @@ class DestinationReviewTests(unittest.TestCase):
 
     def test_check_requires_exact_type_frames_and_labeled_defect_evidence(self) -> None:
         visual = self.ready()["checks"][-1]
-        for invalid in ({"check_type": "continuity_check"}, {"findings": []}, {"note": "app_99.png"},
+        for invalid in ({"check_type": "continuity_check"}, {"findings": []}, {"note": "destination_99.png"},
                         {"item_id": "unknown"}, {"behavior_id": "e1"}, {"verdict": "implemented"}, {"verdict": "FAIL", "annotations": []}):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 reconcile_two_judges(
@@ -208,7 +227,7 @@ class DestinationReviewTests(unittest.TestCase):
         self.sb.pass_quality(self.session, "e2")
         verdict = {
             "behavior_id": "show_limit", "evidence_revision": plan["jobs"][1]["evidence_revisions"]["show_limit"],
-            "verdict": "implemented", "note": "The native sheet in app_00_settled.png preserves the limit in source_00_panel.png.",
+            "verdict": "implemented", "note": "The native sheet in destination_00_settled.png preserves the limit in source_00_panel.png.",
         }
         bundle = json.dumps({"checks": [quality_vote(c) for c in plan["jobs"][1]["checks"]], "verdicts": [verdict]})
         self.sb.reconcile(self.session, "show_limit", judge1_json=bundle, judge2_json=bundle)

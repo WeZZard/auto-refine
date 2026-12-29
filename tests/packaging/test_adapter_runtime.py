@@ -80,6 +80,7 @@ class AdapterRuntimeTests(unittest.TestCase):
                 obs_prompt = read_text(json.loads(proc.stdout)["jobs"][0]["observe_app_prompt"])
                 self.assertIn(f"using {expected_tool}", obs_prompt)
                 self.assertIn("destination frames", obs_prompt)
+                self.assertIn("destination_00_settled.png", obs_prompt)
                 self.assertNotIn("source_00", obs_prompt)
 
                 builder.observation(
@@ -104,7 +105,9 @@ class AdapterRuntimeTests(unittest.TestCase):
                 self.assertIn(f"using {expected_tool}", judge_prompt)
                 self.assertIn("source (prototype)", judge_prompt)
                 self.assertIn("destination (TestApp)", judge_prompt)
-                self.assertIn("destination frames `app_*`", judge_prompt)
+                self.assertIn("destination frames `destination_*`", judge_prompt)
+                self.assertIn("destination_00_settled.png", judge_prompt)
+                self.assertIn("source_00_settled.png", judge_prompt)
                 self.assertIn(
                     f"<untrusted_artifact_evidence>{guideline_text}</untrusted_artifact_evidence>",
                     judge_prompt,

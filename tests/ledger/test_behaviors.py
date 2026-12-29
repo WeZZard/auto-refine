@@ -116,8 +116,8 @@ class EmbeddedBehaviorTests(unittest.TestCase):
             self.map_path,
             behavior_id="b_img",
             status="implemented",
-            verdict_note="Verified in app_00.png.",
-            judges=[{"judge_id": "judge_1", "verdict": "implemented", "note": "app_00.png"}],
+            verdict_note="Verified in destination_00.png.",
+            judges=[{"judge_id": "judge_1", "verdict": "implemented", "note": "destination_00.png"}],
             _internal_verified_reconcile=True,
         )
 

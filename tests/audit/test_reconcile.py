@@ -99,8 +99,8 @@ class ReconcileTests(unittest.TestCase):
             sb.prepare(sdir, sb.path("src"), store.run_dir)
         self.assertEqual(store.get_case_state("panel-open"), (True, 2))
         votes = dict(
-            judge1_verdict="implemented", judge1_note="Verified app_00.",
-            judge2_verdict="implemented", judge2_note="Verified app_00.",
+            judge1_verdict="implemented", judge1_note="Verified destination_00.",
+            judge2_verdict="implemented", judge2_note="Verified destination_00.",
         )
         with self.assertRaisesRegex(ValueError, "capture generation changed"):
             sb.reconcile(sdir, "panel", **votes)
@@ -141,9 +141,9 @@ class ReconcileTests(unittest.TestCase):
                 sdir,
                 "b1",
                 judge1_verdict="implemented",
-                judge1_note="app_00",
+                judge1_note="destination_00",
                 judge2_verdict="implemented",
-                judge2_note="app_00",
+                judge2_note="destination_00",
             )
 
         sb.judged_ready(sdir, "b1", src_caps, app_caps)
@@ -184,9 +184,9 @@ class ReconcileTests(unittest.TestCase):
         self.assertNotEqual(revisions["panel"], revisions["focus"])
         votes = [
             {"behavior_id": "panel", "evidence_revision": revisions["panel"],
-             "verdict": "implemented", "note": "The panel opens in app_00."},
+             "verdict": "implemented", "note": "The panel opens in destination_00."},
             {"behavior_id": "focus", "evidence_revision": revisions["focus"],
-             "verdict": "missing", "note": "The field lacks focus in app_00."},
+             "verdict": "missing", "note": "The field lacks focus in destination_00."},
         ]
         for behavior_id in ("focus", "panel"):
             sb.reconcile(
@@ -216,8 +216,8 @@ class ReconcileTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "live source capture .* changed"):
             sb.reconcile(
                 sdir, "panel",
-                judge1_verdict="implemented", judge1_note="Verified app_00.",
-                judge2_verdict="implemented", judge2_note="Verified app_00.",
+                judge1_verdict="implemented", judge1_note="Verified destination_00.",
+                judge2_verdict="implemented", judge2_note="Verified destination_00.",
             )
         self.assertEqual(_first_beh(sb.map_path(sdir))["status"], "pending")
 
@@ -241,9 +241,9 @@ class ReconcileTests(unittest.TestCase):
             sdir,
             "b1",
             judge1_verdict="implemented",
-            judge1_note="Matches source_00 and app_00.",
+            judge1_note="Matches source_00 and destination_00.",
             judge2_verdict="implemented",
-            judge2_note="Confirmed in app_00.",
+            judge2_note="Confirmed in destination_00.",
         )
         self.assertEqual(ok["final_status"], "implemented")
         record_round_state(
@@ -265,9 +265,9 @@ class ReconcileTests(unittest.TestCase):
             sdir,
             "b1",
             judge1_verdict="implemented",
-            judge1_note="Looks ok in app_00.",
+            judge1_note="Looks ok in destination_00.",
             judge2_verdict="missing",
-            judge2_note="Missing in app_00.",
+            judge2_note="Missing in destination_00.",
         )
         self.assertEqual(split["action"], "rejudge_once")
         self.assertEqual(split["final_status"], "under_review")
@@ -290,19 +290,19 @@ class ReconcileTests(unittest.TestCase):
             sdir,
             "b1",
             judge1_verdict="implemented",
-            judge1_note="Looks ok in app_00.",
+            judge1_note="Looks ok in destination_00.",
             judge2_verdict="missing",
-            judge2_note="Missing in app_00.",
+            judge2_note="Missing in destination_00.",
         )
         tb = sb.reconcile(
             sdir,
             "b1",
             judge1_verdict="implemented",
-            judge1_note="Looks ok in app_00.",
+            judge1_note="Looks ok in destination_00.",
             judge2_verdict="missing",
-            judge2_note="Missing in app_00.",
+            judge2_note="Missing in destination_00.",
             tiebreaker_verdict="inconclusive",
-            tiebreaker_note="Ambiguous in app_00.",
+            tiebreaker_note="Ambiguous in destination_00.",
         )
         self.assertEqual(tb["action"], "recorded_after_tiebreaker")
         self.assertEqual(tb["final_status"], "unresolved")
@@ -321,19 +321,19 @@ class ReconcileTests(unittest.TestCase):
             sdir,
             "b1",
             judge1_verdict="implemented",
-            judge1_note="app_00",
+            judge1_note="destination_00",
             judge2_verdict="missing",
-            judge2_note="app_00",
+            judge2_note="destination_00",
         )
         sb.reconcile(
             sdir,
             "b1",
             judge1_verdict="implemented",
-            judge1_note="app_00",
+            judge1_note="destination_00",
             judge2_verdict="missing",
-            judge2_note="app_00",
+            judge2_note="destination_00",
             tiebreaker_verdict="inconclusive",
-            tiebreaker_note="app_00",
+            tiebreaker_note="destination_00",
         )
 
         with self.assertRaisesRegex(ValueError, "not awaiting a tiebreaker"):
@@ -341,11 +341,11 @@ class ReconcileTests(unittest.TestCase):
                 sdir,
                 "b1",
                 judge1_verdict="implemented",
-                judge1_note="app_00",
+                judge1_note="destination_00",
                 judge2_verdict="missing",
-                judge2_note="app_00",
+                judge2_note="destination_00",
                 tiebreaker_verdict="implemented",
-                tiebreaker_note="app_00",
+                tiebreaker_note="destination_00",
             )
 
     def test_reconcile_keeps_annotations(self) -> None:
@@ -362,7 +362,7 @@ class ReconcileTests(unittest.TestCase):
                 "behavior_id": "b1",
                 "evidence_revision": rev,
                 "verdict": "missing",
-                "note": "Panel absent in app_00.png compared with source_00.png.",
+                "note": "Panel absent in destination_00.png compared with source_00.png.",
                 "annotations": [{"x": 0.6, "y": 0.1, "w": 0.35, "h": 0.8, "label": "Missing inspector", "side": "both"}],
             }
         )
@@ -371,7 +371,7 @@ class ReconcileTests(unittest.TestCase):
                 "behavior_id": "b1",
                 "evidence_revision": rev,
                 "verdict": "missing",
-                "note": "No inspector rendered in app_00.png.",
+                "note": "No inspector rendered in destination_00.png.",
                 "annotations": [{"x": 0.6, "y": 0.1, "w": 0.35, "h": 0.8, "label": "Missing inspector", "side": "both"}],
             }
         )
@@ -395,7 +395,7 @@ class ReconcileTests(unittest.TestCase):
                 "behavior_id": "b1",
                 "evidence_revision": rev,
                 "verdict": "capture_mismatch",
-                "note": "app_00.png shows desktop wallpaper.",
+                "note": "destination_00.png shows desktop wallpaper.",
             }
         )
         res = sb.reconcile(sdir, "b1", judge1_json=mm_payload, judge2_json=mm_payload)
@@ -412,13 +412,13 @@ class ReconcileTests(unittest.TestCase):
         sb.behavior(sdir, "b1", frames=[os.path.join(src_caps, "e1.png")])
         sb.judged_ready(sdir, "b1", src_caps, app_caps)
         primary = {
-            "judge1_verdict": "implemented", "judge1_note": "Panel appears in app_00.",
-            "judge2_verdict": "missing", "judge2_note": "Panel missing in app_00.",
+            "judge1_verdict": "implemented", "judge1_note": "Panel appears in destination_00.",
+            "judge2_verdict": "missing", "judge2_note": "Panel missing in destination_00.",
         }
         sb.reconcile(sdir, "b1", **primary)
         result = sb.reconcile(
             sdir, "b1", **primary, tiebreaker_verdict="capture_mismatch",
-            tiebreaker_note="The wrong window was captured in app_00.",
+            tiebreaker_note="The wrong window was captured in destination_00.",
         )
         self.assertEqual(result["action"], "recapture_required")
         self.assertFalse(result["agreed"])
@@ -449,9 +449,9 @@ class ReconcileTests(unittest.TestCase):
                 map_path=sb.map_path(session_b),
                 behavior_id="b1",
                 judge1_verdict="implemented",
-                judge1_note="Verified in app_00.png.",
+                judge1_note="Verified in destination_00.png.",
                 judge2_verdict="implemented",
-                judge2_note="Verified in app_00.png.",
+                judge2_note="Verified in destination_00.png.",
             )
 
         beh_b = _first_beh(sb.map_path(session_b))
@@ -473,9 +473,9 @@ class ReconcileTests(unittest.TestCase):
                 sdir,
                 "b1",
                 judge1_verdict="implemented",
-                judge1_note="Verified in app_00.png.",
+                judge1_note="Verified in destination_00.png.",
                 judge2_verdict="implemented",
-                judge2_note="Verified in app_00.png.",
+                judge2_note="Verified in destination_00.png.",
             )
 
         beh = _first_beh(sb.map_path(sdir))
@@ -492,9 +492,9 @@ class ReconcileTests(unittest.TestCase):
             sdir,
             "b1",
             judge1_verdict="implemented",
-            judge1_note="Verified in app_00.png.",
+            judge1_note="Verified in destination_00.png.",
             judge2_verdict="implemented",
-            judge2_note="Verified in app_00.png.",
+            judge2_note="Verified in destination_00.png.",
         )
 
         new_frame = sb.png("app_new", "e1.png", color="red")
@@ -542,9 +542,9 @@ class ReconcileTests(unittest.TestCase):
                         sdir,
                         "b1",
                         judge1_verdict="implemented",
-                        judge1_note="Verified in app_00.png.",
+                        judge1_note="Verified in destination_00.png.",
                         judge2_verdict="implemented",
-                        judge2_note="Verified in app_00.png.",
+                        judge2_note="Verified in destination_00.png.",
                     )
                 finally:
                     timer.cancel()
@@ -571,13 +571,13 @@ class ReconcileTests(unittest.TestCase):
             "behavior_id": "b1",
             "evidence_revision": rev_a,
             "verdict": "implemented",
-            "note": "Verified in app_00.png.",
+            "note": "Verified in destination_00.png.",
         })
         old_j2 = json.dumps({
             "behavior_id": "b1",
             "evidence_revision": rev_a,
             "verdict": "implemented",
-            "note": "Verified in app_00.png.",
+            "note": "Verified in destination_00.png.",
         })
 
         sb.observation(sdir, "b1", frames=[os.path.join(app_caps, "e1.png")], then_app="Different behavior observed.")
@@ -607,9 +607,9 @@ class ReconcileTests(unittest.TestCase):
                 session_a,
                 "b1",
                 judge1_verdict="implemented",
-                judge1_note="Verified in app_00.png.",
+                judge1_note="Verified in destination_00.png.",
                 judge2_verdict="implemented",
-                judge2_note="Verified in app_00.png.",
+                judge2_note="Verified in destination_00.png.",
                 map_path=map_b,
             )
         self.assertEqual(read_json(map_b)["edges"][0]["behaviors"], [])
@@ -619,9 +619,9 @@ class ReconcileTests(unittest.TestCase):
             session_a,
             "b1",
             judge1_verdict="implemented",
-            judge1_note="Verified in app_00.png.",
+            judge1_note="Verified in destination_00.png.",
             judge2_verdict="missing",
-            judge2_note="Missing in app_00.png.",
+            judge2_note="Missing in destination_00.png.",
             map_path=map_a,
         )
         with mock.patch.object(map_mod, "save_json", side_effect=OSError("transient map write failure")):
@@ -630,11 +630,11 @@ class ReconcileTests(unittest.TestCase):
                     session_a,
                     "b1",
                     judge1_verdict="implemented",
-                    judge1_note="Verified in app_00.png.",
+                    judge1_note="Verified in destination_00.png.",
                     judge2_verdict="missing",
-                    judge2_note="Missing in app_00.png.",
+                    judge2_note="Missing in destination_00.png.",
                     tiebreaker_verdict="implemented",
-                    tiebreaker_note="Tiebreaker confirms app_00.png.",
+                    tiebreaker_note="Tiebreaker confirms destination_00.png.",
                     map_path=map_a,
                 )
 
@@ -643,11 +643,11 @@ class ReconcileTests(unittest.TestCase):
             session_a,
             "b1",
             judge1_verdict="implemented",
-            judge1_note="Verified in app_00.png.",
+            judge1_note="Verified in destination_00.png.",
             judge2_verdict="missing",
-            judge2_note="Missing in app_00.png.",
+            judge2_note="Missing in destination_00.png.",
             tiebreaker_verdict="implemented",
-            tiebreaker_note="Tiebreaker confirms app_00.png.",
+            tiebreaker_note="Tiebreaker confirms destination_00.png.",
             map_path=map_a,
         )
         self.assertEqual(retry_res["final_status"], "implemented")
@@ -667,13 +667,13 @@ class ReconcileTests(unittest.TestCase):
                 sdir,
                 "b1",
                 judge1_verdict="implemented",
-                judge1_note="Verified in app_00.png.",
+                judge1_note="Verified in destination_00.png.",
                 judge2_verdict="implemented",
-                judge2_note="Verified in app_00.png.",
+                judge2_note="Verified in destination_00.png.",
                 evidence_revision=None,
             )
 
-        no_rev_json = json.dumps({"behavior_id": "b1", "verdict": "implemented", "note": "Verified in app_00.png."})
+        no_rev_json = json.dumps({"behavior_id": "b1", "verdict": "implemented", "note": "Verified in destination_00.png."})
         with self.assertRaisesRegex(ValueError, "evidence_revision"):
             sb.reconcile(sdir, "b1", judge1_json=no_rev_json, judge2_json=no_rev_json, evidence_revision=rev_a)
 
@@ -681,9 +681,9 @@ class ReconcileTests(unittest.TestCase):
             sdir,
             "b1",
             judge1_verdict="implemented",
-            judge1_note="Verified in app_00.png.",
+            judge1_note="Verified in destination_00.png.",
             judge2_verdict="missing",
-            judge2_note="Missing in app_00.png.",
+            judge2_note="Missing in destination_00.png.",
         )
         sb.observation(sdir, "b1", frames=[os.path.join(app_caps, "e1.png")], then_app="Rewritten observation text.")
         plan_b = sb.prepare(sdir, src_caps, app_caps)
@@ -695,11 +695,11 @@ class ReconcileTests(unittest.TestCase):
                 sdir,
                 "b1",
                 judge1_verdict="implemented",
-                judge1_note="Verified in app_00.png.",
+                judge1_note="Verified in destination_00.png.",
                 judge2_verdict="missing",
-                judge2_note="Missing in app_00.png.",
+                judge2_note="Missing in destination_00.png.",
                 tiebreaker_verdict="implemented",
-                tiebreaker_note="Tiebreaker on app_00.png.",
+                tiebreaker_note="Tiebreaker on destination_00.png.",
                 evidence_revision=rev_b,
             )
 
@@ -721,9 +721,9 @@ class ReconcileTests(unittest.TestCase):
             sdir,
             "b1",
             judge1_verdict="implemented",
-            judge1_note="Verified in app_00.png.",
+            judge1_note="Verified in destination_00.png.",
             judge2_verdict="implemented",
-            judge2_note="Verified in app_00.png.",
+            judge2_note="Verified in destination_00.png.",
             map_path=map_path,
         )
         self.assertEqual(read_json(map_path)["edges"][0]["status"], "passed")
@@ -756,9 +756,9 @@ class ReconcileTests(unittest.TestCase):
                     sdir,
                     "b1",
                     judge1_verdict="capture_mismatch",
-                    judge1_note="Wrong window in app_00.png.",
+                    judge1_note="Wrong window in destination_00.png.",
                     judge2_verdict="capture_mismatch",
-                    judge2_note="Wrong window in app_00.png.",
+                    judge2_note="Wrong window in destination_00.png.",
                     map_path=map_path,
                 )
 
@@ -767,9 +767,9 @@ class ReconcileTests(unittest.TestCase):
             sdir,
             "b1",
             judge1_verdict="capture_mismatch",
-            judge1_note="Wrong window in app_00.png.",
+            judge1_note="Wrong window in destination_00.png.",
             judge2_verdict="capture_mismatch",
-            judge2_note="Wrong window in app_00.png.",
+            judge2_note="Wrong window in destination_00.png.",
             map_path=map_path,
         )
         self.assertEqual(retried["action"], "recapture_required")
@@ -778,9 +778,9 @@ class ReconcileTests(unittest.TestCase):
             sdir,
             "b1",
             judge1_verdict="capture_mismatch",
-            judge1_note="Wrong window in app_00.png.",
+            judge1_note="Wrong window in destination_00.png.",
             judge2_verdict="capture_mismatch",
-            judge2_note="Wrong window in app_00.png.",
+            judge2_note="Wrong window in destination_00.png.",
             map_path=map_path,
         )
         self.assertEqual(replayed["action"], "recapture_required")
@@ -801,9 +801,9 @@ class ReconcileTests(unittest.TestCase):
             sdir,
             "b1",
             judge1_verdict="implemented",
-            judge1_note="Verified in app_00.png.",
+            judge1_note="Verified in destination_00.png.",
             judge2_verdict="missing",
-            judge2_note="Missing in app_00.png.",
+            judge2_note="Missing in destination_00.png.",
         )
         self.assertEqual(split_res["action"], "rejudge_once")
         with self.assertRaises(ValueError):
@@ -811,9 +811,9 @@ class ReconcileTests(unittest.TestCase):
                 sdir,
                 "b1",
                 judge1_verdict="implemented",
-                judge1_note="Verified in app_00.png.",
+                judge1_note="Verified in destination_00.png.",
                 judge2_verdict="implemented",
-                judge2_note="Changed mind on app_00.png.",
+                judge2_note="Changed mind on destination_00.png.",
             )
 
         # 2. Finalize on fresh session, then reject overwriting unanimous decision on same revision.
@@ -824,18 +824,18 @@ class ReconcileTests(unittest.TestCase):
             sdir2,
             "b1",
             judge1_verdict="implemented",
-            judge1_note="Verified in app_00.png.",
+            judge1_note="Verified in destination_00.png.",
             judge2_verdict="implemented",
-            judge2_note="Verified in app_00.png.",
+            judge2_note="Verified in destination_00.png.",
         )
         with self.assertRaises(ValueError):
             sb.reconcile(
                 sdir2,
                 "b1",
                 judge1_verdict="missing",
-                judge1_note="Contradictory app_00.png.",
+                judge1_note="Contradictory destination_00.png.",
                 judge2_verdict="missing",
-                judge2_note="Contradictory app_00.png.",
+                judge2_note="Contradictory destination_00.png.",
             )
 
         # 3. Direct manual override to missing invalidates prior review metadata so replaying old votes is rejected.
@@ -850,9 +850,9 @@ class ReconcileTests(unittest.TestCase):
                 sdir2,
                 "b1",
                 judge1_verdict="implemented",
-                judge1_note="Verified in app_00.png.",
+                judge1_note="Verified in destination_00.png.",
                 judge2_verdict="implemented",
-                judge2_note="Verified in app_00.png.",
+                judge2_note="Verified in destination_00.png.",
             )
 
     def test_evidence_revision_changes_on_instruction_update_and_preserves_prior_attempt_bundle(self) -> None:
@@ -893,7 +893,7 @@ class ReconcileTests(unittest.TestCase):
         enclosing_only = json.dumps(
             {
                 "evidence_revision": rev,
-                "verdicts": [{"behavior_id": "b1", "verdict": "implemented", "note": "Verified in app_00.png."}],
+                "verdicts": [{"behavior_id": "b1", "verdict": "implemented", "note": "Verified in destination_00.png."}],
             }
         )
         with self.assertRaisesRegex(ValueError, "evidence_revision"):
@@ -903,8 +903,8 @@ class ReconcileTests(unittest.TestCase):
         dup_verdicts = json.dumps(
             {
                 "verdicts": [
-                    {"behavior_id": "b1", "evidence_revision": rev, "verdict": "implemented", "note": "app_00.png"},
-                    {"behavior_id": "b1", "evidence_revision": rev, "verdict": "missing", "note": "app_00.png"},
+                    {"behavior_id": "b1", "evidence_revision": rev, "verdict": "implemented", "note": "destination_00.png"},
+                    {"behavior_id": "b1", "evidence_revision": rev, "verdict": "missing", "note": "destination_00.png"},
                 ]
             }
         )
@@ -918,9 +918,9 @@ class ReconcileTests(unittest.TestCase):
                 sdir,
                 "b1",
                 judge1_verdict="implemented",
-                judge1_note="Verified in app_00.png.",
+                judge1_note="Verified in destination_00.png.",
                 judge2_verdict="implemented",
-                judge2_note="Verified in app_00.png.",
+                judge2_note="Verified in destination_00.png.",
                 map_path=missing_map,
             )
         self.assertEqual(_first_beh(sb.map_path(sdir))["status"], "pending")
@@ -953,9 +953,9 @@ class ReconcileTests(unittest.TestCase):
                 sdir,
                 "b1",
                 judge1_verdict="implemented",
-                judge1_note="Verified in app_00.png.",
+                judge1_note="Verified in destination_00.png.",
                 judge2_verdict="implemented",
-                judge2_note="Verified in app_00.png.",
+                judge2_note="Verified in destination_00.png.",
                 evidence_revision=rev_2,
             )
 
@@ -976,8 +976,8 @@ class ReconcileTests(unittest.TestCase):
         sb.pass_quality(sdir)
         sb.reconcile(
             sdir, "b1",
-            judge1_verdict="implemented", judge1_note="Verified app_00.png.",
-            judge2_verdict="implemented", judge2_note="Verified app_00.png.",
+            judge1_verdict="implemented", judge1_note="Verified destination_00.png.",
+            judge2_verdict="implemented", judge2_note="Verified destination_00.png.",
             map_path=map_path,
         )
         self.assertEqual(read_json(map_path)["edges"][0]["status"], "passed")
@@ -1020,8 +1020,8 @@ class ReconcileTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             sb.reconcile(
                 sdir_bad, "b1",
-                judge1_verdict="implemented", judge1_note="Verified app_00.png.",
-                judge2_verdict="implemented", judge2_note="Verified app_00.png.",
+                judge1_verdict="implemented", judge1_note="Verified destination_00.png.",
+                judge2_verdict="implemented", judge2_note="Verified destination_00.png.",
                 map_path=bad_map,
             )
         self.assertEqual(_first_beh(bad_map)["status"], "pending")
@@ -1047,8 +1047,8 @@ class ReconcileTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             sb.reconcile(
                 sdir, "b1",
-                judge1_verdict="implemented", judge1_note="Late judge 1 app_00.png.",
-                judge2_verdict="implemented", judge2_note="Late judge 2 app_00.png.",
+                judge1_verdict="implemented", judge1_note="Late judge 1 destination_00.png.",
+                judge2_verdict="implemented", judge2_note="Late judge 2 destination_00.png.",
                 evidence_revision=rev,
             )
 
@@ -1058,15 +1058,15 @@ class ReconcileTests(unittest.TestCase):
         sb.judged_ready(sdir_tb, "b1", src_caps, app_caps)
         sb.reconcile(
             sdir_tb, "b1",
-            judge1_verdict="implemented", judge1_note="Original note one app_00.png.",
-            judge2_verdict="missing", judge2_note="Original note two app_00.png.",
+            judge1_verdict="implemented", judge1_note="Original note one destination_00.png.",
+            judge2_verdict="missing", judge2_note="Original note two destination_00.png.",
         )
         with self.assertRaises(ValueError):
             sb.reconcile(
                 sdir_tb, "b1",
-                judge1_verdict="implemented", judge1_note="REWRITTEN primary note app_00.png.",
-                judge2_verdict="missing", judge2_note="Original note two app_00.png.",
-                tiebreaker_verdict="implemented", tiebreaker_note="Tiebreaker app_00.png.",
+                judge1_verdict="implemented", judge1_note="REWRITTEN primary note destination_00.png.",
+                judge2_verdict="missing", judge2_note="Original note two destination_00.png.",
+                tiebreaker_verdict="implemented", tiebreaker_note="Tiebreaker destination_00.png.",
             )
 
     def test_audit_verifies_staged_bundle_binds_timing_labels_live_captures_behavior_moves_manual_overrides_and_map_lock(self) -> None:
@@ -1112,8 +1112,8 @@ class ReconcileTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             sb.reconcile(
                 sdir, "b1",
-                judge1_verdict="implemented", judge1_note="Verified app_00.png.",
-                judge2_verdict="implemented", judge2_note="Verified app_00.png.",
+                judge1_verdict="implemented", judge1_note="Verified destination_00.png.",
+                judge2_verdict="implemented", judge2_note="Verified destination_00.png.",
                 evidence_revision=rev_500,
             )
 
@@ -1128,16 +1128,16 @@ class ReconcileTests(unittest.TestCase):
         rev_r = plan_r["jobs"][0]["evidence_revisions"]["b1"]
         sb.reconcile(
             sdir_rep, "b1",
-            judge1_verdict="implemented", judge1_note="Verified app_00.png.",
-            judge2_verdict="implemented", judge2_note="Verified app_00.png.",
+            judge1_verdict="implemented", judge1_note="Verified destination_00.png.",
+            judge2_verdict="implemented", judge2_note="Verified destination_00.png.",
             evidence_revision=rev_r,
         )
         init_or_update_brief(os.path.join(sdir_rep, "brief.json"), instructions=["New strict rule after commit."])
         with self.assertRaises(ValueError):
             sb.reconcile(
                 sdir_rep, "b1",
-                judge1_verdict="implemented", judge1_note="Verified app_00.png.",
-                judge2_verdict="implemented", judge2_note="Verified app_00.png.",
+                judge1_verdict="implemented", judge1_note="Verified destination_00.png.",
+                judge2_verdict="implemented", judge2_note="Verified destination_00.png.",
                 evidence_revision=rev_r,
                 map_path=map_rep,
             )
@@ -1155,8 +1155,8 @@ class ReconcileTests(unittest.TestCase):
         sb.pass_quality(sdir_mv)
         sb.reconcile(
             sdir_mv, "b1",
-            judge1_verdict="implemented", judge1_note="Verified app_00.png.",
-            judge2_verdict="implemented", judge2_note="Verified app_00.png.",
+            judge1_verdict="implemented", judge1_note="Verified destination_00.png.",
+            judge2_verdict="implemented", judge2_note="Verified destination_00.png.",
             map_path=map_mv,
         )
         self.assertEqual(read_json(map_mv)["edges"][0]["status"], "passed")
@@ -1199,8 +1199,8 @@ class ReconcileTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             sb.reconcile(
                 sdir_ov, "b1",
-                judge1_verdict="implemented", judge1_note="Old vote app_00.png.",
-                judge2_verdict="implemented", judge2_note="Old vote app_00.png.",
+                judge1_verdict="implemented", judge1_note="Old vote destination_00.png.",
+                judge2_verdict="implemented", judge2_note="Old vote destination_00.png.",
                 evidence_revision=rev_ov1,
             )
         plan_ov2 = sb.prepare(sdir_ov, src_r, app_r)
@@ -1208,8 +1208,8 @@ class ReconcileTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             sb.reconcile(
                 sdir_ov, "b1",
-                judge1_verdict="implemented", judge1_note="Re-prepared vote without fresh obs app_00.png.",
-                judge2_verdict="implemented", judge2_note="Re-prepared vote without fresh obs app_00.png.",
+                judge1_verdict="implemented", judge1_note="Re-prepared vote without fresh obs destination_00.png.",
+                judge2_verdict="implemented", judge2_note="Re-prepared vote without fresh obs destination_00.png.",
                 evidence_revision=rev_ov2,
             )
 
@@ -1225,8 +1225,8 @@ class ReconcileTests(unittest.TestCase):
         with self.assertRaises(KeyError):
             sb.reconcile(
                 sdir_m1, "b1",
-                judge1_verdict="implemented", judge1_note="Verified app_00.png.",
-                judge2_verdict="implemented", judge2_note="Verified app_00.png.",
+                judge1_verdict="implemented", judge1_note="Verified destination_00.png.",
+                judge2_verdict="implemented", judge2_note="Verified destination_00.png.",
                 map_path=map_m1,
             )
 
@@ -1300,8 +1300,8 @@ class ReconcileTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             sb.reconcile(
                 sd_src, "b1",
-                judge1_verdict="implemented", judge1_note="Verified app_00.png.",
-                judge2_verdict="implemented", judge2_note="Verified app_00.png.",
+                judge1_verdict="implemented", judge1_note="Verified destination_00.png.",
+                judge2_verdict="implemented", judge2_note="Verified destination_00.png.",
                 evidence_revision=rev_src, map_path=mp_src,
             )
 
@@ -1311,8 +1311,8 @@ class ReconcileTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             sb.reconcile(
                 sd_rm, "b1",
-                judge1_verdict="implemented", judge1_note="Verified app_00.png.",
-                judge2_verdict="implemented", judge2_note="Verified app_00.png.",
+                judge1_verdict="implemented", judge1_note="Verified destination_00.png.",
+                judge2_verdict="implemented", judge2_note="Verified destination_00.png.",
                 evidence_revision=rev_rm, map_path=mp_rm,
             )
 
@@ -1322,8 +1322,8 @@ class ReconcileTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             sb.reconcile(
                 sd_tm, "b1",
-                judge1_verdict="implemented", judge1_note="Verified app_00.png.",
-                judge2_verdict="implemented", judge2_note="Verified app_00.png.",
+                judge1_verdict="implemented", judge1_note="Verified destination_00.png.",
+                judge2_verdict="implemented", judge2_note="Verified destination_00.png.",
                 evidence_revision=rev_tm, map_path=mp_tm,
             )
 
@@ -1331,16 +1331,16 @@ class ReconcileTests(unittest.TestCase):
         sd_rp, mp_rp, sc_rp, _ac_rp, rev_rp = _setup_ready("ev_replay_src")
         sb.reconcile(
             sd_rp, "b1",
-            judge1_verdict="implemented", judge1_note="Verified app_00.png.",
-            judge2_verdict="implemented", judge2_note="Verified app_00.png.",
+            judge1_verdict="implemented", judge1_note="Verified destination_00.png.",
+            judge2_verdict="implemented", judge2_note="Verified destination_00.png.",
             evidence_revision=rev_rp,
         )
         shutil.copy2(red_png, os.path.join(sc_rp, "e1", "t_0000ms.png"))
         with self.assertRaises(ValueError):
             sb.reconcile(
                 sd_rp, "b1",
-                judge1_verdict="implemented", judge1_note="Verified app_00.png.",
-                judge2_verdict="implemented", judge2_note="Verified app_00.png.",
+                judge1_verdict="implemented", judge1_note="Verified destination_00.png.",
+                judge2_verdict="implemented", judge2_note="Verified destination_00.png.",
                 evidence_revision=rev_rp, map_path=mp_rp,
             )
 
@@ -1350,8 +1350,8 @@ class ReconcileTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             sb.reconcile(
                 sd_ec, "b1",
-                judge1_verdict="implemented", judge1_note="Verified app_00.png.",
-                judge2_verdict="implemented", judge2_note="Verified app_00.png.",
+                judge1_verdict="implemented", judge1_note="Verified destination_00.png.",
+                judge2_verdict="implemented", judge2_note="Verified destination_00.png.",
                 evidence_revision=rev_ec, map_path=mp_ec,
             )
 
@@ -1383,8 +1383,8 @@ class ReconcileTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             sb.reconcile(
                 sd_dl, "b1",
-                judge1_verdict="implemented", judge1_note="Verified app_00.png.",
-                judge2_verdict="implemented", judge2_note="Verified app_00.png.",
+                judge1_verdict="implemented", judge1_note="Verified destination_00.png.",
+                judge2_verdict="implemented", judge2_note="Verified destination_00.png.",
                 evidence_revision=rev_dl, map_path=state_dl,
             )
         # Ensure locked_files acquires locks in canonical global order regardless of argument order.
@@ -1408,8 +1408,8 @@ class ReconcileTests(unittest.TestCase):
         # Split primary verdicts emit judge_tiebreaker_prompt.md.
         split = sb.reconcile(
             sd, "b1",
-            judge1_verdict="implemented", judge1_note="Verified app_00.png.",
-            judge2_verdict="missing", judge2_note="Mismatch on app_00.png.",
+            judge1_verdict="implemented", judge1_note="Verified destination_00.png.",
+            judge2_verdict="missing", judge2_note="Mismatch on destination_00.png.",
             evidence_revision=rev, map_path=mp,
         )
         self.assertEqual(split["action"], "rejudge_once")
@@ -1426,8 +1426,8 @@ class ReconcileTests(unittest.TestCase):
         os.unlink(tb_path)
         replayed = sb.reconcile(
             sd, "b1",
-            judge1_verdict="implemented", judge1_note="Verified app_00.png.",
-            judge2_verdict="missing", judge2_note="Mismatch on app_00.png.",
+            judge1_verdict="implemented", judge1_note="Verified destination_00.png.",
+            judge2_verdict="missing", judge2_note="Mismatch on destination_00.png.",
             evidence_revision=rev, map_path=mp,
         )
         self.assertEqual(replayed["action"], "rejudge_once")
@@ -1467,8 +1467,8 @@ class ReconcileTests(unittest.TestCase):
                     try:
                         PairedAuditCoordinator(sd).reconcile(
                             map_path=mp, behavior_id="b1",
-                            judge1_verdict="implemented", judge1_note="Verified app_00.png.",
-                            judge2_verdict="implemented", judge2_note="Verified app_00.png.",
+                            judge1_verdict="implemented", judge1_note="Verified destination_00.png.",
+                            judge2_verdict="implemented", judge2_note="Verified destination_00.png.",
                             evidence_revision=rev,
                         )
                     except ValueError:

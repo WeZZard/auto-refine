@@ -173,9 +173,9 @@ class ExplorationStateGraphTests(unittest.TestCase):
             self.sdir,
             "b1",
             judge1_verdict="implemented",
-            judge1_note="Verified in app_00.png.",
+            judge1_note="Verified in destination_00.png.",
             judge2_verdict="implemented",
-            judge2_note="Verified in app_00.png.",
+            judge2_note="Verified in destination_00.png.",
             map_path=self.map_path,
         )
         self.assertEqual(read_json(self.map_path)["edges"][0]["status"], "pending")

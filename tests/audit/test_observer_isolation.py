@@ -68,9 +68,9 @@ class ObserverIsolationTests(unittest.TestCase):
             sdir,
             "beh_a",
             judge1_verdict="implemented",
-            judge1_note="Verified source_00_settled.png and app_00_settled.png.",
+            judge1_note="Verified source_00_settled.png and destination_00_settled.png.",
             judge2_verdict="implemented",
-            judge2_note="Verified source_00_settled.png and app_00_settled.png.",
+            judge2_note="Verified source_00_settled.png and destination_00_settled.png.",
         )
 
         sb.pass_quality(sdir, "e_a")
@@ -107,9 +107,9 @@ class ObserverIsolationTests(unittest.TestCase):
             sdir,
             "beh_1",
             judge1_verdict="implemented",
-            judge1_note="Verified source_00_before.png and app_00_before.png.",
+            judge1_note="Verified source_00_before.png and destination_00_before.png.",
             judge2_verdict="implemented",
-            judge2_note="Verified source_00_before.png and app_00_before.png.",
+            judge2_note="Verified source_00_before.png and destination_00_before.png.",
         )
 
         make_png(app_img, color="blue")
@@ -145,16 +145,20 @@ class ObserverIsolationTests(unittest.TestCase):
         plan = sb.prepare(sdir, src_caps, app_caps)
         obs_text = read_text(plan["jobs"][0]["observe_app_prompt"])
         self.assertNotIn("panel_opens", obs_text)
-        self.assertIn("app_00_frame.png", obs_text)
-        self.assertIn("app_01_before.png", obs_text)
-        self.assertIn("app_02_+120ms.png", obs_text)
-        self.assertIn("app_03_-33ms.png", obs_text)
+        expected = [
+            "destination_00_frame.png", "destination_01_before.png",
+            "destination_02_+120ms.png", "destination_03_-33ms.png",
+        ]
+        self.assertEqual([os.path.basename(p) for p in plan["jobs"][0]["app_frames"]], expected)
 
         sb.observation(sdir, "b1", frames=plan["jobs"][0]["app_frames"], then_app="Panel opens cleanly.")
         judge_plan = sb.prepare(sdir, src_caps, app_caps)
-        judge_text = read_text(judge_plan["jobs"][0]["judge_1_prompt"])
-        for expected_name in ("app_00_frame.png", "app_01_before.png", "app_02_+120ms.png", "app_03_-33ms.png"):
-            self.assertIn(expected_name, judge_text)
+        job = judge_plan["jobs"][0]
+        self.assertEqual([os.path.basename(p) for p in job["app_frames"]], expected)
+        for text in (obs_text, read_text(job["judge_1_prompt"]), read_text(job["judge_2_prompt"])):
+            for name in expected:
+                self.assertIn(name, text)
+            self.assertNotRegex(text, r"\bapp_(?:NN|\d+)_")
 
     def test_observer_prompt_hides_behavior_ids_and_source_frames(self) -> None:
         tmp = make_temp_dir(self)

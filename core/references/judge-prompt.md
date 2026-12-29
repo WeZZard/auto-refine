@@ -70,13 +70,13 @@ Echo the exact `evidence_revision` of each assigned item. Cite the exact staged 
   "checks": [{
     "item_id": "open:visual_settled", "check_type": "visual_check",
     "evidence_revision": "<item revision>", "verdict": "FAIL",
-    "note": "The heading ends at MacBoo in app_13_settled.png.",
-    "findings": [{"frame": "app_13_settled.png", "verdict": "FAIL", "note": "The heading is clipped at the right edge."}],
+    "note": "The heading ends at MacBoo in destination_13_settled.png.",
+    "findings": [{"frame": "destination_13_settled.png", "verdict": "FAIL", "note": "The heading is clipped at the right edge."}],
     "annotations": [{"x": 0.69, "y": 0.12, "w": 0.08, "h": 0.06, "label": "Clipped heading", "side": "after"}]
   }],
   "verdicts": [{
     "behavior_id": "show_worker_limit", "evidence_revision": "<behavior revision>",
-    "verdict": "implemented", "note": "The native sheet in app_13_settled.png exposes the same four-worker limit as the browser panel in source_01_settled.png.",
+    "verdict": "implemented", "note": "The native sheet in destination_13_settled.png exposes the same four-worker limit as the browser panel in source_01_settled.png.",
     "annotations": []
   }]
 }

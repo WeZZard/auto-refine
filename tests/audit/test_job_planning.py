@@ -253,9 +253,9 @@ class JobPlanningTests(unittest.TestCase):
             sdir,
             "b1",
             judge1_verdict="implemented",
-            judge1_note="app_00",
+            judge1_note="destination_00",
             judge2_verdict="implemented",
-            judge2_note="app_00",
+            judge2_note="destination_00",
         )
         rc, _ = record_round_state(
             boot["state_path"],

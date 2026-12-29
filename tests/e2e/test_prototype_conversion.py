@@ -250,8 +250,8 @@ class PrototypeConversionWorkflowTests(unittest.TestCase):
         split_out = run_cli_json(
             "autorefine.py", "audit", "reconcile", "--session-dir", session_dir, "--behavior-id", "sheet_closes_esc",
             "--evidence-revision", revs["sheet_closes_esc"],
-            "--judge1-verdict", "implemented", "--judge1-note", "Dismisses cleanly in app_00.",
-            "--judge2-verdict", "missing", "--judge2-note", "Animates instead of instant cut in app_00 vs source_00.",
+            "--judge1-verdict", "implemented", "--judge1-note", "Dismisses cleanly in destination_00.",
+            "--judge2-verdict", "missing", "--judge2-note", "Animates instead of instant cut in destination_00 vs source_00.",
             expect_rc=11,
         )
         self.assertEqual(split_out["action"], "rejudge_once")
@@ -259,15 +259,15 @@ class PrototypeConversionWorkflowTests(unittest.TestCase):
         run_cli_json(
             "autorefine.py", "audit", "reconcile", "--session-dir", session_dir, "--behavior-id", "sheet_closes_esc",
             "--evidence-revision", revs["sheet_closes_esc"],
-            "--judge1-verdict", "implemented", "--judge1-note", "Dismisses cleanly in app_00.",
-            "--judge2-verdict", "missing", "--judge2-note", "Animates instead of instant cut in app_00 vs source_00.",
-            "--tiebreaker-verdict", "implemented", "--tiebreaker-note", "Standard macOS sheet animation in app_00 implements source_00 close.",
+            "--judge1-verdict", "implemented", "--judge1-note", "Dismisses cleanly in destination_00.",
+            "--judge2-verdict", "missing", "--judge2-note", "Animates instead of instant cut in destination_00 vs source_00.",
+            "--tiebreaker-verdict", "implemented", "--tiebreaker-note", "Standard macOS sheet animation in destination_00 implements source_00 close.",
         )
         run_cli_json(
             "autorefine.py", "audit", "reconcile", "--session-dir", session_dir, "--behavior-id", "panel_slides_in",
             "--evidence-revision", revs["panel_slides_in"],
-            "--judge1-verdict", "implemented", "--judge1-note", "Panel slides smoothly across app_00 and app_01.",
-            "--judge2-verdict", "implemented", "--judge2-note", "Confirmed in app_01 against source_01.",
+            "--judge1-verdict", "implemented", "--judge1-note", "Panel slides smoothly across destination_00 and destination_01.",
+            "--judge2-verdict", "implemented", "--judge2-note", "Confirmed in destination_01 against source_01.",
         )
 
         pending = run_cli_json("autorefine.py", "session", "check", "--session-dir", session_dir, "--for-wave")
