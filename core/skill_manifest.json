@@ -20,7 +20,7 @@
       "include_templates": true,
       "include_probes": false,
       "references": [
-        "prototype-conversion.md",
+        "behavior-discovery.md",
         "execution-host.md",
         "ledger-template.md",
         "visual-auditor-prompt.md",
