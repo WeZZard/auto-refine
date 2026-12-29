@@ -136,8 +136,18 @@ class SkillPromptTests(unittest.TestCase):
                     root = os.path.join(PLUGINS_DIR, platform, "skills", skill_name)
                     skill = read_text(os.path.join(root, "SKILL.md"))
                     self.assertIn('autorefine.py" --help', skill)
-                    if os.path.isfile(os.path.join(root, "scripts", "web_capture", "html_capture.mjs")):
+                    helper = os.path.join(root, "scripts", "web_capture", "html_capture.mjs")
+                    self.assertEqual(os.path.isfile(helper), skill_name == "ui-capture")
+                    if skill_name == "ui-capture":
                         self.assertIn('html_capture.mjs" --help', skill)
+                        self.assertIn("--print-locked-url", skill)
+                        self.assertIn("--session-dir", skill)
+                    else:
+                        self.assertNotIn("html_capture.mjs", skill)
+                    if skill_name == "auto-refine":
+                        discovery = read_text(os.path.join(root, "references", "behavior-discovery.md"))
+                        self.assertIn("`ui-capture`", discovery)
+                        self.assertNotIn("html_capture.mjs", discovery)
                     shipped = {name for name in os.listdir(os.path.join(root, "references")) if name.endswith(".md")}
                     linked = set(re.findall(r"\]\(\./references/([^#)]+\.md)(?:#[^)]*)?\)", skill))
                     self.assertEqual(linked, shipped)

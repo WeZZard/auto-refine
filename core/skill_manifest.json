@@ -3,8 +3,7 @@
     "auto-refine": {
       "prompt": "auto-refine.skill.md",
       "scripts": [
-        "autorefine.py",
-        "web_capture/html_capture.mjs"
+        "autorefine.py"
       ],
       "modules": [
         "primitives",
@@ -77,8 +76,8 @@
       ],
       "codex_interface": {
         "display_name": "UI Capture",
-        "short_description": "Run UI tests with synchronized video capture and runtime probe instrumentation.",
-        "default_prompt": "Execute UI tests with probe instrumentation and write synchronized run artifacts."
+        "short_description": "Exercise interfaces with real input and capture transitions and settled states.",
+        "default_prompt": "Exercise the requested interaction on the source or destination. Verify the evidence and return its paths, including synchronized video for app runs."
       }
     }
   }

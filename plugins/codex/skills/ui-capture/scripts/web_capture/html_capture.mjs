@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-/** Playwright capture adapter for HTML prototypes and web apps. */
+/** Browser helper for ui-capture. */
 
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
@@ -80,11 +80,12 @@ async function launchChromiumBrowser(chromium) {
   }
 }
 
-const USAGE = 'Usage: node html_capture.mjs --spec FILE --out DIR [options]';
+const USAGE = `Usage: node html_capture.mjs --spec FILE --out DIR [options]
+       node html_capture.mjs --print-locked-url --session-dir DIR [--html PATH]`;
 const HELP = `${USAGE}
 
-Capture a page with Playwright and Chromium. Print the result as JSON on
-success (exit 0). Capture and configuration errors exit 1.
+Capture a page with Playwright and Chromium and print JSON, or print a
+locked file URL for live interaction. Capture and configuration errors exit 1.
 
 Options:
   --spec FILE        Read a JSON capture spec. FILE and DIR may also be
@@ -95,6 +96,9 @@ Options:
                      and static otherwise.
   --session-dir DIR  Restrict the page to the locked local snapshot from
                      source/lock_manifest.json. Omit html to use its entry_path.
+  --print-locked-url Print the validated file URL for a live browser session
+                     and exit without opening a browser. Requires --session-dir.
+                     Resolve relative --html paths from the working directory.
   --html PATH        Override spec.html. Resolve relative paths from the spec.
                      HTTP(S) URLs are allowed only outside locked sessions.
   --scenario ID      Select a static scenario or match a case ID or scenario
@@ -135,11 +139,19 @@ function parseArgs(argv) {
     scenario: 'all',
     htmlOverride: null,
     sessionDir: null,
+    printLockedUrl: argv.includes('--print-locked-url'),
     maxMs: null,
   };
   const positional = [];
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
+    if (arg === '--print-locked-url') continue;
+    if (out.printLockedUrl && arg !== '--html' && arg !== '--session-dir') {
+      throw new Error('--print-locked-url accepts only --session-dir DIR and an optional --html PATH.');
+    }
+    if ((arg === '--session-dir' || arg === '--html') && (!argv[i + 1] || argv[i + 1].startsWith('--'))) {
+      throw new Error(`${arg} requires a path.`);
+    }
     if (arg === '--spec') out.specPath = argv[++i];
     else if (arg === '--out') out.outDir = argv[++i];
     else if (arg === '--mode') out.mode = argv[++i];
@@ -148,6 +160,10 @@ function parseArgs(argv) {
     else if (arg === '--session-dir') out.sessionDir = argv[++i];
     else if (arg === '--max-ms') out.maxMs = Number(argv[++i]);
     else positional.push(arg);
+  }
+  if (out.printLockedUrl) {
+    if (!out.sessionDir) throw new Error('--print-locked-url requires --session-dir DIR.');
+    return out;
   }
   if (!out.specPath && positional[0]) out.specPath = positional[0];
   if (!out.outDir && positional[1]) out.outDir = positional[1];
@@ -164,6 +180,9 @@ function resolveValidatedHtmlUrl(rawHtml, specDir, sessionDir) {
       throw new Error(`Locked source manifest not found at '${lockManifestPath}'. Run autorefine.py session lock-source first.`);
     }
     const lockMeta = JSON.parse(fs.readFileSync(lockManifestPath, 'utf8'));
+    if (lockMeta.invalidated || !lockMeta.locked_path) {
+      throw new Error('The source lock is invalid. Run autorefine.py session lock-source before capturing.');
+    }
     const lockedRoot = fs.realpathSync(lockMeta.locked_path);
     const chosen = rawHtml || lockMeta.entry_path;
     if (!chosen) {
@@ -455,6 +474,10 @@ async function main() {
     return;
   }
   const args = parseArgs(argv);
+  if (args.printLockedUrl) {
+    console.log(resolveValidatedHtmlUrl(args.htmlOverride, process.cwd(), args.sessionDir));
+    return;
+  }
   const specAbs = path.resolve(args.specPath);
   const specDir = path.dirname(specAbs);
   const spec = JSON.parse(fs.readFileSync(specAbs, 'utf8'));

@@ -835,9 +835,10 @@ class CapabilityChecker:
 
     @classmethod
     def _probe_playwright(cls, workspace_dir: str | None = None, skip_live_doctor: bool = False) -> dict[str, Any]:
+        """Check browser readiness. The capture skill selects the recorder for each run."""
         node_bin = shutil.which("node")
         if not node_bin:
-            return cls._cap_result("web", "playwright", "html_capture.mjs", ready=False, reason="Node.js ('node') is not installed on PATH.")
+            return cls._cap_result("web", "playwright", None, ready=False, reason="Node.js ('node') is not installed on PATH.")
 
         cwd = nearest_existing_dir(workspace_dir)
         if skip_live_doctor:
@@ -861,7 +862,7 @@ class CapabilityChecker:
         )
         proc = subprocess.run([node_bin, "--input-type=module", "-e", check_js], cwd=cwd, capture_output=True, text=True, check=False)
         if proc.returncode == 0 and "OK" in (proc.stdout or ""):
-            return cls._cap_result("web", "playwright", "html_capture.mjs", ready=True, verified=not skip_live_doctor, node=node_bin)
+            return cls._cap_result("web", "playwright", None, ready=True, verified=not skip_live_doctor, node=node_bin)
 
         if proc.returncode == 3:
             reason = f"Playwright browser launch check failed: {(proc.stderr or '').strip()}"
@@ -870,7 +871,7 @@ class CapabilityChecker:
                 f"Playwright is not installed or resolvable from '{cwd}'. "
                 "Install Playwright (e.g. 'npm install -D playwright') or set NODE_PATH before starting."
             )
-        return cls._cap_result("web", "playwright", "html_capture.mjs", ready=False, reason=reason)
+        return cls._cap_result("web", "playwright", None, ready=False, reason=reason)
 
     @classmethod
     def _probe_platform(
@@ -3114,8 +3115,9 @@ def _add_brief_subcommands(sub: argparse._SubParsersAction) -> None:
     p_guide.set_defaults(func=_brief_cmd_save_guideline)
 
     p_cap = add_command(
-        sub, "check-capabilities", "Check real input and synchronized recording for the source and destination.",
-        "Save capabilities in the brief and print JSON. Exit 2 means a capability is unavailable, the brief "
+        sub, "check-capabilities", "Check the source and destination execution environments.",
+        "Save capabilities in the brief and print JSON. Web checks verify browser launch and leave recorder "
+        "selection to ui-capture. Exit 2 means a capability is unavailable, the brief "
         "changed during the check or a live result superseded this check. Require verified=true before capture.",
         example='--session-dir "$session_dir" --workspace-dir "$PWD"',
     )

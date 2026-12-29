@@ -134,6 +134,8 @@ class CapabilitiesTests(unittest.TestCase):
         result = check_session_capabilities(brief, workspace_dir=self.tmp, skip_live_doctor=True)
         self.assertTrue(result["ready"], f"Expected Web to be ready: {result}")
         self.assertEqual(result["destination"]["family"], "web")
+        self.assertEqual(result["destination"]["driver"], "playwright")
+        self.assertIsNone(result["destination"]["recorder"])
 
 
 if __name__ == "__main__":

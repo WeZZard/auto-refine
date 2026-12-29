@@ -49,6 +49,8 @@ Every wave updates a self-contained HTML report and a Markdown summary so you ca
 
 State your goal in plain language. Auto Refine detects whether you are building from a wireframe, syncing recent edits, or polishing an existing app.
 
+Auto Refine chooses what to explore in the source and how to verify the destination. The `ui-capture` skill exercises each interaction, checks that the evidence covers the full response and returns it to Auto Refine for interpretation.
+
 | Workflow | Example Prompt | What Auto Refine Does |
 | --- | --- | --- |
 | **Build from a prototype** | *"I have an HTML wireframe. Build a macOS app based on this and refine it."* | Locks an immutable copy of your wireframe, retrieves the target OS version's official vendor design guidelines, observes every prototype interaction, builds the app, and refines it until every observed behavior passes blind verification. |
@@ -103,7 +105,7 @@ Auto Refine requires **Python 3.15** (`python3`, pinned in `.python-version`) an
 | --- | --- | --- |
 | **macOS** | Hardware pointer and keyboard events with ScreenCaptureKit recording and AppKit continuity probe. | Xcode command-line tools, `cua-driver` or an isolated macOS VM worker, and Screen Recording permission. |
 | **iOS and iPadOS** | XCUITest touch, gesture, and simulator controls with synchronized Simulator video and UIKit continuity probe. | Xcode and iOS Simulator runtime. |
-| **Web and HTML prototypes** | Playwright pointer and keyboard events with Web Animations stepping and DOM inventory capture. | Node.js and Playwright with Chromium. |
+| **Web and HTML prototypes** | Live browser input for gestures and delayed responses. A bundled helper can inventory controls, replay clicks and key presses, and sample finite Web Animations. | Node.js and Playwright with Chromium. Web app runs also require synchronized video capture. |
 
 ## License
 

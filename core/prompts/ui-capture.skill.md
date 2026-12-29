@@ -1,35 +1,52 @@
 ---
 name: ui-capture
 description: >-
-  Execute UI tests or interactive playtest runs with synchronized screen recording and runtime animation/gesture instrumentation, writing standardized artifacts to `.auto-refine/runs/<session_id>/run-<N>/` for isolated context execution (local subagents or isolated remote/VM workers).
+  Exercise a source or destination with real input during behavior discovery, UI tests and interactive playtests. Adapt to the live interface, capture transitions and delayed responses, and return verified evidence. Record synchronized video for app runs and collect runtime probe data when instrumented.
 ---
 
 # UI Capture
 
 {{SCRIPT_ROOT_NOTE}}
 
-Use `python3 "{{SCRIPT_PREFIX}}/autorefine.py" --help` for the command groups in this skill. Append `--help` to any group or command, including `capture ios record-case` and `capture macos record-case`, for arguments and examples. For the HTML capture spec use `node "{{SCRIPT_PREFIX}}/web_capture/html_capture.mjs" --help`.
+Use `python3 "{{SCRIPT_PREFIX}}/autorefine.py" --help` for the command groups in this skill. Append `--help` to any group or command, including `capture ios record-case` and `capture macos record-case`, for arguments and examples.
 
-## Own the capture from acquisition to cleanup
+## Prepare the capture
+
+Identify the source or destination, launch configuration, starting state, environment, dataset and intended interaction from the request and session. Use the locked snapshot and local assets for a distinct source. Keep its evidence separate from destination recordings. When the destination is its own source, exercise it in place.
 
 1. Follow the [execution host and queue rules](./references/execution-host.md). Acquire the required VM and GUI driver sessions. Close every resource and stop every recorder in a `finally` block, including on failure. Never hold a queue slot between commands.
-2. For remote work, stage the working tree and this skill's scripts and probes with `capture pack` and `capture unpack`. In the guest, confirm a distinct host ID and run the platform's `doctor`. On a failed readiness check, stop and return the exit code and diagnostics to preflight. Never install the recorder or request permission during capture.
-3. Reuse the caller's run directory. If only a session directory is available, allocate its next run with the platform's `init-session`. Otherwise start an isolated session under `.auto-refine/runs/`. Keep each platform separate.
+2. For remote work, stage the working tree and this skill's scripts and probes with `capture pack` and `capture unpack`. In the guest, confirm a distinct host ID and check readiness with the platform's `doctor` where available. On failure, stop and return the exit code and diagnostics to preflight. Never install the recorder or request permission during capture.
+3. Reuse the caller's session or start an isolated one under `.auto-refine/runs/`. For app runs, reuse the assigned run directory or allocate the next run with the platform's `init-session` where available. Keep each platform separate.
+4. For native apps, follow the [probe integration and timing guide](./references/continuity-probe.md). Use the platform's `record-case` with instrumentation for interactive cases. Build with the bundled sources or supply an existing probe. Pick harness mode for a macOS driver that launches the app. Never inject into the XCUITest runner.
 
-## Record real input
+## Exercise the interaction
 
-Locate controls by any reliable means. Drive them through the same event path a person would use. A launch fixture may set the initial state. Never use direct state changes or accessibility actions such as `AXPress`, `AXShowMenu`, `AXPick`, `AXConfirm`, `AXCancel` or `AXOpen` for the interaction under test.
+Reproduce the starting conditions and inspect the live interface. Locate the intended target, check focus and visibility, and choose the input and recording method that will show the response. Start capturing before the action. Follow the transition through any intermediate states and delayed updates. For example, after a drop, keep watching through the list reorder and the save response.
+
+Drive the interface through the same event path a person would use. A launch fixture may set the initial state. Never use direct state changes or accessibility actions such as `AXPress`, `AXShowMenu`, `AXPick`, `AXConfirm`, `AXCancel` or `AXOpen` for the interaction under test.
 
 - On macOS, pass the same `cua-driver` session on every call. Disable the agent cursor with `set_agent_cursor_enabled` before recording. Use desktop coordinates for hardware clicks, drags and scrolling. Never press via `element_token` or `element_index`. Synthesize gesture phases for trackpad actions.
 - Exercise keyboard focus and shortcuts with real key events. Check Cmd+W, Cmd+comma, Escape, Tab and Shift+Tab, Return, Space and arrow keys where applicable.
 - On iOS and iPadOS, send taps, swipes, presses, gestures and key events through XCUITest using `XCUIElement` or `XCUICoordinate`. Use Simulator controls or `XCUIDevice` for rotation, motion, device buttons, location and appearance.
-- In a browser, use Playwright mouse, locator and keyboard events. For a locked HTML source, supply the session directory to `html_capture.mjs`. Inventory the controls, capture settled states and sample finite animations through their full duration. Avoid optional time caps for verification.
 - Accessibility value setting is allowed only for entering text when typing itself is outside the test. If the required input cannot be delivered, fail the case as `hardware_input_unavailable` and tell the caller.
 
-## Save and verify evidence
+## Choose a browser capture method
 
-- For native apps, follow the [probe integration and timing guide](./references/continuity-probe.md). Use the platform's `record-case` with instrumentation for interactive cases. Build with the bundled sources or supply an existing probe. Pick harness mode for a macOS driver that launches the app. Never inject into the XCUITest runner.
-- Each native or web app run must have `run_manifest.json` with the session ID, run index, platform, device and cases. Keep `video.mp4`, `recording_meta.json` and `test.log` under `cases/<case_id>/`. Metadata must include `record_start_media_time`, positive `target_fps`, `clock_domain` and `video_file`. Include `probe.jsonl` when instrumented. Keep captures of a distinct source, including HTML prototypes, separate from destination recordings.
-- Log one JSON object per interaction in `input_events.jsonl` using the fields in `capture check-inputs --help`. Keep the raw driver result and mark setup events separately. Run the check with the probe log when attached. Verify device motion and shake on video and note them in the test log. For each independent settled screenshot, use `capture check-stale` against the recorded video. Pass the run and case to both checks so they update the manifest. Treat stale or window-lost video as `capture_stale`. Return failures with their exit codes.
-- When offloading, run `capture slice` inside the guest and retrieve the entire `run-<N>` directory. Request directory extraction when available. Use the exact destination reported by the provider. Never search for a similarly named run. For archives, verify that the archive exists and prevent the extractor from reading standard input. Leave the retrieved plan for the caller to rebase on the host.
-- Return only the session ID, run index, run directory, manifest path, exact local extraction path, case IDs and pass or fail results with exit codes. Leave raw frames and verbose logs on disk.
+Inspect the page and choose a method that fits the interaction. Use Playwright directly or another available browser driver for hover, drag, scrolling, touch, canvas changes or responses that depend on live timing. Adapt locators and gestures to the page as it changes. Wait for observable results, including pending work that finishes after the first visible response.
+
+For a control inventory, static views or repeatable clicks and key presses, the bundled helper can replay a spec and sample finite Web Animations. Use `node "{{SCRIPT_PREFIX}}/web_capture/html_capture.mjs" --help` for the spec and modes. Reserve `eval` for setup. Omit time caps for verification.
+
+- For a locked HTML source, always pass `--session-dir "$session_dir"` to the helper. For live capture, open the URL it returns with `--print-locked-url --session-dir "$session_dir"`. Supply `--html` for another page inside the snapshot. Stop on a lock error.
+- Treat inventory entries as leads. The helper samples animations it finds just after input by pausing and seeking them. An empty list can miss motion that starts later. Inspect the frames and `motion.json` for missing or truncated transitions. Use live capture when timing matters or the sample misses part of the response.
+- For HTML prototype evidence, write each attempt under a fresh output directory in `<session_dir>/source/captures/`. Use `--out` for the helper. For each interaction, keep `input_events.jsonl`, ordered PNGs and `motion.json` with the frame filenames in `frames` under `<case_id>/<input_id>/`. Preserve this layout for live captures and distinguish elapsed times from sampled animation offsets.
+
+## Verify and return evidence
+
+Inspect the evidence against the live interaction. Check that it shows the intended target, starting state, transition and settled result. If the view is cropped, the input missed or the recording ends early, adjust the framing, input, timing or tool and try again. Distinguish a confirmed lack of response from a gap in capture. Report unresolved gaps to the caller.
+
+- Log one JSON object per interaction in `input_events.jsonl` using the fields in `capture check-inputs --help`. Keep the raw driver result and mark setup events separately. Run the check with the probe log when attached.
+- Every native or web app run requires synchronized video and `run_manifest.json` with the session ID, run index, platform, device and cases. Keep `video.mp4`, `recording_meta.json` and `test.log` under `cases/<case_id>/`. Metadata must include `record_start_media_time`, positive `target_fps`, `clock_domain` and `video_file`. Include `probe.jsonl` when instrumented.
+- For app runs, verify device motion and shake on video and note them in the test log. Compare independent settled screenshots with the video using `capture check-stale`. Pass the run and case to both checks so they update the manifest. Treat stale or window-lost video as `capture_stale`.
+- When offloading, run `capture slice` for recorded runs inside the guest. Retrieve the entire `run-<N>` or prototype capture directory. Request directory extraction when available. Use the exact destination reported by the provider. Never search for a similarly named run. For archives, verify that the archive exists and prevent the extractor from reading standard input. Leave the retrieved plan for the caller to rebase on the host.
+
+Return the session ID, case IDs, exact local evidence or extraction paths, capture status, limitations and exit codes. For prototype frames, include input IDs, ordered session-relative frame paths and the input and timing logs. For app runs, include the run index, run directory and manifest path. Leave raw media and verbose logs on disk. The caller interprets the behavior and updates the exploration map.

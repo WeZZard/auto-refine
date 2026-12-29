@@ -12,9 +12,9 @@ Use `python3 "$SKILL_SCRIPTS/autorefine.py" --help` to list available groups. Ap
 
 ## Check the source and destination
 
-1. When `brief.json` exists, run `session check-capabilities` with `--skip-live-doctor` for the destination and any distinct source. Use the current workspace if the destination project is still pending. Select drivers for the platforms being exercised. Stop on missing real input or synchronized recording and explain what is unavailable. Never substitute screenshots or accessibility actions.
+1. When `brief.json` exists, run `session check-capabilities` with `--skip-live-doctor` for the destination and any distinct source. Use the current workspace if the destination project is still pending. Select drivers for the platforms being exercised. Require real input for every interaction and synchronized recording for app runs. Stop and explain any missing capability. Never substitute accessibility actions for real input.
 2. Apply the [execution host and queue rules](./references/execution-host.md). Confirm the toolchain and isolation inside the selected worker. For iOS and iPadOS, verify the chosen Simulator using `capture ios doctor`. For macOS, complete the setup below.
-3. A preliminary check leaves `verified` false. Before returning to the caller, repeat `session check-capabilities` without `--skip-live-doctor` on the execution target and require `verified` to be true. If the brief changed during the check, resolve the current target and check again.
+3. A preliminary check leaves `verified` false. Before returning to the caller, repeat `session check-capabilities` without `--skip-live-doctor` on the execution target and require `verified` to be true. The web check verifies browser launch only. For web app runs, also confirm that `ui-capture` can record synchronized video. If the brief changed during the check, resolve the current target and check again.
 
 ## Prepare a macOS target
 

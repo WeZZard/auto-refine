@@ -88,7 +88,7 @@ class PluginFileModeTests(unittest.TestCase):
             "plugins",
             "antigravity",
             "skills",
-            "auto-refine",
+            "ui-capture",
             "scripts",
             "web_capture",
             "html_capture.mjs",

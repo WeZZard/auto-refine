@@ -1,26 +1,28 @@
 # Behavior discovery
 
-Explore the source to discover behaviors. Inspect the current state, exercise a path, observe the response and record the transition. Expand to newly reachable actions, environments and datasets as you go.
+Use the source identified in `brief.json`. For a distinct source, work from its locked snapshot and local assets. If the source selection changes, lock it again before continuing. When `self_reference == true`, explore the destination in place.
 
-## 1. Determine the discovery scope
+## 1. Choose how to run the source
 
-Identify the source and destination in `brief.json`. For a distinct source, explore its locked snapshot and local assets. If the source selection changes, lock it again before continuing. When `self_reference == true`, explore the destination in place.
+Inspect the source's entry points, previews, launch scripts and build configurations. Look for alternate ways to explore it, such as a prototype's scenario pages or an app's debug, release and custom builds.
 
-Prioritize changed paths and carried `pending_items` in `incremental_scope`. Keep the exploration map and raw evidence local to the session. The committed per-target baseline carries revisions, intentional differences and unfinished work between sessions.
+Within the user's constraints, try the most promising options. Choose the one that gives you the broadest access to relevant behaviors, environments and datasets with real input. Use another mode for paths it skips. For example, a demo might let you load any sample workspace but bypass sign-in.
 
-Save the source's environment and data under the session's `source/` directory. When exploring additional paths in the destination, record their conditions on the map and leave the source's recorded conditions intact.
+Prioritize changed paths and carried `pending_items` in `incremental_scope`. Revisit your choice as you uncover new ways to reach a state.
 
-## 2. Identify environment controls
+## 2. Discover environment controls
 
-Record each control's ID, kind (switch, slider, option or parameter), allowed values or range, and default in the session's `source/environment.json`. Include applicable platform controls such as appearance, window size, orientation, Dynamic Type, Reduce Motion, locale and connectivity. Test defaults, then boundaries, then pairs of controls that interact.
+Inspect launch arguments, environment variables, URL parameters, configuration files, platform settings and the interface itself. Look for ways to vary environmental variables like appearance, window size, orientation, Dynamic Type, Reduce Motion, locale, connectivity, etc. A control may exist only at launch.
+
+Check when each change takes effect. Try defaults, limits and combinations that may reveal new behavior, such as large text in a narrow window.
 
 ## 3. Discover data schemas, datasets and data flow
 
-Inspect fixtures, store defaults, preview data and mock handlers. Reuse existing mock-data loaders. Write the following under `source/` unless there is no domain mock data.
+- **Schemas.** Compare models, stored records and service responses with what the interface accepts and saves. Look for relationships, optional fields, constraints and workspace state that survives a relaunch.
+- **Datasets.** Inspect launch options, fixtures, seed scripts, previews and mock responses. Look for data you can select, load or create that changes the layout, available actions or behavior. Reuse existing loaders.
+- **Data flow.** Trace what reads and writes a value during loading, editing, environment changes and recovery. Verify the visible effects with real input, including delayed updates. After renaming a workspace, for example, check the title, the list of recent workspaces and the saved name after relaunch.
 
-- **Schema.** Describe domain entities and persistent workspace state in `data_schema.json` using JSON Schema Draft 2020-12. Cover required and nullable fields, enums, bounds and reusable `$defs`. Exclude transient hover, popover and animation state.
-- **Datasets.** Save one compact `datasets/<id>.json` per distinct layout or behavior. Cover empty, standard, dense, long or right-to-left copy, missing optional fields, errors and pending loads. Validate each dataset against the schema. Use a seed preset for large stores.
-- **Data flow.** In `data_flow.json`, describe each `trigger`, `reads`, `writes` and visible effect (`drives_ui`). Use `dataset_load`, `user:<action>`, `env.<control>` or `async:<event>` for the trigger and JSON Pointers for the data involved. Verify loading, editing, environment changes and recovery with real input. Record purely visual changes on the map.
+Classify inputs by their effect. A launch argument that sets the locale controls the environment. One that loads a sample workspace selects a dataset.
 
 ## 4. Discover interaction opportunities
 
@@ -28,23 +30,39 @@ Inspect the accessibility tree, menus, responder chains, event handlers, shortcu
 
 ## 5. Exercise and observe behaviors
 
-Use `html_capture.mjs` with the session lock when the source is an HTML prototype. Use `ui-capture` for other sources and for destination runs. Drive each path with real input. Capture the starting state, the full transition and the settled result, including delayed responses.
+Use `ui-capture` to exercise each interaction opportunity with real input under the relevant environments and datasets. Capture the starting state, the full transition and the settled result, including delayed responses.
 
-Watch what appears, moves or disappears. Check placement, copy, focus and state. For example, clicking **Close** is the action. The inspector sliding right and fading is the behavior. An instant dismissal can produce the same final frame.
+Inspect the evidence for changes in presentation, placement, motion, content, focus and state. For example, clicking **Close** is the action. The inspector sliding right and fading is the behavior. An instant dismissal can produce the same final frame.
+
+Look for newly available interactions and unexpected responses. Follow those paths or ask `ui-capture` for another view of the interaction when the evidence leaves the behavior unclear.
 
 ## 6. Build the exploration map
 
-Keep a separate state for each screen, environment and dataset combination. Create nodes before their edges. Connect the permanent virtual `entry` node to the initial state with a `launch` edge. Give each subsequent transition its own edge, including mid-flow changes.
+Keep a separate state for each screen, environment and dataset combination. Create nodes before their edges. Record conditions set at launch on the initial state. Connect the permanent virtual `entry` node to each initial state with a `launch` edge. Give each subsequent transition its own edge, including mid-flow changes.
 
 - For `ui_action`, record the action and interaction surface (kind and target).
 - For `environment_change`, record the settings that changed and their new values.
 - For `dataset_change`, record the new dataset ID.
 
-## 7. Record observations and expectations
+## 7. Record findings
+
+Keep the exploration map and raw evidence local to the session. The committed per-target baseline carries revisions, intentional differences and unfinished work between sessions.
+
+### Source environment and data
+
+Save findings under the session's `source/` directory as you explore. Omit the schema, datasets and data flow only when there is no domain mock data. For additional paths in the destination, record their conditions on the map and preserve the source findings.
+
+- **`environment.json`** — Record how to launch each configuration used. For each control, include its ID, kind, default, allowed values or range, and how and when to set it.
+- **`data_schema.json`** — Describe domain entities and persistent workspace state in JSON Schema Draft 2020-12. Include required and nullable fields, enums, bounds and reusable `$defs`. Exclude transient hover, popover and animation state.
+- **`datasets/<id>.json`** — Save a compact, schema-validated dataset per distinct layout or behavior. Cover empty, standard and dense content, long or right-to-left copy, missing optional fields, errors and pending loads where applicable. Use a seed preset for large stores.
+- **`data_flow.json`** — Record each `trigger`, `reads`, `writes` and visible effect (`drives_ui`). Use `dataset_load`, `user:<action>`, `env.<control>` or `async:<event>` for the trigger and JSON Pointers for the data involved. Record purely visual changes on the map.
+
+### Observations and expectations
 
 Describe what happened in the language of the interface. Keep selectors and implementation details out of observations.
 
-- **Source expectations.** When the source is a prototype, use `exploration-map upsert-behavior` to attach one Given / When / Then statement to the edge for each in-scope behavior. Describe a single observable outcome and supply ordered source frames.
+- **Source evidence.** For a distinct source, use `exploration-map record-capture` to attach the verified evidence to its edge as `source_capture`. Supply the ordered `frames` as session-relative paths.
+- **Source expectations.** When the source is a prototype, use `exploration-map upsert-behavior` to attach one Given / When / Then statement to the edge for each in-scope behavior. Describe a single observable outcome. The behavior inherits the edge's source frames unless you supply a more specific sequence.
 - **Destination observations.** Keep the first verified destination recording as `initial_capture`. Never use destination frames as prototype evidence. When the destination is its own source, its observed behavior may contain defects. Derive expectations from the design intent as described in section 8.
 
 ## 8. Apply findings to the destination
