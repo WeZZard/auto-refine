@@ -1,0 +1,34 @@
+{
+  "name": "auto-refine",
+  "version": "0.2.0",
+  "description": "Discover behaviors in a source prototype or app, then build, sync or refine the destination for iOS, iPadOS, macOS or the web. Compare real-input recordings frame by frame in blind reviews and verify fixes against platform guidelines.",
+  "author": {
+    "name": "WeZZard",
+    "url": "https://github.com/WeZZard"
+  },
+  "homepage": "https://github.com/WeZZard/auto-refine",
+  "repository": "https://github.com/WeZZard/auto-refine",
+  "license": "LicenseRef-Apache-2.0-NC",
+  "keywords": [
+    "pi-package",
+    "prototype-to-app",
+    "wireframe",
+    "ui-qa",
+    "visual-testing",
+    "interaction-testing",
+    "ffmpeg",
+    "multimodal",
+    "animation-audit",
+    "autonomous-refinement"
+  ],
+  "files": [
+    "skills",
+    "!**/__pycache__/**",
+    "!**/*.pyc"
+  ],
+  "pi": {
+    "skills": [
+      "./skills"
+    ]
+  }
+}

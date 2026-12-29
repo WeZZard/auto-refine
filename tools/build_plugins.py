@@ -7,8 +7,10 @@ Reads `core/` (`plugin.meta.json`, `skill_manifest.json`, `assets/`, `scripts/`,
   - `plugins/antigravity/`
   - `plugins/claude-code/`
   - `plugins/codex/`
+  - `plugins/pi/`
   - `.claude-plugin/marketplace.json`
   - `.agents/plugins/marketplace.json`
+  - `package.json` (Pi Git installs)
 
 Use `--check` in CI and unit tests to fail if any generated file or mode bit
 has drifted from `core/`.
@@ -215,10 +217,10 @@ def build_into(target_root: str) -> None:
     attribution = {key: meta[key] for key in ("author", "homepage", "repository", "license", "keywords")}
     common = {key: meta[key] for key in ("name", "version", "description")} | attribution
 
-    def build_host(platform: str, plugin_dir: str, plugin: dict[str, Any], assets: tuple[str, ...]) -> None:
+    def build_host(platform: str, manifest_path: str, plugin: dict[str, Any], assets: tuple[str, ...] = ()) -> None:
         root = os.path.join(target_root, "plugins", platform)
         adapter = read_json(os.path.join(CORE_DIR, "adapters", f"{platform}.json"))
-        write_json(os.path.join(root, plugin_dir, "plugin.json"), plugin)
+        write_json(os.path.join(root, manifest_path), plugin)
         for dest in assets:
             src = os.path.join(assets_dir, os.path.basename(dest))
             copy_file_normalized(src, os.path.join(root, dest), executable=False)
@@ -228,7 +230,7 @@ def build_into(target_root: str) -> None:
             )
 
     build_host(
-        "antigravity", ".antigravity-plugin",
+        "antigravity", ".antigravity-plugin/plugin.json",
         {
             "name": meta["name"],
             "displayName": meta["displayName"],
@@ -240,9 +242,9 @@ def build_into(target_root: str) -> None:
         },
         ("assets/logo.svg",),
     )
-    build_host("claude-code", ".claude-plugin", common, (".claude-plugin/icon.png",))
+    build_host("claude-code", ".claude-plugin/plugin.json", common, (".claude-plugin/icon.png",))
     build_host(
-        "codex", ".codex-plugin",
+        "codex", ".codex-plugin/plugin.json",
         {
             **common,
             "skills": "./skills/",
@@ -261,6 +263,28 @@ def build_into(target_root: str) -> None:
             },
         },
         ("assets/icon.png", "assets/logo.svg"),
+    )
+
+    build_host(
+        "pi", "package.json",
+        {
+            **common,
+            "keywords": ["pi-package", *meta["keywords"]],
+            "files": ["skills", "!**/__pycache__/**", "!**/*.pyc"],
+            "pi": {"skills": ["./skills"]},
+        },
+    )
+    copy_file_normalized(os.path.join(REPO_ROOT, "LICENSE"), os.path.join(target_root, "plugins", "pi", "LICENSE"))
+
+    # Pi resolves Git packages from the checkout root. Expose only the Pi skill tree.
+    write_json(
+        os.path.join(target_root, "package.json"),
+        {
+            "name": meta["name"],
+            "version": meta["version"],
+            "private": True,
+            "pi": {"skills": ["./plugins/pi/skills"]},
+        },
     )
 
     # Root marketplace manifests
@@ -293,6 +317,7 @@ def build_into(target_root: str) -> None:
 def collect_managed_files(root: str) -> dict[str, tuple[bytes, bool]]:
     managed_rel_paths = [
         os.path.join("plugins"),
+        "package.json",
         os.path.join(".claude-plugin", "marketplace.json"),
         os.path.join(".agents", "plugins", "marketplace.json"),
     ]
@@ -362,7 +387,7 @@ def main() -> int:
         return 0
 
     apply_build(REPO_ROOT)
-    print("Generated plugins/antigravity, plugins/claude-code, plugins/codex, and root marketplaces.")
+    print("Generated plugins/antigravity, plugins/claude-code, plugins/codex, plugins/pi, and root manifests.")
     return 0
 
 

@@ -16,4 +16,4 @@ TESTS_DIR = os.path.join(REPO_ROOT, "tests")
 FIXTURES_HTML_DIR = os.path.join(TESTS_DIR, "fixtures", "html")
 WEB_CAPTURE_MJS = os.path.join(SCRIPTS_DIR, "web_capture", "html_capture.mjs")
 
-PLATFORMS = ("antigravity", "claude-code", "codex")
+PLATFORMS = ("antigravity", "claude-code", "codex", "pi")

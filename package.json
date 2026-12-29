@@ -1,0 +1,10 @@
+{
+  "name": "auto-refine",
+  "version": "0.2.0",
+  "private": true,
+  "pi": {
+    "skills": [
+      "./plugins/pi/skills"
+    ]
+  }
+}

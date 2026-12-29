@@ -1,0 +1,9 @@
+{
+  "platform": "pi",
+  "modules": [
+    "primitives",
+    "work_queue",
+    "slicer",
+    "capture"
+  ]
+}

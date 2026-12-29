@@ -1,0 +1,5 @@
+{
+  "platform": "pi",
+  "script_root_note": "Use the absolute path of the `scripts/` directory beside the `SKILL.md` Pi loaded for `{{SKILL_NAME}}` as `$SKILL_SCRIPTS`. Keep `.auto-refine/` paths relative to the target repository root. If Pi's shell resolves `python3` to an older version, use the Python 3.15 interpreter explicitly.\n\nIf Pi has no subagent tool, run each delegated assignment in a fresh `pi --print --no-session` process. Apply the assignment's tool and context restrictions at launch.",
+  "script_prefix": "$SKILL_SCRIPTS"
+}

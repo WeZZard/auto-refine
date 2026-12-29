@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Hosts-Antigravity%20%C2%B7%20Codex%20%C2%B7%20Claude%20Code-0F172A?labelColor=1E293B&color=0284C7" alt="Hosts: Antigravity, Codex, Claude Code">
+  <img src="https://img.shields.io/badge/Hosts-Antigravity%20%C2%B7%20Codex%20%C2%B7%20Claude%20Code%20%C2%B7%20Pi-0F172A?labelColor=1E293B&color=0284C7" alt="Hosts: Antigravity, Codex, Claude Code, Pi">
   <img src="https://img.shields.io/badge/License-Apache_2.0--NC-0F172A?labelColor=1E293B&color=0284C7" alt="License: Apache 2.0-NC">
 </p>
 
@@ -95,6 +95,18 @@ codex plugin add auto-refine@auto-refine
 ```bash
 claude plugin marketplace add WeZZard/auto-refine
 claude plugin install auto-refine@auto-refine
+```
+
+### Pi
+
+```bash
+pi install git:github.com/WeZZard/auto-refine
+```
+
+For a local checkout, run `pi install "$PWD/plugins/pi"` from the repository root instead. Start Pi in your project or run `/reload` in an open session. The [Pi package](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/packages.md) provides three [skill commands](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/skills.md), `/skill:auto-refine`, `/skill:preflight` and `/skill:ui-capture`.
+
+```text
+/skill:auto-refine Refine the search experience in my macOS app for 5 rounds.
 ```
 
 ## Prerequisites & Built-In Capture Drivers

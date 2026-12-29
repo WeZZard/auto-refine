@@ -1,0 +1,22 @@
+  .ar-src-banner {
+    margin: 0 0 18px 0; padding: 14px 16px; border-radius: 12px;
+    border: 1px solid rgba(128,128,128,0.25); background: rgba(128,128,128,0.06);
+  }
+  .ar-src-pill {
+    display: inline-block; font-size: 11px; font-weight: 600; padding: 2px 8px;
+    border-radius: 999px; border: 1px solid currentColor;
+  }
+  .ar-src-pill.complete { color: #16a34a; }
+  .ar-src-pill.in_progress { color: #d97706; }
+  .ar-src-pill.incomplete { color: #dc2626; }
+  .ar-src-table { width: 100%; border-collapse: collapse; font-size: 12.5px; margin-top: 10px; }
+  .ar-src-table th, .ar-src-table td {
+    text-align: left; padding: 7px 8px; border-bottom: 1px solid rgba(128,128,128,0.18); vertical-align: top;
+  }
+  .ar-src-ref-card, .ar-entrance-src-ref {
+    margin: 10px 0 14px 0; padding: 10px 12px; border-radius: 10px;
+    border: 1px solid rgba(128,128,128,0.22); background: rgba(128,128,128,0.04);
+  }
+  .ar-src-ref-card img, .ar-entrance-src-ref img {
+    max-width: 100%; height: auto; border-radius: 8px; display: block; margin-top: 6px;
+  }
