@@ -15,6 +15,24 @@ class RefineControllerCliTests(unittest.TestCase):
         self.tmp = make_temp_dir(self)
         self.builder = SessionBuilder(self.tmp)
 
+    def test_init_config_uses_qa_ledger_defaults_and_honors_explicit_paths(self) -> None:
+        config_path = self.builder.path(".auto-refine", "config.json")
+        for options, expected in (
+            ((), "qa-ledger.md"),
+            (("--ledger-target", "iPad Pro"), "qa-ledger-ipad-pro.md"),
+            (("--ledger-target", "iPad Pro", "--ledger-path", "docs/checks.md"), "docs/checks.md"),
+        ):
+            with self.subTest(options=options):
+                config = run_cli_json(
+                    "autorefine.py", "session", "init-config",
+                    "--config", config_path, "--app-name", "Notes", "--platform", "ios",
+                    "--principle", "Keep text legible.",
+                    "--ui-test-command", "./test-ui", "--full-test-command", "./test-all",
+                    *options,
+                )
+                self.assertEqual(config["ledger_path"], expected)
+                self.assertEqual(read_json(config_path)["ledger_path"], expected)
+
     def test_check_exits_zero_on_continue_and_ten_on_wrap_up(self) -> None:
         config_path = self.builder.project()
         repo_dir = os.path.dirname(os.path.dirname(config_path))

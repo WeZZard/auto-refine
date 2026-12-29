@@ -1,7 +1,7 @@
 ---
 name: ui-capture
 description: >-
-  Exercise a source or destination with real input during behavior discovery, UI tests and interactive playtests. Adapt to the live interface, capture transitions and delayed responses, and return verified evidence. Record synchronized video for app runs and collect runtime probe data when instrumented.
+  Exercise a source or destination with real input during behavior discovery and interaction testing, including automated UI tests. Adapt to the live interface, capture transitions and delayed responses, and return verified evidence. Record synchronized video for app runs and collect runtime probe data when instrumented.
 ---
 
 # UI Capture

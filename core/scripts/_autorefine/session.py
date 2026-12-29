@@ -1782,7 +1782,7 @@ class ProjectConfig:
         ui_test_command: str, full_test_command: str, static_check_command: str | None,
         deploy_command: str | None, ledger_path: str | None, ledger_target: str | None,
     ) -> dict[str, Any]:
-        default_ledger = f"playtest-ledger-{slugify(ledger_target, 'target')}.md" if ledger_target else "playtest-ledger.md"
+        default_ledger = f"qa-ledger-{slugify(ledger_target, 'target')}.md" if ledger_target else "qa-ledger.md"
         clean_opt = lambda v: v.strip() if isinstance(v, str) and v.strip() else None
         return {
             "app_name": app_name, "platform": platform, "target_devices": _split_csv(target_devices),
@@ -2737,8 +2737,8 @@ def build_controller_parser() -> argparse.ArgumentParser:
     p_cfg.add_argument("--full-test-command", required=True, help="Store the regression command to run before each wave commit.")
     p_cfg.add_argument("--static-check-command", default=None, help="Store the optional lint or invariant check command.")
     p_cfg.add_argument("--deploy-command", default=None, help="Store the optional deployment command for wrap-up.")
-    p_cfg.add_argument("--ledger-path", default=None, help="Override playtest-ledger.md or the target-specific ledger path.")
-    p_cfg.add_argument("--ledger-target", default=None, help="Select playtest-ledger-<target>.md for parallel targets.")
+    p_cfg.add_argument("--ledger-path", default=None, help="Override qa-ledger.md or the target-specific ledger path.")
+    p_cfg.add_argument("--ledger-target", default=None, help="Select qa-ledger-<target>.md for parallel targets.")
     p_cfg.set_defaults(func=cmd_init_config)
 
     p_val = add_command(

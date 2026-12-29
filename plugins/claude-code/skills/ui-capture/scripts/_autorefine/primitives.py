@@ -451,7 +451,7 @@ def ensure_auto_refine_gitignore(path: str) -> str | None:
 
 
 def allocate_session_and_run(
-    runs_root: str, task: str = "playtest", product: str = "app", platform: str = "ios",
+    runs_root: str, task: str = "interaction-test", product: str = "app", platform: str = "ios",
     tz_name: str = "UTC", session_id: str | None = None, session_dir: str | None = None, device: str = "",
 ) -> dict[str, Any]:
     """Allocate the next `run-N` directory, reserving an exclusive new session directory unless explicitly joining one."""

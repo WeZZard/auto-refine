@@ -1,9 +1,9 @@
-# Playtest Ledger Template (`playtest-ledger.md`)
+# Quality Assurance Ledger Template
 
-Use this structure at the project's configured `ledger_path`. Update it after every wave checkpoint.
+Use this structure at the project's configured `ledger_path`. The default is `qa-ledger.md` or `qa-ledger-<target>.md` when `--ledger-target` is set. Update the ledger after every wave checkpoint.
 
 ```markdown
-# <APP_NAME> Auto-Refine Visual QA Ledger
+# <APP_NAME> Auto-Refine Quality Assurance Ledger
 
 ## 1. Design Charter & Static Invariants
 - **Platform:** `<platform>` (`<target_devices>`)

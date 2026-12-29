@@ -55,7 +55,7 @@ Auto Refine chooses what to explore in the source and how to verify the destinat
 | --- | --- | --- |
 | **Build from a prototype** | *"I have an HTML wireframe. Build a macOS app based on this and refine it."* | Locks an immutable copy of your wireframe, retrieves the target OS version's official vendor design guidelines, observes every prototype interaction, builds the app, and refines it until every observed behavior passes blind verification. |
 | **Sync prototype edits** | *"I changed the wireframe. Bring the app up to date without losing app fixes."* | Fingerprints each scenario against the previous session, carries unchanged verdicts forward, reopens only edited or added behaviors, preserves recorded fixes in the destination, and suggests improvements for the source. |
-| **Refine an existing app** | *"Run 20 rounds of autonomous visual QA refinement across my app."* | Maps reachable screens autonomously, runs real-input playtests, audits frame-by-frame visual quality and motion continuity, fixes confirmed defects, and checkpoints waves with full regression tests. |
+| **Refine an existing app** | *"Run 20 rounds of autonomous visual QA refinement across my app."* | Maps reachable screens autonomously, runs interaction tests with real input, audits frame-by-frame visual quality and motion continuity, fixes confirmed defects, and checkpoints waves with full regression tests. |
 
 ## Guarantees
 

@@ -126,6 +126,13 @@ class SessionLifecycleTests(unittest.TestCase):
         self.assertTrue(os.path.isdir(second["session_dir"]))
         self.assertTrue(os.path.isfile(os.path.join(second["session_dir"], "brief.json")))
 
+    def test_standalone_capture_defaults_to_an_interaction_test(self) -> None:
+        from _autorefine.primitives import allocate_session_and_run
+
+        manifest = allocate_session_and_run(self.builder.path("runs"))
+        self.assertEqual(manifest["task"], "interaction-test")
+        self.assertTrue(manifest["session_id"].startswith("interaction-test-"))
+
     def test_standalone_capture_init_session_uses_exclusive_dir_isolated_from_bootstrap_rollback(self) -> None:
         from _autorefine import primitives
         from unittest import mock
