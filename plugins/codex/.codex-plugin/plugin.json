@@ -1,6 +1,6 @@
 {
   "name": "auto-refine",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Discover behaviors in a source prototype or app, then build, sync or refine the destination for iOS, iPadOS, macOS or the web. Compare real-input recordings frame by frame in blind reviews and verify fixes against platform guidelines.",
   "author": {
     "name": "WeZZard",

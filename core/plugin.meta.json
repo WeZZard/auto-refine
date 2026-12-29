@@ -1,7 +1,7 @@
 {
   "name": "auto-refine",
   "displayName": "Auto Refine",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Discover behaviors in a source prototype or app, then build, sync or refine the destination for iOS, iPadOS, macOS or the web. Compare real-input recordings frame by frame in blind reviews and verify fixes against platform guidelines.",
   "shortDescription": "Prototype-to-app conversion & autonomous frame-by-frame UI refinement",
   "longDescription": "Build apps for iOS, iPadOS and macOS from HTML prototypes or wireframes. Sync source changes while preserving intentional fixes in the destination, or refine an existing app that serves as its own source. Auto Refine also supports web apps and HTML prototypes in the browser. It locks source snapshots, caches versioned platform guidelines, records real interactions and animations, compares behaviors through independent blind reviews, fixes defects and runs regression tests at each checkpoint.",
