@@ -2,51 +2,121 @@
   const CTX = window.__AUTO_REFINE_SOURCE_CTX__;
   if (!CTX) return;
   const esc = (s) => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
-  function buildBannerHtml() {
-    const bs = CTX.behavior_summary;
-    const st = CTX.completion_status || 'incomplete';
-    const isComplete = st === 'complete';
-    const quality = CTX.quality;
-    const statusText = st === 'complete' ? 'Complete' : (st === 'in_progress' ? 'In progress' : 'Incomplete');
-    const heading = quality ? (bs ? 'Build Quality and Source Fidelity' : 'Build Quality') : 'Behavior Checklist';
-    let statsLine = '';
-    if (bs && bs.total > 0) {
-      const ja = bs.judge_agreement && bs.judge_agreement.agreement_rate != null
-        ? ` · Judge agreement ${Math.round(bs.judge_agreement.agreement_rate * 100)}%`
-        : '';
-      statsLine = `${bs.implemented_count} / ${bs.total} behaviors implemented${ja}`;
+  const quality = CTX.quality;
+  const behaviors = CTX.behaviors || [];
+  const checks = quality?.items || [];
+  const bs = CTX.behavior_summary;
+  const heading = quality ? (bs ? 'Build Quality and Source Fidelity' : 'Build Quality') : 'Behavior Checklist';
+  const status = CTX.completion_status || 'incomplete';
+  const statusText = status === 'complete' ? 'Complete' : status === 'in_progress' ? 'In progress' : 'Incomplete';
+  const paths = new Map((typeof MODEL === 'object' ? MODEL.paths || [] : []).map(p => [p.path_id, p]));
+
+  function metric(label, score, description, items, success) {
+    const counts = new Map();
+    for (const item of items) {
+      if (item.status === success) continue;
+      const name = item.status === 'FAIL' ? 'failed' : (item.status || 'pending').replaceAll('_', ' ');
+      counts.set(name, (counts.get(name) || 0) + 1);
     }
-    let qualityHtml = '';
-    if (quality) {
-      statsLine = `${quality.passed} / ${quality.total} quality checks passed` + (statsLine ? ' · ' + statsLine : '');
-      const qa = quality.judge_agreement;
-      if (qa?.judged_with_two_judges) {
-        statsLine += ` · Quality agreement ${qa.initial_agreements}/${qa.judged_with_two_judges}`;
-      }
-      qualityHtml = '<table class="ar-src-table"><thead><tr><th>Interaction</th><th>Check</th><th>Status</th><th>Evidence</th></tr></thead><tbody>' +
-        quality.items.map(c => `<tr><td>${esc(c.edge_id)}</td><td>${esc(c.item_id || c.check_type)}</td><td>${esc(c.status)}</td><td>${esc(c.note)}</td></tr>`).join('') +
-        '</tbody></table>';
-    }
-    const instHtml = (CTX.instructions && CTX.instructions.length)
-      ? `<div style="margin-top:8px;font-size:12.5px;"><strong>Instructions:</strong> ${CTX.instructions.map(q => `&ldquo;${esc(q)}&rdquo;`).join(' &middot; ')}</div>`
-      : '';
-    const unrecorded = (bs?.unrecorded_source_edges || []).map(id =>
-      `<p>Source behavior evidence is still required for ${esc(id)}.</p>`).join('');
-    const rowsHtml = (CTX.behaviors && CTX.behaviors.length)
-      ? `<table class="ar-src-table"><thead><tr><th>Behavior</th><th>${esc(CTX.source_label)}</th><th>${esc(CTX.app_label)}</th><th>Status</th><th>Evidence and rationale</th></tr></thead><tbody>` +
-        CTX.behaviors.map(b => `<tr><td><strong>${esc(b.title || b.behavior_id)}</strong><div style="opacity:.75;font-size:11.5px;">Given ${esc(b.given)} &middot; When ${esc(b.when)}</div></td><td>${esc(b.then_source)}</td><td>${esc((b.app_observation && b.app_observation.then_app) || '—')}</td><td><code>${esc(b.status)}</code></td><td>${esc(b.verdict_note)}</td></tr>`).join('') +
-        `</tbody></table>`
-      : '';
-    const divHtml = (CTX.divergences && CTX.divergences.length)
-      ? `<div style="margin-top:10px;font-size:12.5px;"><strong>Destination Fixes &amp; Source Back-Port List</strong><ul style="margin:4px 0 0 18px;">` +
-        CTX.divergences.map(d => {
-          const ref = d.edge_id || d.divergence_id || d.scenario_id || '';
-          return `<li><code>${esc(ref)}</code>: ${esc(d.summary)} &mdash; <em>Back-port:</em> ${esc(d.backport_suggestion)}</li>`;
-        }).join('') +
-        `</ul></div>`
-      : '';
-    return `<details class="ar-src-banner" ${!isComplete ? 'open' : ''}><summary style="cursor:pointer;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;"><span><strong>${heading}</strong>${statsLine ? ` <span style="opacity:.75;font-size:12.5px;">&middot; ${esc(statsLine)}</span>` : ''}</span><span class="ar-src-pill ${esc(st)}">${esc(statusText)}</span></summary>${instHtml}${qualityHtml}${unrecorded}${rowsHtml}${divHtml}</details>`;
+    const remaining = Array.from(counts, ([name, count]) => `${count} ${name}`).join(' · ');
+    return `<section class="ar-metric"><div class="micro-label">${label}</div>
+      <h3>${esc(score)}</h3>${remaining ? `<strong>${esc(remaining)}</strong>` : ''}
+      <p>${description}</p></section>`;
   }
+
+  function evidence(item, behavior) {
+    const path = paths.get(item.edge_id);
+    const title = behavior ? item.title || item.behavior_id : path?.title || item.edge_id;
+    const check = (item.check_type || '').replaceAll('_', ' ');
+    const details = behavior ? `
+      <p>Given ${esc(item.given)}<br>When ${esc(item.when)}</p>
+      <p><b>${esc(CTX.source_label)}</b><br>${esc(item.then_source)}</p>
+      <p><b>${esc(CTX.app_label)}</b><br>${esc(item.app_observation?.then_app || 'No observation yet.')}</p>` : '';
+    const note = behavior ? item.verdict_note : item.note;
+    const ref = behavior ? item.behavior_id : item.item_id;
+    return `<details class="ar-evidence">
+      <summary><span>${esc((item.status || 'pending').replaceAll('_', ' '))}${check ? ' · ' + esc(check) : ''}</span> ${esc(title)}</summary>
+      <div><code>${esc(ref || item.edge_id)}</code>${details}
+      <p>${esc(note || 'No verdict recorded yet.')}</p>
+      ${path ? `<button class="btn" type="button" data-review="${esc(item.edge_id)}">Open Path &rarr;</button>` : ''}</div>
+    </details>`;
+  }
+
+  function group(label, items, behavior = false) {
+    if (!items.length) return '';
+    return `<details class="ar-group"><summary>${label} (${items.length})</summary>
+      ${items.map(item => evidence(item, behavior)).join('')}</details>`;
+  }
+
+  function qualitySummary() {
+    const agreement = [];
+    for (const [label, result] of [['quality checks', quality], ['behaviors', bs]]) {
+      const pair = result?.judge_agreement;
+      if (pair?.judged_with_two_judges) {
+        agreement.push(`${pair.initial_agreements} of ${pair.judged_with_two_judges} ${label}`);
+      }
+    }
+    const stats = typeof MODEL === 'object' && MODEL.stats;
+    const open = stats && stats.defects_total - stats.defects_fixed;
+    const instructions = CTX.instructions || [];
+    const divergences = CTX.divergences || [];
+    const required = bs?.unrecorded_source_edges || [];
+    const outstanding = group('Failed checks', checks.filter(c => c.status === 'FAIL')) +
+      group('Missing behaviors', behaviors.filter(b => b.status === 'missing'), true) +
+      group('Checks awaiting a decision', checks.filter(c => !['PASS', 'FAIL'].includes(c.status))) +
+      group('Behaviors awaiting a decision', behaviors.filter(b => !['implemented', 'missing'].includes(b.status)), true);
+    const complete = group('Passed checks', checks.filter(c => c.status === 'PASS')) +
+      group('Implemented behaviors', behaviors.filter(b => b.status === 'implemented'), true);
+    return `<header><div><div class="micro-label">Entire session</div><h2 id="ar-quality-title">${heading}</h2></div>
+      <button class="btn icon-btn" type="button" aria-label="Close session quality" data-dismiss>&times;</button></header>
+      <div class="ar-quality-body">
+        <p><span class="ar-src-pill ${esc(status)}">${statusText}</span>
+          ${open > 0 ? `${open} recorded ${open === 1 ? 'issue remains' : 'issues remain'} unfixed.` : ''}
+          ${outstanding ? 'Review failed or missing items first. Pending items still need a verdict.' : ''}</p>
+        <div class="ar-metrics">
+          ${quality ? metric('Build quality', `${quality.passed} of ${quality.total} checks passed`,
+            'Checks look for problems in the app’s appearance, motion and interactions.', checks, 'PASS') : ''}
+          ${bs ? metric('Source fidelity', `${bs.implemented_count} of ${bs.total} behaviors implemented`,
+            'Each behavior compares what happens in the app with the expected result in the source.', behaviors, 'implemented') : ''}
+        </div>
+        ${agreement.length ? `<p><b>Judge agreement</b> &middot; Both judges gave the same initial verdict on ${esc(agreement.join(' and '))}. This includes agreement on failures. Only items reviewed by both judges count here.</p>` : ''}
+        ${outstanding || required.length ? '<h3>Needs attention</h3>' : ''}
+        ${required.map(id => `<p>Source evidence is still needed for ${esc(id)}.</p>`).join('')}
+        ${outstanding}
+        ${complete ? `<h3>Completed</h3>${complete}` : ''}
+        ${instructions.length ? `<h3>Instructions</h3>${instructions.map(q => `<p>${esc(q)}</p>`).join('')}` : ''}
+        ${divergences.length ? `<h3>Destination Fixes &amp; Source Back-Port List</h3><ul>` +
+          divergences.map(d => `<li><code>${esc(d.edge_id || d.divergence_id || d.scenario_id)}</code> ${esc(d.summary)}
+            <br>${esc(d.backport_suggestion)}</li>`).join('') + '</ul>' : ''}
+      </div>`;
+  }
+
+  // One session-wide dialog. Create its evidence only on the first request.
+  const trigger = document.createElement('button');
+  trigger.type = 'button';
+  trigger.id = 'session-quality';
+  trigger.className = 'map-trigger-btn';
+  trigger.setAttribute('aria-haspopup', 'dialog');
+  trigger.innerHTML = `Session quality <span class="ar-src-pill ${esc(status)}">${statusText}</span>`;
+  const sidebar = document.querySelector('.sidebar-controls');
+  if (sidebar) sidebar.prepend(trigger);
+  else document.body.append(trigger);
+  const dialog = document.createElement('dialog');
+  dialog.className = 'ar-quality';
+  dialog.setAttribute('aria-labelledby', 'ar-quality-title');
+  document.body.append(dialog);
+  trigger.addEventListener('click', () => {
+    if (!dialog.childElementCount) dialog.innerHTML = qualitySummary();
+    dialog.showModal();
+  });
+  dialog.addEventListener('click', event => {
+    const button = event.target.closest('button');
+    if (event.target === dialog || button?.hasAttribute('data-dismiss')) dialog.close();
+    if (button?.dataset.review && typeof openReviewPath === 'function') {
+      dialog.close();
+      openReviewPath(button.dataset.review);
+    }
+  });
 
   function resolveActivePath() {
     if (typeof MODEL !== 'object' || !MODEL || !Array.isArray(MODEL.paths)) return null;
@@ -62,9 +132,6 @@
     if (!stage) return;
     const panel = stage.querySelector('.detail-panel');
     if (!panel) return;
-    if (!stage.querySelector('.ar-src-banner')) {
-      panel.insertAdjacentHTML('afterbegin', buildBannerHtml());
-    }
     const activePath = resolveActivePath();
     if (activePath && activePath.source_reference && activePath.source_reference.frame_rel && !panel.querySelector('.ar-entrance-src-ref')) {
       const headings = Array.from(panel.querySelectorAll('.section-heading'));

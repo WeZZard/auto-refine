@@ -86,8 +86,10 @@
         <div class="map-toolbar">
           <div class="map-toolbar-left">
             <span class="section-heading" style="margin:0;">Exploration Map</span>
-            <span class="map-mobile-meta" id="map-mobile-meta"></span>
-            <select id="map-path-select" aria-label="Highlight exploration path"></select>
+            <div class="map-search">
+              <input type="search" id="map-search" placeholder="Find a scene or path" aria-label="Find a scene or path" autocomplete="off" aria-controls="map-results" />
+              <div id="map-results" class="hidden" aria-label="Map matches"></div>
+            </div>
           </div>
           <div class="map-mobile-actions">
             <button id="map-mobile-legend-btn" class="btn icon-btn" type="button" aria-label="Toggle map legend and gesture guide" title="Map legend">
@@ -107,35 +109,19 @@
           </div>
         </div>
         <div class="map-viewport" id="map-viewport">
-          <div class="map-stage-transform" id="map-stage-transform">
-            <svg id="exploration-svg" width="900" height="300" aria-label="Visual Exploration Map"></svg>
-          </div>
+          <svg id="exploration-svg" width="100%" height="100%" aria-label="Visual Exploration Map">
+            <g id="map-stage-transform"></g>
+          </svg>
           <div id="map-mobile-legend-popover" class="map-mobile-legend-popover hidden" aria-label="Mobile map legend and gestures">
             <div class="micro-label">Edge Legend</div>
             <span class="map-legend-item"><span class="map-legend-swatch solid"></span>Transition</span>
             <span class="map-legend-item"><span class="map-legend-swatch ret"></span>Return / Loop</span>
             <div class="map-mobile-legend-gestures">
-              <span>Tap node to inspect &middot; Double-tap to focus</span>
-              <span>Double-tap canvas to zoom &middot; Hold &amp; drag on 2nd tap</span>
+              <span>Tap a scene or arrow to inspect it.</span>
+              <span>Drag to pan. Pinch or double-tap the canvas to zoom.</span>
             </div>
           </div>
-          <div id="map-node-sheet" class="map-node-sheet sheet-hidden" aria-label="Selected Screen Inspector">
-            <div class="map-sheet-head">
-              <div class="map-sheet-head-main">
-                <div class="micro-label" id="map-sheet-kicker">Screen</div>
-                <h4 class="map-sheet-title" id="map-sheet-title"></h4>
-                <div class="meta-row" id="map-sheet-meta" style="margin-top:3px;font-size:12px;"></div>
-              </div>
-              <button id="map-sheet-close" class="btn icon-btn map-sheet-close" type="button" aria-label="Dismiss screen card">&times;</button>
-            </div>
-            <div class="map-sheet-route" id="map-sheet-path-title"></div>
-            <div class="map-sheet-actions">
-              <button id="map-sheet-focus" class="btn" type="button">Focus</button>
-              <button id="map-sheet-cycle" class="btn" type="button">Next Path</button>
-              <button id="map-sheet-open" class="btn btn-ink" type="button">Open Path &rarr;</button>
-            </div>
-          </div>
-          <div class="map-hint-float">Drag to pan &middot; Scroll or +/&minus; to zoom &middot; Click node to cycle paths</div>
+          <div class="map-hint-float">Scroll or drag to pan &middot; Shift + scroll to zoom &middot; Click a scene or arrow to inspect</div>
           <div class="map-legend-float" aria-label="Exploration map edge legend">
             <span class="map-legend-item"><span class="map-legend-swatch solid"></span>Transition</span>
             <span class="map-legend-item"><span class="map-legend-swatch ret"></span>Return / Loop</span>
@@ -145,16 +131,24 @@
     </main>
 
     <aside class="steps-drawer" id="steps-drawer" aria-label="Exploration Steps">
+      <div id="map-inspector" hidden>
+        <div id="inspector-grip" aria-hidden="true"></div>
+        <button id="inspector-dismiss" class="btn icon-btn" type="button" aria-label="Dismiss inspector">&times;</button>
+        <div id="inspector-summary" aria-live="polite"></div>
+      </div>
       <div class="steps-head">
         <div>
           <div class="micro-label">Navigation Flow</div>
           <h3 style="margin-top:2px;">Exploration Steps</h3>
           <div class="steps-head-meta" id="steps-panel-subtitle"></div>
         </div>
-        <button id="steps-close-btn" class="btn icon-btn" type="button" aria-label="Toggle exploration steps panel" title="Hide or dock Exploration Steps">&times;</button>
+        <button id="steps-close-btn" class="btn icon-btn" type="button" aria-label="Close exploration steps" title="Close Exploration Steps">&times;</button>
       </div>
       <div class="steps-scroll steps-drawer-list" id="steps-panel-body"></div>
     </aside>
+    <button id="right-panel-toggle" class="btn icon-btn" type="button" aria-controls="steps-drawer" aria-label="Toggle right panel">
+      <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="1.7" aria-hidden="true"><path d="M10 3 5 8l5 5"/></svg>
+    </button>
   </div>
 
   <nav class="mobile-dock" id="mobile-dock" aria-label="Mobile Quick Navigation">

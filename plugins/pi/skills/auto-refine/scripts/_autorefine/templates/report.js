@@ -25,7 +25,7 @@
     }
 
     const g = new dagre.graphlib.Graph({ multigraph: false, compound: false });
-    g.setGraph({ rankdir: 'LR', nodesep: 26, ranksep: 84, marginx: pad, marginy: pad });
+    g.setGraph({ rankdir: 'LR', nodesep: 48, ranksep: 112, marginx: pad, marginy: pad });
     g.setDefaultEdgeLabel(() => ({}));
 
     const nodeMeta = new Map();
@@ -73,234 +73,82 @@
       maxBottom = Math.max(maxBottom, y + meta.h);
     });
 
-    function segIntersectsBox(p1, p2, box, padPx) {
-      const x1 = p1[0], y1 = p1[1], x2 = p2[0], y2 = p2[1];
-      const rx1 = box.x - padPx, ry1 = box.y - padPx;
-      const rx2 = box.x + box.w + padPx, ry2 = box.y + box.h + padPx;
-      let t0 = 0, t1 = 1;
-      const dx = x2 - x1, dy = y2 - y1;
-      const checks = [[-dx, x1 - rx1], [dx, rx2 - x1], [-dy, y1 - ry1], [dy, ry2 - y1]];
-      for (let c = 0; c < checks.length; c++) {
-        const p = checks[c][0], q = checks[c][1];
-        if (Math.abs(p) < 1e-9) {
-          if (q < 0) return false;
-        } else {
-          const r = q / p;
-          if (p < 0) {
-            if (r > t1) return false;
-            if (r > t0) t0 = r;
-          } else {
-            if (r < t0) return false;
-            if (r < t1) t1 = r;
-          }
-        }
-      }
-      return t0 <= t1;
-    }
-
-    function countRouteHits(pts, fromId, toId, padPx) {
-      let hits = 0;
-      for (let i = 0; i < pts.length - 1; i++) {
-        for (let j = 0; j < nodesOut.length; j++) {
-          const nd = nodesOut[j];
-          if (nd.screen_id === fromId || nd.screen_id === toId) continue;
-          if (segIntersectsBox(pts[i], pts[i + 1], nd, padPx)) hits++;
-        }
-      }
-      return hits;
-    }
-
-    function routeLength(pts) {
-      let total = 0;
-      for (let i = 0; i < pts.length - 1; i++) {
-        total += Math.hypot(pts[i + 1][0] - pts[i][0], pts[i + 1][1] - pts[i][1]);
-      }
-      return total;
-    }
-
-    function dedupPoints(pts) {
-      const out = [];
-      for (let i = 0; i < pts.length; i++) {
-        const pt = [Math.round(pts[i][0] * 10) / 10, Math.round(pts[i][1] * 10) / 10];
-        if (out.length === 0 || Math.abs(out[out.length - 1][0] - pt[0]) > 0.2 || Math.abs(out[out.length - 1][1] - pt[1]) > 0.2) {
-          out.push(pt);
-        }
-      }
-      return out;
-    }
-
-    const edgePairSet = new Set(regularEdges.map(e => `${String(e.from || '')}->${String(e.to || '')}`));
-    const assignedRoutes = [];
-
-    function pointsMatchOrReverse(ptsA, ptsB) {
-      if (!Array.isArray(ptsA) || !Array.isArray(ptsB) || ptsA.length !== ptsB.length) return false;
-      let same = true, rev = true;
-      for (let i = 0; i < ptsA.length; i++) {
-        if (Math.hypot(ptsA[i][0] - ptsB[i][0], ptsA[i][1] - ptsB[i][1]) > 2.0) same = false;
-        const j = ptsB.length - 1 - i;
-        if (Math.hypot(ptsA[i][0] - ptsB[j][0], ptsA[i][1] - ptsB[j][1]) > 2.0) rev = false;
-      }
-      return same || rev;
-    }
-
-    function segOverlapPenalty(pts, existingRoutes, fromId, toId) {
-      let penalty = 0;
-      for (let r = 0; r < existingRoutes.length; r++) {
-        const other = existingRoutes[r];
-        if (pointsMatchOrReverse(pts, other.points)) {
-          penalty += 1000;
-          continue;
-        }
-        const isRecip = (other.from === toId && other.to === fromId);
-        for (let i = 0; i < pts.length - 1; i++) {
-          const a1 = pts[i], a2 = pts[i + 1];
-          for (let j = 0; j < other.points.length - 1; j++) {
-            const b1 = other.points[j], b2 = other.points[j + 1];
-            // Penalize collinear overlapping horizontal or vertical segments.
-            if (Math.abs(a1[1] - a2[1]) < 1.5 && Math.abs(b1[1] - b2[1]) < 1.5 && Math.abs(a1[1] - b1[1]) < 4.0) {
-              const lo = Math.max(Math.min(a1[0], a2[0]), Math.min(b1[0], b2[0]));
-              const hi = Math.min(Math.max(a1[0], a2[0]), Math.max(b1[0], b2[0]));
-              if (hi - lo > 6.0) penalty += isRecip ? 200 : 25;
-            }
-            if (Math.abs(a1[0] - a2[0]) < 1.5 && Math.abs(b1[0] - b2[0]) < 1.5 && Math.abs(a1[0] - b1[0]) < 4.0) {
-              const lo = Math.max(Math.min(a1[1], a2[1]), Math.min(b1[1], b2[1]));
-              const hi = Math.min(Math.max(a1[1], a2[1]), Math.max(b1[1], b2[1]));
-              if (hi - lo > 6.0) penalty += isRecip ? 200 : 25;
-            }
-          }
-        }
-      }
-      return penalty;
-    }
-
-    function routeClearOfNodes(rawPts, uNode, vNode) {
-      const uId = uNode.screen_id, vId = vNode.screen_id;
-      const isReciprocal = edgePairSet.has(`${vId}->${uId}`);
-      const rawHits = countRouteHits(rawPts, uId, vId, 3);
-      const rawOverlap = segOverlapPenalty(rawPts, assignedRoutes, uId, vId);
-      if (rawHits === 0 && rawOverlap < 200) return rawPts;
-
-      const forward = (vNode.x + vNode.w / 2) >= (uNode.x + uNode.w / 2);
-      const laneOffset = isReciprocal ? (forward ? -8 : 8) : 0;
-      const startPt = forward
-        ? [Math.round((uNode.x + uNode.w) * 10) / 10, Math.round((uNode.y + uNode.h / 2 + laneOffset) * 10) / 10]
-        : [Math.round(uNode.x * 10) / 10, Math.round((uNode.y + uNode.h / 2 + laneOffset) * 10) / 10];
-      const endPt = forward
-        ? [Math.round(vNode.x * 10) / 10, Math.round((vNode.y + vNode.h / 2 + laneOffset) * 10) / 10]
-        : [Math.round((vNode.x + vNode.w) * 10) / 10, Math.round((vNode.y + vNode.h / 2 + laneOffset) * 10) / 10];
-
-      const xShift = isReciprocal ? (forward ? -6 : 6) : 0;
-      const xStartCandidates = forward
-        ? [uNode.x + uNode.w + 22 + xShift, uNode.x + uNode.w + 36 + xShift, uNode.x + uNode.w + 14]
-        : [uNode.x - 22 + xShift, uNode.x - 36 + xShift, uNode.x - 14];
-      const xEndCandidates = forward
-        ? [vNode.x - 22 + xShift, vNode.x - 36 + xShift, vNode.x - 14]
-        : [vNode.x + vNode.w + 22 + xShift, vNode.x + vNode.w + 36 + xShift, vNode.x + vNode.w + 14];
-
-      const isXClear = (xVal) => {
-        for (let j = 0; j < nodesOut.length; j++) {
-          const nd = nodesOut[j];
-          if (nd.screen_id === uId || nd.screen_id === vId) continue;
-          if (xVal >= nd.x - 6 && xVal <= nd.x + nd.w + 6) return false;
-        }
-        return true;
-      };
-      const gx1 = xStartCandidates.find(isXClear) ?? xStartCandidates[0];
-      const gx2 = xEndCandidates.find(isXClear) ?? xEndCandidates[0];
-
-      const minSpanX = Math.min(gx1, gx2) - 6;
-      const maxSpanX = Math.max(gx1, gx2) + 6;
-      const spanNodes = nodesOut
-        .filter(nd => nd.screen_id !== uId && nd.screen_id !== vId && (nd.x + nd.w) >= minSpanX && nd.x <= maxSpanX)
-        .sort((a, b) => a.y - b.y);
-
-      const candidateYs = [];
-      let globalMinY = Infinity;
-      let globalMaxY = -Infinity;
-      nodesOut.forEach(nd => {
-        globalMinY = Math.min(globalMinY, nd.y);
-        globalMaxY = Math.max(globalMaxY, nd.y + nd.h);
-      });
-      if (spanNodes.length > 0) {
-        candidateYs.push(spanNodes[0].y - 18, spanNodes[0].y - 30);
-        candidateYs.push(spanNodes[spanNodes.length - 1].y + spanNodes[spanNodes.length - 1].h + 18);
-        candidateYs.push(spanNodes[spanNodes.length - 1].y + spanNodes[spanNodes.length - 1].h + 30);
-        for (let i = 0; i < spanNodes.length - 1; i++) {
-          const topBottom = spanNodes[i].y + spanNodes[i].h;
-          const nextTop = spanNodes[i + 1].y;
-          if (nextTop - topBottom >= 14) {
-            const mid = (topBottom + nextTop) / 2;
-            candidateYs.push(mid);
-            if (nextTop - topBottom >= 24) {
-              candidateYs.push(mid - 6, mid + 6);
-            }
-          }
-        }
-      }
-      candidateYs.push(globalMinY - 24, globalMinY - 38, globalMaxY + 24, globalMaxY + 38);
-
-      let bestPts = rawPts;
-      let bestCost = rawHits * 100000 + rawOverlap * 500 + routeLength(rawPts);
-      for (let k = 0; k < candidateYs.length; k++) {
-        const yLane = candidateYs[k];
-        const cand = dedupPoints([startPt, [gx1, startPt[1]], [gx1, yLane], [gx2, yLane], [gx2, endPt[1]], endPt]);
-        const hits = countRouteHits(cand, uId, vId, 3);
-        const overlap = segOverlapPenalty(cand, assignedRoutes, uId, vId);
-        const cost = hits * 100000 + overlap * 500 + routeLength(cand);
-        if (cost < bestCost) {
-          bestPts = cand;
-          bestCost = cost;
-        }
-      }
-      return bestPts;
-    }
-
-    const edgesOut = [];
-    regularEdges.forEach(e => {
-      const u = String(e.from || '');
-      const v = String(e.to || '');
-      const uNode = positioned.get(u);
-      const vNode = positioned.get(v);
-      const edgeLayout = g.edge(u, v);
-      if (!uNode || !vNode || !edgeLayout || !Array.isArray(edgeLayout.points)) return;
-      const rawPoints = edgeLayout.points.map(pt => [
-        Math.round(pt.x * 10) / 10,
-        Math.round(pt.y * 10) / 10,
-      ]);
-      const points = routeClearOfNodes(rawPoints, uNode, vNode);
-      assignedRoutes.push({ from: u, to: v, points });
-      const reversed = (vNode.x + vNode.w / 2) <= (uNode.x + uNode.w / 2);
-      edgesOut.push({
-        from: u,
-        to: v,
-        edge_kind: String(e.edge_kind || 'transition'),
-        path_ids: Array.isArray(e.path_ids) ? e.path_ids : [],
-        action: String(e.action || 'navigate'),
-        reversed,
-        points,
-      });
+    // Route from left to right, then reverse the control points for return
+    // arrows. Sort the ports on each side by the height of the other screen.
+    const routes = regularEdges.map(edge => {
+      const a = positioned.get(edge.from);
+      const b = positioned.get(edge.to);
+      const reversed = a.x > b.x;
+      return { edge, reversed, left: reversed ? b : a, right: reversed ? a : b };
     });
-
-    selfLoopEdges.forEach(e => {
-      const u = String(e.from || '');
-      const uNode = positioned.get(u);
-      if (!uNode) return;
-      const yTop = Math.round(Math.max(12, uNode.y - 26) * 10) / 10;
-      edgesOut.push({
-        from: u,
-        to: u,
-        edge_kind: 'self_loop',
-        path_ids: Array.isArray(e.path_ids) ? e.path_ids : [],
-        action: String(e.action || 'inspect'),
-        reversed: true,
-        points: [
-          [Math.round((uNode.x + uNode.w * 0.72) * 10) / 10, Math.round(uNode.y * 10) / 10],
-          [Math.round((uNode.x + uNode.w * 0.85) * 10) / 10, yTop],
-          [Math.round((uNode.x + uNode.w * 0.28) * 10) / 10, yTop],
-          [Math.round((uNode.x + uNode.w * 0.28) * 10) / 10, Math.round(uNode.y * 10) / 10],
-        ],
+    const ports = new Map();
+    for (const route of routes) {
+      for (const side of ['left', 'right']) {
+        const node = route[side];
+        const key = side + node.screen_id;
+        if (!ports.has(key)) ports.set(key, []);
+        ports.get(key).push({ route, side, node, other: side === 'left' ? route.right : route.left });
+      }
+    }
+    for (const group of ports.values()) {
+      group.sort((a, b) => a.other.y - b.other.y || a.route.reversed - b.route.reversed);
+      group.forEach(({ route, side, node }, i) => {
+        const spacing = Math.min(19, (node.h - 16) / Math.max(1, group.length - 1));
+        route[side + 'Y'] = node.y + node.h / 2 + (i - (group.length - 1) / 2) * spacing;
       });
+    }
+
+    const loops = new Set(selfLoopEdges.map(edge => edge.from));
+    const lanes = [];
+    function curve(left, right, y1, y2, bend) {
+      const start = left.x + left.w;
+      const end = right.x;
+      const gap = end - start;
+      // Adjacent screens always have a clear gap. No trip around the graph
+      // is necessary, even if the reverse transition uses the same gap.
+      const obstacles = nodesOut.filter(n => n.x < end && n.x + n.w > start);
+      if (!obstacles.length) {
+        const dy = y2 - y1;
+        const arc = Math.abs(dy) < 24 ? bend * 10 : 0;
+        // Fan the longer curves closer to the busier end. Giving every
+        // pair the same offset makes adjacent pairs nearly overlap.
+        const fan = Math.sign(ports.get('left' + left.screen_id).length - ports.get('right' + right.screen_id).length);
+        const bias = fan * Math.min(0.18, Math.abs(dy) / gap * 0.1) + Math.sign(dy) * bend * 0.035;
+        return [[start, y1], [start + gap * (0.46 - bias), y1 + arc],
+          [end - gap * (0.46 + bias), y2 + arc], [end, y2]];
+      }
+
+      // For a skipped rank, cross the intermediate columns in the nearest
+      // clear horizontal band. Include space for the loops above their nodes.
+      const bands = obstacles.map(n => [n.y - (loops.has(n.screen_id) ? 40 : 13), n.y + n.h + 13]);
+      // Stay level at the far end when possible, leaving the center of
+      // the adjacent gap clear for short transitions and their click targets.
+      const choices = [y2, y1, ...bands.flat()];
+      const cost = y => Math.abs(y - y2) + lanes.reduce((sum, lane) =>
+        sum + (lane.start < end && lane.end > start && Math.abs(lane.y - y) < 9 ? 50 : 0), 0);
+      const free = choices.filter(y => !bands.some(([a, b]) => y > a && y < b));
+      const lane = free.reduce((best, y) => cost(y) < cost(best) ? y : best);
+      lanes.push({ start, end, y: lane });
+      const x1 = Math.min(...obstacles.map(n => n.x)) - 6;
+      const x2 = Math.max(...obstacles.map(n => n.x + n.w)) + 6;
+      const a = (start + x1) / 2, b = (end + x2) / 2;
+      return [[start, y1], [a, y1], [a, lane], [x1, lane],
+        [x1, lane], [x2, lane], [x2, lane], [b, lane], [b, y2], [end, y2]];
+    }
+
+    const pairs = new Set(regularEdges.map(e => JSON.stringify([e.from, e.to])));
+    const edgesOut = routes.map(({ edge, reversed, left, right, leftY, rightY }) => {
+      const paired = pairs.has(JSON.stringify([edge.to, edge.from]));
+      const points = curve(left, right, leftY, rightY, paired ? (reversed ? 1 : -1) : 0);
+      return { ...edge, reversed, points: reversed ? points.reverse() : points };
     });
+    for (const edge of selfLoopEdges) {
+      const { x, y, w } = positioned.get(edge.from);
+      edgesOut.push({ ...edge, edge_kind: 'self_loop', reversed: true, points: [
+        [x + w * 0.7, y], [x + w * 0.81, y - 36],
+        [x + w * 0.19, y - 36], [x + w * 0.3, y],
+      ] });
+    }
 
     // Shift layout if any rerouted edge extended above or left of canvas padding.
     let minEdgeX = pad, minEdgeY = pad;
@@ -390,6 +238,8 @@
     roundFilter: _effectiveRoundFilter,
     selectedRoundId: _initRoundId,
     mapMode: isDesktop() ? 'pip' : 'hidden',
+    lastMapMode: null,
+    reviewScrollTop: 0,
     selectedPathId: (_initRoundObj && _initRoundObj.primary_path_id)
       ? _initRoundObj.primary_path_id
       : ((MODEL.paths && MODEL.paths.length > 0) ? MODEL.paths[0].path_id : null),
@@ -398,10 +248,9 @@
     annStates: {},
     drawerOpen: false,
     stepsDrawerOpen: false,
-    stepsOverlay: false,
-    stepsDockPref: 'auto',
-    mapSelectedScreenId: null,
-    mapFocusedScreenId: null,
+    desktopPanelOpen: null,
+    inspection: null,
+    mapAtFit: true,
     mapFitScale: 1,
     mapTransform: { scale: 1, tx: 24, ty: 24 }
   };
@@ -785,7 +634,7 @@
   function syncOverlayScrollLock() {
     const infoVisible = Boolean(infoModal && !infoModal.classList.contains('hidden'));
     const mobileSheetOpen = isMobileLayout() && (state.drawerOpen || state.stepsDrawerOpen || infoVisible);
-    const desktopOverlayOpen = !isMobileLayout() && ((state.stepsOverlay && state.stepsDrawerOpen) || infoVisible);
+    const desktopOverlayOpen = isDesktop() && infoVisible;
     const appShell = document.querySelector('.app-shell');
     if (appShell) appShell.classList.toggle('overlay-pane-lock', desktopOverlayOpen);
     const wasLocked = document.body.classList.contains('drawer-scroll-lock');
@@ -817,7 +666,7 @@
       }, { passive: true });
       drawerEl.addEventListener('touchmove', (e) => {
         if (!drawerEl.classList.contains('open')) return;
-        if (!isMobileLayout() && !state.stepsOverlay) return;
+        if (isDesktop()) return;
         const scroller = e.target && e.target.closest ? e.target.closest(scrollerSelector) : null;
         if (!scroller || scroller.scrollHeight <= scroller.clientHeight + 1) {
           e.preventDefault();
@@ -832,7 +681,7 @@
       }, { passive: false });
       drawerEl.addEventListener('wheel', (e) => {
         if (!drawerEl.classList.contains('open')) return;
-        if (!isMobileLayout() && !state.stepsOverlay) return;
+        if (isDesktop()) return;
         const scroller = e.target && e.target.closest ? e.target.closest(scrollerSelector) : null;
         if (!scroller || scroller.scrollHeight <= scroller.clientHeight + 1) {
           e.preventDefault();
@@ -848,7 +697,7 @@
   }
 
   function syncBackdrop() {
-    const anyOpen = state.drawerOpen || (state.stepsDrawerOpen && (state.stepsOverlay || isMobileLayout()));
+    const anyOpen = state.drawerOpen || state.stepsDrawerOpen;
     document.getElementById('drawer-backdrop').classList.toggle('hidden', !anyOpen);
     syncOverlayScrollLock();
   }
@@ -882,80 +731,38 @@
       syncBackdrop();
     }
   }
-  function updateStepsControlsUi(ctx = null) {
-    const topBtn = document.getElementById('top-steps-btn');
-    const closeBtn = document.getElementById('steps-close-btn');
-    if (topBtn) {
-      const p = (ctx || activeStepsContext()).path;
-      const cnt = (p && p.steps) ? p.steps.length : 0;
-      if (state.stepsOverlay) topBtn.textContent = cnt > 0 ? `Steps (${cnt})` : 'Steps';
-      else topBtn.textContent = 'Hide Steps';
-    }
-    if (closeBtn) {
-      closeBtn.innerHTML = state.stepsOverlay ? '&times;' : '&rsaquo;';
-      closeBtn.title = state.stepsOverlay ? 'Close Exploration Steps' : 'Collapse Exploration Steps panel';
-    }
-  }
+  const rightPanel = document.getElementById('steps-drawer');
+  const panelToggle = document.getElementById('right-panel-toggle');
   function syncResponsiveStepsLayout() {
-    const appShell = document.querySelector('.app-shell');
-    if (!appShell) return;
-    if (isMobileLayout()) {
-      state.stepsOverlay = true;
-      appShell.classList.add('steps-overlay-mode');
-      updateStepsControlsUi();
-      syncBackdrop();
-      return;
-    }
-    let shouldOverlay = false;
-    if (state.stepsDockPref === 'collapsed') shouldOverlay = true;
-    else if (state.stepsDockPref === 'docked') shouldOverlay = window.innerWidth < 1020;
-    else shouldOverlay = window.innerWidth < 1280;
-
-    state.stepsOverlay = shouldOverlay;
-    appShell.classList.toggle('steps-overlay-mode', shouldOverlay);
-    if (!shouldOverlay && state.stepsDrawerOpen) {
-      state.stepsDrawerOpen = false;
-      document.getElementById('steps-drawer').classList.remove('open');
-    }
-    updateStepsControlsUi();
+    const desktop = isDesktop();
+    const docked = desktop && (state.desktopPanelOpen ?? window.innerWidth >= 1280);
+    document.querySelector('.app-shell').classList.toggle('panel-collapsed', !docked);
+    if (desktop && state.stepsDrawerOpen) closeStepsDrawer();
+    panelToggle.setAttribute('aria-expanded', String(docked));
+    panelToggle.title = docked ? 'Hide right panel' : 'Show right panel';
+    panelToggle.setAttribute('aria-label', panelToggle.title);
     syncBackdrop();
   }
-  function toggleDesktopSteps() {
-    if (state.stepsOverlay) {
-      if (!isMobileLayout() && window.innerWidth >= 1280 && state.stepsDockPref === 'collapsed') {
-        state.stepsDockPref = 'auto';
-        closeStepsDrawer();
-        syncResponsiveStepsLayout();
-        return;
-      }
-      if (state.stepsDrawerOpen) closeStepsDrawer();
-      else openStepsDrawer();
-      return;
-    }
-    state.stepsDockPref = 'collapsed';
+  panelToggle.addEventListener('click', () => {
+    state.desktopPanelOpen = panelToggle.getAttribute('aria-expanded') !== 'true';
     syncResponsiveStepsLayout();
-  }
+  });
   document.getElementById('drawer-backdrop').addEventListener('click', () => {
     closeDrawer();
     closeStepsDrawer();
   });
   document.getElementById('sheet-close-btn').addEventListener('click', () => closeDrawer());
-  document.getElementById('steps-close-btn').addEventListener('click', () => {
-    if (state.stepsOverlay) {
-      closeStepsDrawer();
-    } else {
-      state.stepsDockPref = 'collapsed';
-      syncResponsiveStepsLayout();
-    }
-  });
+  document.getElementById('steps-close-btn').addEventListener('click', closeStepsDrawer);
 
   document.addEventListener('keydown', (e) => {
+    if (document.querySelector('dialog[open]')) return;
     if (e.key === 'Escape') {
       if (!lightbox.classList.contains('hidden')) closeZoom();
       else if (!infoModal.classList.contains('hidden')) closeInfoModal();
       else if (state.stepsDrawerOpen) closeStepsDrawer();
       else if (state.drawerOpen) closeDrawer();
-      else if (state.mapMode === 'fullscreen') setMapMode(isDesktop() ? 'pip' : 'hidden');
+      else if (state.mapMode !== 'hidden' && state.inspection) inspectMap(null);
+      else if (state.mapMode === 'fullscreen') setMapMode('hidden');
       return;
     }
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
@@ -964,7 +771,7 @@
       if (tgt && tgt.closest && tgt.closest('input, textarea, select, video, [contenteditable="true"]')) return;
       if (!lightbox.classList.contains('hidden')) return;
       if (!infoModal.classList.contains('hidden')) return;
-      if (!isDesktop() && state.mapMode === 'fullscreen') return;
+      if (state.mapMode === 'fullscreen' || tgt.closest?.('#map-view, #map-inspector')) return;
       e.preventDefault();
       stepNavigation(e.key === 'ArrowDown' ? 1 : -1);
     }
@@ -987,14 +794,16 @@
     syncAllWipeStages();
     if (isDesktop() && state.drawerOpen) closeDrawer();
     if (!isDesktop() && state.mapMode === 'pip') setMapMode('hidden');
-    else if (state.mapMode !== 'hidden') fitMapToViewport();
+    else if (state.mapMode !== 'hidden') {
+      document.getElementById('review-view').classList.toggle('hidden', isDesktop() && state.mapMode === 'fullscreen');
+      renderMapInspector();
+    }
     document.body.classList.toggle('map-fullscreen-open', !isDesktop() && state.mapMode === 'fullscreen');
     if (!lightbox.classList.contains('hidden')) fitLightboxImage();
   });
   window.addEventListener('orientationchange', () => {
     syncResponsiveStepsLayout();
     syncAllWipeStages();
-    if (state.mapMode !== 'hidden') setTimeout(fitMapToViewport, 120);
     if (!lightbox.classList.contains('hidden')) setTimeout(fitLightboxImage, 120);
   });
 
@@ -1070,36 +879,11 @@
     });
   }
 
-  function buildEdgeSvgPath(points, reversed, edgeKind) {
+  function buildEdgeSvgPath(points) {
     if (!points || points.length < 2) return '';
-    if (edgeKind === 'self_loop' && points.length === 4) {
-      const [p0, c1, c2, p3] = points;
-      return `M ${p0[0]} ${p0[1]} C ${c1[0]} ${c1[1]}, ${c2[0]} ${c2[1]}, ${p3[0]} ${p3[1]}`;
-    }
-    if (points.length === 2) {
-      return `M ${points[0][0]} ${points[0][1]} L ${points[1][0]} ${points[1][1]}`;
-    }
-    let d = `M ${points[0][0]} ${points[0][1]}`;
-    for (let i = 1; i < points.length - 1; i++) {
-      const prev = points[i - 1];
-      const curr = points[i];
-      const next = points[i + 1];
-      const len1 = Math.hypot(curr[0] - prev[0], curr[1] - prev[1]);
-      const len2 = Math.hypot(next[0] - curr[0], next[1] - curr[1]);
-      const r = Math.min(8, len1 * 0.4, len2 * 0.4);
-      if (r < 0.5) {
-        d += ` L ${curr[0]} ${curr[1]}`;
-      } else {
-        const bx = Math.round((curr[0] - ((curr[0] - prev[0]) / len1) * r) * 10) / 10;
-        const by = Math.round((curr[1] - ((curr[1] - prev[1]) / len1) * r) * 10) / 10;
-        const ax = Math.round((curr[0] + ((next[0] - curr[0]) / len2) * r) * 10) / 10;
-        const ay = Math.round((curr[1] + ((next[1] - curr[1]) / len2) * r) * 10) / 10;
-        d += ` L ${bx} ${by} Q ${curr[0]} ${curr[1]}, ${ax} ${ay}`;
-      }
-    }
-    const last = points[points.length - 1];
-    d += ` L ${last[0]} ${last[1]}`;
-    return d;
+    const [start, ...rest] = points;
+    const command = rest.length % 3 === 0 ? 'C' : 'L';
+    return 'M ' + start.join(' ') + ' ' + command + ' ' + rest.map(p => p.join(' ')).join(' ');
   }
 
   function stopMapAnimations() {
@@ -1109,13 +893,14 @@
     }
   }
 
+  function clampMapScale(scale) {
+    return Math.min(3, Math.max(Math.min(0.18, state.mapFitScale * 0.75), scale));
+  }
+
   function clampMapTransform(scale, tx, ty) {
-    const vp = document.getElementById('map-viewport');
-    const layout = MODEL.graph_layout || { width: 640, height: 280 };
-    const vw = (vp && vp.clientWidth) ? vp.clientWidth : 640;
-    const vh = (vp && vp.clientHeight) ? vp.clientHeight : 320;
-    const minScale = Math.min(0.18, (state.mapFitScale || 0.25) * 0.75);
-    const s = Math.min(3.0, Math.max(minScale, scale));
+    const vw = mapViewport.clientWidth;
+    const vh = visibleMapHeight();
+    const s = clampMapScale(scale);
     const gw = (layout.width || 640) * s;
     const gh = (layout.height || 280) * s;
     const marginX = Math.min(vw * 0.48, 180);
@@ -1132,15 +917,11 @@
   }
 
   function applyMapTransform() {
-    const el = document.getElementById('map-stage-transform');
-    const vp = document.getElementById('map-viewport');
     const { scale, tx, ty } = state.mapTransform;
-    if (el) {
-      el.style.transform = `translate3d(${tx}px, ${ty}px, 0) scale(${scale})`;
-    }
-    if (vp) {
-      vp.style.backgroundPosition = `${Math.round(tx)}px ${Math.round(ty)}px`;
-    }
+    mapSvg.setAttribute('transform', `translate(${tx} ${ty}) scale(${scale})`);
+    mapSvg.style.setProperty('--map-hit', `${(isDesktop() ? 16 : 26) / scale}px`);
+    mapSvg.style.setProperty('--map-stroke', `${Math.max(1.4, 0.85 / scale)}px`);
+    mapViewport.style.backgroundPosition = `${Math.round(tx)}px ${Math.round(ty)}px`;
     const pctText = Math.round(scale * 100) + '%';
     const fitBtn = document.getElementById('map-zoom-fit');
     const dockScaleBtn = document.getElementById('dock-scale-fit');
@@ -1172,19 +953,14 @@
   }
 
   function computeMapFitTransform() {
-    const vp = document.getElementById('map-viewport');
-    const layout = MODEL.graph_layout;
-    if (!vp || !layout || !vp.clientWidth || !vp.clientHeight) return null;
+    const vp = mapViewport;
+    if (!vp.clientWidth || !vp.clientHeight) return null;
     const gw = layout.width || 600;
     const gh = layout.height || 300;
     const pad = state.mapMode === 'pip' ? 16 : 28;
-    const sheetEl = document.getElementById('map-node-sheet');
-    const bottomReserve = (!isDesktop() && sheetEl && !sheetEl.classList.contains('sheet-hidden'))
-      ? ((sheetEl.offsetHeight || 168) + 20)
-      : 0;
-    const availW = Math.max(100, vp.clientWidth - pad);
-    const availH = Math.max(100, vp.clientHeight - pad - bottomReserve);
-    const scale = Math.min(1.18, Math.max(0.18, Math.min(availW / gw, availH / gh)));
+    const availW = Math.max(64, vp.clientWidth - pad);
+    const availH = Math.max(64, visibleMapHeight() - pad);
+    const scale = Math.min(1.18, availW / gw, availH / gh);
     state.mapFitScale = scale;
     const tx = (vp.clientWidth - gw * scale) / 2;
     const ty = (availH + pad - gh * scale) / 2;
@@ -1194,7 +970,7 @@
   function fitMapToViewport(opts = {}) {
     const target = computeMapFitTransform();
     if (!target) return;
-    state.mapFocusedScreenId = null;
+    state.mapAtFit = true;
     if (opts && opts.animated) {
       animateMapTransformTo(target, 250);
     } else {
@@ -1202,18 +978,16 @@
       state.mapTransform = target;
       applyMapTransform();
     }
-    renderMapNodeSheet();
   }
 
   function zoomMapBy(factor, anchorX, anchorY) {
-    const vp = document.getElementById('map-viewport');
-    if (!vp) return;
+    const vp = mapViewport;
     stopMapAnimations();
-    state.mapFocusedScreenId = null;
+    state.mapAtFit = false;
     const cx = typeof anchorX === 'number' ? anchorX : vp.clientWidth / 2;
-    const cy = typeof anchorY === 'number' ? anchorY : vp.clientHeight / 2;
+    const cy = typeof anchorY === 'number' ? anchorY : visibleMapHeight() / 2;
     const oldScale = state.mapTransform.scale;
-    const nextScale = Math.min(3.0, Math.max(0.18, oldScale * factor));
+    const nextScale = clampMapScale(oldScale * factor);
     const ratio = nextScale / oldScale;
     state.mapTransform = clampMapTransform(
       nextScale,
@@ -1221,405 +995,411 @@
       cy - (cy - state.mapTransform.ty) * ratio
     );
     applyMapTransform();
-    renderMapNodeSheet();
   }
 
-  function getRankedPathsForScreen(sid) {
-    const layout = MODEL.graph_layout || { nodes: [] };
-    const np = (layout.nodes || []).find(item => item.screen_id === sid);
-    if (np && Array.isArray(np.path_ids) && np.path_ids.length > 0) return np.path_ids;
-    return (MODEL.paths || []).filter(p =>
-      p.entry_screen === sid ||
-      p.focus_screen === sid ||
-      (p.steps || []).some(st => st.from_screen === sid || st.to_screen === sid)
-    ).map(p => p.path_id);
+  const mapViewport = document.getElementById('map-viewport');
+  const mapSvg = document.getElementById('map-stage-transform');
+  const inspector = document.getElementById('map-inspector');
+  const summary = document.getElementById('inspector-summary');
+  const layout = MODEL.graph_layout || { nodes: [], edges: [], width: 640, height: 280 };
+  const screens = new Map((MODEL.screens || []).map(s => [s.screen_id, s]));
+  const nodes = new Map(layout.nodes.map(n => [n.screen_id, n]));
+  const titleOf = id => nodes.get(id)?.title || id;
+  const routeOf = edge => `${titleOf(edge.from)} → ${titleOf(edge.to)}`;
+  function mapPathTitle(path, edge) {
+    if (!path) return edge.action;
+    const title = path.title || edge.action;
+    // Variants such as launches in dark and light mode often share a title.
+    if (!edge.path_ids.some(id => id !== path.path_id && pathById[id]?.title === path.title)) return title;
+    const { appearance, dataset_id, reduce_motion } = path.conditions || {};
+    const variant = [appearance, dataset_id, reduce_motion ? 'reduced motion' : ''].filter(Boolean).join(' · ');
+    return title + ' · ' + (variant || path.path_id).replaceAll('_', ' ');
+  }
+  const mapSearch = document.getElementById('map-search');
+  const mapResults = document.getElementById('map-results');
+
+  function visibleMapHeight() {
+    const reserved = isMobileLayout() && !inspector.hidden ? rightPanel.offsetHeight : 0;
+    return Math.max(64, mapViewport.clientHeight - reserved);
   }
 
-  function focusMapNode(sid) {
-    const vp = document.getElementById('map-viewport');
-    const layout = MODEL.graph_layout || { nodes: [] };
-    const np = (layout.nodes || []).find(item => item.screen_id === sid);
-    if (!vp || !np || !vp.clientWidth || !vp.clientHeight) return;
-    const vw = vp.clientWidth;
-    const vh = vp.clientHeight;
-    const sheetEl = document.getElementById('map-node-sheet');
-    const bottomSafe = (!isDesktop() && sheetEl && !sheetEl.classList.contains('sheet-hidden'))
-      ? ((sheetEl.offsetHeight || 168) + 20)
-      : 28;
-    const availH = Math.max(140, vh - bottomSafe - 24);
-    const focusScale = Math.min(1.5, Math.max(1.22, (vw - 72) / (np.w || 196)));
-    const alreadyFocused = state.mapFocusedScreenId === sid && state.mapTransform.scale >= focusScale * 0.85;
-    if (alreadyFocused) {
-      fitMapToViewport({ animated: true });
+  function keepInspectionVisible() {
+    if (state.mapMode === 'hidden' || !mapViewport.clientWidth) return;
+    if (state.mapAtFit) {
+      fitMapToViewport();
       return;
     }
-    state.mapFocusedScreenId = sid;
-    const nodeCx = np.x + np.w / 2;
-    const nodeCy = np.y + np.h / 2;
-    const targetTx = vw / 2 - nodeCx * focusScale;
-    const targetTy = 12 + availH / 2 - nodeCy * focusScale;
-    animateMapTransformTo({ scale: focusScale, tx: targetTx, ty: targetTy }, 260);
-    renderMapNodeSheet();
+    // Reveal just the obscured portion. Preserve the user's zoom and pan
+    // when the object is already visible beside the panel or above the sheet.
+    const picked = mapSvg.querySelector('[aria-pressed="true"]');
+    if (!picked) return;
+    const box = picked.getBoundingClientRect();
+    const rect = mapViewport.getBoundingClientRect();
+    const shift = (lo, hi, size) => {
+      if (hi - lo > size - 24) return lo > size || hi < 0 ? (size - lo - hi) / 2 : 0;
+      return Math.max(0, 12 - lo) + Math.min(0, size - 12 - hi);
+    };
+    const dx = shift(box.left - rect.left, box.right - rect.left, rect.width);
+    const dy = shift(box.top - rect.top, box.bottom - rect.top, visibleMapHeight());
+    if (dx || dy) {
+      const { scale, tx, ty } = state.mapTransform;
+      state.mapTransform = clampMapTransform(scale, tx + dx, ty + dy);
+      applyMapTransform();
+    }
   }
 
-  function doubleTapMapCanvas(localX, localY) {
-    const fit = computeMapFitTransform();
-    if (!fit) return;
-    state.mapFocusedScreenId = null;
-    if (state.mapTransform.scale > fit.scale * 1.35) {
-      animateMapTransformTo(fit, 240);
-      renderMapNodeSheet();
-      return;
-    }
-    const nextScale = Math.min(2.2, Math.max(fit.scale * 2.1, 0.95));
-    const ratio = nextScale / state.mapTransform.scale;
-    const nextTx = localX - (localX - state.mapTransform.tx) * ratio;
-    const nextTy = localY - (localY - state.mapTransform.ty) * ratio;
-    animateMapTransformTo({ scale: nextScale, tx: nextTx, ty: nextTy }, 240);
-    renderMapNodeSheet();
-  }
-
-  function renderMapNodeSheet() {
-    const sheet = document.getElementById('map-node-sheet');
-    if (!sheet) return;
-    if (isDesktop() || state.mapMode !== 'fullscreen' || !state.mapSelectedScreenId) {
-      sheet.classList.add('sheet-hidden');
-      return;
-    }
-    const layout = MODEL.graph_layout || { nodes: [] };
-    const np = (layout.nodes || []).find(item => item.screen_id === state.mapSelectedScreenId);
-    if (!np) {
-      sheet.classList.add('sheet-hidden');
-      return;
-    }
-    const ranked = getRankedPathsForScreen(np.screen_id);
-    if (ranked.length > 0 && !ranked.includes(state.selectedPathId)) {
-      state.selectedPathId = ranked[0];
-    }
-    const idx = Math.max(0, ranked.indexOf(state.selectedPathId));
-    const activePid = ranked[idx] || state.selectedPathId;
-    const activePath = (MODEL.paths || []).find(p => p.path_id === activePid);
-    const isRoot = Boolean(np.is_root || (MODEL.root_screen && np.screen_id === MODEL.root_screen));
-    const dCnt = np.defect_count || 0;
-    const dLabel = dCnt === 0 ? 'No issues' : (dCnt === 1 ? '1 fix' : `${dCnt} fixes`);
-    const pLabel = `${ranked.length} ${ranked.length === 1 ? 'path' : 'paths'}`;
-
-    const kickerEl = document.getElementById('map-sheet-kicker');
-    const titleEl = document.getElementById('map-sheet-title');
-    const metaEl = document.getElementById('map-sheet-meta');
-    const pathEl = document.getElementById('map-sheet-path-title');
-    const focusBtn = document.getElementById('map-sheet-focus');
-    const cycleBtn = document.getElementById('map-sheet-cycle');
-
-    if (kickerEl) {
-      const baseKicker = isRoot ? 'Root Screen' : 'Screen';
-      kickerEl.textContent = ranked.length > 0 ? `${baseKicker} · Path ${idx + 1} of ${ranked.length}` : baseKicker;
-    }
-    if (titleEl) titleEl.textContent = String(np.title || np.screen_id);
-    if (metaEl) {
-      const dotCls = dCnt > 0 ? 'passed' : '';
-      metaEl.innerHTML = `<span class="status-pill"><span class="status-dot ${dotCls}"></span>${esc(dLabel)}</span><span class="meta-sep">&middot;</span><span>${esc(pLabel)}</span>`;
-    }
-    if (pathEl) {
-      pathEl.textContent = activePath ? (activePath.title || activePath.path_id) : (activePid || 'No associated path');
-    }
-    if (focusBtn) {
-      focusBtn.textContent = (state.mapFocusedScreenId === np.screen_id) ? 'Reset Fit' : 'Focus';
-    }
-    if (cycleBtn) {
-      cycleBtn.classList.toggle('hidden', ranked.length <= 1);
-      cycleBtn.textContent = `Next (${idx + 1}/${ranked.length})`;
-    }
-    sheet.classList.remove('sheet-hidden');
-  }
-
-  function selectMobileMapNode(sid, allowCycle) {
-    const ranked = getRankedPathsForScreen(sid);
-    if (ranked.length === 0) return;
-    if (allowCycle && state.mapSelectedScreenId === sid && ranked.length > 1) {
-      const curIdx = ranked.indexOf(state.selectedPathId);
-      state.selectedPathId = ranked[(curIdx + 1) % ranked.length];
+  function renderMapInspector() {
+    const { node, edge, pathId } = state.inspection || {};
+    const active = state.mapMode !== 'hidden' && Boolean(state.inspection);
+    const inspecting = active || (state.mapMode === 'fullscreen' && isDesktop());
+    rightPanel.classList.toggle('inspecting', inspecting);
+    rightPanel.setAttribute('aria-label', inspecting ? 'Map inspector' : 'Exploration Steps');
+    inspector.hidden = !inspecting;
+    if (!inspecting) return;
+    if (node) {
+      const image = screens.get(node.screen_id)?.entrance_frame_rel;
+      const missing = node.screen_id === '__ar_virtual_entry__'
+        ? 'Entry represents the start of each launch.' : 'No entrance screenshot was recorded for this scene.';
+      summary.innerHTML = `
+        <div class="micro-label">Scene entrance</div>
+        <h3>${esc(titleOf(node.screen_id))}</h3>
+        ${image ? `<img class="scene-entrance" src="${esc(image)}" alt="${esc(titleOf(node.screen_id))} entrance" />`
+                : `<p class="muted">${missing}</p>`}`;
+    } else if (edge) {
+      const ids = edge.path_ids || [];
+      const path = pathById[pathId];
+      summary.innerHTML = `
+        <div class="inspector-row">
+          <span class="micro-label">Path</span>
+          ${ids.length > 1 ? `<div class="path-cycle">
+            <button type="button" class="btn" aria-label="Previous path" data-cycle="-1">‹</button>
+            <span>${ids.indexOf(pathId) + 1} of ${ids.length}</span>
+            <button type="button" class="btn" aria-label="Next path" data-cycle="1">›</button>
+          </div>` : ''}
+        </div>
+        <h3>${esc(routeOf(edge))}</h3>
+        <p class="inspector-action">${esc(mapPathTitle(path, edge))}</p>
+        ${path ? '<button type="button" class="btn btn-ink" id="open-inspected-path">Open Path &rarr;</button>' : ''}`;
     } else {
-      state.mapSelectedScreenId = sid;
-      if (!ranked.includes(state.selectedPathId)) {
-        state.selectedPathId = ranked[0];
-      }
+      summary.innerHTML = '<div class="micro-label">Inspector</div><p class="muted">Select a scene or arrow to inspect it.</p>';
     }
-    state.selectedScreenId = sid;
-    const legendPop = document.getElementById('map-mobile-legend-popover');
-    if (legendPop) legendPop.classList.add('hidden');
-    renderExplorationMap();
-    renderSidebarLists();
   }
 
-  function activateDesktopMapNode(sid) {
-    const ranked = getRankedPathsForScreen(sid);
-    if (ranked.length === 0) return;
-    const curIdx = ranked.indexOf(state.selectedPathId);
-    const nextId = curIdx >= 0 ? ranked[(curIdx + 1) % ranked.length] : ranked[0];
-    state.selectedPathId = nextId;
-    state.selectedScreenId = sid;
-    state.mode = 'exploration_path';
-    if (state.mapMode === 'fullscreen') {
-      setMapMode('pip');
+  // Map selection is independent of the round, issue or path under review.
+  function inspectMap(item, preferredPath) {
+    if (item?.path_ids && !item.screen_id) {
+      const ids = item.path_ids;
+      const current = preferredPath || state.selectedPathId;
+      state.inspection = { edge: item, pathId: ids.includes(current) ? current : ids[0] };
+    } else {
+      state.inspection = item ? { node: item } : null;
     }
+    if (item && isDesktop() && panelToggle.getAttribute('aria-expanded') !== 'true') {
+      state.desktopPanelOpen = true;
+      syncResponsiveStepsLayout();
+    }
+    document.getElementById('map-mobile-legend-popover').classList.add('hidden');
+    renderMapInspector();
+    highlightMap();
+    keepInspectionVisible();
+  }
+
+  summary.addEventListener('click', event => {
+    const { edge, pathId } = state.inspection || {};
+    if (!edge) return;
+    const button = event.target.closest('button');
+    if (!button) return;
+    if (button.dataset.cycle) {
+      const ids = edge.path_ids;
+      const i = (ids.indexOf(pathId) + Number(button.dataset.cycle) + ids.length) % ids.length;
+      inspectMap(edge, ids[i]);
+      summary.querySelector(`[data-cycle="${button.dataset.cycle}"]`).focus({ preventScroll: true });
+    } else if (button.id === 'open-inspected-path') {
+      openReviewPath(pathId);
+    }
+  });
+
+  function openReviewPath(pathId) {
+    if (!pathById[pathId]) return;
+    state.selectedPathId = pathId;
+    state.mode = 'exploration_path';
+    setMapMode('hidden');
+    closeDrawer();
     renderApp();
     scrollReviewToTop();
+    scrollActiveSidebarItemIntoView();
+  }
+
+  function highlightMap() {
+    const { node, edge } = state.inspection || {};
+    const activeNodes = new Set();
+    if (node) activeNodes.add(node.screen_id);
+    if (edge) {
+      activeNodes.add(edge.from);
+      activeNodes.add(edge.to);
+    }
+    mapSvg.querySelectorAll('.map-edge').forEach(mark => {
+      const link = layout.edges[mark.dataset.edge];
+      const selected = link === edge;
+      const current = !state.inspection && link.path_ids?.includes(state.selectedPathId);
+      if (current) {
+        activeNodes.add(link.from);
+        activeNodes.add(link.to);
+      }
+      mark.classList.toggle('active', selected || current);
+      mark.classList.toggle('dimmed', !!state.inspection && !selected &&
+        !(node && (link.from === node.screen_id || link.to === node.screen_id)));
+      mark.setAttribute('aria-pressed', String(selected));
+      const marker = selected || current ? 'active' : link.reversed ? 'return' : 'forward';
+      mark.querySelector('.map-edge-line').setAttribute('marker-end', `url(#map-arrow-${marker})`);
+    });
+    mapSvg.querySelectorAll('.map-node').forEach(mark => {
+      const id = mark.dataset.screen;
+      mark.classList.toggle('active', activeNodes.has(id));
+      mark.setAttribute('aria-pressed', String(id === node?.screen_id));
+    });
   }
 
   function renderExplorationMap() {
-    const svg = document.getElementById('exploration-svg');
-    const layout = MODEL.graph_layout || { nodes: [], edges: [], width: 640, height: 280 };
-    const width = layout.width || 640;
-    const height = layout.height || 280;
-    svg.setAttribute('width', String(width));
-    svg.setAttribute('height', String(height));
-    svg.setAttribute('viewBox', `0 0 ${width} ${height}`);
-
-    const mobMeta = document.getElementById('map-mobile-meta');
-    if (mobMeta) {
-      mobMeta.textContent = `${MODEL.stats.screens_total} screens · ${MODEL.stats.paths_total} paths`;
-    }
-
-    const activeScreens = new Set();
-    const selPath = (MODEL.paths || []).find(p => p.path_id === state.selectedPathId);
-    if (selPath) {
-      if (selPath.entry_screen) activeScreens.add(selPath.entry_screen);
-      if (selPath.focus_screen) activeScreens.add(selPath.focus_screen);
-      (selPath.steps || []).forEach(st => {
-        if (st.from_screen) activeScreens.add(st.from_screen);
-        if (st.to_screen) activeScreens.add(st.to_screen);
+    if (!mapSvg.childElementCount) {
+      const arrows = [['forward', 'ink-tertiary'], ['return', 'return-edge'], ['active', 'route']];
+      const defs = arrows.map(([name, token]) =>
+        `<marker id="map-arrow-${name}" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--${token})"/>
+        </marker>`).join('');
+      const edges = layout.edges.map((edge, index) => {
+        const d = buildEdgeSvgPath(edge.points);
+        const kind = edge.edge_kind || 'transition';
+        return `<g class="map-edge map-edge-${esc(kind)}${edge.reversed ? ' reverse' : ''}" data-edge="${index}"
+                   data-edge-kind="${esc(kind)}" role="button" tabindex="0" aria-label="${esc(routeOf(edge))}">
+          <path class="map-edge-hit" d="${esc(d)}" />
+          <path class="map-edge-line" d="${esc(d)}" />
+        </g>`;
       });
+      const cards = layout.nodes.map(n => {
+        const root = n.is_root || n.screen_id === MODEL.root_screen;
+        const title = titleOf(n.screen_id);
+        const short = title.length > 22 ? title.slice(0, 21) + '…' : title;
+        const count = n.path_ids?.length || 0;
+        const issues = n.defect_count || 0;
+        const fixed = n.fixed_count || 0;
+        const result = !issues ? 'No issues' : fixed === issues ? `${fixed} fixed` : `${fixed}/${issues} fixed`;
+        return `<g class="map-node${root ? ' map-node-root' : ''}" data-screen="${esc(n.screen_id)}"
+                   transform="translate(${n.x} ${n.y})" tabindex="0" role="button" aria-label="${esc(title)}">
+          <rect width="${n.w}" height="${n.h}" rx="8"/>
+          ${root ? '<text x="12" y="13" class="map-root-badge">ROOT</text>' : ''}
+          <text x="12" y="${root ? 30 : 24}" class="map-title">${esc(short)}</text>
+          <text x="12" y="${root ? 46 : 42}" class="map-subtitle">${result} · ${count} ${count === 1 ? 'path' : 'paths'}</text>
+        </g>`;
+      });
+      mapSvg.innerHTML = `<defs>${defs}</defs>` + edges.join('') + cards.join('');
     }
+    highlightMap();
+  }
 
-    let inner = `
-      <defs>
-        <marker id="map-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse">
-          <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--ink-tertiary)" />
-        </marker>
-        <marker id="map-arrow-active" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-          <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--route)" />
-        </marker>
-        <marker id="map-arrow-return" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse">
-          <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--return-edge)" />
-        </marker>
-        <marker id="map-arrow-return-active" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-          <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--route)" />
-        </marker>
-      </defs>
-    `;
-
-    const inactiveEdges = [];
-    const activeEdges = [];
-    (layout.edges || []).forEach(e => {
-      const isAct = Boolean(state.selectedPathId && (e.path_ids || []).includes(state.selectedPathId));
-      if (isAct) activeEdges.push(e);
-      else inactiveEdges.push(e);
-    });
-
-    const drawEdge = (e, isAct) => {
-      const kind = e.edge_kind || (e.reversed ? 'return' : 'transition');
-      const d = buildEdgeSvgPath(e.points, e.reversed, kind);
-      if (!d) return '';
-      let stroke = isAct ? 'var(--route)' : 'var(--hairline-strong)';
-      let dash = '';
-      let marker = isAct ? 'url(#map-arrow-active)' : 'url(#map-arrow)';
-      if (e.reversed || kind === 'self_loop') {
-        stroke = isAct ? 'var(--route)' : 'var(--return-edge)';
-        dash = ' stroke-dasharray="2.5 3.5"';
-        marker = isAct ? 'url(#map-arrow-return-active)' : 'url(#map-arrow-return)';
+  function wireMapSearch() {
+    const index = layout.nodes.map(node => ({ item: node, title: titleOf(node.screen_id), label: 'Scene' }));
+    const firstLink = new Map();
+    for (const edge of layout.edges) {
+      for (const id of edge.path_ids || []) if (!firstLink.has(id)) firstLink.set(id, edge);
+    }
+    for (const path of MODEL.paths || []) {
+      const item = firstLink.get(path.path_id);
+      if (item) index.push({ item, pathId: path.path_id, title: mapPathTitle(path, item), label: routeOf(item) });
+    }
+    function match() {
+      const q = mapSearch.value.trim().toLowerCase();
+      mapResults.classList.toggle('hidden', !q);
+      mapResults.replaceChildren();
+      if (!q) return;
+      for (const result of index) {
+        if (![result.title, result.pathId, result.item.screen_id, result.label].join(' ').toLowerCase().includes(q)) continue;
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.innerHTML = `<span class="micro-label">${esc(result.label)}</span>${esc(result.title)}`;
+        button.addEventListener('click', () => {
+          mapSearch.value = '';
+          match();
+          inspectMap(result.item, result.pathId);
+          mapSvg.querySelector('[aria-pressed="true"]')?.focus({ preventScroll: true });
+        });
+        mapResults.append(button);
       }
-      const sw = isAct ? '2' : '1.2';
-      const titleTag = e.action ? `<title>${esc(e.action)}</title>` : '';
-      return `<path class="map-edge map-edge-${esc(kind)}" data-edge-kind="${esc(kind)}" d="${d}" fill="none" stroke="${stroke}" stroke-width="${sw}"${dash} marker-end="${marker}">${titleTag}</path>`;
-    };
-
-    inactiveEdges.forEach(e => { inner += drawEdge(e, false); });
-    activeEdges.forEach(e => { inner += drawEdge(e, true); });
-
-    (layout.nodes || []).forEach(np => {
-      const sid = np.screen_id;
-      const isAct = activeScreens.has(sid);
-      const isSel = Boolean(!isDesktop() && state.mapSelectedScreenId === sid);
-      const isRoot = Boolean(np.is_root || (MODEL.root_screen && sid === MODEL.root_screen));
-      const dCnt = np.defect_count || 0;
-      const countText = dCnt === 0 ? 'No issues' : (dCnt === 1 ? '1 fix' : `${dCnt} fixes`);
-      const pCnt = (np.path_ids || []).length;
-      const subText = pCnt > 0 ? `${countText} · ${pCnt} ${pCnt === 1 ? 'path' : 'paths'}` : countText;
-      const rawTitle = String(np.title || sid);
-      const dispTitle = rawTitle.length > 19 ? (rawTitle.slice(0, 18) + '…') : rawTitle;
-      const fill = isSel ? 'var(--thumb-bg)' : 'var(--surface)';
-      const stroke = isSel ? 'var(--ink)' : (isAct ? 'var(--ink)' : (isRoot ? 'var(--route)' : 'var(--hairline-strong)'));
-      const sw = isSel ? '1.8' : (isAct ? '1.6' : (isRoot ? '1.3' : '1'));
-      const selFrame = isSel
-        ? `<rect class="map-node-sel-frame" x="${np.x - 3.5}" y="${np.y - 3.5}" width="${np.w + 7}" height="${np.h + 7}" rx="11" fill="none" stroke="var(--ink)" stroke-width="1" stroke-opacity="0.45" />`
-        : '';
-      const rootAccent = isRoot
-        ? `<rect x="${np.x}" y="${np.y}" width="4" height="${np.h}" rx="2" fill="var(--route)" /><text class="map-root-badge" x="${np.x + 12}" y="${np.y + 13}" fill="var(--route)" font-size="9" font-weight="700" letter-spacing="0.06em">ROOT</text>`
-        : '';
-      const titleY = isRoot ? (np.y + 30) : (np.y + 24);
-      const subY = isRoot ? (np.y + 46) : (np.y + 42);
-      const dot = isAct ? `<circle cx="${np.x + np.w - 13}" cy="${np.y + 17}" r="3.2" fill="var(--route)" />` : '';
-      inner += `
-        <g class="map-node${isRoot ? ' map-node-root' : ''}${isSel ? ' map-node-selected' : ''}" data-screen="${esc(sid)}" data-is-root="${isRoot ? 'true' : 'false'}" style="cursor:pointer;">
-          <title>${esc(rawTitle)}</title>
-          ${selFrame}
-          <rect x="${np.x}" y="${np.y}" width="${np.w}" height="${np.h}" rx="8" fill="${fill}" stroke="${stroke}" stroke-width="${sw}" />
-          ${rootAccent}
-          ${dot}
-          <text x="${np.x + 12}" y="${titleY}" fill="var(--ink)" font-size="12.5" font-weight="${isSel || isAct ? '600' : '500'}">${esc(dispTitle)}</text>
-          <text x="${np.x + 12}" y="${subY}" fill="var(--ink-tertiary)" font-size="11">${esc(subText)}</text>
-        </g>
-      `;
-    });
-
-    svg.innerHTML = inner;
-    svg.querySelectorAll('.map-node').forEach(node => {
-      node.addEventListener('click', () => {
-        if (window.__mapJustDragged) return;
-        const sid = node.getAttribute('data-screen');
-        if (!isDesktop()) {
-          selectMobileMapNode(sid, true);
-          return;
-        }
-        activateDesktopMapNode(sid);
-      });
-    });
-
-    const mapSelect = document.getElementById('map-path-select');
-    if (mapSelect && mapSelect.options.length === 0) {
-      (MODEL.paths || []).forEach(p => {
-        const opt = document.createElement('option');
-        opt.value = p.path_id;
-        opt.textContent = p.title;
-        mapSelect.appendChild(opt);
-      });
+      if (!mapResults.childElementCount) mapResults.innerHTML = '<div class="muted">No matches</div>';
     }
-    if (mapSelect && state.selectedPathId) mapSelect.value = state.selectedPathId;
-    renderMapNodeSheet();
+    mapSearch.addEventListener('input', match);
+    mapSearch.addEventListener('focus', match);
+    mapSearch.addEventListener('keydown', e => {
+      if (e.key === 'Enter') mapResults.querySelector('button')?.click();
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        mapSearch.value = '';
+        match();
+      }
+    });
+    document.addEventListener('pointerdown', e => {
+      if (!e.target.closest('.map-search')) mapResults.classList.add('hidden');
+    });
+  }
+
+  // Wide invisible strokes keep thin links selectable even in the miniature.
+  // At a crossing, prefer the curve closest to the pointer in screen space.
+  function mapTarget(event) {
+    const card = event.target.closest('.map-node');
+    if (card) return nodes.get(card.dataset.screen);
+    const edge = event.target.closest('.map-edge');
+    if (edge && event.detail === 0) return layout.edges[edge.dataset.edge];
+    const hits = document.elementsFromPoint(event.clientX, event.clientY)
+      .filter(el => el.classList.contains('map-edge-hit'));
+    if (!hits.length) return null;
+    if (hits.length > 1) {
+      const distance = path => {
+        const matrix = path.getScreenCTM();
+        const len = path.getTotalLength();
+        const samples = Math.max(1, Math.ceil(len * matrix.a / 2));
+        let best = Infinity;
+        for (let i = 0; i <= samples; i++) {
+          const p = path.getPointAtLength(len * i / samples).matrixTransform(matrix);
+          best = Math.min(best, Math.hypot(p.x - event.clientX, p.y - event.clientY));
+        }
+        return best;
+      };
+      const distances = new Map(hits.map(path => [path, distance(path)]));
+      hits.sort((a, b) => distances.get(a) - distances.get(b));
+    }
+    return layout.edges[hits[0].parentNode.dataset.edge];
+  }
+
+  function panMap(dx, dy) {
+    stopMapAnimations();
+    state.mapAtFit = false;
+    const { scale, tx, ty } = state.mapTransform;
+    state.mapTransform = clampMapTransform(scale, tx + dx, ty + dy);
+    applyMapTransform();
   }
 
   function wireMapViewport() {
-    const vp = document.getElementById('map-viewport');
-    if (!vp) return;
-    let dragging = false;
-    let movedDist = 0;
-    let startX = 0;
-    let startY = 0;
-    let origTx = 0;
-    let origTy = 0;
-    window.__mapJustDragged = false;
-
-    vp.addEventListener('pointerdown', (e) => {
-      if (e.target && e.target.closest && e.target.closest('#map-node-sheet, #map-mobile-legend-popover, button')) return;
-      if (e.button !== 0 && e.pointerType === 'mouse') return;
-      stopMapAnimations();
-      dragging = true;
-      movedDist = 0;
-      startX = e.clientX;
-      startY = e.clientY;
-      origTx = state.mapTransform.tx;
-      origTy = state.mapTransform.ty;
-    });
-    window.addEventListener('pointermove', (e) => {
-      if (!dragging) return;
-      const dx = e.clientX - startX;
-      const dy = e.clientY - startY;
-      movedDist = Math.max(movedDist, Math.hypot(dx, dy));
-      if (movedDist >= 6) {
-        vp.classList.add('dragging');
-        state.mapFocusedScreenId = null;
-        state.mapTransform = clampMapTransform(state.mapTransform.scale, origTx + dx, origTy + dy);
-        applyMapTransform();
-      }
-    });
-    const endDrag = () => {
-      if (!dragging) return;
-      dragging = false;
-      vp.classList.remove('dragging');
-      if (movedDist >= 6) {
-        window.__mapJustDragged = true;
-        setTimeout(() => { window.__mapJustDragged = false; }, 80);
-      }
-    };
-    window.addEventListener('pointerup', endDrag);
-    window.addEventListener('pointercancel', endDrag);
-    vp.addEventListener('dblclick', (e) => {
+    const vp = mapViewport;
+    const fingers = new Map();
+    let moved = false;
+    const excluded = e => e.target.closest('#map-mobile-legend-popover');
+    vp.addEventListener('wheel', e => {
+      if (excluded(e)) return;
       e.preventDefault();
-      if (e.target && e.target.closest && e.target.closest('.map-node, button, #map-node-sheet, #map-mobile-legend-popover')) return;
-      const rect = vp.getBoundingClientRect();
-      doubleTapMapCanvas(e.clientX - rect.left, e.clientY - rect.top);
-    });
-    vp.addEventListener('wheel', (e) => {
-      e.preventDefault();
-      const rect = vp.getBoundingClientRect();
-      zoomMapBy(e.deltaY < 0 ? 1.12 : 0.89, e.clientX - rect.left, e.clientY - rect.top);
+      const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? vp.clientHeight : 1;
+      if (e.shiftKey || e.ctrlKey) {
+        // Some browsers remap a shifted vertical wheel onto the X axis.
+        const delta = Math.abs(e.deltaY) >= Math.abs(e.deltaX) ? e.deltaY : e.deltaX;
+        const rect = vp.getBoundingClientRect();
+        zoomMapBy(Math.exp(-delta * unit * (e.ctrlKey ? 0.01 : 0.004)),
+          e.clientX - rect.left, e.clientY - rect.top);
+      } else {
+        panMap(-e.deltaX * unit, -e.deltaY * unit);
+      }
     }, { passive: false });
-  }
-
-  function setMapMode(nextMode) {
-    let resolved = nextMode;
-    if (!isDesktop() && resolved === 'pip') resolved = 'hidden';
-    state.mapMode = resolved;
-
-    if (resolved === 'fullscreen') closeDrawer();
-
-    const appShell = document.querySelector('.app-shell');
-    const reviewView = document.getElementById('review-view');
-    const mapView = document.getElementById('map-view');
-    const navMapBtn = document.getElementById('nav-map-btn');
-    const navMapCount = document.getElementById('nav-map-count');
-    const dockReview = document.getElementById('dock-review-controls');
-    const dockMap = document.getElementById('dock-map-controls');
-
-    mapView.classList.remove('hidden', 'pip', 'fullscreen');
-    appShell.classList.toggle('has-pip', resolved === 'pip');
-
-    if (resolved === 'hidden') {
-      stopMapAnimations();
-      state.mapSelectedScreenId = null;
-      state.mapFocusedScreenId = null;
-      const legendPop = document.getElementById('map-mobile-legend-popover');
-      if (legendPop) legendPop.classList.add('hidden');
-      renderMapNodeSheet();
-      mapView.classList.add('hidden');
-      reviewView.classList.remove('hidden');
-      navMapBtn.classList.remove('active');
-      navMapCount.textContent = `${MODEL.stats.screens_total} screens`;
-      dockReview.classList.remove('hidden');
-      dockMap.classList.add('hidden');
-    } else if (resolved === 'pip') {
-      mapView.classList.add('pip');
-      reviewView.classList.remove('hidden');
-      navMapBtn.classList.add('active');
-      navMapCount.textContent = 'PiP';
-      dockReview.classList.remove('hidden');
-      dockMap.classList.add('hidden');
-      renderExplorationMap();
-      fitMapToViewport();
-      requestAnimationFrame(fitMapToViewport);
-    } else {
-      mapView.classList.add('fullscreen');
-      if (isDesktop()) reviewView.classList.add('hidden');
-      else reviewView.classList.remove('hidden');
-      navMapBtn.classList.add('active');
-      navMapCount.textContent = 'Full';
-      dockReview.classList.add('hidden');
-      dockMap.classList.remove('hidden');
-      renderExplorationMap();
-      fitMapToViewport();
-      requestAnimationFrame(fitMapToViewport);
+    vp.addEventListener('pointerdown', e => {
+      if (excluded(e) || e.button !== 0) return;
+      if (fingers.size === 0) moved = false;
+      fingers.set(e.pointerId, e);
+      if (fingers.size > 1) moved = true;
+    });
+    vp.addEventListener('pointermove', e => {
+      const prev = fingers.get(e.pointerId);
+      if (!prev) return;
+      const dx = e.clientX - prev.clientX;
+      const dy = e.clientY - prev.clientY;
+      if (!moved && Math.hypot(dx, dy) < 5) return;
+      moved = true;
+      vp.setPointerCapture(e.pointerId);
+      vp.classList.add('dragging');
+      fingers.set(e.pointerId, e);
+      if (fingers.size === 1) {
+        panMap(dx, dy);
+      } else if (fingers.size === 2) {
+        const other = [...fingers.values()].find(p => p.pointerId !== e.pointerId);
+        const distance = p => Math.max(1, Math.hypot(p.clientX - other.clientX, p.clientY - other.clientY));
+        const rect = vp.getBoundingClientRect();
+        zoomMapBy(distance(e) / distance(prev), (prev.clientX + other.clientX) / 2 - rect.left,
+          (prev.clientY + other.clientY) / 2 - rect.top);
+        panMap(dx / 2, dy / 2);
+      }
+    });
+    function release(e) {
+      fingers.delete(e.pointerId);
+      if (!fingers.size) vp.classList.remove('dragging');
     }
-    document.body.classList.toggle('map-fullscreen-open', !isDesktop() && resolved === 'fullscreen');
-    updateTopMapButtonLabel();
+    window.addEventListener('pointerup', release);
+    window.addEventListener('pointercancel', release);
+    vp.addEventListener('click', e => {
+      if (moved || excluded(e)) return;
+      inspectMap(mapTarget(e));
+    });
+    vp.addEventListener('dblclick', e => {
+      if (moved || excluded(e) || e.target.closest('.map-node, .map-edge')) return;
+      const rect = vp.getBoundingClientRect();
+      if (state.mapTransform.scale > state.mapFitScale * 1.5) fitMapToViewport({ animated: true });
+      else zoomMapBy(2, e.clientX - rect.left, e.clientY - rect.top);
+    });
+    mapSvg.addEventListener('keydown', e => {
+      if (e.key !== 'Enter' && e.key !== ' ') return;
+      e.preventDefault();
+      const mark = e.target.dataset;
+      inspectMap(mark.screen ? nodes.get(mark.screen) : layout.edges[mark.edge]);
+    });
+
+    document.getElementById('inspector-dismiss').addEventListener('click', () => inspectMap(null));
+    const grip = document.getElementById('inspector-grip');
+    let startY;
+    grip.addEventListener('pointerdown', e => {
+      startY = e.clientY;
+      grip.setPointerCapture(e.pointerId);
+    });
+    grip.addEventListener('pointerup', e => {
+      if (e.clientY > startY + 40) inspectMap(null);
+    });
+    const observer = new ResizeObserver(() => {
+      if (state.mapAtFit || state.inspection) keepInspectionVisible();
+    });
+    observer.observe(vp);
+    observer.observe(inspector);
   }
 
-  function updateTopMapButtonLabel() {
-    const topBtn = document.getElementById('top-map-btn');
-    if (!topBtn) return;
-    if (state.mapMode === 'pip') topBtn.textContent = 'Hide Map';
-    else if (state.mapMode === 'fullscreen') topBtn.textContent = 'PiP Map';
-    else topBtn.textContent = 'Show Map';
+  function setMapMode(mode) {
+    if (mode === 'pip' && !isDesktop()) mode = 'hidden';
+    if (mode !== 'hidden' && mode !== state.lastMapMode) {
+      state.mapAtFit = true;
+      state.lastMapMode = mode;
+    }
+    const stage = document.getElementById('stage-pane');
+    const wasFull = state.mapMode === 'fullscreen';
+    const full = mode === 'fullscreen';
+    if (isDesktop() && full && !wasFull) state.reviewScrollTop = stage.scrollTop;
+    state.mapMode = mode;
+    const visible = mode !== 'hidden';
+    if (full) {
+      closeDrawer();
+      closeStepsDrawer();
+    }
+    stopMapAnimations();
+    const view = document.getElementById('map-view');
+    view.classList.remove('hidden', 'pip', 'fullscreen');
+    view.classList.add(mode);
+    document.querySelector('.app-shell').classList.toggle('has-pip', mode === 'pip');
+    document.getElementById('review-view').classList.toggle('hidden', isDesktop() && full);
+    if (isDesktop() && wasFull && !full) stage.scrollTop = state.reviewScrollTop;
+    document.getElementById('nav-map-btn').classList.toggle('active', visible);
+    document.getElementById('nav-map-btn').setAttribute('aria-pressed', String(visible));
+    document.getElementById('nav-map-count').textContent = full ? 'Full' : visible ? 'PiP' : `${MODEL.stats.screens_total} screens`;
+    document.getElementById('dock-review-controls').classList.toggle('hidden', full);
+    document.getElementById('dock-map-controls').classList.toggle('hidden', !full);
+    document.getElementById('map-mobile-legend-popover').classList.add('hidden');
+    document.body.classList.toggle('map-fullscreen-open', !isDesktop() && full);
+    mapResults.classList.add('hidden');
+    renderMapInspector();
+    if (visible) {
+      renderExplorationMap();
+      keepInspectionVisible();
+    }
   }
 
   function scrollReviewToTop() {
@@ -2131,7 +1911,8 @@
         const did = btn.getAttribute('data-jump-defect');
         state.selectedPathId = pid;
         state.mode = 'exploration_path';
-        if (state.mapMode === 'fullscreen') setMapMode(isDesktop() ? 'pip' : 'hidden');
+        state.inspection = null;
+        if (state.mapMode === 'fullscreen') setMapMode('hidden');
         renderApp();
         const target = document.getElementById(`card-${pid}-${did}`);
         if (target) target.scrollIntoView({ behavior: 'smooth', block: 'center' });
@@ -2150,7 +1931,8 @@
         state.selectedRoundId = rid;
         if (targetRound.primary_path_id) state.selectedPathId = targetRound.primary_path_id;
         state.mode = 'round';
-        if (state.mapMode === 'fullscreen') setMapMode(isDesktop() ? 'pip' : 'hidden');
+        state.inspection = null;
+        if (state.mapMode === 'fullscreen') setMapMode('hidden');
         renderApp();
         if (cardSuffix) {
           const target = document.getElementById(`card-${cardSuffix}`);
@@ -2194,14 +1976,16 @@
       if (!issue) return;
       state.selectedIssueKey = issueKeyOf(issue);
     }
-    if (state.mapMode === 'fullscreen') setMapMode(isDesktop() ? 'pip' : 'hidden');
+    state.inspection = null;
+    if (state.mapMode === 'fullscreen') setMapMode('hidden');
     renderApp();
     scrollActiveSidebarItemIntoView();
     scrollReviewToTop();
   }
 
   function showReviewSelection() {
-    if (state.mapMode === 'fullscreen') setMapMode(isDesktop() ? 'pip' : 'hidden');
+    state.inspection = null;
+    if (state.mapMode === 'fullscreen') setMapMode('hidden');
     renderApp();
     scrollReviewToTop();
   }
@@ -2292,7 +2076,7 @@
               <span>${esc(p.title)}</span>
               <span class="status-dot ${esc(p.status)}"></span>
             </div>
-            <div class="path-item-meta">${esc(p.priority)} &middot; ${fixedCnt}/${totalCnt} fixed &middot; ${(p.steps || []).length} steps</div>
+            <div class="path-item-meta">${esc(p.priority)} &middot; ${fixedCnt}/${totalCnt} fixed &middot; ${stepCount(p)}</div>
           </button>
         `;
       }).join('');
@@ -2352,6 +2136,11 @@
     return { path: parentPath, highlightStep: hi, highlightSteps: hi !== null ? new Set([hi]) : new Set(), fromIssuesMode: true };
   }
 
+  function stepCount(path) {
+    const n = path.steps?.length || 0;
+    return n === 1 ? '1 step' : n + ' steps';
+  }
+
   function renderStepsPanel(ctx) {
     const subEl = document.getElementById('steps-panel-subtitle');
     const bodyEl = document.getElementById('steps-panel-body');
@@ -2361,7 +2150,7 @@
       if (!p) subEl.textContent = 'No active path';
       else if (ctx.fromIssuesMode) subEl.textContent = `Path: ${p.title}`;
       else {
-        subEl.textContent = `${(p.steps || []).length} steps · Entry: ${p.entry_screen || MODEL.root_screen || 'root'}`;
+        subEl.textContent = `${stepCount(p)} · Entry: ${p.entry_screen || MODEL.root_screen || 'root'}`;
       }
     }
     if (!p || !(p.steps || []).length) {
@@ -2405,15 +2194,10 @@
       <div class="stage-topbar-actions">
         <button class="btn" type="button" id="top-prev-btn" ${canPrev ? '' : 'disabled'}>&larr; Prev</button>
         <button class="btn" type="button" id="top-next-btn" ${canNext ? '' : 'disabled'}>Next &rarr;</button>
-        <button class="btn" type="button" id="top-steps-btn">Steps</button>
-        <button class="btn" type="button" id="top-map-btn">Map</button>
       </div>
     `;
     document.getElementById('top-prev-btn').addEventListener('click', () => stepNavigation(-1));
     document.getElementById('top-next-btn').addEventListener('click', () => stepNavigation(1));
-    document.getElementById('top-steps-btn').addEventListener('click', toggleDesktopSteps);
-    document.getElementById('top-map-btn').addEventListener('click', toggleMap);
-    updateTopMapButtonLabel();
 
     const dockPrev = document.getElementById('dock-prev');
     const dockNext = document.getElementById('dock-next');
@@ -2447,7 +2231,7 @@
     renderReviewContent(issues);
     const steps = activeStepsContext(issues);
     renderStepsPanel(steps);
-    updateStepsControlsUi(steps);
+    renderMapInspector();
   }
 
   function renderReviewContent(issues) {
@@ -2513,7 +2297,7 @@
           ${renderEntranceOverview(p)}
 
           <div>
-            <div class="section-heading">Fixed Issues (${roundDefects.length})</div>
+            <div class="section-heading">Issues (${roundDefects.length})</div>
             <div class="issues-list">${defectsHtml}</div>
           </div>
         </div>
@@ -2554,7 +2338,7 @@
           ${renderEntranceOverview(p)}
 
           <div>
-            <div class="section-heading">Fixed Issues (${(p.defects || []).length})</div>
+            <div class="section-heading">Issues (${(p.defects || []).length})</div>
             <div class="issues-list">${defectsHtml}</div>
           </div>
         </div>
@@ -2627,9 +2411,7 @@
   }
 
   function toggleMap() {
-    if (state.mapMode === 'hidden') setMapMode(isDesktop() ? 'pip' : 'fullscreen');
-    else if (state.mapMode === 'fullscreen') setMapMode(isDesktop() ? 'pip' : 'hidden');
-    else setMapMode('hidden');
+    setMapMode(state.mapMode === 'hidden' ? 'fullscreen' : 'hidden');
   }
 
   bindSidebarSelection('round-sidebar', 'data-select-round', id => {
@@ -2649,8 +2431,7 @@
   for (const filter of ['refined', 'all']) {
     document.getElementById('round-filter-' + filter).addEventListener('click', () => {
       state.roundFilter = filter;
-      renderApp();
-      scrollReviewToTop();
+      showReviewSelection();
     });
   }
 
@@ -2661,11 +2442,6 @@
   document.getElementById('map-zoom-in').addEventListener('click', () => zoomMapBy(1.25));
   document.getElementById('map-zoom-out').addEventListener('click', () => zoomMapBy(1 / 1.25));
   document.getElementById('map-zoom-fit').addEventListener('click', () => fitMapToViewport({ animated: true }));
-  document.getElementById('map-path-select').addEventListener('change', (e) => {
-    state.selectedPathId = e.target.value;
-    renderExplorationMap();
-    renderSidebarLists();
-  });
   const mobileLegendBtn = document.getElementById('map-mobile-legend-btn');
   if (mobileLegendBtn) {
     mobileLegendBtn.addEventListener('click', () => {
@@ -2673,37 +2449,6 @@
       if (pop) pop.classList.toggle('hidden');
     });
   }
-  const sheetCloseBtn = document.getElementById('map-sheet-close');
-  if (sheetCloseBtn) {
-    sheetCloseBtn.addEventListener('click', () => {
-      state.mapSelectedScreenId = null;
-      state.mapFocusedScreenId = null;
-      renderExplorationMap();
-    });
-  }
-  const sheetFocusBtn = document.getElementById('map-sheet-focus');
-  if (sheetFocusBtn) {
-    sheetFocusBtn.addEventListener('click', () => {
-      if (state.mapSelectedScreenId) focusMapNode(state.mapSelectedScreenId);
-    });
-  }
-  const sheetCycleBtn = document.getElementById('map-sheet-cycle');
-  if (sheetCycleBtn) {
-    sheetCycleBtn.addEventListener('click', () => {
-      if (!state.mapSelectedScreenId) return;
-      selectMobileMapNode(state.mapSelectedScreenId, true);
-    });
-  }
-  const sheetOpenBtn = document.getElementById('map-sheet-open');
-  if (sheetOpenBtn) {
-    sheetOpenBtn.addEventListener('click', () => {
-      state.mode = 'exploration_path';
-      setMapMode('hidden');
-      renderApp();
-      scrollReviewToTop();
-    });
-  }
-
   document.getElementById('dock-prev').addEventListener('click', () => stepNavigation(-1));
   document.getElementById('dock-next').addEventListener('click', () => stepNavigation(1));
   document.getElementById('dock-picker').addEventListener('click', () => {
@@ -2742,6 +2487,7 @@
   });
   document.getElementById('filter-search').addEventListener('input', renderListsAndReview);
 
+  wireMapSearch();
   wireMapViewport();
   wireLightboxViewport();
   wireOverlayScrollContainment();

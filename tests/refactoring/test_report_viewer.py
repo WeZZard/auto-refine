@@ -54,16 +54,17 @@ class OfflineReportViewerTests(unittest.TestCase):
             const main = page.getByRole("main");
             const button = name => main.getByRole("button", {name});
             const tab = name => page.getByRole("tab", {name}).click();
-            const search = page.getByRole("searchbox");
+            const search = page.getByPlaceholder("Search issues...");
             const issues = page.getByRole("button", {name: /toolbar|Date label/});
             const steps = page.getByRole("complementary", {name: "Exploration Steps"});
             async function checkIssue(title, position, count, action) {
               assert.equal(await main.getByRole("article").getByRole("heading").innerText(), title);
               assert(await main.getByText(position, {exact: true}).isVisible());
-              await button("Steps (" + count + ")").click();
+              await page.getByRole("button", {name: "Show right panel"}).click();
+              assert.equal(await steps.getByRole("listitem").count(), count);
               const highlighted = steps.getByRole("listitem").filter({hasText: "Issue Step"});
               assert((await highlighted.innerText()).includes(action));
-              await steps.getByRole("button", {name: "Toggle exploration steps panel"}).click();
+              await page.getByRole("button", {name: "Hide right panel"}).click();
             }
 
             await tab("All Issues");
@@ -112,9 +113,9 @@ class OfflineReportViewerTests(unittest.TestCase):
             await page.getByRole("combobox", {name: "Filter by status"}).selectOption("open");
             assert(await main.getByText("No issues match the current filters.").isVisible());
             assert.equal(await issues.count(), 0);
-            await button(/^Steps$/).click();
+            await page.getByRole("button", {name: "Show right panel"}).click();
             assert(await steps.getByText("No active path").isVisible());
-            await steps.getByRole("button", {name: "Toggle exploration steps panel"}).click();
+            await page.getByRole("button", {name: "Hide right panel"}).click();
             await button("Reset Filters").click();
             assert.equal(await search.inputValue(), "");
             assert.equal(await issues.count(), 3);
@@ -129,6 +130,161 @@ class OfflineReportViewerTests(unittest.TestCase):
           } finally { await browser.close(); }
         })();
         """
+        self.run_viewer(script, report)
+
+    def test_map_selection_and_session_quality_leave_review_unchanged_until_open(self) -> None:
+        tmp = make_temp_dir(self)
+        make_png(os.path.join(tmp, "inbox.png"), "green")
+        paths, rounds = ReportBuilder.build_rounds_and_enrich([
+            {
+                "path_id": pid, "title": title, "entry_screen": start, "focus_screen": end,
+                "steps": [{"action": title, "from_screen": start, "to_screen": end}], "defects": [],
+            }
+            for pid, title, start, end in [
+                ("compose", "New message", "inbox", "editor"),
+                ("reply", "Reply to sender", "inbox", "editor"),
+                ("back", "Close editor", "editor", "inbox"),
+                ("draft", "Save a draft", "editor", "editor"),
+            ]
+        ])
+        model = {
+            "root_screen": "inbox", "paths": paths, "rounds": rounds,
+            "screens": [
+                {"screen_id": "inbox", "title": "Inbox", "entrance_frame_rel": "inbox.png"},
+                {"screen_id": "editor", "title": "Editor"},
+            ],
+            "stats": {"paths_total": 4, "paths_passed": 3, "screens_total": 2, "defects_total": 0, "defects_fixed": 0},
+            "source_context": {
+                "completion_status": "incomplete",
+                "quality": {
+                    "total": 2, "passed": 0, "items": [
+                        {"edge_id": "reply", "status": "FAIL", "note": "The subject is clipped."},
+                        {"edge_id": "draft", "status": "pending"},
+                    ],
+                    "judge_agreement": {"initial_agreements": 1, "judged_with_two_judges": 1},
+                },
+                "behavior_summary": {"total": 1, "implemented_count": 0},
+                "behaviors": [{"edge_id": "reply", "title": "Recipient filled", "status": "missing"}],
+            },
+        }
+        html = ReportBuilder._add_source_ui(render_offline_html(model), model["source_context"], embedded=True)
+        report = write_text(os.path.join(tmp, "index.html"), html)
+        script = r"""
+        const assert = require("node:assert/strict");
+        const {pathToFileURL} = require("node:url");
+        const {chromium} = require("playwright");
+        (async () => {
+          const browser = await chromium.launch({executablePath: process.env.PLAYWRIGHT_EXECUTABLE_PATH});
+          try {
+            const errors = [];
+            for (const mobile of [false, true]) {
+              const page = await browser.newPage({
+                offline: true, viewport: {width: mobile ? 390 : 1450, height: 840}, isMobile: mobile, hasTouch: mobile,
+              });
+              page.on("pageerror", error => errors.push(error.message));
+              page.setDefaultTimeout(3000);
+              await page.goto(pathToFileURL(process.argv[1]).href);
+              const byId = id => page.locator("#" + id);
+              const review = byId("stage-review-content");
+              const before = await review.innerText();
+              const inspector = page.getByRole("complementary", {name: "Map inspector"});
+              const summary = byId("inspector-summary");
+              const vp = byId("map-viewport");
+              assert(!before.includes("Build Quality"));
+              assert.equal(await byId("stage-topbar").getByRole("button", {includeHidden: true}).count(), 2);
+              if (mobile) await byId("dock-picker").click();
+              await byId("session-quality").click();
+              const dialog = page.getByRole("dialog", {name: "Build Quality and Source Fidelity"});
+              assert.match(await dialog.innerText(), /1 failed · 1 pending/);
+              assert.match(await dialog.innerText(), /1 of 1 quality checks/);
+              await dialog.getByText("Failed checks (1)").click();
+              await dialog.getByText("Reply to sender", {exact: false}).first().click();
+              assert(await dialog.getByText("The subject is clipped.").isVisible());
+              await page.keyboard.press("Escape");
+              if (mobile) await byId("sheet-close-btn").click();
+              assert.equal(await review.innerText(), before);
+
+              if (mobile) {
+                await byId("dock-map").tap();
+              } else {
+                await byId("map-expand-btn").click();
+                await byId("right-panel-toggle").click();
+                assert(!await inspector.isVisible());
+              }
+              const inbox = vp.getByRole("button", {name: "Inbox", exact: true});
+              if (mobile) await inbox.tap(); else await inbox.click();
+              assert.equal(await summary.getByRole("heading").innerText(), "Inbox");
+              await summary.locator("img").evaluate(el => el.decode());
+              const panel = await inspector.boundingBox();
+              const map = await vp.boundingBox();
+              if (mobile) {
+                assert(panel.width === 390 && panel.y > map.height / 2);
+                const grip = await byId("inspector-grip").boundingBox();
+                await page.mouse.move(190, grip.y + 10);
+                await page.mouse.down();
+                await page.mouse.move(190, grip.y + 70);
+                await page.mouse.up();
+                assert(!await inspector.isVisible());
+              } else {
+                assert(panel.x >= map.x + map.width - 1);
+                assert.equal(await inbox.getAttribute("aria-pressed"), "true");
+                await byId("right-panel-toggle").click();
+                await byId("right-panel-toggle").click();
+                assert(await summary.locator("img").isVisible());
+                // Wait for the resized canvas to fit before starting a wheel gesture.
+                await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
+                const matrix = () => byId("map-stage-transform").evaluate(el => {
+                  const m = el.getScreenCTM();
+                  return [m.a, m.e, m.f];
+                });
+                const [s, x, y] = await matrix();
+                const px = Math.round(map.x + 200), py = Math.round(map.y + 200);
+                const wheel = opts => vp.dispatchEvent("wheel", {clientX: px, clientY: py, ...opts});
+                await wheel({deltaX: 22, deltaY: 30});
+                const [s1, x1, y1] = await matrix();
+                assert.equal(s1, s);
+                assert(Math.abs(x1 - x + 22) < .01 && Math.abs(y1 - y + 30) < .01, JSON.stringify({x,y,x1,y1}));
+                await wheel({deltaY: -60, shiftKey: true});
+                const [s2, x2, y2] = await matrix();
+                assert(s2 > s1);
+                assert(Math.abs((px-x1)/s1 - (px-x2)/s2) < .01 && Math.abs((py-y1)/s1 - (py-y2)/s2) < .01);
+                await wheel({deltaX: 60, shiftKey: true});
+                assert(Math.abs((await matrix())[0] - s1) < .01);
+              }
+              for (const path of await vp.locator(".map-edge-hit").all()) {
+                const {x,y,d} = await path.evaluate(el => {
+                  const p = el.getPointAtLength(el.getTotalLength()/2).matrixTransform(el.getScreenCTM());
+                  return {x:p.x, y:p.y, d:el.getAttribute("d")};
+                });
+                assert.match(d, / C /);
+                if (mobile) await page.touchscreen.tap(x, y);
+                else await page.mouse.click(x, y);
+                assert.equal(await path.locator("..").getAttribute("aria-pressed"), "true");
+                assert(await summary.getByText("Open Path", {exact: false}).isVisible());
+              }
+              const search = page.getByRole("searchbox", {name: "Find a scene or path"});
+              await search.fill("reply");
+              await search.press("Enter");
+              assert.match(await summary.innerText(), /Reply to sender/);
+              await summary.getByRole("button", {name: "Previous path"}).click();
+              assert.match(await summary.innerText(), /New message/);
+              await summary.getByRole("button", {name: "Next path"}).click();
+              await byId(mobile ? "dock-map-back" : "nav-map-btn").click();
+              assert.equal(await review.innerText(), before);
+              await byId(mobile ? "dock-map" : "nav-map-btn").click();
+              await byId("open-inspected-path").click();
+              assert(await review.getByRole("heading", {name: "Reply to sender"}).isVisible());
+              assert(!await vp.isVisible());
+              assert(!await inspector.isVisible());
+              await page.close();
+            }
+            assert.deepEqual(errors, []);
+          } finally { await browser.close(); }
+        })();
+        """
+        self.run_viewer(script, report)
+
+    def run_viewer(self, script: str, report: str) -> None:
         env = command_env()
         proc = subprocess.run(["node", "-e", script, report], env=env, capture_output=True, text=True, timeout=30)
         if not env.get("PLAYWRIGHT_EXECUTABLE_PATH") and "Executable doesn't exist" in proc.stderr:

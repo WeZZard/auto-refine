@@ -380,7 +380,7 @@ class ExplorationMap:
             if nid == ENTRY_NODE_ID or kind == "entry":
                 if nid != ENTRY_NODE_ID or kind != "entry":
                     errors.append(f"Virtual entry node must have id='{ENTRY_NODE_ID}' and kind='entry'.")
-                for forbidden in ("screen", "environment", "dataset_id"):
+                for forbidden in ("screen", "environment", "dataset_id", "entrance_frame"):
                     if node.get(forbidden) is not None:
                         errors.append(f"Virtual entry node '{ENTRY_NODE_ID}' must not set '{forbidden}'.")
                 has_entry = True
@@ -391,8 +391,9 @@ class ExplorationMap:
                     errors.append(f"Node '{nid}': {exc}")
                 if node.get("environment") is not None and not isinstance(node.get("environment"), dict):
                     errors.append(f"Node '{nid}': 'environment' must be a JSON object.")
-                if node.get("dataset_id") is not None and not isinstance(node.get("dataset_id"), str):
-                    errors.append(f"Node '{nid}': 'dataset_id' must be a string or null.")
+                for field in ("dataset_id", "entrance_frame"):
+                    if node.get(field) is not None and not isinstance(node.get(field), str):
+                        errors.append(f"Node '{nid}': '{field}' must be a string or null.")
 
             node_map[nid] = node
 
@@ -562,6 +563,7 @@ class ExplorationMap:
     def upsert_node(
         self, *, node_id: str, screen: str, title: str | None = None,
         environment: dict[str, Any] | None = None, dataset_id: str | None = None,
+        entrance_frame: str | None = None,
     ) -> dict[str, Any]:
         """Create or update a state node `(screen, environment, dataset_id)` in `exploration_map.json`."""
         nid = validate_slug(node_id, "node_id")
@@ -592,6 +594,11 @@ class ExplorationMap:
 
             if title and title.strip():
                 entry["title"] = title.strip()
+            if entrance_frame is not None:
+                if entrance_frame.strip():
+                    entry["entrance_frame"] = entrance_frame.strip()
+                else:
+                    entry.pop("entrance_frame", None)
             self.save(data)
             return entry
 
@@ -1195,9 +1202,11 @@ def init_exploration_map(map_path: str, *, force: bool = False) -> dict[str, Any
 def upsert_node(
     map_path: str, *, node_id: str, screen: str, title: str | None = None,
     environment: dict[str, Any] | None = None, dataset_id: str | None = None,
+    entrance_frame: str | None = None,
 ) -> dict[str, Any]:
     return ExplorationMap(map_path).upsert_node(
         node_id=node_id, screen=screen, title=title, environment=environment, dataset_id=dataset_id,
+        entrance_frame=entrance_frame,
     )
 
 
@@ -1330,6 +1339,7 @@ def build_exploration_map_parser() -> argparse.ArgumentParser:
     p_node.add_argument("--node-id", required=True, help="Identify the state by a lowercase slug. The ID entry is reserved.")
     p_node.add_argument("--screen", required=True, help="Name the logical screen with a slug matching ^[a-z][a-z0-9_-]*$.")
     p_node.add_argument("--title", default=None, help="Give the state a readable display title.")
+    p_node.add_argument("--entrance-frame", help="Use this destination screenshot for the scene in the report. Pass an empty string to clear it.")
     p_node.add_argument("--environment-json", default=None, help="Supply a JSON object or file describing conditions such as size and appearance.")
     p_node.add_argument("--dataset-id", default=None, help="Identify the loaded data preset. Pass an empty string to clear it.")
 
@@ -1481,6 +1491,7 @@ def cli_main(argv: list[str] | None = None) -> int:
                 node_id=args.node_id,
                 screen=args.screen,
                 title=args.title,
+                entrance_frame=args.entrance_frame,
                 environment=parse_json_argument(args.environment_json, "--environment-json", dict),
                 dataset_id=args.dataset_id,
             )

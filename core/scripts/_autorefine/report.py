@@ -51,6 +51,7 @@ from _autorefine.ledgers import (
 from _autorefine.exploration_map import (
     ENTRY_NODE_ID,
     ExplorationMap,
+    extract_capture_frames,
     extract_capture_settled_frame,
     load_map,
     summarize_behaviors_data,
@@ -539,6 +540,7 @@ class GraphTopologyBuilder:
         """Index each path against its screens, preserving first appearance and stable navigation priority."""
         titles: dict[str, str] = {}
         defect_counts: dict[str, int] = {}
+        fixed_counts: dict[str, int] = {}
         candidates: dict[str, list[tuple[tuple[bool, bool, bool, bool, int], str]]] = {}
         transitions: dict[tuple[str, str], dict[str, Any]] = {}
         loops: dict[str, dict[str, Any]] = {}
@@ -581,6 +583,8 @@ class GraphTopologyBuilder:
                 target = scene if scene in titles else (focus if focus in titles else entry)
                 if target in titles:
                     defect_counts[target] = defect_counts.get(target, 0) + 1
+                    if defect.get("status") == "fixed":
+                        fixed_counts[target] = fixed_counts.get(target, 0) + 1
 
             if pid:
                 for sid in touched | affected:
@@ -595,6 +599,7 @@ class GraphTopologyBuilder:
             {
                 "screen_id": sid, "title": title, "w": cls.NODE_W, "h": cls.NODE_H,
                 "is_root": sid == root, "defect_count": defect_counts.get(sid, 0),
+                "fixed_count": fixed_counts.get(sid, 0),
                 "path_ids": [pid for _, pid in sorted(candidates.get(sid, []))],
             }
             for sid, title in titles.items()
@@ -1319,6 +1324,48 @@ class ReportBuilder:
             if src_ref_pkg is not None:
                 path_entry["source_reference"] = src_ref_pkg
             packaged_paths.append(path_entry)
+
+        # A path can pass through several scenes before settling. Prefer a
+        # designated entrance, then the start of an interaction in that state.
+        # Only use the end of an incoming transition as a fallback.
+        outgoing: dict[str, list[dict[str, Any]]] = {}
+        incoming: dict[str, list[dict[str, Any]]] = {}
+        for edge, path in zip(edges, packaged_paths, strict=True):
+            outgoing.setdefault(edge.get("from", ENTRY_NODE_ID), []).append(edge)
+            if path["entry_screen"] != path["focus_screen"]:
+                incoming.setdefault(edge.get("to", ENTRY_NODE_ID), []).append(path)
+
+        def entrance_for(node: dict[str, Any]) -> str | None:
+            nid = node["id"]
+            candidates = [node.get("entrance_frame")]
+            for slot in ("final_capture", "initial_capture"):
+                for edge in outgoing.get(nid, []):
+                    frames = extract_capture_frames(edge.get(slot))
+                    if len(frames) > 1:
+                        candidates.append(frames[0])
+            for frame in candidates:
+                if not frame:
+                    continue
+                asset = packager.copy_image_asset(
+                    packager.resolve_media_path(frame, self.session_dir, self.repo_root),
+                    os.path.join(target_out_dir, "media", "scenes"), nid, require_real=True,
+                )
+                if asset:
+                    return _rel_path(asset, target_out_dir)
+            for side in ("final", "baseline"):
+                for path in incoming.get(nid, []):
+                    if rel := (path.get(side) or {}).get("frame_rel"):
+                        return rel
+            return None
+
+        # Variants share one card. A chosen frame on any variant wins.
+        by_priority = sorted(nodes_by_id.items(), key=lambda item: not item[1].get("entrance_frame"))
+        for nid, node in by_priority:
+            screen = screens_by_id[_screen_of(nid)]
+            if nid != ENTRY_NODE_ID and not screen.get("entrance_frame_rel"):
+                if entrance := entrance_for(node):
+                    screen["entrance_frame_rel"] = entrance
+                    screen["title"] = node.get("title") or screen["title"]
 
         return (list(screens_by_id.values()), packaged_paths)
 

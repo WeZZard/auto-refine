@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import os
+from pathlib import Path
 import unittest
 
-from _autorefine.exploration_map import record_edge_capture
+from _autorefine.exploration_map import record_edge_capture, upsert_node
 from _autorefine.report import build_report, inject_source_html
 from _autorefine.session import record_baseline_divergence, resolve_baseline_path
 from tests.support.builders import SessionBuilder
@@ -13,6 +15,32 @@ from tests.support.files import make_temp_dir, read_text
 
 
 class ReportSourceAlignmentTests(unittest.TestCase):
+    def test_scene_entrance_uses_destination_start_settled_fallback_and_explicit_frame(self) -> None:
+        sb = SessionBuilder(make_temp_dir(self))
+        sdir = sb.paired_session()
+        mpath = sb.ensure_edge(sdir)
+        start = sb.png("home.png", color="green")
+        settled = sb.png("detail.png", color="blue")
+        chosen = sb.png("session", "menu.png", color="black")
+        record_edge_capture(mpath, edge_id="e1", slot="source_capture", capture=sb.png("source.png", color="red"))
+        record_edge_capture(mpath, edge_id="e1", slot="final_capture", capture={"frames": [start, settled]})
+
+        def entrances() -> dict[str, bytes]:
+            report = build_report(session_dir=sdir, stitch_videos=False)
+            index = Path(report["index_html"])
+            model = json.JSONDecoder().raw_decode(index.read_text().split("const MODEL = ", 1)[1])[0]
+            return {
+                screen["screen_id"]: (index.parent / screen["entrance_frame_rel"]).read_bytes()
+                for screen in model["screens"] if screen.get("entrance_frame_rel")
+            }
+
+        self.assertEqual(entrances(), {"home": Path(start).read_bytes(), "detail": Path(settled).read_bytes()})
+        updated = upsert_node(mpath, node_id="s0", screen="home", entrance_frame="menu.png")
+        self.assertEqual(updated["dataset_id"], "standard")
+        self.assertEqual(entrances()["home"], Path(chosen).read_bytes())
+        upsert_node(mpath, node_id="s0", screen="home", entrance_frame="")
+        self.assertEqual(entrances()["home"], Path(start).read_bytes())
+
     def test_app_source_is_distinct_from_the_named_destination(self) -> None:
         sb = SessionBuilder(make_temp_dir(self))
         sdir = sb.paired_session(

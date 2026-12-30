@@ -48,6 +48,8 @@ Keep a separate state for each screen, environment and dataset combination. Crea
 - For `environment_change`, record the settings that changed and their new values.
 - For `dataset_change`, record the new dataset ID.
 
+The report uses the starting frame of a recorded destination interaction to identify the scene, or the settled frame of a path into it. If a recording visits several screens and neither frame shows the scene, use `exploration-map upsert-node --entrance-frame` with the session-relative path of a destination frame that shows it. Keep the node's screen, environment and dataset unchanged.
+
 ## 7. Record findings
 
 Keep the exploration map and raw evidence local to the session. The committed per-target baseline carries revisions, intentional differences and unfinished work between sessions.
