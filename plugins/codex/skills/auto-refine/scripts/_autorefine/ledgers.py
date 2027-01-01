@@ -7,7 +7,7 @@ import json
 import os
 import re
 import sys
-from typing import Any
+from typing import Any, Callable
 
 from _autorefine.primitives import (
     add_command, is_real_image_file, load_json, locked_file, parse_json_argument, save_json, sha256_file, split_optional_csv,
@@ -543,10 +543,13 @@ def build_defects_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def defects_cli_main(argv: list[str] | None = None) -> int:
+def defects_cli_main(argv: list[str] | None = None, *, after_write: Callable[[str], None] | None = None) -> int:
     args = build_defects_parser().parse_args(argv)
     try:
-        return args.func(args)
-    except (ValueError, FileNotFoundError, KeyError) as exc:
+        rc = args.func(args)
+        if after_write and rc == 0 and args.command == "record":
+            after_write(_resolve_defects_path(args))
+        return rc
+    except (RuntimeError, ValueError, FileNotFoundError, KeyError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2

@@ -123,10 +123,12 @@ def main(argv: list[str] | None = None) -> int:
         return cli_main(rest, finalize_handler=_cmd_session_finalize if "report" in installed else None)
     if group == "defects":
         from _autorefine.ledgers import defects_cli_main
-        return defects_cli_main(rest)
+        from _autorefine.session import sync_session
+        return defects_cli_main(rest, after_write=sync_session)
     if group == "exploration-map":
         from _autorefine.exploration_map import cli_main
-        return cli_main(rest)
+        from _autorefine.session import sync_session
+        return cli_main(rest, after_write=sync_session)
     if group == "capture":
         from _autorefine.capture import cli_main
         return cli_main(rest)

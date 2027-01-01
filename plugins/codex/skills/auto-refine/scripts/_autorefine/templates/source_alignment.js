@@ -25,8 +25,9 @@
   }
 
   function evidence(item, behavior) {
-    const path = paths.get(item.edge_id);
-    const title = behavior ? item.title || item.behavior_id : path?.title || item.edge_id;
+    const path = paths.get(item.journey_id || item.edge_id);
+    const name = behavior ? item.title || item.behavior_id : path?.title || item.edge_id;
+    const title = item.step ? name + ' · Step ' + item.step : name;
     const check = (item.check_type || '').replaceAll('_', ' ');
     const details = behavior ? `
       <p>Given ${esc(item.given)}<br>When ${esc(item.when)}</p>
@@ -38,7 +39,7 @@
       <summary><span>${esc((item.status || 'pending').replaceAll('_', ' '))}${check ? ' · ' + esc(check) : ''}</span> ${esc(title)}</summary>
       <div><code>${esc(ref || item.edge_id)}</code>${details}
       <p>${esc(note || 'No verdict recorded yet.')}</p>
-      ${path ? `<button class="btn" type="button" data-review="${esc(item.edge_id)}">Open Path &rarr;</button>` : ''}</div>
+      ${path ? `<button class="btn" type="button" data-review="${esc(path.path_id)}">Open Path &rarr;</button>` : ''}</div>
     </details>`;
   }
 

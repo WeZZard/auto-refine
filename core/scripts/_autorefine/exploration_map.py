@@ -8,11 +8,13 @@ import os
 import re
 import sys
 from collections import deque
-from typing import Any
+from typing import Any, Callable
 
 from _autorefine.primitives import (
     add_command, load_json, locked_file, parse_json_argument, save_json, sha256_text, split_optional_csv, utc_now_iso, validate_slug,
 )
+from _autorefine.task_registry import COUNTERS, JourneyHistory, TaskRegistry, counts
+from _autorefine.worktrees import Worktree
 from _autorefine.ledgers import PlainTextValidator, load_defects, summarize_defects_data, validate_and_hash_frames
 
 MAP_SCHEMA_VERSION = 3
@@ -134,6 +136,7 @@ def _enrich_behavior(
     return {
         **beh,
         "edge_id": str(edge.get("id") or ""),
+        **{k: edge[k] for k in ("journey_id", "step") if k in edge},
         "environment": env,
         "dataset_id": ds_id,
     }
@@ -203,10 +206,26 @@ class CaptureRef:
         return frames[-1] if frames else None
 
 
+def add_case_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--build-id", help="Integrated build being exercised.")
+    parser.add_argument("--journey-id", help="Journey under review on this build.")
+    parser.add_argument("--step", type=int, help="One-based position in the journey, including repeated edges.")
+
+
+def case_scope(build_id: str | None, journey_id: str | None, step: int | None) -> dict[str, Any] | None:
+    if build_id is None and journey_id is None and step is None:
+        return None
+    if not build_id or not journey_id or not step:
+        raise ValueError("Supply --build-id, --journey-id and --step together.")
+    return {"build_id": validate_slug(build_id, "build ID"), "journey_id": validate_slug(journey_id, "journey ID"),
+            "step": step}
+
+
 class ExplorationMap:
     """Manages `exploration_map.json` v3 schema mutations, embedded behaviors, validation, and summaries."""
 
-    def __init__(self, path: str) -> None:
+    def __init__(self, path: str, *, scope: dict[str, Any] | None = None) -> None:
+        self.scope = scope
         self.path = os.path.abspath(path)
         self.session_dir = os.path.dirname(self.path)
 
@@ -522,12 +541,16 @@ class ExplorationMap:
         if unreachable_nodes:
             errors.append(f"Unreachable state nodes from '{ENTRY_NODE_ID}': {unreachable_nodes}.")
 
+        uncovered = []
+        if not errors:
+            path_errors, uncovered = cls._journey_errors(data)
+            errors.extend(path_errors)
         dedup_errors = list(dict.fromkeys(errors))
         return {
             "valid": not dedup_errors, "schema_version": version, "entry_node_id": ENTRY_NODE_ID,
             "node_count": len(state_node_ids), "screen_count": len(screens), "edge_count": len(edge_ids),
             "reachable_count": len(reachable - {ENTRY_NODE_ID}), "unreachable_nodes": unreachable_nodes,
-            "errors": dedup_errors,
+            "errors": dedup_errors, "uncovered_edge_ids": uncovered,
         }
 
     def _load_defects(self, path: str | None = None) -> list[dict[str, Any]] | None:
@@ -537,11 +560,23 @@ class ExplorationMap:
 
     def load(self) -> dict[str, Any]:
         """Load an `exploration_map.json` file from disk."""
-        return load_json(self.path)
+        data = load_json(self.path)
+        if self.scope:
+            self._load_case(data)
+        return data
 
     def save(self, payload: dict[str, Any]) -> None:
         """Atomically write an `exploration_map.json` v3 payload under the map transaction lock."""
         with locked_file(self.path):
+            state_path = os.path.join(self.session_dir, "state.json")
+            if payload.get("journeys") and os.path.isfile(state_path):
+                state = load_json(state_path)
+                if state.get("finalized_at"):
+                    raise ValueError("This journey session is finalized.")
+                if state.get("active_rounds") or any("build_id" not in r for r in state.get("rounds", [])):
+                    raise ValueError("Use a new session to move from legacy rounds to journeys.")
+            if self.scope:
+                self._save_case(payload)
             payload["schema_version"] = MAP_SCHEMA_VERSION
             payload["entry_node_id"] = ENTRY_NODE_ID
             payload["updated_at"] = utc_now_iso()
@@ -550,6 +585,8 @@ class ExplorationMap:
     def init(self, *, force: bool = False) -> dict[str, Any]:
         """Initialize `<session_dir>/exploration_map.json` v3 with the permanent virtual `entry` node."""
         with locked_file(self.path):
+            if force and os.path.isfile(self.path) and self.load().get("task_registry"):
+                raise ValueError("Stop and release active writers before resetting the exploration map.")
             now = utc_now_iso()
             payload = self.load() if (os.path.isfile(self.path) and not force) else {"created_at": now, "nodes": [], "edges": []}
             nodes = payload.setdefault("nodes", [])
@@ -559,6 +596,293 @@ class ExplorationMap:
             payload.setdefault("created_at", now)
             self.save(payload)
             return payload
+
+    @staticmethod
+    def _check_path(journey: dict[str, Any], edges: dict[str, dict[str, Any]]) -> None:
+        jid = validate_slug(journey.get("id"), "journey ID")
+        ids = journey.get("edge_ids")
+        if not isinstance(journey.get("title"), str) or not journey["title"].strip():
+            raise ValueError(f"Journey '{jid}' needs a title.")
+        if not isinstance(ids, list) or not ids:
+            raise ValueError(f"Journey '{jid}' needs a nonempty ordered list of edges.")
+        previous = None
+        for eid in ids:
+            edge = edges.get(eid) if isinstance(eid, str) else None
+            if not edge or (edge["kind"] == "launch" and not edge.get("review")):
+                raise ValueError(f"Unknown or setup-only edge {eid!r} in journey '{jid}'.")
+            if previous is not None and previous["to"] != edge["from"]:
+                raise ValueError(f"Disconnected journey '{jid}' at '{eid}'.")
+            if not edge.get("review", {}).get("goal"):
+                raise ValueError(f"Set review requirements for '{eid}' before mapping a journey.")
+            if requires_fidelity(edge) and not edge.get("behaviors"):
+                raise ValueError(f"Missing source behaviors for '{eid}'.")
+            previous = edge
+
+    @classmethod
+    def _journey_errors(cls, data: dict[str, Any]) -> tuple[list[str], list[str]]:
+        errors, covered, seen = [], set(), set()
+        edges = {e["id"]: e for e in data["edges"]}
+        journeys = data.get("journeys", [])
+        if not isinstance(journeys, list):
+            return ["Expected an array of journeys."], []
+        for j in journeys:
+            try:
+                if not isinstance(j, dict):
+                    raise ValueError("Expected a journey object.")
+                cls._check_path(j, edges)
+                if j["id"] in seen:
+                    raise ValueError(f"Duplicate journey ID '{j['id']}'.")
+                if (any(type(j.get(k)) is not int or j[k] < 0 for k in COUNTERS)
+                        or j["verified_iterations"] > j["evaluation_iterations"]):
+                    raise ValueError(f"Invalid iteration counts for '{j['id']}'.")
+                seen.add(j["id"])
+                covered.update(j["edge_ids"])
+            except ValueError as exc:
+                errors.append(str(exc))
+        uncovered = [eid for eid, e in edges.items()
+                     if eid not in covered and (e["kind"] != "launch" or e.get("review") or e.get("behaviors"))]
+        return errors, uncovered
+
+    def upsert_journey(self, journey_id: str, title: str, edge_ids: list[str]) -> dict[str, Any]:
+        """Preserve identity, counters and earlier evidence across discovery passes."""
+        jid = validate_slug(journey_id, "journey ID")
+        with locked_file(self.path):
+            data = self.load()
+            history = JourneyHistory(data)
+            path = {"id": jid, "title": title.strip(), "edge_ids": edge_ids}
+            self._check_path(path, history.edges)
+            if history.edges[edge_ids[0]]["from"] not in self.reachable_from_entry(data):
+                raise ValueError(f"Entry for journey '{jid}' is unreachable.")
+            if jid in history.journeys:
+                item = history.journeys[jid]
+                item.update(path)
+            else:
+                item = {**path, **counts({})}
+                data.setdefault("journeys", []).append(item)
+            self.save(data)
+            return item
+
+    def list_journeys(self, *, unclaimed: bool = False, offset: int = 0, limit: int = 50,
+                      journey_id: str | None = None) -> dict[str, Any]:
+        if offset < 0 or not 1 <= limit <= 1000:
+            raise ValueError("Use a nonnegative offset and a limit between 1 and 1000.")
+        data = self.load()
+        registry = TaskRegistry(data, defects=self._load_defects())
+        history = registry.history
+        if journey_id and journey_id not in history.journeys:
+            raise ValueError(f"Unknown journey '{journey_id}'.")
+        rows = []
+        for jid, j in history.journeys.items():
+            if journey_id and jid != journey_id:
+                continue
+            available = registry.available(jid)
+            if unclaimed and not available:
+                continue
+            pending = history.ready(jid)
+            row = {
+                "journey_id": jid, "title": j["title"], "step_count": len(j["edge_ids"]), **counts(j),
+                "last_outcome": j.get("last_outcome"), "task_id": registry.owners.get(jid),
+                "open_defects": registry.defects(jid),
+                "build_outcome": history.latest["outcomes"].get(jid) if history.current(jid) else None,
+                "available": available, "awaiting_integration": pending,
+                "changed": jid in history.previous and not history.current(jid),
+            }
+            if journey_id:
+                row["steps"] = []
+                for i, eid in enumerate(j["edge_ids"], 1):
+                    case = (history.latest or {}).get("cases", {}).get(f"{jid}:{i}", {}) if history.current(jid) else {}
+                    edge = case.get("edge") or history.edges[eid]
+                    if not case and edge.get("review", {}).get("scope"):
+                        edge = {**edge, "behaviors": [dict(b) for b in edge.get("behaviors", [])]}
+                        self.reset_review(edge)
+                    row["steps"].append({**edge, "step": i, "evaluation": case.get("status", "pending")})
+                row["entry"] = history.nodes[row["steps"][0]["from"]]
+                row["setup"] = [{k: history.edges[eid][k] for k in (
+                    "id", "kind", "action", "from", "to", "surface", "dataset_id", "delta"
+                ) if k in history.edges[eid]} for eid in history.approach(jid)]
+                row["attempts"] = [
+                    {"build_id": b["id"], "outcome": b["outcomes"].get(jid),
+                     "steps": [{k: v for k, v in b["cases"].get(f"{jid}:{i}", {}).items() if k != "edge"}
+                               for i in range(1, len(path["edge_ids"]) + 1)]}
+                    for b in history.builds for path in b["journeys"] if path["id"] == jid
+                ]
+                if pending:
+                    receipt = registry.receipts[j["ready"]["claim_id"]]
+                    row["submission"] = receipt["results"][jid]
+                    for field in ("worktree_path", "base_oid", "result_oid"):
+                        if field in receipt:
+                            row[field] = receipt[field]
+                return row
+            rows.append(row)
+        rows.sort(key=lambda r: (r["implementation_iterations"] > 0,
+                                 not r["open_defects"] and r["build_outcome"] != "failed",
+                                 not r["changed"], r["evaluation_iterations"],
+                                 r["implementation_iterations"], r["journey_id"]))
+        return {"total": len(rows), "offset": offset, "journeys": rows[offset:offset + limit]}
+
+    def update_tasks(self, operation: str, **options: Any) -> dict[str, Any]:
+        with locked_file(self.path):
+            data = self.load()
+            registry = TaskRegistry(data, defects=self._load_defects())
+            if operation == "list-tasks":
+                return {"tasks": registry.active()}
+            if operation in ("claim-task", "attach-build"):
+                cursor_path = os.path.join(self.session_dir, "source", "discovery.json")
+                if os.path.isfile(cursor_path):
+                    cursor = load_json(cursor_path)
+                    iteration = 1 + sum(b["status"] == "passed" for b in registry.history.builds)
+                    if cursor.get("phase") != "discovered" or cursor.get("iteration") != iteration:
+                        raise ValueError(f"Complete the baseline discovery pass for iteration {iteration} first.")
+                diag = self.validate_data(data)
+                if not diag["valid"]:
+                    raise ValueError(" ".join(diag["errors"]))
+                if diag["uncovered_edge_ids"]:
+                    raise ValueError(f"Add journeys for uncovered edges: {diag['uncovered_edge_ids'][:10]}")
+            if operation == "claim-task":
+                destination = Worktree.destination(self.session_dir)
+                worker = destination.worker(options.pop("worktree", None))
+                previous_task = registry.tasks.get(options["task_id"])
+                task = registry.claim(**options, worktree_path=worker.root)
+                with worker.reserve(self.path, destination) as base:
+                    if base:
+                        task["base_oid"] = base
+                    self.save(data)
+                if previous_task and previous_task.get("worktree_path") != worker.root:
+                    Worktree.forget(self.path, previous_task)
+                return task
+            if operation == "attach-build":
+                destination = Worktree.destination(self.session_dir)
+                destination.check_available(self.path)
+                previous = registry.history.latest
+                build = registry.history.attach_build(**options)
+                if build is not previous:
+                    if revision := destination.head():
+                        build["head_oid"] = revision
+                    for edge in data["edges"]:
+                        if edge.get("review", {}).get("goal"):
+                            self.reset_review(edge)
+                result = {"build_id": build["id"], "round_id": build["round_id"],
+                          "journey_count": len(build["journeys"]), "status": build["status"]}
+            elif operation == "submit-task" and options["claim_id"] in registry.receipts:
+                # Exact retries refer to an immutable receipt even after the checkout is gone.
+                return registry.accept_result(**options)
+            else:
+                owner = registry.owner(options["task_id"], options["claim_id"], options["agent_id"])
+                revision = None
+                if operation != "release-task":
+                    if not owner.get("worktree_path"):
+                        raise ValueError("This older assignment has no worktree. Stop and release or replace it first.")
+                    revision = Worktree.destination(self.session_dir).check_owner(
+                        self.path, owner, submitting=operation == "submit-task",
+                    )
+                if operation == "submit-task":
+                    result = registry.accept_result(**options, result_oid=revision)
+                elif operation == "touch-task":
+                    result = registry.touch(**options)
+                elif operation == "release-task":
+                    result = registry.release(**options)
+                else:
+                    raise ValueError(f"Unknown task operation: {operation}")
+            self.save(data)
+            if operation in ("release-task", "submit-task"):
+                Worktree.forget(self.path, result)
+            return result
+
+    @staticmethod
+    def reset_review(edge: dict[str, Any]) -> None:
+        """Start a fresh case without copying verdicts from a different build or path."""
+        review = edge["review"]
+        edge["review"] = {k: review[k] for k in ("goal", "given", "when", "expectation")}
+        edge["review"]["checks"] = []
+        edge["status"] = "pending"
+        edge.pop("final_capture", None)
+        for b in edge.get("behaviors", []):
+            _invalidate_behavior_review(b)
+            b["app_observation"] = None
+
+    def _load_case(self, data: dict[str, Any]) -> None:
+        """Present the selected occurrence to the existing single-edge review engine."""
+        build, key, eid = JourneyHistory(data).case(self.scope)
+        case = build["cases"].get(key)
+        edge = self.find_edge(data, eid)
+        if case:
+            edge.clear()
+            edge.update(case["edge"])
+        else:
+            self.reset_review(edge)
+        edge["review"]["scope"] = self.scope
+
+    def _save_case(self, data: dict[str, Any]) -> None:
+        history = JourneyHistory(data)
+        build, key, eid = history.case(self.scope)
+        case = build["cases"].setdefault(key, {"edge_id": eid, "attempts": [], "status": "pending"})
+        edge = history.edges[eid]
+        review = edge["review"]
+        token = review.get("capture_token")
+        if not token or review.get("scope") != self.scope:
+            raise ValueError("Prepare this build and journey step before supplying evidence.")
+        if case["status"] != "pending":
+            raise ValueError("This step already has an evaluated outcome. Use a new build for a repair.")
+        attempts = case["attempts"]
+        if not attempts or attempts[-1]["capture_token"] != token:
+            if any(a["capture_token"] == token for prior in history.builds
+                   for other in prior["cases"].values() for a in other["attempts"]):
+                raise ValueError("This capture was already used. Supply fresh evidence for this build and step.")
+            attempts.append({"capture_token": token, "status": "pending", "frames": review["frames"]})
+        attempt = attempts[-1]
+        attempt["checks"] = {c["item_id"]: c["status"] for c in review.get("checks", [])}
+        comparisons = edge.get("behaviors", []) if requires_fidelity(edge) else []
+        attempt["behaviors"] = {b["behavior_id"]: b["status"] for b in comparisons}
+        case["edge"] = edge
+        if review.get("rejected_capture_token") == token:
+            attempt["status"] = "invalid"
+            return
+        checks = review.get("checks", [])
+        decisions = [*checks, *comparisons]
+        if not checks or not all(d.get("review_state", {}).get("state") == "final" for d in decisions):
+            return
+        passed = quality_complete(edge) and all(b["status"] == "implemented" for b in comparisons)
+        case["status"] = attempt["status"] = "passed" if passed else "failed"
+        attempt["frames"] = review["frames"]
+        if passed:
+            # These are the exact, independently checked judge frames, never a manually supplied substitute.
+            edge["final_capture"] = CaptureRef.normalize({"frames": review["frames"]})
+            self._bind_final_capture(edge)
+        history.credit_once(self.scope["journey_id"])
+
+    def verified_cases(self, history: JourneyHistory) -> bool:
+        """Recheck durable case identity and accepted evidence before granting whole-build credit."""
+        build = history.latest
+        if not build or history.journeys.keys() != history.previous.keys():
+            return False
+        for jid, path in history.previous.items():
+            if build["outcomes"].get(jid) != "passed" or not history.current(jid):
+                return False
+            for step, eid in enumerate(path["edge_ids"], 1):
+                case = build["cases"].get(f"{jid}:{step}", {})
+                edge = case.get("edge", {})
+                review = edge.get("review", {})
+                token = review.get("capture_token")
+                scope = {"build_id": build["id"], "journey_id": jid, "step": step}
+                if (case.get("status") != "passed" or edge.get("id") != eid or review.get("scope") != scope
+                        or not token or review.get("final_capture_token") != token or not quality_complete(edge)
+                        or not case.get("attempts") or case["attempts"][-1].get("capture_token") != token
+                        or CaptureRef.extract_frames(edge.get("final_capture")) != review.get("frames")):
+                    return False
+                comparisons = edge.get("behaviors", []) if requires_fidelity(edge) else []
+                if requires_fidelity(edge) and (not comparisons or any(b["status"] != "implemented" for b in comparisons)):
+                    return False
+                if any(item.get("review_state", {}).get("state") != "final"
+                       for item in [*review["checks"], *comparisons]):
+                    return False
+                _, hashes = validate_and_hash_frames(
+                    review["frames"], self.session_dir, field_name="verified frame", require_existing=True,
+                    empty_error="Missing accepted frames.",
+                )
+                if any((item.get("app_observation") or {}).get("frame_sha256s") != hashes
+                       for item in comparisons or [review]):
+                    raise ValueError(f"Accepted evidence changed for {jid}, step {step}. Restore the original evidence.")
+        return True
 
     def upsert_node(
         self, *, node_id: str, screen: str, title: str | None = None,
@@ -674,6 +998,8 @@ class ExplorationMap:
             if delta is not None:
                 entry["delta"] = dict(delta)
 
+            if data.get("journeys") and final_capture is not _UNSET:
+                raise ValueError("Journey evidence is bound automatically by the scoped audit.")
             captures = (
                 ("source_capture", source_capture),
                 ("initial_capture", initial_capture),
@@ -682,11 +1008,22 @@ class ExplorationMap:
             for key, raw_capture in captures:
                 if raw_capture is not _UNSET:
                     entry[key] = CaptureRef.normalize(raw_capture)
+                    if key == "final_capture":
+                        self._bind_final_capture(entry)
 
             if status == "passed" and "review" in entry:
                 self._require_passable_edge(data, eid)
             self.save(data)
             return entry
+
+    @staticmethod
+    def _bind_final_capture(edge: dict[str, Any]) -> None:
+        """A previously attached result must not satisfy a newer audit."""
+        review = edge.get("review", {})
+        if edge.get("final_capture") and review.get("capture_token"):
+            review["final_capture_token"] = review["capture_token"]
+        else:
+            review.pop("final_capture_token", None)
 
     def record_edge_capture(
         self, *, edge_id: str, slot: str, capture: str | dict[str, Any], overwrite: bool = False,
@@ -698,6 +1035,8 @@ class ExplorationMap:
         with locked_file(self.path):
             data = self.load()
             edge = self.find_edge(data, edge_id)
+            if data.get("journeys") and slot == "final_capture":
+                raise ValueError("Journey evidence is bound automatically by the scoped audit.")
             normalized = CaptureRef.normalize(capture)
             if normalized is None:
                 raise ValueError("Capture reference cannot be empty.")
@@ -705,10 +1044,14 @@ class ExplorationMap:
                 raise ValueError(f"Edge '{edge_id}' already has initial_capture; pass --overwrite to replace it.")
 
             edge[slot] = normalized
+            if slot == "final_capture":
+                self._bind_final_capture(edge)
             self.save(data)
             return edge
 
     def _require_passable_edge(self, candidate: dict[str, Any], edge_id: str) -> None:
+        if candidate.get("journeys"):
+            raise ValueError("Journey passes are determined automatically by the scoped audit.")
         diag = self.validate_data(candidate, defects_list=self._load_defects())
         edge_errs = [err for err in diag["errors"] if f"Edge '{edge_id}'" in err]
         if edge_errs:
@@ -914,6 +1257,13 @@ class ExplorationMap:
                     raise ValueError("Use --edge-id for a destination-only review and --behavior-id for a source behavior.")
                 item = edge["review"]
             review = edge.get("review", {})
+            if data.get("journeys"):
+                if not self.scope or self.scope != review.get("scope"):
+                    raise ValueError("Use the build, journey and step from audit prepare.")
+                def absolute(ref: str) -> str:
+                    return os.path.realpath(os.path.join(self.session_dir, ref))
+                if list(map(absolute, validated_frames)) != list(map(absolute, review.get("frames", []))):
+                    raise ValueError("Use only the prepared observer frames for this journey step.")
             token = review.get("capture_token")
             if token and token == review.get("rejected_capture_token"):
                 raise ValueError("Prepare a fresh destination capture before recording another observation.")
@@ -1045,12 +1395,33 @@ class ExplorationMap:
             self.save(data)
             return _enrich_behavior(item, edge, node_map)
 
+    @classmethod
+    def _review_occurrences(cls, data: dict[str, Any]) -> list[dict[str, Any]]:
+        """A shared edge can have several independent reviews, including unfinished ones."""
+        if not data.get("journeys"):
+            return data.get("edges", [])
+        history = JourneyHistory(data)
+        occurrences = []
+        covered = set()
+        for jid, path in history.journeys.items():
+            cases = history.latest["cases"] if history.current(jid) else {}
+            for step, eid in enumerate(path["edge_ids"], 1):
+                covered.add(eid)
+                edge = cases.get(f"{jid}:{step}", {}).get("edge")
+                if not edge:
+                    original = history.edges[eid]
+                    edge = {**original, "behaviors": [dict(b) for b in original.get("behaviors", [])]}
+                    cls.reset_review(edge)
+                occurrences.append({**edge, "journey_id": jid, "step": step})
+        occurrences.extend(e for eid, e in history.edges.items() if eid not in covered)
+        return occurrences
+
     @staticmethod
     def summarize_quality(data: dict[str, Any] | None) -> dict[str, Any]:
         """Expose results without publishing private goals, capture paths or internal vote state."""
         items = []
         agreed = judged = 0
-        for edge in (data or {}).get("edges", []):
+        for edge in ExplorationMap._review_occurrences(data or {}):
             if "review" not in edge:
                 continue
             checks = edge["review"].get("checks") or [{"status": "pending", "check_type": "review"}]
@@ -1060,7 +1431,7 @@ class ExplorationMap:
                     judged += 1
                     agreed += int(votes[0]["verdict"] == votes[1]["verdict"])
                 items.append({
-                    "edge_id": edge["id"],
+                    "edge_id": edge["id"], **{k: edge[k] for k in ("journey_id", "step") if k in edge},
                     **{k: check[k] for k in ("item_id", "check_type", "status", "note", "annotations") if k in check},
                 })
         pending = [item for item in items if item["status"] != "PASS"]
@@ -1072,6 +1443,19 @@ class ExplorationMap:
         }
 
     @classmethod
+    def reviewed_behaviors(cls, data: dict[str, Any]) -> list[dict[str, Any]]:
+        """Count a source behavior once, using a failing or unfinished occurrence if any."""
+        if not data.get("journeys"):
+            return cls.iter_behaviors(data)
+        occurrences = cls.iter_behaviors({**data, "edges": cls._review_occurrences(data)})
+        by_id = {}
+        for item in occurrences:
+            bid = item["behavior_id"]
+            if bid not in by_id or by_id[bid]["status"] == "implemented" or item["status"] == "missing":
+                by_id[bid] = item
+        return list(by_id.values())
+
+    @classmethod
     def summarize_behaviors_data(
         cls, data: dict[str, Any] | None, *, source_label: str = "exploration_map.json",
     ) -> dict[str, Any] | None:
@@ -1081,7 +1465,7 @@ class ExplorationMap:
         if not isinstance(data, dict) or not isinstance(data.get("edges"), list):
             raise ValueError(f"Malformed exploration_map.json at {source_label}: 'edges' must be a list.")
 
-        raw_list = cls.iter_behaviors(data)
+        raw_list = cls.reviewed_behaviors(data)
         counts = {status: 0 for status in VALID_BEHAVIOR_STATUSES}
         missing_list: list[dict[str, Any]] = []
         judged_pairs = 0
@@ -1175,6 +1559,11 @@ class ExplorationMap:
             out["defect_count"] = defect_summary["total"]
             out["defects_by_status"] = defect_summary["by_status"]
             out["defects_by_category"] = defect_summary["by_category"]
+        if data.get("journeys"):
+            out["journey_count"] = len(data["journeys"])
+            out["step_count"] = sum(len(j["edge_ids"]) for j in data["journeys"])
+            out["active_task_count"] = len(data.get("task_registry", {}))
+            out["uncovered_edge_ids"] = diag["uncovered_edge_ids"]
         return out
 
 
@@ -1322,6 +1711,52 @@ def build_exploration_map_parser() -> argparse.ArgumentParser:
         "Use COMMAND --help for examples. Invalid inputs exit 2."
     )
 
+    p_path = add_command(sub, "upsert-journey", "Add or update an ordered journey on the cumulative map.",
+                         example='--session-dir "$session_dir" --journey-id search --title Search --edge-ids open,query')
+    _add_map_location_args(p_path)
+    p_path.add_argument("--journey-id", required=True, help="Stable journey ID.")
+    p_path.add_argument("--title", required=True, help="User-facing title.")
+    p_path.add_argument("--edge-ids", required=True, help="Comma-separated connected edges, including repeated steps.")
+    p_list = add_command(sub, "list-journeys", "List journeys and their iteration counts in dispatch priority order.",
+                         example='--session-dir "$session_dir" --unclaimed --limit 20')
+    _add_map_location_args(p_list)
+    p_list.add_argument("--unclaimed", action="store_true", help="Exclude live assignments and results awaiting integration or review.")
+    p_list.add_argument("--limit", type=int, default=50, help="Maximum rows, from 1 to 1000.")
+    p_list.add_argument("--offset", type=int, default=0, help="Number of rows to skip.")
+    p_inspect = add_command(sub, "inspect-journey", "Show entry conditions, steps, evidence, counters and prior outcomes.",
+                            example='--session-dir "$session_dir" --journey-id search')
+    _add_map_location_args(p_inspect)
+    p_inspect.add_argument("--journey-id", required=True, help="Stable journey ID.")
+    p_tasks = add_command(sub, "list-tasks", "Show the active task registry.", example='--session-dir "$session_dir"')
+    _add_map_location_args(p_tasks)
+    for command, summary in (("claim-task", "Assign available journeys to an agent."),
+                             ("touch-task", "Refresh a live assignment."),
+                             ("release-task", "Return unfinished work to the available journeys."),
+                             ("submit-task", "Accept completed journeys once and release the assignment.")):
+        example = '--session-dir "$session_dir" --task-id t1 --agent-id agent-1'
+        example += ' --agent-name Search --journey-ids search' if command == "claim-task" else ' --claim-id "$claim"'
+        if command == "submit-task":
+            example += " --results-json results.json"
+        task = add_command(sub, command, summary, example=example)
+        _add_map_location_args(task)
+        task.add_argument("--task-id", required=True, help="Stable task ID.")
+        task.add_argument("--agent-id", required=True, help="Agent instance that owns this claim.")
+        if command == "claim-task":
+            task.add_argument("--agent-name", required=True, help="Display name of the owner.")
+            task.add_argument("--journey-ids", required=True, help="Comma-separated journey IDs for this task.")
+            task.add_argument("--worktree", metavar="DIR", help="Reserve an existing linked Git worktree for this "
+                              "writer. Omit to take turns in the destination checkout.")
+            task.add_argument("--replace-claim", help="Reassign the same task and journeys only if this claim still owns them.")
+        else:
+            task.add_argument("--claim-id", required=True, help="Current ownership token from claim-task.")
+        if command == "submit-task":
+            task.add_argument("--results-json", required=True, help="JSON object or file keyed by journey ID. "
+                              "Each result includes outcome (changed or unchanged) and summary. Omitted journeys are released.")
+    p_build = add_command(sub, "attach-build", "Link integrated results to the runnable build before exercising it.",
+                          example='--session-dir "$session_dir" --build-id b01')
+    _add_map_location_args(p_build)
+    p_build.add_argument("--build-id", required=True, help="Unique build identifier for the integrated artifact.")
+
     p_init = add_command(
         sub, "init", "Initialize a version 3 map with the permanent entry node.",
         "Print the map as JSON. Preserve existing nodes and edges unless explicitly reset.",
@@ -1446,6 +1881,7 @@ def build_exploration_map_parser() -> argparse.ArgumentParser:
                 '--app-frames run-1/inbox.png',
     )
     _add_map_location_args(p_obs)
+    add_case_options(p_obs)
     target = p_obs.add_mutually_exclusive_group(required=True)
     target.add_argument("--edge-id", help="Select an edge with only destination quality requirements.")
     target.add_argument("--behavior-id", help="Select the behavior corresponding to the observer's task.")
@@ -1479,12 +1915,25 @@ def build_exploration_map_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def cli_main(argv: list[str] | None = None) -> int:
+def cli_main(argv: list[str] | None = None, *, after_write: Callable[[str], None] | None = None) -> int:
     args = build_exploration_map_parser().parse_args(argv)
     map_path = _resolve_map_path(args)
     try:
         if args.command == "init":
             out = init_exploration_map(map_path, force=args.force)
+        elif args.command == "upsert-journey":
+            out = ExplorationMap(map_path).upsert_journey(args.journey_id, args.title, args.edge_ids.split(","))
+        elif args.command == "list-journeys":
+            out = ExplorationMap(map_path).list_journeys(unclaimed=args.unclaimed, offset=args.offset, limit=args.limit)
+        elif args.command == "inspect-journey":
+            out = ExplorationMap(map_path).list_journeys(journey_id=args.journey_id)
+        elif args.command in ("list-tasks", "claim-task", "touch-task", "release-task", "submit-task", "attach-build"):
+            fields = {k: v for k, v in vars(args).items() if k not in ("command", "session_dir", "map")}
+            if args.command == "claim-task":
+                fields["journey_ids"] = fields["journey_ids"].split(",")
+            if args.command == "submit-task":
+                fields["results"] = parse_json_argument(fields.pop("results_json"), "--results-json", dict)
+            out = ExplorationMap(map_path).update_tasks(args.command, **fields)
         elif args.command == "upsert-node":
             out = upsert_node(
                 map_path,
@@ -1540,8 +1989,8 @@ def cli_main(argv: list[str] | None = None) -> int:
                 source_fingerprint=args.source_fingerprint,
             )
         elif args.command == "record-app-observation":
-            out = record_app_observation(
-                map_path,
+            scope = case_scope(args.build_id, args.journey_id, args.step)
+            out = ExplorationMap(map_path, scope=scope).record_app_observation(
                 behavior_id=args.behavior_id,
                 edge_id=args.edge_id, then_app=args.then_app,
                 app_frames=split_optional_csv(args.app_frames),
@@ -1565,8 +2014,11 @@ def cli_main(argv: list[str] | None = None) -> int:
             out = summarize_map(map_path)
         else:
             return 1
+        if after_write and args.command in ("upsert-journey", "claim-task", "touch-task", "release-task",
+                                            "submit-task", "attach-build"):
+            after_write(map_path)
         print(json.dumps(out, indent=2))
         return 0
-    except (ValueError, KeyError, FileNotFoundError) as exc:
+    except (RuntimeError, ValueError, KeyError, FileNotFoundError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2

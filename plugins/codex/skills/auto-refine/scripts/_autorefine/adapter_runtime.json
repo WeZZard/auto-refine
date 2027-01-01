@@ -4,6 +4,8 @@
     "primitives",
     "ledgers",
     "work_queue",
+    "worktrees",
+    "task_registry",
     "exploration_map",
     "slicer",
     "capture",

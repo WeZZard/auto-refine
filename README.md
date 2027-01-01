@@ -17,18 +17,29 @@
 
 The **source** is the prototype or app Auto Refine explores to discover behaviors. The **destination** is the product it builds, syncs or refines. When you refine an existing app against itself, that app fills both roles.
 
-Auto Refine maps reachable screens and paths, drives the destination with real input and sends recorded frames to independent, read-only reviewers. It fixes confirmed defects and refreshes the comparison report on every pass until your goal or deadline is reached.
+Auto Refine gathers source metadata once. Each iteration prepares a runnable baseline and uses **UI Capture** to [discover behaviors](core/references/behavior-discovery.md) and extend the exploration map. The coordinator [assigns journeys](core/references/behavior-discovery.md#9-dispatch-and-integration) to small tasks, integrates the results and uses **UI Capture** again on the integrated build. Independent observers and judges evaluate every step. One passing build across all journeys earns one round.
+
+**Use separate worktrees for simultaneous edits and take turns in a shared worktree.** This applies to the user, the coordinator and the agents making changes. The coordinator can reuse a checkout handed over by the user. Independent writers each get a linked Git worktree. Reviewers need none. The [task registry](core/references/behavior-discovery.md#assign-a-checkout-before-editing) enforces one live editing claim per checkout.
 
 ```mermaid
-flowchart LR
-  map["Map<br/>Discover screens &amp; paths"]
-  record["Record<br/>Real input + video"]
-  audit["Audit<br/>Blind frame review"]
-  fix["Fix<br/>Patch &amp; verify"]
-  report["Report<br/>Diffs &amp; app map"]
-
-  map --> record --> audit --> fix --> report
-  report -. "Repeat until done" .-> map
+flowchart TD
+  setup["Preflight and source metadata · once"] --> check{"Check budget and resume work"}
+  check -- "New iteration" --> prep["Prepare the baseline"]
+  prep --> discover["Discover Behaviors · UI Capture"]
+  discover --> map["Extend and validate journeys"]
+  map --> dispatch["Assign journeys to tasks"]
+  dispatch --> worktrees{"Separate worktrees available?"}
+  worktrees -- "Yes" --> implement["Edit in parallel, one writer per worktree"]
+  worktrees -- "No" --> serial["Take turns in the destination checkout"]
+  implement --> build["Integrate and build once"]
+  serial --> build
+  build --> capture["Observe Build Results · UI Capture"]
+  capture --> audit{"Blind observation and independent judgments"}
+  audit -- "Invalid evidence" --> capture
+  audit -- "Defect" --> fix["Assign affected journeys for repair"] --> worktrees
+  audit -- "All journeys pass" --> report["Automatic milestone, report and checkpoint"]
+  report --> check
+  check -- "Goal or cutoff" --> done["Finalize and preserve unfinished work"]
 ```
 
 ## Diff Viewer & Exploration Map

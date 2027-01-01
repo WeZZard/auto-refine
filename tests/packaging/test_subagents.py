@@ -16,11 +16,11 @@ def _skill(platform: str) -> str:
 
 
 def _reviewer_requirements(skill: str) -> str:
-    return skill.split("### Reviewer requirements", 1)[1].split("### Run each wave", 1)[0]
+    return skill.split("### Reviewer requirements", 1)[1].split("\n### ", 1)[0]
 
 
 def _review_workflow(skill: str) -> str:
-    return skill.split("3. **Evaluate the destination", 1)[1].split("4. **Record Defects", 1)[0]
+    return skill.split("### Reduce by observing and judging the integrated build", 1)[1].split("\n### ", 1)[0]
 
 
 class SubagentPackagingTests(unittest.TestCase):
@@ -46,6 +46,20 @@ class SubagentPackagingTests(unittest.TestCase):
                     self.assertIn("run shell commands", content)
                     self.assertIn("application source code", content)
                     self.assertIn("AGENTS.md", content)
+
+    def test_hosts_prepare_before_discovery_and_capture_the_build_after_integration(self) -> None:
+        for platform in PLATFORMS:
+            with self.subTest(platform=platform):
+                skill = _skill(platform)
+                for obsolete in ("paths.json", "--plan", "start-round", "finish-round", "map_version", "code_area"):
+                    self.assertNotIn(obsolete, skill)
+                workflow = skill
+                for step in ("source/metadata.json", "Check progress and recover", "Prepare the baseline",
+                             "Discover Behaviors", "ui-capture", "Dispatch journeys", "Implement and integrate",
+                             "attach-build", "Observe Build Results", "ui-capture", "audit prepare",
+                             "audit reconcile", "Repair, verify and checkpoint"):
+                    self.assertIn(step, workflow)
+                    workflow = workflow.split(step, 1)[1]
 
     def test_all_hosts_share_the_review_assignments_and_reconciliation_order(self) -> None:
         workflow = _review_workflow(read_text(os.path.join(PROMPTS_DIR, "auto-refine.skill.md")))

@@ -1,7 +1,7 @@
 ---
 name: ui-capture
 description: >-
-  Exercise a source or destination with real input during behavior discovery and interaction testing, including automated UI tests. Adapt to the live interface, capture transitions and delayed responses, and return verified evidence. Record synchronized video for app runs and collect runtime probe data when instrumented.
+  Exercise a source or destination with real input during behavior discovery and interaction testing, including automated UI tests. Adapt to the live interface, capture transitions and delayed responses, and return verified evidence. Capture synchronized video for app runs and collect runtime probe data when instrumented.
 ---
 
 # UI Capture
@@ -11,6 +11,15 @@ Use the absolute path of the `scripts/` directory beside the `SKILL.md` Pi loade
 If Pi has no subagent tool, run each delegated assignment in a fresh `pi --print --no-session` process. Apply the assignment's tool and context restrictions at launch.
 
 Use `python3 "$SKILL_SCRIPTS/autorefine.py" --help` for the command groups in this skill. Append `--help` to any group or command, including `capture ios record-case` and `capture macos record-case`, for arguments and examples.
+
+## Identify the phase
+
+UI Capture supplies real input and evidence in two Auto Refine phases. Auto Refine owns the map, task assignments and judgments. Keep discovery, execution, blind observation and judging in separate contexts.
+
+- **Discover Behaviors** runs on the prepared baseline once per refinement iteration. Explore many interactions in that pass. Return starting states, ordered actions, transitions, settled results, newly accessible controls and reproducible reset instructions. Preserve source evidence separately.
+- **Observe Build Results** runs on a specific integrated destination build and again on every replacement. Use its supplied build ID, journey ID and ordered step positions to name fresh output directories. Restore Entry, replay the path and report failed preconditions or input before review. Never borrow frames from another build or occurrence. Drive shared UIs serially. Concurrent input requires separate, demonstrably independent focus, data, accounts, clipboard and services. Restore a mid-path checkpoint only when its state and history match replay and earlier evidence is still valid on this build.
+
+Return verified evidence and input logs to the caller. Independent blind reviewers interpret the staged app frames.
 
 ## Prepare the capture
 

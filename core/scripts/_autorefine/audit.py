@@ -26,8 +26,10 @@ from _autorefine.primitives import (
     slug_variants,
 )
 from _autorefine.ledgers import normalize_annotations
-from _autorefine.exploration_map import ExplorationMap, extract_capture_frames, load_map, quality_complete, requires_fidelity
-from _autorefine.session import evaluate_state
+from _autorefine.exploration_map import (
+    ExplorationMap, add_case_options, case_scope, extract_capture_frames, load_map, quality_complete, requires_fidelity,
+)
+from _autorefine.session import evaluate_state, sync_session
 
 MAX_INLINE_GUIDELINE_CHARS = 65536
 MAX_INLINE_GUIDELINE_BYTES = MAX_INLINE_GUIDELINE_CHARS * 4
@@ -594,6 +596,7 @@ class AuditCoordinator:
 
     def __init__(self, session_dir: str, *, jobs_root: str | None = None) -> None:
         self.session_dir = os.path.abspath(session_dir)
+        self.default_root = jobs_root is None
         self.jobs_root = os.path.abspath(jobs_root or os.path.join(self.session_dir, "pair_jobs"))
 
     def _should_schedule_regression_pass(self) -> bool:
@@ -733,6 +736,7 @@ class AuditCoordinator:
         return {
             "version": REVIEW_VERSION, "requirements": context, "revision": review.get("revision", 0),
             "capture_token": review.get("capture_token"),
+            **({"scope": review["scope"]} if review.get("scope") else {}),
             "behaviors": [cls._behavior_evidence(b) for b in behaviors],
             "observations": [
                 {k: (item.get("app_observation") or {}).get(k) for k in ("then_app", "frames", "frame_sha256s")}
@@ -1008,19 +1012,24 @@ class AuditCoordinator:
     def prepare(
         self, *, source_captures_dir: str | None = None, app_run_dir: str | None = None,
         app_captures_dir: str | None = None, include_implemented: bool = False,
-        edge_id: str | None = None,
+        edge_id: str | None = None, build_id: str | None = None, journey_id: str | None = None,
+        step: int | None = None,
     ) -> dict[str, Any]:
         """Prepare all active reviews or one explicitly selected interaction."""
         if bool(app_run_dir) == bool(app_captures_dir):
             raise ValueError("Supply exactly one of --app-run-dir and --app-captures.")
         map_path = os.path.join(self.session_dir, "exploration_map.json")
+        scope = case_scope(build_id, journey_id, step)
+        if scope and self.default_root:
+            digest = sha256_bytes(json.dumps(scope, sort_keys=True).encode())[:24]
+            self.jobs_root = os.path.join(self.session_dir, "pair_jobs", digest)
         with locked_file(map_path):
             return self._plan_reviews(
-                map_path, edge_id, source_captures_dir, app_run_dir, app_captures_dir, include_implemented,
+                map_path, scope, edge_id, source_captures_dir, app_run_dir, app_captures_dir, include_implemented,
             )
 
     def _plan_reviews(
-        self, map_path: str, selected_edge: str | None, source_captures_dir: str | None,
+        self, map_path: str, scope: dict[str, Any] | None, selected_edge: str | None, source_captures_dir: str | None,
         app_run_dir: str | None, app_captures_dir: str | None, include_implemented: bool,
     ) -> dict[str, Any]:
         brief_path = os.path.join(self.session_dir, "brief.json")
@@ -1032,7 +1041,15 @@ class AuditCoordinator:
                 "Session brief.json contains zero verbatim user instructions. "
                 "Record the request via autorefine.py session init-brief --instruction."
             )
-        map_doc = load_map(map_path)
+        graph = ExplorationMap(map_path, scope=scope)
+        map_doc = graph.load()
+        if map_doc.get("journeys") and not scope:
+            raise ValueError("Journey audits require --build-id, --journey-id and --step.")
+        if scope:
+            eid = next(e["id"] for e in map_doc["edges"] if e.get("review", {}).get("scope") == scope)
+            if selected_edge and selected_edge != eid:
+                raise ValueError("The edge does not match this journey step.")
+            selected_edge = eid
         grouped: dict[str, list[dict[str, Any]]] = {}
         for beh in ExplorationMap.iter_behaviors(map_doc):
             grouped.setdefault(beh["edge_id"], []).append(beh)
@@ -1070,6 +1087,9 @@ class AuditCoordinator:
                 observer_root=observer_root, judges_root=judges_root, prompt_shared=prompt_shared,
                 regression_pass=regression_pass,
             )
+            if scope:
+                edge["review"]["frames"] = job["app_frames"]
+                edge.setdefault("initial_capture", {"frames": job["app_frames"]})
             jobs.append(job)
             for bid in job["behavior_ids"]:
                 comparisons[bid] = {"edge_id": edge_id, "evidence_revision": job["evidence_revisions"].get(bid)}
@@ -1078,7 +1098,7 @@ class AuditCoordinator:
                     raise ValueError(f"Duplicate audit item: {check['item_id']}")
                 checks[check["item_id"]] = {**check, "edge_id": edge_id}
 
-        ExplorationMap(map_path).save(map_doc)
+        graph.save(map_doc)
         save_json(
             os.path.join(self.jobs_root, "internal_plan.json"),
             {
@@ -1086,11 +1106,13 @@ class AuditCoordinator:
                 "map_path": os.path.realpath(map_path), "brief_context_digest": self.compute_brief_context_digest(brief),
                 "selection": prompt_shared["selection"], "jobs_root": self.jobs_root, "regression_pass": regression_pass,
                 "edges": metadata, "behaviors": comparisons, "checks": checks,
+                "scope": scope,
             },
         )
         plan = {
             "schema_version": REVIEW_VERSION, "session_dir": self.session_dir, "jobs_root": self.jobs_root,
             "regression_pass": regression_pass, "job_count": len(jobs), "jobs": jobs,
+            **({"scope": scope} if scope else {}),
         }
         plan_path = os.path.join(self.jobs_root, "pair_audit_plan.json")
         save_json(plan_path, plan)
@@ -1512,10 +1534,12 @@ class AuditCoordinator:
         # Reject incompatible session/map identity BEFORE acquiring the map transaction lock.
         self._validate_plan_paths(load_json(internal_plan_path), resolved_map_path, behavior_id)
 
-        emap = ExplorationMap(resolved_map_path)
         with locked_file(resolved_map_path):
             plan_doc = load_json(internal_plan_path)
+            emap = ExplorationMap(resolved_map_path, scope=plan_doc.get("scope"))
             raw_map = emap.load()
+            if raw_map.get("journeys") and not emap.scope:
+                raise ValueError("Prepare a scoped review for the current build before reconciling.")
             diag = ExplorationMap.validate_data(raw_map)
             if not diag["valid"]:
                 raise ValueError(
@@ -1878,10 +1902,11 @@ def prepare_pair_jobs(
     *, session_dir: str, source_captures_dir: str | None = None, app_run_dir: str | None = None,
     app_captures_dir: str | None = None, out_dir: str | None = None,
     include_implemented: bool = False, edge_id: str | None = None,
+    build_id: str | None = None, journey_id: str | None = None, step: int | None = None,
 ) -> dict[str, Any]:
     return AuditCoordinator(session_dir, jobs_root=out_dir).prepare(
         source_captures_dir=source_captures_dir, app_run_dir=app_run_dir, app_captures_dir=app_captures_dir,
-        include_implemented=include_implemented, edge_id=edge_id,
+        include_implemented=include_implemented, edge_id=edge_id, build_id=build_id, journey_id=journey_id, step=step,
     )
 
 
@@ -1893,12 +1918,15 @@ def reconcile_two_judges(
     evidence_revision: str | None = None, jobs_root: str | None = None,
 ) -> dict[str, Any]:
     resolved_session_dir = os.path.abspath(session_dir) if session_dir else os.path.dirname(os.path.abspath(map_path))
-    return AuditCoordinator(resolved_session_dir, jobs_root=jobs_root).reconcile(
+    result = AuditCoordinator(resolved_session_dir, jobs_root=jobs_root).reconcile(
         map_path=map_path, behavior_id=behavior_id, item_id=item_id, judge1_verdict=judge1_verdict,
         judge2_verdict=judge2_verdict, judge1_note=judge1_note, judge2_note=judge2_note, judge1_json=judge1_json,
         judge2_json=judge2_json, tiebreaker_verdict=tiebreaker_verdict, tiebreaker_note=tiebreaker_note,
         tiebreaker_json=tiebreaker_json, evidence_revision=evidence_revision,
     )
+    if jobs_root:
+        sync_session(map_path)
+    return result
 
 # ---------------------------------------------------------------------------
 # CLI subcommand handler (`autorefine.py audit ...`)
@@ -1913,6 +1941,7 @@ def cmd_prepare(args: argparse.Namespace) -> int:
         app_captures_dir=args.app_captures,
         out_dir=args.out_dir,
         include_implemented=args.include_implemented, edge_id=args.edge_id,
+        build_id=args.build_id, journey_id=args.journey_id, step=args.step,
     )
     print(json.dumps(res, indent=2))
     return 0
@@ -1968,11 +1997,12 @@ def build_audit_parser() -> argparse.ArgumentParser:
         example='--session-dir "$session_dir" --source-captures "$session_dir/source/captures" --app-run-dir "$run_dir"',
     )
     p_prep.add_argument("--session-dir", required=True, help="Read brief.json and exploration_map.json from this session.")
+    add_case_options(p_prep)
     p_prep.add_argument("--edge-id", help="Review a single edge, including already resolved items on a replay.")
     p_prep.add_argument("--source-captures", help="Supply comparison frames when an edge lacks source_capture.")
     p_prep.add_argument("--app-run-dir", default=None, help="Use a run-N directory with synchronized destination recordings.")
     p_prep.add_argument("--app-captures", default=None, help="Use an existing directory of destination frames as the alternative input.")
-    p_prep.add_argument("--out-dir", default=None, help="Write plans and prompts here (default: <session_dir>/pair_jobs).")
+    p_prep.add_argument("--out-dir", default=None, help="Use a distinct job directory per case. The default isolates each build, journey and step under pair_jobs.")
     p_prep.add_argument("--include-implemented", action="store_true", help="Include verified behaviors even outside a regression pass.")
     p_prep.set_defaults(func=cmd_prepare)
 
@@ -1989,7 +2019,7 @@ def build_audit_parser() -> argparse.ArgumentParser:
     )
     p_rec.add_argument("--session-dir", default=None, help="Use the session directory (default: map directory or current directory).")
     p_rec.add_argument("--map", default=None, help="Select exploration_map.json inside the same session.")
-    p_rec.add_argument("--jobs-dir", default=None, help="Read internal_plan.json from prepare's --out-dir (default: <session_dir>/pair_jobs).")
+    p_rec.add_argument("--jobs-dir", default=None, help="Use the jobs_root returned by prepare for this build, journey and step.")
     target = p_rec.add_mutually_exclusive_group(required=True)
     target.add_argument("--behavior-id", help="Select one source comparison in verdicts.")
     target.add_argument("--item-id", help="Select one destination quality item in checks. Both judges must supply JSON.")
@@ -2015,6 +2045,6 @@ def cli_main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return args.func(args)
-    except (ValueError, FileNotFoundError, KeyError) as exc:
+    except (RuntimeError, ValueError, FileNotFoundError, KeyError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2

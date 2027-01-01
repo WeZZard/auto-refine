@@ -22,11 +22,13 @@ from _autorefine.primitives import (
     parse_clock_or_iso, reserve_new_session_dir, resolve_now, save_json,
     sha256_bytes, sha256_file, slugify, utc_now_iso,
 )
+from _autorefine.task_registry import TaskRegistry
+from _autorefine.worktrees import Worktree
 from _autorefine.ledgers import (
-    init_defects_file, summarize_defects, summarize_defects_data,
+    init_defects_file, load_defects, summarize_defects, summarize_defects_data,
 )
 from _autorefine.exploration_map import (
-    ExplorationMap, init_exploration_map, load_map, summarize_behaviors, summarize_behaviors_data,
+    ExplorationMap, init_exploration_map, load_map, summarize_behaviors_data,
 )
 
 BRIEF_SCHEMA_VERSION = 2
@@ -42,6 +44,7 @@ _LOCK_KEYS = ("locked_path", "entry_path", "sha256", "locked_at")
 _RUN_DIR_RE = re.compile(r"^run-([1-9][0-9]*)$")
 _MANIFEST_ARTIFACTS = (
     ("brief", "brief.json"), ("state", "state.json"), ("source_lock", "source/lock_manifest.json"),
+    ("source_metadata", "source/metadata.json"), ("discovery", "source/discovery.json"),
     ("environment", "source/environment.json"), ("data_schema", "source/data_schema.json"),
     ("data_flow", "source/data_flow.json"),
     ("exploration_map", "exploration_map.json"), ("defects", "defects.json"), ("report", "report/manifest.json"),
@@ -86,9 +89,10 @@ def _load_optional_json(path: str, *, ignore_errors: bool = False) -> dict[str, 
 
 
 def _save_baseline_json(abs_path: str, payload: dict[str, Any]) -> None:
-    os.makedirs(os.path.dirname(abs_path), exist_ok=True)
-    ensure_auto_refine_gitignore(abs_path)
-    save_json(abs_path, payload)
+    with Worktree.project_edit(abs_path):
+        os.makedirs(os.path.dirname(abs_path), exist_ok=True)
+        ensure_auto_refine_gitignore(abs_path)
+        save_json(abs_path, payload)
 
 
 def _walk_source_files(root_dir: str, *, strict_links: bool = False) -> Iterator[tuple[str, str]]:
@@ -1376,12 +1380,17 @@ class BaselineStore:
         if not completed:
             map_path = os.path.join(session_abs, "exploration_map.json")
             if os.path.isfile(map_path):
-                summary = summarize_behaviors(map_path) or {}
+                data = load_map(map_path)
+                progress = _load_optional_json(os.path.join(session_abs, "state.json")).get("journey_progress")
+                if progress and not progress["current_coverage"]:
+                    pending_items.extend({"kind": "journey", "journey_id": j["id"], "status": "pending"}
+                                         for j in data.get("journeys", []))
+                summary = summarize_behaviors_data(data) or {}
                 for edge_id in summary.get("unrecorded_source_edges", []):
                     pending_items.append({"kind": "behavior", "edge_id": edge_id, "status": "unrecorded"})
                 missing = summary.get("missing_behaviors") or []
                 pending_items.extend({"kind": "behavior", **item} for item in missing)
-                quality = ExplorationMap.summarize_quality(load_map(map_path))
+                quality = ExplorationMap.summarize_quality(data)
                 pending_items.extend({"kind": "quality", **item} for item in quality["pending"])
             def_path = os.path.join(session_abs, "defects.json")
             if os.path.isfile(def_path):
@@ -2094,6 +2103,13 @@ class SessionPacer:
             action=action, reason=reason, recommended_wave_size=rec_wave, mode=mode, wave_size=wave_size,
             preloaded_artifacts=preloaded_artifacts,
         )
+        if progress := self.state.get("journey_progress"):
+            rec_wave = min(1, rec_wave)
+            extra["progress"] = progress
+            if not progress["current_coverage"]:
+                if mode == "rounds" and action == "wrap_up":
+                    action, reason, rec_wave = "continue", "journey_coverage_incomplete", 1
+                extra["completion_status"] = "incomplete" if action == "wrap_up" else "in_progress"
         if not for_wave and action == "continue":
             rec_wave = 1
 
@@ -2216,6 +2232,8 @@ class SessionController:
         platform = args.platform.strip() or str(cfg.get("platform") or "")
         target_name = str(getattr(args, "target", None) or "").strip() or product
         project_path = os.path.abspath(str(getattr(args, "project_path", None) or os.getcwd()))
+        if os.path.isdir(project_path):
+            Worktree.resolve(project_path).check_available()
         devices = cfg.get("target_devices") or []
         device = args.device.strip() or (str(devices[0]) if isinstance(devices, list) and devices else "")
 
@@ -2307,21 +2325,134 @@ class SessionController:
             "run autorefine.py session init-config before starting or recording rounds or waves."
         )
 
+    def reconcile_progress(self, now_override: str | None = None, *, stale_after: int | None = None,
+                           finalizing: bool = False) -> dict[str, Any]:
+        """Recover a milestone from durable build outcomes, including after an interrupted write."""
+        map_path = os.path.join(self.session_dir, "exploration_map.json")
+        defects_path = os.path.join(self.session_dir, "defects.json")
+        with locked_files(self.state_path, map_path, defects_path):
+            state = load_json(self.state_path)
+            if state.get("finalized_at") or not os.path.isfile(map_path):
+                return state
+            data = _load_checked_json(map_path, "exploration_map.json", load_map)
+            if not data.get("journeys"):
+                # Source metadata marks a new session before the first confirmed journey exists.
+                if os.path.isfile(os.path.join(self.session_dir, "source", "metadata.json")) and not state.get("rounds"):
+                    cursor = _load_optional_json(os.path.join(self.session_dir, "source", "discovery.json"))
+                    progress = {"phase": "discover" if cursor or data.get("edges") else "prepare_baseline",
+                                "iteration": 1, "journeys": 0, "active_tasks": 0, "current_coverage": False}
+                    if state.get("journey_progress") != progress:
+                        state["journey_progress"] = progress
+                        save_json(self.state_path, state)
+                return state
+            if state.get("active_rounds") or any("build_id" not in r for r in state.get("rounds", [])):
+                raise SessionIntegrityError("Legacy rounds and journey milestones require separate sessions.")
+            tz, now = _state_tz_now(state, now_override)
+            registry = TaskRegistry(data)
+            previous_tasks = dict(registry.tasks)
+            released = registry.recover(now, stale_after) if stale_after is not None else []
+            if finalizing:
+                released.extend(data["task_registry"])
+                data["task_registry"].clear()
+            defects = load_defects(defects_path) if os.path.isfile(defects_path) else []
+            open_ids = [d["defect_id"] for d in defects if d.get("status", "open") == "open"]
+            history = registry.history
+            build = history.latest
+            changed = bool(released)
+            open_edges = {eid for d in defects if d.get("status", "open") == "open" for eid in d.get("edge_ids", [])}
+            for edge in data["edges"]:
+                if edge["id"] in open_edges and edge.get("status") == "passed":
+                    edge["status"] = "in_progress"
+                    changed = True
+            diag = ExplorationMap.validate_data(data, defects_list=defects)
+            uncovered = diag["uncovered_edge_ids"]
+            if (build and build["status"] == "verifying" and len(build["outcomes"]) == len(history.journeys)
+                    and diag["valid"] and not uncovered and not open_ids and not state.get("config_pending")
+                    and not data.get("implementation_pending") and not registry.active()
+                    and not any(history.ready(j) for j in history.journeys)):
+                if ExplorationMap(map_path).verified_cases(history):
+                    build.update(status="passed", verified_at=now.isoformat())
+                    changed = True
+                    for edge in data["edges"]:
+                        if edge.get("review", {}).get("scope", {}).get("build_id") == build["id"]:
+                            ExplorationMap._reconcile_edge_status(edge, {}, promote=True)
+            if changed:
+                # The map is authoritative. Recovery below can recreate a missing state entry.
+                ExplorationMap(map_path).save(data)
+                for task_id in released:
+                    Worktree.forget(map_path, previous_tasks[task_id])
+            existing = {r["build_id"] for r in state["rounds"]}
+            for verified in history.builds:
+                if verified["status"] != "passed" or verified["id"] in existing:
+                    continue
+                rid = verified["round_id"]
+                started = state["rounds"][-1]["recorded_at"] if state["rounds"] else state["created_at"]
+                elapsed = self._resolve_round_duration(None, {"started_at": started}, tz,
+                                                       dt.datetime.fromisoformat(verified["verified_at"]))
+                state["rounds"].append({
+                    "round_id": rid, "build_id": verified["id"], "wave": len(state["rounds"]) + 1,
+                    "path_ids": [j["id"] for j in verified["journeys"]], "status": "pass",
+                    "recorded_at": verified["verified_at"], "duration_sec": elapsed, "total_duration_sec": elapsed,
+                    "defect_ids": [d["defect_id"] for d in defects if d.get("round_id") == rid],
+                })
+                changed = True
+            active = registry.active()
+            ready = sum(history.ready(jid) for jid in history.journeys)
+            iteration = 1 + len(state["rounds"])
+            cursor = _load_optional_json(os.path.join(self.session_dir, "source", "discovery.json"))
+            in_discovery = cursor.get("iteration") == iteration
+            current = bool(build and build["status"] == "passed" and diag["valid"]
+                           and not (active or ready or uncovered or open_ids or data.get("implementation_pending")
+                                    or in_discovery)
+                           and all(history.current(jid) for jid in history.journeys))
+            phase = "prepare_baseline"
+            if uncovered or not diag["valid"] or (in_discovery and cursor.get("phase") != "discovered"):
+                phase = "discover"
+            elif active or ready:
+                phase = "implement" if active or any(history.needs_work(j) for j in history.journeys) else "integrate"
+            elif build and build["status"] != "passed":
+                if any(not history.current(jid) for jid in history.journeys):
+                    phase = "dispatch"
+                elif len(build["outcomes"]) != len(history.journeys):
+                    phase = "verify"
+                else:
+                    phase = "repair" if build["status"] == "failed" or open_ids else "verify"
+            elif not current:
+                phase = "dispatch"
+            progress = {
+                "iteration": iteration, "phase": phase, "journeys": len(history.journeys), "current_coverage": current,
+                "active_tasks": len(active), "ready_for_integration": ready,
+                "build_id": build["id"] if build else None, "open_defect_ids": open_ids,
+                "uncovered_edge_ids": uncovered,
+                "verified_on_build": sum(v == "passed" for v in build["outcomes"].values()) if build else 0,
+                "evaluated_on_build": len(build["outcomes"]) if build else 0,
+            }
+            if state.get("journey_progress") != progress or changed:
+                state["journey_progress"] = progress
+                save_json(self.state_path, state)
+            return state
+
+    @staticmethod
+    def _require_legacy_map(map_path: str) -> None:
+        if ((os.path.isfile(map_path) and load_map(map_path).get("journeys"))
+                or os.path.isfile(os.path.join(os.path.dirname(map_path), "source", "metadata.json"))):
+            raise SessionIntegrityError("Journey sessions advance automatically after a fully verified build.")
+
     def start_round(self, args: argparse.Namespace) -> dict[str, Any]:
-        with locked_file(self.state_path):
+        """Compatibility for old edge-only sessions."""
+        map_path = os.path.join(self.session_dir, "exploration_map.json")
+        with locked_files(self.state_path, map_path):
             state = load_json(self.state_path)
             self._ensure_config_ready(state)
+            self._require_legacy_map(map_path)
             _, now = _state_tz_now(state, args.now)
-
-            round_entry: dict[str, Any] = {"round_id": args.round_id, "wave": args.wave, "started_at": now.isoformat()}
+            entry = {"round_id": args.round_id, "wave": args.wave, "started_at": now.isoformat()}
             for field in ("edge_id", "run_dir"):
-                cleaned = _clean_optional_id(getattr(args, field, None))
-                if cleaned:
-                    round_entry[field] = cleaned
-
-            state.setdefault("active_rounds", {})[args.round_id] = round_entry
+                if value := _clean_optional_id(getattr(args, field, None)):
+                    entry[field] = value
+            state.setdefault("active_rounds", {})[args.round_id] = entry
             save_json(self.state_path, state)
-        return {"state_path": self.state_path, **round_entry}
+        return {"state_path": self.state_path, **entry}
 
     def _resolve_round_duration(
         self, explicit_dur: float | None, active_entry: dict[str, Any] | None, tz: ZoneInfo, now: dt.datetime
@@ -2348,9 +2479,10 @@ class SessionController:
                 return (2, {"valid": False, "missing_audited_frames": missing})
 
         map_path = os.path.join(self.session_dir, "exploration_map.json")
-        with locked_file(self.state_path):
+        with locked_files(self.state_path, map_path):
             state = load_json(self.state_path)
             self._ensure_config_ready(state)
+            self._require_legacy_map(map_path)
             tz, now = _state_tz_now(state, args.now)
 
             rounds: list[dict[str, Any]] = state.setdefault("rounds", [])
@@ -2420,6 +2552,10 @@ class SessionController:
             state = load_json(self.state_path)
             self._ensure_config_ready(state)
             _, now = _state_tz_now(state, args.now)
+            if state.get("journey_progress"):
+                ids = _split_csv(args.rounds)
+                if len(ids) != 1 or not any(r["round_id"] == ids[0] and r["wave"] == args.wave for r in state["rounds"]):
+                    raise SessionIntegrityError("Checkpoint one automatically verified round under its assigned wave.")
             wave_entry = {
                 "wave": args.wave, "commit": args.commit, "rounds": _split_csv(args.rounds),
                 "notes": args.notes, "banked_at": now.isoformat(),
@@ -2593,8 +2729,9 @@ def cmd_init_config(args: argparse.Namespace) -> int:
     if errors:
         print(json.dumps({"valid": False, "errors": errors}, indent=2), file=sys.stderr)
         return 1
-    save_json(args.config, cfg)
-    ensure_auto_refine_gitignore(args.config)
+    with Worktree.project_edit(args.config):
+        save_json(args.config, cfg)
+        ensure_auto_refine_gitignore(args.config)
     clear_pending_config_for_sessions(args.config)
     print(json.dumps({"valid": True, "config": os.path.abspath(args.config), **cfg}, indent=2))
     return 0
@@ -2640,16 +2777,24 @@ def cmd_record_wave(args: argparse.Namespace) -> int:
     return 0
 
 
+def sync_session(path: str) -> None:
+    """After a CLI transaction, project journey progress for the canonical session only."""
+    state = os.path.join(os.path.dirname(os.path.abspath(path)), "state.json")
+    if os.path.basename(path) in ("exploration_map.json", "defects.json") and os.path.isfile(state):
+        SessionController(state).reconcile_progress()
+
+
 def cmd_check(args: argparse.Namespace) -> int:
     state_path = _resolve_state_path(args)
-    result = evaluate_state(load_json(state_path), args.now, for_wave=args.for_wave, session_dir=os.path.dirname(os.path.abspath(state_path)))
+    state = SessionController(state_path).reconcile_progress(args.now, stale_after=args.stale_after)
+    result = evaluate_state(state, args.now, for_wave=args.for_wave, session_dir=os.path.dirname(os.path.abspath(state_path)))
     print(json.dumps(result, indent=2))
     return 0 if result["action"] == "continue" else WRAP_UP_EXIT_CODE
 
 
 def cmd_status(args: argparse.Namespace) -> int:
     state_path = _resolve_state_path(args)
-    state = load_json(state_path)
+    state = SessionController(state_path).reconcile_progress(args.now)
     resolved_cfg = resolve_config_path_for_status(state_path, state.get("config_path"))
     cfg = load_json(resolved_cfg) if (resolved_cfg and os.path.exists(resolved_cfg)) else None
     summary = {
@@ -2659,6 +2804,8 @@ def cmd_status(args: argparse.Namespace) -> int:
         "waves": state.get("waves", []),
         "rounds": state.get("rounds", []),
     }
+    if state.get("journey_progress"):
+        summary["tasks"] = TaskRegistry(load_map(os.path.join(os.path.dirname(state_path), "exploration_map.json"))).active()
     print(json.dumps(summary, indent=2))
     return 0
 
@@ -2765,15 +2912,14 @@ def build_controller_parser() -> argparse.ArgumentParser:
     p_init.set_defaults(func=cmd_init)
 
     p_start = add_command(
-        sub, "start-round", "Save the start time of a round in progress.",
-        "Print the active round as JSON. Use the same ID with record-round to measure its duration.",
+        sub, "start-round", "Legacy edge-only sessions. Journey progress is automatic.",
         example='--session-dir "$session_dir" --round-id r1 --wave 1 --edge-id e0',
     )
     _add_round_options(p_start)
     p_start.set_defaults(func=cmd_start_round)
 
     p_rec = add_command(
-        sub, "record-round", "Save a round result and print the updated pacing evaluation as JSON.",
+        sub, "record-round", "Legacy edge-only sessions. Journey milestones cannot be set manually.",
         "Retries update the same round and accumulate time. An unknown edge or a failed frame check exits 2.",
         example='--session-dir "$session_dir" --round-id r1 --wave 1 --edge-id e0 --status pass '
                 '--audited-frames run-1/inbox.png --validate-audited-frames',
@@ -2809,6 +2955,8 @@ def build_controller_parser() -> argparse.ArgumentParser:
     )
     _add_state_options(p_chk)
     p_chk.add_argument("--for-wave", action="store_true", help="Evaluate a whole wave instead of a single round.")
+    p_chk.add_argument("--stale-after", type=int, help="Release claims inactive for this many seconds only after "
+                       "confirming those writers have stopped. Omit to keep live claims.")
     p_chk.set_defaults(func=cmd_check)
 
     p_st = add_command(

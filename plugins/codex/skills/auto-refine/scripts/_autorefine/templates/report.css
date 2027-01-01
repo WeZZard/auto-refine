@@ -299,6 +299,22 @@
     overflow-y: auto;
     padding: 12px 14px 20px;
   }
+  .round-path { border-bottom: 1px solid var(--hairline); }
+  .round-path summary {
+    padding: 12px 0;
+    font-weight: 550;
+    font-size: 13px;
+    overflow-wrap: anywhere;
+    cursor: pointer;
+  }
+  .round-path summary span {
+    display: block;
+    padding: 4px 0 0 15px;
+    color: var(--ink-secondary);
+    font-size: 12px;
+    font-weight: 400;
+  }
+  .round-path .steps-panel-list { margin-bottom: 12px; }
   .steps-panel-list {
     display: flex;
     flex-direction: column;

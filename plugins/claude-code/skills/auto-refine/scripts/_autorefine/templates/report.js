@@ -211,7 +211,7 @@
     (p.defects || []).map(d => ({ ...d, path_title: p.title }))
   );
   const allRounds = Array.isArray(MODEL.rounds) ? MODEL.rounds : [];
-  const _defaultRoundFilter = (MODEL.stats && Number(MODEL.stats.rounds_refined || 0) > 0) ? 'refined' : 'all';
+  const _defaultRoundFilter = !allRounds.some(r => r.step_results) && MODEL.stats && Number(MODEL.stats.rounds_refined || 0) > 0 ? 'refined' : 'all';
   const refinedRounds = allRounds.filter(r => r.refined);
   const _initVisibleRounds = _defaultRoundFilter === 'all' ? allRounds : refinedRounds;
   let _initMode = allRounds.length > 0 ? 'round' : 'exploration_path';
@@ -809,6 +809,10 @@
 
   function statusLabel(st) {
     if (st === 'passed') return 'Passed';
+    if (st === 'failed') return 'Failed';
+    if (st === 'superseded') return 'Replaced';
+    if (st === 'verifying') return 'Verifying';
+    if (st === 'pending') return 'Pending';
     if (st === 'in_progress') return 'In Progress';
     if (st === 'fixed') return 'Fixed';
     if (st === 'open') return 'Open';
@@ -2040,14 +2044,14 @@
         roundEl.innerHTML = roundsVis.map(r => {
           const isAct = r.round_id === state.selectedRoundId;
           const pObj = r.primary_path_id ? pathById[r.primary_path_id] : null;
-          const pathSubtitle = pObj ? pObj.title : ((r.path_ids && r.path_ids.length > 0) ? r.path_ids.join(', ') : 'Audit pass');
+          const pathSubtitle = r.step_results ? roundScope(r) : (pObj ? pObj.title : (r.path_ids?.join(', ') || 'Audit pass'));
           const metaParts = [];
           if (r.wave != null) metaParts.push(`Wave ${r.wave}`);
           if (r.defects_total > 0) metaParts.push(`${r.defects_fixed}/${r.defects_total} fixed`);
-          else metaParts.push('Clean pass');
+          else metaParts.push(r.status === 'passed' ? 'Clean pass' : statusLabel(r.status));
           const durTxt = formatDurationSec(r.duration_sec);
           if (durTxt) metaParts.push(durTxt);
-          const dotStatus = r.defects_total > 0 ? (r.defects_fixed === r.defects_total ? 'passed' : 'in_progress') : r.status;
+          const dotStatus = !r.step_results && r.defects_total > 0 ? (r.defects_fixed === r.defects_total ? 'passed' : 'in_progress') : r.status;
           return `
             <button class="path-item ${isAct ? 'active' : ''}" type="button" data-select-round="${esc(r.round_id)}">
               <div class="path-item-title">
@@ -2112,6 +2116,7 @@
       const roundsVis = visibleRounds();
       const activeRound = roundsVis.find(r => r.round_id === state.selectedRoundId) || roundsVis[0] || null;
       if (!activeRound) return { path: null, highlightStep: null, highlightSteps: new Set(), fromIssuesMode: false };
+      if (activeRound.step_results) return { round: activeRound };
       const p = paths.find(item => item.path_id === activeRound.primary_path_id) || null;
       const keySet = new Set(activeRound.defect_keys || []);
       const hiSet = new Set();
@@ -2141,10 +2146,51 @@
     return n === 1 ? '1 step' : n + ' steps';
   }
 
+  function roundScope(round) {
+    const paths = round.path_ids.length;
+    return `${paths} path${paths === 1 ? '' : 's'} · ${round.step_count} step${round.step_count === 1 ? '' : 's'}`;
+  }
+
+  function renderRoundSteps(body, round) {
+    const issues = new Set(round.defect_keys);
+    const list = document.createDocumentFragment();
+    for (const snapshot of round.journeys) {
+      const id = snapshot.path_id;
+      const path = { defects: [], ...pathById[id], ...snapshot };
+      const group = document.createElement('details');
+      group.className = 'round-path';
+      const passed = path.steps.filter(step => round.step_results[id + ':' + step.step_index]?.status === 'passed').length;
+      group.innerHTML = `<summary>${esc(path.title)}<span>${passed}/${stepCount(path)} passed</span></summary>`;
+      const fill = () => {
+        if (!group.open || group.querySelector('ol')) return;
+        const highlightSteps = new Set(path.defects.filter(d => issues.has(issueKeyOf(d))).map(d => d.step_index));
+        const counts = [
+          (snapshot.implementation_iterations || 0) + (snapshot.implementation_iterations === 1 ? ' implementation pass' : ' implementation passes'),
+          (snapshot.evaluation_iterations || 0) + (snapshot.evaluation_iterations === 1 ? ' evaluation' : ' evaluations'),
+          (snapshot.verified_iterations || 0) + ' verified'
+        ];
+        group.insertAdjacentHTML('beforeend', '<div class="step-card-sub">' + esc(counts.join(' · ')) +
+          '</div>' + stepsList(path, { highlightSteps, round }));
+      };
+      group.addEventListener('toggle', fill);
+      if (id === round.primary_path_id) {
+        group.open = true;
+        fill();
+      }
+      list.appendChild(group);
+    }
+    body.replaceChildren(list);
+  }
+
   function renderStepsPanel(ctx) {
     const subEl = document.getElementById('steps-panel-subtitle');
     const bodyEl = document.getElementById('steps-panel-body');
     if (!bodyEl) return;
+    if (ctx.round) {
+      if (subEl) subEl.textContent = roundScope(ctx.round);
+      renderRoundSteps(bodyEl, ctx.round);
+      return;
+    }
     const p = ctx.path;
     if (subEl) {
       if (!p) subEl.textContent = 'No active path';
@@ -2157,8 +2203,14 @@
       bodyEl.innerHTML = '<div class="muted">No exploration steps recorded.</div>';
       return;
     }
+    bodyEl.innerHTML = stepsList(p, ctx);
+  }
+
+  function stepsList(p, ctx) {
     const listHtml = p.steps.map((st, idx) => {
       const stepNum = st.step_index != null ? Number(st.step_index) : (idx + 1);
+      const result = ctx.round?.step_results[p.path_id + ':' + stepNum];
+      const attempts = result?.attempts > 1 ? ` · ${result.attempts} attempts` : '';
       const isHighlight = (ctx.highlightStep !== null && stepNum === ctx.highlightStep) || Boolean(ctx.highlightSteps && ctx.highlightSteps.has(stepNum));
       const routeParts = [];
       if (st.from_screen) routeParts.push(st.from_screen);
@@ -2172,13 +2224,14 @@
             </div>
             ${isHighlight ? '<span class="step-issue-tag">Issue Step</span>' : ''}
           </div>
+          ${ctx.round ? `<div class="step-card-sub">${esc(statusLabel(result?.status || 'pending'))}${attempts}</div>` : ''}
           ${routeParts.length ? `<div class="step-card-sub mono">${esc(routeParts.join(' -> '))}</div>` : ''}
           ${st.accessibility_target ? `<div class="step-card-sub mono">${esc(st.accessibility_target)}</div>` : ''}
           ${st.expected_outcome ? `<div class="step-card-sub">${esc(st.expected_outcome)}</div>` : ''}
         </li>
       `;
     }).join('');
-    bodyEl.innerHTML = `<ol class="steps-panel-list">${listHtml}</ol>`;
+    return `<ol class="steps-panel-list">${listHtml}</ol>`;
   }
 
   function renderStageTopbarAndDock(idx, total, label) {
@@ -2262,9 +2315,9 @@
       }
       const r = roundsVis[curIdx];
       const paths = MODEL.paths || [];
-      const p = r.primary_path_id ? paths.find(item => item.path_id === r.primary_path_id) : null;
+      const p = !r.step_results && r.primary_path_id ? paths.find(item => item.path_id === r.primary_path_id) : null;
       if (p) state.selectedPathId = p.path_id;
-      const topLabel = p ? `${r.label} · ${p.title}` : r.label;
+      const topLabel = r.step_results ? `${r.label} · ${roundScope(r)}` : (p ? `${r.label} · ${p.title}` : r.label);
       renderStageTopbarAndDock(curIdx, roundsVis.length, topLabel);
 
       const keySet = new Set(r.defect_keys || []);
@@ -2272,18 +2325,19 @@
       const multiPathRound = (r.path_ids || []).length > 1;
       const defectsHtml = roundDefects.length > 0
         ? roundDefects.map(d => renderDefectCardHtml(d, multiPathRound, false)).join('')
+        : r.status !== 'passed' ? '<div class="muted">Verification is incomplete.</div>'
         : `<div class="round-clean-pass"><strong>Clean Audit Pass</strong> &mdash; No visual or interaction defects required fixes in ${esc(r.label)}${p ? ` on ${esc(p.title)}` : ''}.</div>`;
 
       const durTxt = formatDurationSec(r.duration_sec);
       const commitShort = r.commit ? String(r.commit).slice(0, 7) : '';
-      const dotCls = roundDefects.length > 0
+      const dotCls = !r.step_results && roundDefects.length > 0
         ? (r.defects_fixed === roundDefects.length ? 'passed' : 'in_progress')
         : r.status;
 
       contentEl.innerHTML = `
         <div class="detail-panel">
           <div class="path-detail-header">
-            <h2>${esc(p ? `${r.label}: ${p.title}` : r.label)}</h2>
+            <h2>${esc(r.step_results ? topLabel : (p ? `${r.label}: ${p.title}` : r.label))}</h2>
             <div class="meta-row">
               <span class="status-pill"><span class="status-dot ${esc(dotCls)}"></span>${esc(statusLabel(r.status))}</span>
               ${r.wave != null ? `<span class="meta-sep">&middot;</span><span>Wave ${esc(r.wave)}</span>` : ''}
@@ -2294,7 +2348,9 @@
             </div>
           </div>
 
-          ${renderEntranceOverview(p)}
+          ${(r.builds || []).map(b => `<div class="meta-row"><strong>Build ${esc(b.id)}</strong>
+            <span>${esc(statusLabel(b.status))} · ${b.passed}/${b.total} paths passed · ${b.failed} failed</span></div>`).join('')}
+          ${p ? renderEntranceOverview(p) : ''}
 
           <div>
             <div class="section-heading">Issues (${roundDefects.length})</div>

@@ -58,8 +58,10 @@ from _autorefine.exploration_map import (
     summarize_map,
     validate_map,
 )
+from _autorefine.task_registry import JourneyHistory, counts
 from _autorefine.session import (
     BaselineStore,
+    SessionController,
     SessionPacer,
     evaluate_session_completion,
     evaluate_state,
@@ -752,7 +754,8 @@ class ReportBuilder:
                 "duration_sec": None, "recorded_at": "", "notes": "", "path_ids": [], "defect_ids": [], "run_dirs": [],
             })
 
-        for entry in state.get("rounds") or []:
+        entries = list(state.get("rounds") or [])
+        for entry in entries:
             if not isinstance(entry, dict):
                 continue
             rid = str(entry.get("round_id") or "").strip()
@@ -772,10 +775,16 @@ class ReportBuilder:
                 if entry.get(field):
                     rec[field] = str(entry[field]).strip()
 
+            seen_paths = set(rec["path_ids"])
             for raw_pid in (entry.get("edge_id"), entry.get("path_id"), *(entry.get("path_ids") or [])):
                 pid = str(raw_pid or "").strip()
-                if pid and pid in known_pids and pid not in rec["path_ids"]:
+                if pid and pid in known_pids and pid not in seen_paths:
                     rec["path_ids"].append(pid)
+                    seen_paths.add(pid)
+
+            if "step_results" in entry:
+                for key in ("step_results", "journeys", "builds", "step_count"):
+                    rec[key] = entry[key]
 
             for raw_did in entry.get("defect_ids") or []:
                 did = str(raw_did or "").strip()
@@ -795,10 +804,12 @@ class ReportBuilder:
                 rec = _ensure(rid)
                 if isinstance(pkg_d.get("wave"), int) and pkg_d["wave"] > 0 and not rec["wave"]:
                     rec["wave"] = pkg_d["wave"]
-                if pid in known_pids and pid not in rec["path_ids"]:
+                if "step_results" not in rec and pid in known_pids and pid not in rec["path_ids"]:
                     rec["path_ids"].append(pid)
 
         if not round_map:
+            if state.get("journey_progress"):
+                return enriched_paths, []
             return cls._build_synthetic_rounds_from_paths(enriched_paths)
 
         round_list = list(round_map.values())
@@ -827,7 +838,7 @@ class ReportBuilder:
                     d_key = f"{pid}::{did}"
                     if d_key not in chosen["defect_keys"]:
                         chosen["defect_keys"].append(d_key)
-                    if pid not in chosen["path_ids"]:
+                    if "step_results" not in chosen and pid not in chosen["path_ids"]:
                         chosen["path_ids"].append(pid)
                     pkg_d["round_id"] = chosen["round_id"]
 
@@ -866,6 +877,9 @@ class ReportBuilder:
                     defect_keys=rec["defect_keys"], defects_fixed=fixed_cnt, run_dirs=rec["run_dirs"],
                 )
             )
+            if "step_results" in rec:
+                for key in ("step_results", "journeys", "builds", "step_count"):
+                    packaged_rounds[-1][key] = rec[key]
         return (enriched_paths, packaged_rounds)
 
     @classmethod
@@ -908,7 +922,7 @@ class ReportBuilder:
         if map_doc is None and not use_snapshot and os.path.isfile(map_path):
             map_doc = load_map(map_path)
         beh_summary = summarize_behaviors_data(map_doc) if map_doc is not None else None
-        beh_items = ExplorationMap.iter_behaviors(map_doc) if map_doc is not None else []
+        beh_items = ExplorationMap.reviewed_behaviors(map_doc) if map_doc is not None else []
         if divergences is None:
             divergences = cls._load_baseline_divergences(session_dir, brief, repo_root)
 
@@ -1105,7 +1119,13 @@ class ReportBuilder:
                     f"{escape_markdown_cell(path_titles.get(pid, pid))} (`{escape_markdown_cell(pid)}`)"
                     for pid in (rnd.get("path_ids") or [])
                 ]
-                fix_cell = f"{rnd['defects_fixed']}/{rnd['defects_total']}" if rnd["defects_total"] > 0 else "Clean pass"
+                if "step_count" in rnd:
+                    scope = f"{len(p_labels)} paths · {rnd['step_count']} steps"
+                    builds = [f"{b['id']} ({b['passed']}/{b['total']} passed)" for b in rnd["builds"]]
+                    p_labels = [scope, *builds]
+                fix_cell = f"{rnd['defects_fixed']}/{rnd['defects_total']}" if rnd["defects_total"] > 0 else (
+                    "Clean pass" if rnd["status"] == "passed" else "—"
+                )
                 lines.append(
                     f"| {escape_markdown_cell(rnd['label'])} (`{escape_markdown_cell(rnd['round_id'])}`) "
                     f"| {wave_cell} | {', '.join(p_labels) if p_labels else '—'} "
@@ -1369,7 +1389,91 @@ class ReportBuilder:
 
         return (list(screens_by_id.values()), packaged_paths)
 
-    def stage(self) -> dict[str, Any]:
+    @staticmethod
+    def _journey_rounds(history: JourneyHistory, state: dict[str, Any], paths: list[dict[str, Any]],
+                        *, closing: bool) -> list[dict[str, Any]]:
+        """Group repairs with the original build and retain the scope as it was integrated."""
+        milestones = {r["round_id"]: r for r in state.get("rounds", [])}
+        rounds: dict[str, dict[str, Any]] = {}
+        for build in history.builds:
+            rid = build["round_id"]
+            row = rounds.setdefault(rid, {"round_id": rid, "builds": [], "step_results": {}, **milestones.get(rid, {})})
+            row["builds"].append({
+                "id": build["id"], "status": build["status"], "total": len(build["journeys"]),
+                "passed": sum(v == "passed" for v in build["outcomes"].values()),
+                "failed": sum(v == "failed" for v in build["outcomes"].values()),
+            })
+            row["status"] = ("passed" if build["status"] == "passed" else "deferred" if closing else
+                             "failed" if build["status"] == "failed" else "in_progress")
+            row["path_ids"] = [j["id"] for j in build["journeys"]]
+            row["journeys"] = []
+            results = {}
+            for j in build["journeys"]:
+                jid = j["id"]
+                row["journeys"].append({"path_id": jid, "title": j["title"], "steps": j["steps"], **counts(j)})
+                for step in j["steps"]:
+                    key = f"{jid}:{step['step_index']}"
+                    case = build["cases"].get(key, {})
+                    old = row["step_results"].get(key, {})
+                    attempts = old.get("attempts", 0) if old.get("edge_id") == step["edge_id"] else 0
+                    results[key] = {"status": case.get("status", "pending"), "edge_id": step["edge_id"],
+                                    "attempts": attempts + len(case.get("attempts", []))}
+            row.update(step_results=results, step_count=len(results))
+        if not history.latest or (history.latest["status"] == "passed" and
+                                  (history.data.get("implementation_pending") or any(
+                                      history.ready(j) or not history.current(j) for j in history.journeys))):
+            rid = f"r{len(rounds) + 1}"
+            journeys = [{"path_id": path["path_id"], "title": path["title"], "steps": path["steps"], **counts(path)}
+                        for path in paths if "implementation_iterations" in path]
+            rounds[rid] = {"round_id": rid, "status": "deferred" if closing else "in_progress",
+                           "path_ids": [p["path_id"] for p in journeys], "journeys": journeys, "builds": [],
+                           "step_results": {}, "step_count": sum(len(p["steps"]) for p in journeys)}
+        return list(rounds.values())
+
+    @staticmethod
+    def _group_journeys(
+        edge_paths: list[dict[str, Any]], history: JourneyHistory,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """Project ordered journeys while counting each issue once."""
+        by_id = {p["path_id"]: p for p in edge_paths}
+        paths: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        starts: dict[str, list[str]] = {}
+        for path in history.journeys.values():
+            pid = path["id"]
+            ids = path["edge_ids"]
+            steps, defects = [], []
+            for i, eid in enumerate(ids, 1):
+                if eid not in by_id:
+                    raise ValueError(f"Path '{pid}' references missing edge '{eid}'.")
+                edge = by_id[eid]
+                case = (history.latest or {}).get("cases", {}).get(f"{pid}:{i}", {}) if history.current(pid) else {}
+                steps.append({**edge["steps"][0], "step_index": i, "edge_id": eid,
+                              "status": case.get("status", "pending")})
+                if eid not in seen:
+                    defects.extend({**d, "step_index": i, "path_id": pid} for d in edge["defects"])
+                    seen.add(eid)
+            first, last = by_id[ids[0]], by_id[ids[-1]]
+            paths.append({
+                **first, "path_id": pid, "title": path["title"], **counts(path),
+                "steps": steps, "focus_screen": last["focus_screen"], "defects": defects,
+                "status": ("passed" if all(st["status"] == "passed" for st in steps)
+                           else "failed" if any(st["status"] == "failed" for st in steps) else "pending"),
+            })
+            starts.setdefault(first["entry_screen"], []).append(pid)
+
+        # Keep the entry arrows on the map. Inspecting one opens the paths starting there.
+        setup = []
+        for edge in edge_paths:
+            if edge["path_id"] in seen:
+                continue
+            if "launch" not in edge["tags"] or edge["defects"]:
+                paths.append(edge)
+            else:
+                setup.extend({**edge, "path_id": pid} for pid in starts.get(edge["focus_screen"], [""]))
+        return paths, setup
+
+    def stage(self, *, closing: bool = False) -> dict[str, Any]:
         """Build a complete unpublished generation under `report/generations/<gen_id>/`."""
         if not os.path.isfile(self.map_path):
             raise FileNotFoundError(f"Missing exploration_map.json: {self.map_path}")
@@ -1381,6 +1485,10 @@ class ReportBuilder:
 
         brief_doc = load_json(brief_path) if os.path.isfile(brief_path) else None
         state_doc = _load_optional_json(state_path)
+        if (state_doc and self.map_path == os.path.join(self.session_dir, "exploration_map.json")
+                and (raw_map.get("journeys") or os.path.isfile(os.path.join(self.session_dir, "source", "metadata.json")))):
+            state_doc = SessionController(state_path).reconcile_progress(self.now_override)
+            raw_map = load_map(self.map_path)
         defects_list = load_defects(defects_path) if os.path.isfile(defects_path) else None
         baseline_divergences = self._load_baseline_divergences(self.session_dir, brief_doc, self.repo_root)
 
@@ -1400,6 +1508,10 @@ class ReportBuilder:
 
         try:
             screens, packaged_paths = self._package_v2_session(raw_map, defects_list or [], gen_dir)
+            setup = []
+            if raw_map.get("journeys"):
+                history = JourneyHistory(raw_map)
+                packaged_paths, setup = self._group_journeys(packaged_paths, history)
 
             all_defects = [d for p in packaged_paths for d in p["defects"]]
             motion_defects = sum(1 for d in all_defects if d["category"] == "motion")
@@ -1411,9 +1523,13 @@ class ReportBuilder:
                 use_snapshot=True,
             )
             packaged_media_files = sum(len(files) for _, _, files in os.walk(os.path.join(gen_dir, "media")))
+            if raw_map.get("journeys"):
+                rounds = self._journey_rounds(history, state_doc, packaged_paths,
+                                               closing=closing or bool(state_doc.get("finalized_at")))
+                state_doc = {**state_doc, "rounds": rounds}
             packaged_paths, packaged_rounds = self.build_rounds_and_enrich(packaged_paths, state_data=state_doc)
             graph_topology = GraphTopologyBuilder.build_topology(
-                screens, packaged_paths, root_screen=root_screen
+                screens, [*setup, *packaged_paths], root_screen=root_screen
             )
             if len(graph_topology["nodes"]) != len(screens):
                 raise AssertionError(
@@ -2583,7 +2699,7 @@ def finalize_session(state_path: str, *, now: str | None, serve: bool, host: str
     defects_path = os.path.join(session_dir, "defects.json")
     effective_now = now if now is not None else utc_now_iso()
 
-    state = load_json(state_path)
+    state = SessionController(state_path).reconcile_progress(effective_now, finalizing=True)
     evaluation = evaluate_state(state, effective_now, for_wave=True, session_dir=session_dir)
     completion_status = evaluation.get("completion_status") or ("complete" if evaluation["action"] == "wrap_up" else "in_progress")
     finalized_at = str(evaluation.get("now") or effective_now)
@@ -2596,7 +2712,7 @@ def finalize_session(state_path: str, *, now: str | None, serve: bool, host: str
         if not validation.get("valid"):
             raise InvalidMapError(validation)
         builder = ReportBuilder(session_dir, map_path=map_path, now_override=effective_now)
-        staged_report = builder.stage()
+        staged_report = builder.stage(closing=True)
         map_summary = summarize_map(map_path)
 
     raw_beh_summary = (map_summary or {}).get("behaviors")

@@ -284,6 +284,64 @@ class OfflineReportViewerTests(unittest.TestCase):
         """
         self.run_viewer(script, report)
 
+    def test_journey_round_opens_all_paths_and_distinguishes_repeated_steps(self) -> None:
+        tmp = make_temp_dir(self)
+        paths = [
+            {"path_id": "open", "title": "Open once", "steps": [{"step_index": 1, "edge_id": "open", "action": "Open"}]},
+            {"path_id": "repeat", "title": "Open twice", "steps": [
+                {"step_index": 1, "edge_id": "open", "action": "Open"},
+                {"step_index": 2, "edge_id": "close", "action": "Close"},
+                {"step_index": 3, "edge_id": "open", "action": "Open"},
+            ]},
+        ]
+        journeys = [{**p, "implementation_iterations": 2} for p in paths]
+        paths, rounds = ReportBuilder.build_rounds_and_enrich(
+            [{**path, "defects": []} for path in paths],
+            state_data={"rounds": [{
+                "round_id": "r1", "status": "fail", "journeys": journeys, "step_count": 4,
+                "path_ids": ["open", "repeat"],
+                "builds": [{"id": "b2", "status": "failed", "passed": 1, "failed": 1, "total": 2}],
+                "step_results": {
+                    "open:1": {"status": "passed"}, "repeat:1": {"status": "passed"},
+                    "repeat:2": {"status": "passed"}, "repeat:3": {"status": "failed", "attempts": 2},
+                },
+            }]},
+        )
+        report = write_text(os.path.join(tmp, "index.html"), render_offline_html({
+            "paths": paths, "rounds": rounds,
+            "stats": {"paths_total": 2, "paths_passed": 1, "screens_total": 2, "defects_total": 0, "defects_fixed": 0},
+        }))
+        script = r"""
+        const assert = require("node:assert/strict");
+        const {pathToFileURL} = require("node:url");
+        const {chromium} = require("playwright");
+        (async () => {
+          const browser = await chromium.launch({executablePath: process.env.PLAYWRIGHT_EXECUTABLE_PATH});
+          try {
+            const page = await browser.newPage({offline: true, viewport: {width: 1150, height: 850}});
+            const errors = [];
+            page.on("pageerror", e => errors.push(e.message));
+            page.setDefaultTimeout(3000);
+            await page.goto(pathToFileURL(process.argv[1]).href);
+            const main = page.getByRole("main");
+            assert(await main.getByRole("heading", {name: "Round 1 · 2 paths · 4 steps"}).isVisible());
+            assert(await main.getByText("Build b2", {exact: true}).isVisible());
+            await page.getByRole("button", {name: "Show right panel"}).click();
+            const steps = page.getByRole("complementary", {name: "Exploration Steps"});
+            assert.equal(await steps.locator("summary").count(), 2);
+            const repeat = steps.locator("details").filter({hasText: "Open twice"});
+            assert.match(await repeat.locator("summary").innerText(), /2\/3 steps passed/);
+            await repeat.locator("summary").click();
+            const rows = repeat.getByRole("listitem");
+            await rows.nth(2).waitFor();
+            assert.match(await rows.nth(0).innerText(), /Open[\s\S]*Passed/);
+            assert.match(await rows.nth(2).innerText(), /Open[\s\S]*failed · 2 attempts/i);
+            assert.deepEqual(errors, []);
+          } finally { await browser.close(); }
+        })();
+        """
+        self.run_viewer(script, report)
+
     def run_viewer(self, script: str, report: str) -> None:
         env = command_env()
         proc = subprocess.run(["node", "-e", script, report], env=env, capture_output=True, text=True, timeout=30)
